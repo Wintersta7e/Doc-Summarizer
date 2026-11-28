@@ -59,7 +59,6 @@ config.local.json
 models/
 
 # AI/agent tooling (local-only, never commit)
-.serena/
 .claude/
 CLAUDE.md
 AGENTS.md
