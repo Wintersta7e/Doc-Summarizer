@@ -7,6 +7,7 @@ ferry, one per language the classifier must tell apart.
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import random
@@ -204,14 +205,94 @@ def test_every_output_language_maps_to_an_m2_code() -> None:
     assert missing == []
 
 
+_DETECTOR = "docsummarizer.language"
+# The runner's two functions that drive the detector: the --detect none patch
+# and the detector self-test. Neither grades a summary.
+_DETECTOR_DRIVERS = frozenset({"detection", "self_test_detector"})
+_Scoped = tuple[ast.AST, tuple[ast.AST, ...]]
+
+
+def _detector_bindings(node: ast.AST) -> list[str]:
+    """The names an import binds to the detector or its members; [] for any other node."""
+    if isinstance(node, ast.Import):
+        return [
+            alias.asname or alias.name.split(".")[0]
+            for alias in node.names
+            if alias.name == _DETECTOR or alias.name.startswith(f"{_DETECTOR}.")
+        ]
+    if isinstance(node, ast.ImportFrom) and node.module == _DETECTOR:
+        return [alias.asname or alias.name for alias in node.names]
+    if isinstance(node, ast.ImportFrom) and node.module == "docsummarizer":
+        return [alias.asname or alias.name for alias in node.names if alias.name == "language"]
+    return []
+
+
+def _with_scopes(tree: ast.Module) -> list[_Scoped]:
+    """Every node of ``tree`` with the scopes that enclose it, the module first."""
+    nodes: list[_Scoped] = []
+    stack: list[_Scoped] = [(tree, (tree,))]
+    while stack:
+        node, scopes = stack.pop()
+        nodes.append((node, scopes))
+        function = isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda)
+        inner = (*scopes, node) if function else scopes
+        stack.extend((child, inner) for child in ast.iter_child_nodes(node))
+    return nodes
+
+
+def _detector_references(tree: ast.Module) -> list[tuple[str, int]]:
+    """Each reference to the detector as (outermost enclosing function, line).
+
+    A reference is a detector import, a name or attribute ``detect_language``,
+    or a name such an import bound in an enclosing scope. Strings never count.
+    """
+    nodes = _with_scopes(tree)
+    bound: dict[ast.AST, set[str]] = {}
+    for node, scopes in nodes:
+        bound.setdefault(scopes[-1], set()).update(_detector_bindings(node))
+    references: list[tuple[str, int]] = []
+    for node, scopes in nodes:
+        if not isinstance(node, ast.Import | ast.ImportFrom | ast.Name | ast.Attribute):
+            continue
+        visible = {name for scope in scopes for name in bound.get(scope, set())}
+        name = node.id if isinstance(node, ast.Name) else None
+        attribute = node.attr if isinstance(node, ast.Attribute) else None
+        if _detector_bindings(node) or "detect_language" in {name, attribute} or name in visible:
+            functions = [
+                scope.name
+                for scope in scopes
+                if isinstance(scope, ast.FunctionDef | ast.AsyncFunctionDef)
+            ]
+            references.append((functions[0] if functions else "<module>", node.lineno))
+    return references
+
+
 def test_eval_never_imports_the_detector() -> None:
-    """The evaluation never grades language with the product's own detector."""
+    """The evaluation never grades language with the product's own detector.
+
+    The metric and the case matrix never name it. The runner drives it, in the
+    ``--detect none`` patch and the detector self-test, but never grades with
+    it: every reference in ``run.py`` sits inside one of those two functions, so
+    scoring and rescoring stay detector-free.
+    """
     pattern = re.compile(r"detect_language|docsummarizer\.language")
-    files = sorted((_REPO / "scripts" / "eval").glob("*.py"))
+    eval_dir = _REPO / "scripts" / "eval"
+    files = sorted(path for path in eval_dir.glob("*.py") if path.name != "run.py")
     hits = [path.name for path in files if pattern.search(path.read_text(encoding="utf-8"))]
-    _LOG.info("files scanned: %s; hits: %s", len(files), hits)
+    runner = ast.parse((eval_dir / "run.py").read_text(encoding="utf-8"))
+    references = _detector_references(runner)
+    outside = [(owner, line) for owner, line in references if owner not in _DETECTOR_DRIVERS]
+    _LOG.info(
+        "files scanned: %s; hits: %s; run.py references: %s; outside: %s",
+        len(files),
+        hits,
+        len(references),
+        outside,
+    )
     assert files
     assert hits == []
+    assert references
+    assert outside == []
 
 
 # A sentence longer than the citation span cap, built by repetition inside one sentence.
