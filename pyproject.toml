@@ -230,6 +230,10 @@ extend-ignore-names = [
     # classifier under test must see real CJK text.
     "RUF001",
 ]
+# 54 hits: the detector's samples are real Turkish, Cyrillic and CJK text
+# (dotless i, Cyrillic letters, full-width commas); ASCII look-alikes would
+# change what the identifier is measured on.
+"tests/test_language.py" = ["RUF001"]
 
 [tool.ruff.format]
 docstring-code-format = true
@@ -281,7 +285,7 @@ layers = [
     "ui | cli",
     "settings",
     "model_manager",
-    "document_parser | provenance | io_helpers",
+    "document_parser | provenance | io_helpers | language",
     "logger",
     "paths",
 ]
@@ -292,6 +296,7 @@ type = "forbidden"
 source_modules = [
     "docsummarizer.document_parser",
     "docsummarizer.io_helpers",
+    "docsummarizer.language",
     "docsummarizer.logger",
     "docsummarizer.model_manager",
     "docsummarizer.paths",
@@ -352,6 +357,12 @@ sie = "sie"
 ist = "ist"
 hace = "hace"
 abord = "abord"
+# Dutch, French and German words in the language-detection samples: 5.
+dorp = "dorp"
+bord = "bord"
+sur = "sur"
+legt = "legt"
+reste = "reste"
 # "café" as Latin-1 bytes; the check reads its ASCII prefix: 2.
 caf = "caf"
 

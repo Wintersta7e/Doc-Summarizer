@@ -13,6 +13,8 @@ downloaded into the app-data dir on first run.
 import importlib.util
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_data_files
+
 
 def _llama_cpp_lib_dir() -> Path | None:
     """Locate the llama_cpp/lib directory of the active interpreter, if present."""
@@ -49,7 +51,8 @@ a = Analysis(
     [str(spec_dir / "run.py")],
     pathex=[str(src_dir)],
     binaries=llama_binaries,
-    datas=qml_datas,
+    # py3langid loads its model file at run time; PyInstaller does not see it.
+    datas=qml_datas + collect_data_files("py3langid"),
     hiddenimports=[
         # Package modules — PyInstaller's static analysis can miss these because
         # the entry point imports them via relative paths.
@@ -60,6 +63,7 @@ a = Analysis(
         "docsummarizer.cli",
         "docsummarizer.document_parser",
         "docsummarizer.provenance",
+        "docsummarizer.language",
         "docsummarizer.logger",
         "docsummarizer.model_manager",
         "docsummarizer.settings",
@@ -81,6 +85,7 @@ a = Analysis(
         "huggingface_hub",
         "tqdm",
         "psutil",
+        "py3langid",
     ],
     hookspath=[],
     hooksconfig={},
