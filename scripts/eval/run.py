@@ -143,6 +143,7 @@ class ResultRecord(TypedDict):
     points: list[PointLine]
     sections: dict[str, list[PointLine]] | None
     text: str
+    language: str | None
 
 
 class M1Score(TypedDict):
@@ -282,6 +283,7 @@ def _result_record(result: StructuredSummary) -> ResultRecord:
         if sections is None
         else {name: [_point_line(point) for point in points] for name, points in sections.items()},
         "text": result.text,
+        "language": result.language,
     }
 
 

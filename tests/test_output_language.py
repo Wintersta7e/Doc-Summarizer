@@ -8,7 +8,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from functools import partial
 from typing import TYPE_CHECKING, TypedDict, cast
+
+from typing_extensions import override
 
 from docsummarizer import language as language_module
 from docsummarizer.model_manager import (
@@ -20,11 +24,12 @@ from docsummarizer.model_manager import (
     SUMMARY_TYPE_STRUCTURED,
     ChatModel,
     CreateChatCompletionResponse,
+    StructuredSummary,
     Summarizer,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     import pytest
 
@@ -73,6 +78,16 @@ _PROSE_GERMAN = (
 )
 _JSON_DETAILED_GERMAN = 'Write "lead" and every "text" in German. ' + _CLAUSE
 _JSON_STRUCTURED_GERMAN = 'Write every "text" in German. ' + _CLAUSE
+_JSON_GERMAN = {
+    SUMMARY_TYPE_DETAILED: _JSON_DETAILED_GERMAN,
+    SUMMARY_TYPE_STRUCTURED: _JSON_STRUCTURED_GERMAN,
+}
+_V3 = (
+    "Write the summary in the language the body of the document is written in. "
+    "Do not switch to English unless the document itself is in English. "
+    "Isolated foreign-language names, acronyms and technical terms do not change the language."
+)
+_V3_FIRST_SENTENCE = "Write the summary in the language the body of the document is written in."
 
 _DETAILED_REPLY = json.dumps(
     {
@@ -91,6 +106,15 @@ _STRUCTURED_REPLY = json.dumps(
     }
 )
 _REPLIES = {SUMMARY_TYPE_DETAILED: _DETAILED_REPLY, SUMMARY_TYPE_STRUCTURED: _STRUCTURED_REPLY}
+# A JSON reply that does not parse: the structured path falls back to prose.
+_FORCED_FALLBACK = "not json"
+# Every structured request kind: the three types, then Detailed forced to fall back.
+_STRUCTURED_REQUESTS: tuple[tuple[str, str | None], ...] = (
+    (SUMMARY_TYPE_BRIEF, None),
+    (SUMMARY_TYPE_DETAILED, None),
+    (SUMMARY_TYPE_STRUCTURED, None),
+    (SUMMARY_TYPE_DETAILED, _FORCED_FALLBACK),
+)
 
 
 class _Call(TypedDict):
@@ -145,13 +169,19 @@ def _shell(llm: object, n_ctx: int = 8192) -> Summarizer:
     return s
 
 
+def _structured(
+    summary_type: str, text: str, n_ctx: int, language: str, json_reply: str | None = None
+) -> tuple[StructuredSummary, list[_Call]]:
+    default_reply = _REPLIES.get(summary_type, _DETAILED_REPLY)
+    llm = _RecordingLLM(json_reply if json_reply is not None else default_reply)
+    result = _shell(llm, n_ctx).summarize_structured(text, summary_type, language=language)
+    return result, llm.calls
+
+
 def _structured_calls(
     summary_type: str, text: str, n_ctx: int, language: str, json_reply: str | None = None
 ) -> list[_Call]:
-    default_reply = _REPLIES.get(summary_type, _DETAILED_REPLY)
-    llm = _RecordingLLM(json_reply if json_reply is not None else default_reply)
-    _ = _shell(llm, n_ctx).summarize_structured(text, summary_type, language=language)
-    return llm.calls
+    return _structured(summary_type, text, n_ctx, language, json_reply)[1]
 
 
 def _prose_calls(summary_type: str, text: str, n_ctx: int, language: str) -> list[_Call]:
@@ -163,6 +193,10 @@ def _prose_calls(summary_type: str, text: str, n_ctx: int, language: str) -> lis
 def _directive(call: _Call) -> str:
     """The directive the user turn ends with, after the document."""
     return call["user"].rsplit("\n\n", 1)[-1]
+
+
+def _last_line(call: _Call) -> str:
+    return call["user"].rsplit("\n", 1)[-1]
 
 
 def _count_detector_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -242,13 +276,10 @@ def test_explicit_names_reach_every_step(monkeypatch: pytest.MonkeyPatch) -> Non
     ]
     for call in prose:
         assert _PROSE_GERMAN in call["system"]
-        assert call["user"].rsplit("\n", 1)[-1] == _PROSE_GERMAN
+        assert _last_line(call) == _PROSE_GERMAN
     checked += len(prose)
 
-    for summary_type, directive in (
-        (SUMMARY_TYPE_DETAILED, _JSON_DETAILED_GERMAN),
-        (SUMMARY_TYPE_STRUCTURED, _JSON_STRUCTURED_GERMAN),
-    ):
+    for summary_type, directive in _JSON_GERMAN.items():
         json_calls = [
             call
             for text, n_ctx in ((_SHORT_GERMAN, 8192), (_GERMAN, 2048))
@@ -279,3 +310,165 @@ def test_explicit_names_reach_every_step(monkeypatch: pytest.MonkeyPatch) -> Non
     _LOG.info("calls checked: %d", checked)
     assert checked > 0
     assert detected == []
+
+
+def test_auto_resolves_once_to_the_detected_name_in_every_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches: an entry point passing ``normalize_language(language)``, not the resolved name.
+
+    That is the shipped ``auto`` sentence. Also catches any internal path
+    re-resolving on its own input: the recursion would detect the English partials.
+    """
+    requests: list[tuple[str, Callable[[], list[_Call]]]] = [
+        (
+            SUMMARY_TYPE_BRIEF,
+            partial(_prose_calls, SUMMARY_TYPE_BRIEF, _GERMAN, 2048, LANGUAGE_AUTO),
+        ),
+        *(
+            (
+                summary_type,
+                partial(_structured_calls, summary_type, _GERMAN, 2048, LANGUAGE_AUTO, reply),
+            )
+            for summary_type, reply in _STRUCTURED_REQUESTS
+        ),
+    ]
+
+    checked = 0
+    recursed = False
+    for summary_type, run in requests:
+        for call in run():
+            assert _V3_FIRST_SENTENCE not in call["system"]
+            assert _V3_FIRST_SENTENCE not in call["user"]
+            if call["json"]:
+                directive = _JSON_GERMAN[summary_type]
+                assert directive in call["system"]
+                assert _directive(call) == directive
+            else:
+                assert _PROSE_GERMAN in call["system"]
+                assert _last_line(call) == _PROSE_GERMAN
+                recursed = recursed or _ENGLISH_SENTENCES[0] in call["user"]
+            checked += 1
+    assert recursed, "no prose call re-summarized the English partials"
+
+    seen = _count_detector_calls(monkeypatch)
+    per_request: list[int] = []
+    for _, run in requests:
+        before = len(seen)
+        _ = run()
+        per_request.append(len(seen) - before)
+
+    _LOG.info("completions checked: %d; detector calls per request: %s", checked, per_request)
+    assert checked > 0
+    assert per_request == [1] * len(requests)
+
+
+def test_undetected_document_gets_the_fallback_directive() -> None:
+    """Catches: a document with no detectable language losing the relative directive."""
+    calls = _prose_calls(SUMMARY_TYPE_DETAILED, _DIGITS, 2048, LANGUAGE_AUTO)
+    results: list[StructuredSummary] = []
+    for summary_type, reply in _STRUCTURED_REQUESTS[1:]:
+        result, run_calls = _structured(summary_type, _DIGITS, 2048, LANGUAGE_AUTO, reply)
+        results.append(result)
+        calls.extend(run_calls)
+
+    json_directive = f"{_V3} {_CLAUSE}"
+    counts = {"json": 0, "prose": 0}
+    for call in calls:
+        if call["json"]:
+            assert json_directive in call["system"]
+            assert _directive(call) == json_directive
+            counts["json"] += 1
+        else:
+            assert _V3 in call["system"]
+            assert _last_line(call) == _V3
+            counts["prose"] += 1
+
+    _LOG.info("calls checked: %s", counts)
+    assert all(count > 0 for count in counts.values()), counts
+    assert [result.language for result in results] == [LANGUAGE_AUTO] * len(results)
+
+
+def test_result_carries_the_resolved_language() -> None:
+    """Catches: a path that returns a result without the resolved language.
+
+    The Brief and fallback returns are built separately from the structured one.
+    """
+    checked = 0
+    for requested, text, expected in (
+        (" Swahili ", _SHORT_GERMAN, "Swahili"),
+        (LANGUAGE_AUTO, _GERMAN, "German"),
+        (LANGUAGE_AUTO, _DIGITS, LANGUAGE_AUTO),
+    ):
+        for summary_type, reply in _STRUCTURED_REQUESTS:
+            result, _ = _structured(summary_type, text, 8192, requested, reply)
+            assert result.language == expected, (requested, summary_type, reply)
+            checked += 1
+
+    _LOG.info("results checked: %d", checked)
+    assert checked > 0
+
+
+class _Messages(logging.Handler):
+    """Collects the messages the app logger emits, each exactly once.
+
+    caplog's handler also sits on the root logger, so attaching it to the
+    propagating app logger would see every record twice.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.messages: list[str] = []
+
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def test_one_language_log_line_per_request() -> None:
+    """Catches: a request logging its language more than once, or not at all."""
+    app_logger = logging.getLogger("DocSummarizer")
+    handler = _Messages()
+    app_logger.addHandler(handler)
+    pattern = re.compile(r"language=\S.* \((chosen|detected|undetected)\)")
+    requests: list[Callable[[], list[_Call]]] = [
+        partial(_prose_calls, summary_type, _GERMAN, 2048, language)
+        for summary_type in (SUMMARY_TYPE_BRIEF, SUMMARY_TYPE_DETAILED)
+        for language in (LANGUAGE_AUTO, "German")
+    ]
+    requests.extend(
+        partial(_structured_calls, summary_type, text, 2048, language, reply)
+        for summary_type, reply in _STRUCTURED_REQUESTS
+        for text, language in ((_GERMAN, LANGUAGE_AUTO), (_GERMAN, "German"), (_DIGITS, "auto"))
+    )
+
+    scanned = 0
+    try:
+        for run in requests:
+            handler.messages.clear()
+            _ = run()
+            messages = handler.messages
+            assert sum(bool(pattern.search(message)) for message in messages) == 1, messages
+            assert sum("language=" in message for message in messages) == 1, messages
+            assert not any(_SENTINEL in message for message in messages)
+            scanned += len(messages)
+    finally:
+        app_logger.removeHandler(handler)
+
+    _LOG.info("records scanned: %d over %d requests", scanned, len(requests))
+    assert scanned > 0
+
+
+def test_task_echo_heading_is_not_stripped() -> None:
+    """Guards the rule that no code strips a title and no prompt forbids one."""
+    heading = "**Zusammenfassung:**\nDer Text beschreibt ein Dorf."
+    llm = _RecordingLLM(long_partial=heading)
+
+    summary = _shell(llm).summarize(_SHORT_GERMAN, SUMMARY_TYPE_DETAILED)
+
+    assert summary == heading
+    assert llm.calls
+    for call in llm.calls:
+        for turn in (call["system"], call["user"]):
+            assert "without a title" not in turn
+            assert "heading line" not in turn

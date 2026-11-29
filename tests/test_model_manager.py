@@ -553,20 +553,6 @@ def test_normalize_language_collapses_to_one_short_line() -> None:
     assert len(normalize_language("x" * 500)) <= 40
 
 
-def test_auto_language_directive_reaches_both_turns() -> None:
-    """The default run must still tell the model which language to answer in."""
-    fake = _FakeLLM(content="S")
-    s = _shell(fake)
-
-    _ = s.summarize("a short document", SUMMARY_TYPE_BRIEF)
-
-    system, user = fake.calls[0]["messages"]
-    assert "same language as the document" in system["content"]
-    assert "same language as the document" in user["content"]
-    # Stated last, after the document, where a small model honours it best.
-    assert user["content"].rstrip().endswith("body of the document is written in.")
-
-
 def test_explicit_language_pins_the_summary() -> None:
     fake = _FakeLLM(content="S")
     s = _shell(fake)
@@ -576,7 +562,7 @@ def test_explicit_language_pins_the_summary() -> None:
     system, user = fake.calls[0]["messages"]
     assert "Write the summary in Chinese" in system["content"]
     assert "Write the summary in Chinese" in user["content"]
-    assert "same language as the document" not in user["content"]
+    assert "the language the body of the document is written in" not in user["content"]
 
 
 def test_language_survives_map_reduce() -> None:
@@ -714,13 +700,17 @@ def test_run_stats_counts_from_perf_counters(monkeypatch: pytest.MonkeyPatch) ->
     assert _stats(r).generated_tokens == sum(len(fake.tokenize(c.encode())) for c in fake.contents)
 
 
-def test_structured_summary_run_stats_is_last_and_defaulted() -> None:
-    """``run_stats`` is appended last and defaulted, so positional builds still work."""
-    last = dataclasses.fields(StructuredSummary)[-1]
-    assert last.name == "run_stats"
-    assert last.default is None
+def test_structured_summary_run_stats_and_language_are_last_and_defaulted() -> None:
+    """``run_stats`` then ``language`` are appended last and defaulted.
+
+    So positional builds still work.
+    """
+    trailing = dataclasses.fields(StructuredSummary)[-2:]
+    assert [field.name for field in trailing] == ["run_stats", "language"]
+    assert all(field.default is None for field in trailing)
     summary = StructuredSummary("brief", "x", [], None, "x")
     assert summary.run_stats is None
+    assert summary.language is None
 
 
 # --------------------------------------------------------------------------- #

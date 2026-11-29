@@ -26,6 +26,7 @@ from typing import (
 from huggingface_hub import hf_hub_download
 from typing_extensions import override
 
+from docsummarizer import language as _language_detection
 from docsummarizer.logger import (
     get_logger,
     get_memory_usage_mb,
@@ -224,7 +225,7 @@ _CHUNK_HEADROOM = 0.9
 # Tokens reserved for everything in a request that isn't the document itself
 # (system prompt, instruction, the language directive stated twice, chat-template
 # overhead).
-_SCAFFOLD_TOKENS = 550
+_SCAFFOLD_TOKENS = 560
 # Floor on the per-chunk token budget, so a tiny n_ctx can't yield degenerate
 # one-character chunks.
 _MIN_CHUNK_TOKENS = 512
@@ -301,10 +302,12 @@ OUTPUT_LANGUAGES = (
 # to one short line first — a pasted paragraph must not become instructions.
 _MAX_LANGUAGE_LEN = 40
 
+# Used only when detection finds no language: every other request names the
+# detected or chosen language outright, which the model follows far more reliably.
 _AUTO_LANGUAGE_DIRECTIVE = (
-    "Write the summary in the same language as the document. Isolated "
-    "foreign-language names, acronyms, and technical terms do not change that: "
-    "follow the language the body of the document is written in."
+    "Write the summary in the language the body of the document is written in. "
+    "Do not switch to English unless the document itself is in English. "
+    "Isolated foreign-language names, acronyms and technical terms do not change the language."
 )
 
 
@@ -355,6 +358,31 @@ def _json_language_directive(language: str, fields: str = _DETAILED_JSON_FIELDS)
     if language == LANGUAGE_AUTO:
         return f"{_AUTO_LANGUAGE_DIRECTIVE} {_QUOTE_CLAUSE}"
     return f"Write {fields} in {language}. {_QUOTE_CLAUSE}"
+
+
+# Where a request's output language came from: named by the caller, detected
+# in the document, or neither (the model is told to match the document).
+LanguageSource = Literal["chosen", "detected", "undetected"]
+
+
+def _resolve_output_language(requested: str | None, text: str) -> tuple[str, LanguageSource]:
+    """Resolve a request's output language once, before its first model call.
+
+    Every step of the request uses the returned value; nothing inside a request
+    detects again.
+    """
+    language = normalize_language(requested)
+    source: LanguageSource
+    if language != LANGUAGE_AUTO:
+        source = "chosen"
+    else:
+        detected = _language_detection.detect_language(text)
+        if detected is None:
+            source = "undetected"
+        else:
+            language, source = detected, "detected"
+    log_info(f"language={language} ({source})")
+    return language, source
 
 
 def _split_into_chunks(text: str, max_chars: int) -> list[str]:
@@ -557,6 +585,8 @@ class StructuredSummary:
     ``text`` is the plain-text rendering, kept so the CLI and the Save path can
     write a structured summary the same way they write a prose one.
     ``run_stats`` is what the request cost, set by ``Summarizer.summarize_structured``.
+    ``language`` is the language every step was told to write in: a name, or
+    ``"auto"`` when none was detected.
     """
 
     summary_type: str
@@ -565,6 +595,7 @@ class StructuredSummary:
     sections: dict[str, list[SummaryPoint]] | None
     text: str
     run_stats: RunStats | None = None
+    language: str | None = None
 
 
 def _split_into_chunks_with_offsets(text: str, max_chars: int) -> list[tuple[str, int]]:
@@ -1280,9 +1311,11 @@ class Summarizer:
             max_tokens: Maximum tokens in the response
             should_cancel: Polled between and during model calls; returning
                 true stops the run with ``SummarizationCancelledError``.
-            language: Output language. ``LANGUAGE_AUTO`` (the default) tells the
-                model to match the document; any other name pins the summary to
-                that language.
+            language: Output language. ``LANGUAGE_AUTO`` (the default) detects
+                the document's language once, before the first model call, and
+                names it to every step; if none is detected, the model is told to
+                match the document. Any other name pins the summary to that
+                language.
 
         Returns:
             The generated summary
@@ -1291,40 +1324,46 @@ class Summarizer:
             raise RuntimeError(_CLOSED_MESSAGE)
 
         with self._request_stats():
-            self._cancel_check = should_cancel
-            self._language = normalize_language(language)
-            text = text.strip()
-            log_info(
-                f"Starting summarization: type={summary_type}, "
-                f"language={self._language}, input_chars={len(text)}"
-            )
+            self._language, _ = _resolve_output_language(language, text)
+            return self._summarize_prose(text, summary_type, max_tokens, should_cancel)
 
-            budget_tokens = max(self.n_ctx - max_tokens - _SCAFFOLD_TOKENS, _MIN_CHUNK_TOKENS)
-            chunks = [
-                chunk for chunk, _ in self.chunks_within(text, budget_tokens, _paragraph_chunks)
-            ]
+    def _summarize_prose(
+        self,
+        text: str,
+        summary_type: str,
+        max_tokens: int,
+        should_cancel: Callable[[], bool] | None,
+    ) -> str:
+        """The prose path of one request, in the language already resolved for it."""
+        self._cancel_check = should_cancel
+        text = text.strip()
+        log_info(f"Starting summarization: type={summary_type}, input_chars={len(text)}")
 
-            if len(chunks) == 1:
-                return self._summarize_once(text, summary_type, max_tokens)
+        budget_tokens = max(self.n_ctx - max_tokens - _SCAFFOLD_TOKENS, _MIN_CHUNK_TOKENS)
+        chunks = [chunk for chunk, _ in self.chunks_within(text, budget_tokens, _paragraph_chunks)]
 
-            # Document exceeds the context budget: map-reduce.
-            log_info(f"Document exceeds context budget; summarizing in {len(chunks)} chunks")
+        if len(chunks) == 1:
+            return self._summarize_once(text, summary_type, max_tokens)
 
-            partials: list[str] = []
-            for i, chunk in enumerate(chunks, 1):
-                _raise_if_cancelled(should_cancel)
-                log_info(f"Summarizing chunk {i}/{len(chunks)} ({len(chunk)} chars)")
-                partials.append(self._summarize_once(chunk, summary_type, max_tokens))
-            combined = "\n\n".join(partials)
+        # Document exceeds the context budget: map-reduce.
+        log_info(f"Document exceeds context budget; summarizing in {len(chunks)} chunks")
 
-            # Reduce. If the combined partials still overflow (a very long
-            # document with many chunks), recurse — each pass strictly shrinks the
-            # text, so this terminates.
-            if self._count_tokens(combined) > budget_tokens:
-                log_info("Combined section summaries still exceed budget; reducing again")
-                return self.summarize(combined, summary_type, max_tokens, should_cancel, language)
+        partials: list[str] = []
+        for i, chunk in enumerate(chunks, 1):
+            _raise_if_cancelled(should_cancel)
+            log_info(f"Summarizing chunk {i}/{len(chunks)} ({len(chunk)} chars)")
+            partials.append(self._summarize_once(chunk, summary_type, max_tokens))
+        combined = "\n\n".join(partials)
 
-            return self._synthesize(combined, summary_type, max_tokens)
+        # Reduce. If the combined partials still overflow (a very long
+        # document with many chunks), recurse — each pass strictly shrinks the
+        # text, so this terminates. The recursion keeps the request's language:
+        # the partials are not the document and must not be detected again.
+        if self._count_tokens(combined) > budget_tokens:
+            log_info("Combined section summaries still exceed budget; reducing again")
+            return self._summarize_prose(combined, summary_type, max_tokens, should_cancel)
+
+        return self._synthesize(combined, summary_type, max_tokens)
 
     def summarize_structured(
         self,
@@ -1347,25 +1386,24 @@ class Summarizer:
             raise RuntimeError(_CLOSED_MESSAGE)
 
         with self._request_stats() as stats:
+            language, _ = _resolve_output_language(language, text)
+            self._language = language
             # NB: do not strip — citation offsets must index the caller's exact text
             # (extracted documents commonly start with whitespace). split_sentences
             # already ignores leading/trailing whitespace for grounding.
             if summary_type == SUMMARY_TYPE_BRIEF:
-                lead = self.summarize(text, SUMMARY_TYPE_BRIEF, max_tokens, should_cancel, language)
+                lead = self._summarize_prose(text, SUMMARY_TYPE_BRIEF, max_tokens, should_cancel)
                 brief = StructuredSummary(SUMMARY_TYPE_BRIEF, lead or None, [], None, lead)
-                return replace(brief, run_stats=stats.finish())
+                return replace(brief, run_stats=stats.finish(), language=language)
 
             if summary_type not in (SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED):
                 summary_type = SUMMARY_TYPE_DETAILED
 
             log_info(
-                f"Starting structured summarization: type={summary_type}, "
-                f"language={normalize_language(language)}, input_chars={len(text)}"
+                f"Starting structured summarization: type={summary_type}, input_chars={len(text)}"
             )
             try:
-                result = self._summarize_structured(
-                    text, summary_type, max_tokens, should_cancel, language
-                )
+                result = self._summarize_structured(text, summary_type, max_tokens, should_cancel)
             except SummarizationCancelledError:
                 raise  # a clean stop must not fall back to more inference
             except Exception:
@@ -1375,9 +1413,9 @@ class Summarizer:
                 )
                 result = None
             if result is None:
-                fallback = self._fallback_structured(text, summary_type, max_tokens, language)
-                return replace(fallback, run_stats=stats.finish())
-            return replace(result, run_stats=stats.finish())
+                fallback = self._fallback_structured(text, summary_type, max_tokens)
+                return replace(fallback, run_stats=stats.finish(), language=language)
+            return replace(result, run_stats=stats.finish(), language=language)
 
     def _summarize_structured(
         self,
@@ -1385,11 +1423,9 @@ class Summarizer:
         summary_type: str,
         max_tokens: int,
         should_cancel: Callable[[], bool] | None = None,
-        language: str = LANGUAGE_AUTO,
     ) -> StructuredSummary | None:
         """Run the structured path; ``None`` signals the caller to fall back."""
         self._cancel_check = should_cancel
-        self._language = normalize_language(language)
         budget_tokens = max(
             self.n_ctx - max_tokens - _STRUCTURED_SCAFFOLD_TOKENS, _MIN_CHUNK_TOKENS
         )
@@ -1441,10 +1477,10 @@ class Summarizer:
         )
 
     def _fallback_structured(
-        self, text: str, summary_type: str, max_tokens: int, language: str = LANGUAGE_AUTO
+        self, text: str, summary_type: str, max_tokens: int
     ) -> StructuredSummary:
         """Degrade to a plain prose summary wrapped as a ``StructuredSummary``."""
-        summary = self.summarize(text, summary_type, max_tokens, language=language)
+        summary = self._summarize_prose(text, summary_type, max_tokens, None)
         return StructuredSummary(summary_type, summary or None, [], None, summary)
 
     def _summarize_once(self, text: str, summary_type: str, max_tokens: int) -> str:
@@ -1473,10 +1509,9 @@ class Summarizer:
         llama.cpp wrap the message in whatever instruction format the loaded
         model expects, so swapping models doesn't require hand-editing prompts.
 
-        The language directive is stated twice — in the system turn and as the
-        last line of the user turn. A 4B model reliably honours the instruction
-        nearest the end of the prompt; the system copy survives a long document
-        pushing that line far from the start.
+        The language directive is stated twice: in the system turn, and as the
+        last line of the user turn. Keep both: an explicit language name in this
+        two-copy shape is the form verified on the real model.
         """
         directive = _language_directive(self._language)
         return self._complete(
