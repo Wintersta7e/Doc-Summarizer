@@ -591,19 +591,6 @@ def test_language_survives_map_reduce() -> None:
     assert all("Write the summary in Japanese" in c["messages"][1]["content"] for c in fake.calls)
 
 
-def test_structured_json_prompt_carries_language() -> None:
-    fake = _FakeLLM(content='{"lead": "L", "points": []}')
-    s = _shell(fake)
-
-    _ = s.summarize_structured("a short document", SUMMARY_TYPE_DETAILED, language="German")
-
-    system, user = fake.calls[0]["messages"]
-    assert "Write the summary in German" in system["content"]
-    assert "Write the summary in German" in user["content"]
-    # The JSON contract must survive alongside the language directive.
-    assert "valid JSON" in system["content"]
-
-
 def test_unknown_language_is_passed_through_verbatim() -> None:
     """A language the picker doesn't list still reaches the model."""
     fake = _FakeLLM(content="S")

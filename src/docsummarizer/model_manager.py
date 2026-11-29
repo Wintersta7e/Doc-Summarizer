@@ -333,6 +333,30 @@ def _language_directive(language: str) -> str:
     )
 
 
+# A JSON step told to write in another language also translated its quotes, so
+# none could be located in the source. JSON steps name the fields to write in
+# the target language and keep every quote verbatim.
+_QUOTE_CLAUSE = (
+    'Copy each "quote" exactly as it appears in the document, in the document\'s own '
+    "language; never translate a quote."
+)
+# The free-text fields each JSON shape carries; Structured has no "lead".
+_DETAILED_JSON_FIELDS = '"lead" and every "text"'
+_STRUCTURED_JSON_FIELDS = 'every "text"'
+
+
+def _json_language_directive(language: str, fields: str = _DETAILED_JSON_FIELDS) -> str:
+    """The language sentence for a JSON step.
+
+    It names the free-text fields its output carries, and keeps every quote in
+    the document's language.
+    """
+    language = normalize_language(language)
+    if language == LANGUAGE_AUTO:
+        return f"{_AUTO_LANGUAGE_DIRECTIVE} {_QUOTE_CLAUSE}"
+    return f"Write {fields} in {language}. {_QUOTE_CLAUSE}"
+
+
 def _split_into_chunks(text: str, max_chars: int) -> list[str]:
     """Split `text` into chunks no larger than `max_chars`.
 
@@ -390,8 +414,9 @@ _STRUCTURED_SYSTEM_PROMPT = (
 _STRUCTURED_SEED = 0
 _STRUCTURED_TEMPERATURE = 0.1
 # JSON output is denser than prose, so reserve more of the context window for
-# the response than the prose path's _SCAFFOLD_TOKENS does.
-_STRUCTURED_SCAFFOLD_TOKENS = 850
+# the response than the prose path's _SCAFFOLD_TOKENS does. It also pays for
+# the JSON language directive, quote clause included, stated twice.
+_STRUCTURED_SCAFFOLD_TOKENS = 910
 _DETAILED_POINT_COUNT = 3
 # Structured-summary sections, in render order. CONCLUSIONS is a synthesis with
 # no single supporting sentence, so it carries no quote.
@@ -1369,15 +1394,14 @@ class Summarizer:
             self.n_ctx - max_tokens - _STRUCTURED_SCAFFOLD_TOKENS, _MIN_CHUNK_TOKENS
         )
         chunks = self.chunks_within(text, budget_tokens, _split_into_chunks_with_offsets)
-        instruction = (
-            _DETAILED_JSON_INSTRUCTION
-            if summary_type == SUMMARY_TYPE_DETAILED
-            else _STRUCTURED_JSON_INSTRUCTION
-        )
+        if summary_type == SUMMARY_TYPE_DETAILED:
+            instruction, fields = _DETAILED_JSON_INSTRUCTION, _DETAILED_JSON_FIELDS
+        else:
+            instruction, fields = _STRUCTURED_JSON_INSTRUCTION, _STRUCTURED_JSON_FIELDS
 
         if len(chunks) == 1:
             parsed = parse_structured_json(
-                self._chat_json(f"{instruction}\n\nDocument:\n{text}", max_tokens)
+                self._chat_json(f"{instruction}\n\nDocument:\n{text}", max_tokens, fields)
             )
             if parsed is None:
                 return None
@@ -1391,15 +1415,19 @@ class Summarizer:
         for chunk_text, base in chunks:
             _raise_if_cancelled(should_cancel)
             parsed = parse_structured_json(
-                self._chat_json(f"{instruction}\n\nDocument:\n{chunk_text}", max_tokens)
+                self._chat_json(f"{instruction}\n\nDocument:\n{chunk_text}", max_tokens, fields)
             )
             if parsed is not None:
                 partials.append(_build_structured(parsed, summary_type, chunk_text, base))
         return _reduce_structured(summary_type, partials)
 
-    def _chat_json(self, user_content: str, max_tokens: int) -> str:
-        """One chat completion constrained to a JSON object, low-temperature."""
-        directive = _language_directive(self._language)
+    def _chat_json(self, user_content: str, max_tokens: int, fields: str) -> str:
+        """One chat completion constrained to a JSON object, low-temperature.
+
+        Its language directive names ``fields``, the free-text fields of the
+        requested shape, and carries the quote clause in both turns.
+        """
+        directive = _json_language_directive(self._language, fields)
         return self._complete(
             [
                 {"role": "system", "content": f"{_STRUCTURED_SYSTEM_PROMPT} {directive}"},
