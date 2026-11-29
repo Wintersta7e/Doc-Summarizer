@@ -281,6 +281,7 @@ OUTPUT_LANGUAGES = (
     LANGUAGE_AUTO,
     "English",
     "Chinese",
+    "Traditional Chinese",
     "Spanish",
     "French",
     "German",

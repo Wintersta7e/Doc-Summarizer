@@ -363,22 +363,28 @@ Item {
                         }
                         ComboBox {
                             id: languageBox
+                            objectName: "languageBox"
                             Layout.preferredWidth: 280
                             Accessible.name: "Summary language"
-                            // "auto" is the stored value; only its label is dressed up.
-                            readonly property var labels: screen.bridge.outputLanguages.map(function (name) {
-                                return name === "auto" ? "Auto — match the document" : name;
-                            })
+                            // Stored values stay plain names; only labels are dressed up.
+                            readonly property var labels: screen.bridge.outputLanguages.map(name => languageBox.labelFor(name))
                             model: labels
                             currentIndex: screen.bridge.outputLanguages.indexOf(screen.bridge.outputLanguage)
                             // A language hand-edited into settings.json need not be
                             // on the list; show it rather than a blank box.
                             displayText: currentIndex >= 0 ? labels[currentIndex] : screen.bridge.outputLanguage
                             onActivated: index => screen.bridge.setOutputLanguage(screen.bridge.outputLanguages[index])
+
+                            function labelFor(name) {
+                                if (name === "auto")
+                                    return "Auto — match the document";
+                                return name === "Chinese" ? "Chinese (Simplified)" : name;
+                            }
                         }
                         Text {
+                            objectName: "languageHint"
                             Layout.fillWidth: true
-                            text: screen.bridge.outputLanguage === "auto" ? "Summaries follow the document's own language. Applies to the next summary." : "Summaries are written in " + screen.bridge.outputLanguage + " whatever the document's language. Applies to the next summary."
+                            text: screen.bridge.outputLanguage === "auto" ? "Summaries follow the document's own language. Applies to the next summary." : "Summaries are written in " + languageBox.labelFor(screen.bridge.outputLanguage) + " whatever the document's language. Applies to the next summary."
                             color: Theme.faint
                             font.family: Theme.body
                             font.pixelSize: 12

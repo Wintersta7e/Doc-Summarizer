@@ -8,7 +8,8 @@ import logging
 from typing import TYPE_CHECKING
 
 from docsummarizer import language
-from docsummarizer.language import TRADITIONAL_CHINESE, detect_language
+from docsummarizer.language import LANGUAGE_NAMES, TRADITIONAL_CHINESE, detect_language
+from docsummarizer.model_manager import LANGUAGE_AUTO, OUTPUT_LANGUAGES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -246,3 +247,14 @@ def test_identifier_loads_once_and_lazily(monkeypatch: pytest.MonkeyPatch) -> No
         assert len(calls) == 1
     finally:
         language._identifier.cache_clear()
+
+
+def test_picker_names_are_detector_names() -> None:
+    """Catches: a picker name the detector never returns, so auto and explicit disagree."""
+    detector = set(LANGUAGE_NAMES.values()) | {TRADITIONAL_CHINESE}
+    picker = [name for name in OUTPUT_LANGUAGES if name != LANGUAGE_AUTO]
+    _LOG.info("picker %s, detector %s", len(OUTPUT_LANGUAGES), len(detector))
+    assert picker
+    assert detector
+    assert [name for name in picker if name not in detector] == []
+    assert OUTPUT_LANGUAGES.index("Traditional Chinese") == OUTPUT_LANGUAGES.index("Chinese") + 1
