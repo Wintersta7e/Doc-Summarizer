@@ -32,6 +32,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import IO, TYPE_CHECKING, Literal, Protocol, TypedDict, cast, overload
+from unittest.mock import patch
 
 from typing_extensions import override
 
@@ -897,6 +898,26 @@ def capture_calls(summarizer: Summarizer) -> CapturingLlama:
     return capture
 
 
+def _no_language(_text: str) -> str | None:
+    return None
+
+
+@contextmanager
+def detection(detect: str | None) -> Generator[None, None, None]:
+    """Around one entry-point call: with ``"none"`` the detector names no language.
+
+    ``auto`` then takes the fallback directive on documents the detector would
+    otherwise name.
+    """
+    if detect != "none":
+        yield
+        return
+    from docsummarizer import language
+
+    with patch.object(language, "detect_language", _no_language):
+        yield
+
+
 def build_summarizer(
     model: Path, *, n_ctx: int, n_threads: int | None, n_gpu_layers: int
 ) -> Summarizer:
@@ -913,6 +934,8 @@ class RunSpec:
     case: Case
     seed: int
     repetition: int = 0
+    # --detect's value: "none" patches the detector around this run's entry-point call.
+    detect: str | None = None
 
 
 @dataclass
@@ -1110,12 +1133,13 @@ def _run_one(
     error: str | None = None
     start = snapshot_now()
     try:
-        result = summarizer.summarize_structured(
-            text,
-            spec.case.summary_type,
-            should_cancel=lambda: False,
-            language=spec.case.language,
-        )
+        with detection(spec.detect):
+            result = summarizer.summarize_structured(
+                text,
+                spec.case.summary_type,
+                should_cancel=lambda: False,
+                language=spec.case.language,
+            )
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"  # recorded in the results file, never logged
     finally:
@@ -1198,6 +1222,7 @@ HEADER_FIELDS: tuple[str, ...] = (
     "repeat",
     "repeat_scope",
     "tier",
+    "detect",
     "cases",
     "not_split",
     "machine_id",
@@ -1246,6 +1271,7 @@ class EvalArgs(argparse.Namespace):
     n_ctx: int | None = None
     seeds: tuple[int, ...] = (0,)
     repeat: int = 1
+    detect: str | None = None
 
     def __init__(self) -> None:
         """Give each repeatable option its own empty list."""
@@ -1271,7 +1297,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _ = mode.add_argument("--checks", metavar="LIST", help="comma-separated checks to run")
     _ = mode.add_argument(
-        "--self-test", nargs="+", metavar=("KIND", "ARG"), help="language <labelled set>"
+        "--self-test",
+        nargs="+",
+        metavar=("KIND", "ARG"),
+        help="language <labelled set> | detector",
     )
     _ = mode.add_argument(
         "--contention",
@@ -1294,6 +1323,11 @@ def build_parser() -> argparse.ArgumentParser:
     _ = parser.add_argument("--doc", action="append", type=Path, default=[], help="ad-hoc document")
     _ = parser.add_argument("--label", action="append", default=[], help="each --doc's language")
     _ = parser.add_argument("--script", action="append", default=[], help="each zh --doc's script")
+    _ = parser.add_argument(
+        "--detect",
+        choices=["none"],
+        help="none: the detector names no language, so auto takes the fallback directive",
+    )
     return parser
 
 
@@ -1634,7 +1668,8 @@ def _run_tier(args: EvalArgs) -> int:
         msg = f"model not found: {args.model}"
         raise _RefusedError(msg)
     args.n_ctx = args.n_ctx or _default_n_ctx()
-    runs = expand_runs(_select_cases(args, args.tier), args.seeds, args.repeat)
+    expanded = expand_runs(_select_cases(args, args.tier), args.seeds, args.repeat)
+    runs = [replace(spec, detect=args.detect) for spec in expanded]
     documents = {doc.id: doc for doc in _documents_for(args, args.eval_dir, runs)}
     targets = _targets(runs, documents)
     texts = {doc_id: doc.path.read_text(encoding="utf-8") for doc_id, doc in documents.items()}
@@ -1694,6 +1729,7 @@ def _run_tier(args: EvalArgs) -> int:
         "repeat": args.repeat,
         "repeat_scope": REPEAT_SCOPE,
         "tier": args.tier,
+        "detect": args.detect or "on",
         "cases": list(dict.fromkeys(spec.case.id for spec in runs)),
         "not_split": not_split,
         "machine_id": machine_id(),
@@ -2063,6 +2099,8 @@ def rescore(eval_dir: Path, source: Path) -> int:
     calls_of: dict[int, list[CallLine]] = {}
     for call in results.calls:
         calls_of.setdefault(call["run"], []).append(call)
+    recorded = results.header.get("detect")  # absent from files written before --detect
+    detect = recorded if isinstance(recorded, str) else None
 
     done: list[CaseRun] = []
     lines: list[RescoredLine] = []
@@ -2072,7 +2110,10 @@ def rescore(eval_dir: Path, source: Path) -> int:
         doc_id = _case_of(line["case"]).doc
         stored, text = calls_of.get(line["run"], []), texts[doc_id]
         try:
-            case_run, coverage_m7 = _rescore_one(line, stored, documents[doc_id], text, done)
+            # Replayed as it ran: a --detect none run's prompts carry the fallback
+            # directive. Scoring never calls the detector, so it is unaffected.
+            with detection(detect):
+                case_run, coverage_m7 = _rescore_one(line, stored, documents[doc_id], text, done)
         except ReplayMismatchError as exc:
             print(f"replay mismatch: {exc} ({line['case']})")
             return 2
@@ -2364,7 +2405,205 @@ def check_runstats(args: EvalArgs) -> int:
     return 0 if passed == len(legs) else 1
 
 
-CHECKS: dict[str, Callable[[EvalArgs], int]] = {"runstats": check_runstats}
+@dataclass(frozen=True)
+class BudgetRow:
+    """One step's prompt under one directive kind, in tokens, against its path's budget."""
+
+    step: str
+    path: str
+    directive: str
+    tokens: int
+    limit: int
+
+
+_BUDGET_MAX_TOKENS = 1024
+
+
+def _prose_once(summary_type: str) -> Callable[[Summarizer], object]:
+    return lambda s: s._summarize_once("", summary_type, _BUDGET_MAX_TOKENS)
+
+
+def _prose_reduce(summary_type: str) -> Callable[[Summarizer], object]:
+    return lambda s: s._synthesize("", summary_type, _BUDGET_MAX_TOKENS)
+
+
+def _json_step(summary_type: str) -> Callable[[Summarizer], object]:
+    return lambda s: s._summarize_structured("", summary_type, _BUDGET_MAX_TOKENS, None)
+
+
+# Every step that builds a prompt, as (name, path, the call that builds it). The
+# path names the scaffold constant its prompt must fit: prose or JSON. A JSON
+# document's single pass and each map step share one prompt shape.
+_BUDGET_TYPES = ("brief", "detailed", "structured")
+BUDGET_STEPS: tuple[tuple[str, str, Callable[[Summarizer], object]], ...] = (
+    *((f"prose once {t}", "prose", _prose_once(t)) for t in _BUDGET_TYPES),
+    *((f"prose reduce {t}", "prose", _prose_reduce(t)) for t in _BUDGET_TYPES),
+    *((f"json single/map {t}", "json", _json_step(t)) for t in ("detailed", "structured")),
+)
+# The directive kinds, as (name, language): an explicit language, the fallback
+# for an undetected document, and the longest name normalize_language keeps.
+BUDGET_DIRECTIVES = (
+    ("German", "German"),
+    ("auto", "auto"),
+    ("40-char cuneiform", "\U00012000" * 40),
+)
+
+
+class _CapturedError(Exception):
+    """Raised in place of a completion: the step has built its first prompt."""
+
+    def __init__(self, messages: list[dict[str, str]]) -> None:
+        super().__init__("captured")
+        self.messages: list[dict[str, str]] = messages
+
+
+class _NoTokens:
+    """The shell's model: every text is 0 tokens, so no step splits its empty document."""
+
+    def tokenize(self, _text: bytes, **_options: bool) -> list[int]:
+        return []
+
+
+def budget_rows(count_prompt: Callable[[list[dict[str, str]]], int]) -> list[BudgetRow]:
+    """Each step's first prompt under each directive kind, counted by ``count_prompt``.
+
+    The production step builders run on a shell Summarizer whose ``_complete``
+    stops each step at its first prompt, so no prompt is typed twice. Budgets
+    are read from ``model_manager`` when the rows are built.
+    """
+    from docsummarizer import model_manager
+    from docsummarizer.model_manager import Summarizer
+
+    def record(messages: list[dict[str, str]], **_kwargs: object) -> str:
+        raise _CapturedError(messages)
+
+    shell = object.__new__(Summarizer)
+    shell.llm = cast("ChatModel", cast("object", _NoTokens()))
+    shell.n_ctx = 8192
+    vars(shell)["_complete"] = record
+    limits = {
+        "prose": model_manager._SCAFFOLD_TOKENS,
+        "json": model_manager._STRUCTURED_SCAFFOLD_TOKENS,
+    }
+    rows: list[BudgetRow] = []
+    for directive, language in BUDGET_DIRECTIVES:
+        shell._language = language
+        for step, path, build in BUDGET_STEPS:
+            try:
+                _ = build(shell)
+            except _CapturedError as captured:
+                tokens = count_prompt(captured.messages)
+                rows.append(BudgetRow(step, path, directive, tokens, limits[path]))
+            else:
+                msg = f"budget step {step!r} finished without calling the model"
+                raise RuntimeError(msg)
+    return rows
+
+
+def check_budgets(rows: Sequence[BudgetRow]) -> int:
+    """Print each row and the largest prompt per path: 2 on no rows, 1 when any is over."""
+    if not rows:
+        print("budgets: 0 rows")
+        return 2
+    for row in rows:
+        verdict = "OVER" if row.tokens > row.limit else "ok"
+        print(f"{row.step} [{row.directive}] {row.tokens}/{row.limit} {verdict}")
+    for path in dict.fromkeys(row.path for row in rows):
+        on_path = [row for row in rows if row.path == path]
+        print(f"max {path} {max(row.tokens for row in on_path)}/{on_path[0].limit}")
+    return 1 if any(row.tokens > row.limit for row in rows) else 0
+
+
+class _ChatPrompt(Protocol):
+    """``llama_chat_format.ChatFormatterResponse``: the rendered prompt."""
+
+    prompt: str
+
+
+class _ChatFormatter(Protocol):
+    """``llama_chat_format.Jinja2ChatFormatter``: renders messages through a chat template."""
+
+    def __call__(self, *, messages: list[dict[str, str]]) -> _ChatPrompt:
+        """The template applied to ``messages``."""
+        ...
+
+
+class _ChatFormatterFactory(Protocol):
+    """``Jinja2ChatFormatter``'s constructor: the template and its eos and bos text."""
+
+    def __call__(self, *, template: str, eos_token: str, bos_token: str) -> _ChatFormatter:
+        """A formatter for ``template``."""
+        ...
+
+
+class _ChatFormatModule(Protocol):
+    """The member of ``llama_cpp.llama_chat_format`` the budget check uses."""
+
+    Jinja2ChatFormatter: _ChatFormatterFactory
+
+
+class _VocabModel(Protocol):
+    """A ``llama_cpp.Llama`` loaded with ``vocab_only``: its tokenizer and metadata."""
+
+    metadata: dict[str, str]
+
+    def tokenize(self, text: bytes, *, add_bos: bool = True, special: bool = False) -> list[int]:
+        """Tokens of ``text``."""
+        ...
+
+    def detokenize(self, tokens: list[int], *, special: bool = False) -> bytes:
+        """The text of ``tokens``."""
+        ...
+
+    def token_eos(self) -> int:
+        """The end-of-sequence token."""
+        ...
+
+    def token_bos(self) -> int:
+        """The beginning-of-sequence token, or a negative number when there is none."""
+        ...
+
+
+def _model_prompt_counter(model: Path) -> Callable[[list[dict[str, str]]], int]:
+    """Count a prompt as the model reads it: its own chat template, then its own tokenizer."""
+    from docsummarizer import model_manager
+
+    llama_cpp = model_manager._load_llama_cpp()
+    loaded = llama_cpp.Llama(model_path=str(model), vocab_only=True, verbose=False)
+    llm = cast("_VocabModel", cast("object", loaded))
+    chat_format = cast(
+        "_ChatFormatModule", cast("object", importlib.import_module("llama_cpp.llama_chat_format"))
+    )
+    eos = llm.detokenize([llm.token_eos()], special=True).decode("utf-8")
+    bos_token = llm.token_bos()
+    bos = llm.detokenize([bos_token], special=True).decode("utf-8") if bos_token >= 0 else ""
+    print(f"budgets: eos {eos!r}, bos {bos!r}")
+    formatter = chat_format.Jinja2ChatFormatter(
+        template=llm.metadata["tokenizer.chat_template"], eos_token=eos, bos_token=bos
+    )
+
+    def count(messages: list[dict[str, str]]) -> int:
+        prompt = formatter(messages=messages).prompt
+        return len(llm.tokenize(prompt.encode("utf-8"), add_bos=False, special=True))
+
+    return count
+
+
+def check_prompt_budgets(args: EvalArgs) -> int:
+    """Every step's prompt, through the model's tokenizer, against its scaffold budget."""
+    if args.model is None or not args.model.is_file():
+        print("budgets: needs --model <gguf>")
+        return 2
+    if importlib.util.find_spec("llama_cpp") is None:
+        print("refused: llama_cpp not installed")
+        return 2
+    return check_budgets(budget_rows(_model_prompt_counter(args.model)))
+
+
+CHECKS: dict[str, Callable[[EvalArgs], int]] = {
+    "runstats": check_runstats,
+    "budgets": check_prompt_budgets,
+}
 
 
 def run_checks(listed: str, args: EvalArgs) -> int:
@@ -2448,13 +2687,42 @@ def self_test_language(path: Path) -> int:
     return 0 if all(results) else 1
 
 
-def run_self_test(kind_and_arg: Sequence[str]) -> int:
-    """``--self-test KIND [ARG]``; the only kind so far is ``language <set>``."""
+def self_test_detector(eval_dir: Path) -> int:
+    """``detect_language`` over the manifest's documents, against the name each label expects.
+
+    Prints one row per document (id, expected, got; never its text), then the
+    counts. Loads no model.
+    """
+    from docsummarizer.language import LANGUAGE_NAMES, TRADITIONAL_CHINESE, detect_language
+
+    documents = load_manifest(eval_dir)
+    verify_documents(documents.values())
+    if not documents:
+        print("refused: --self-test detector: the manifest lists no documents")
+        return 2
+    counts = {"right": 0, "None": 0, "wrong": 0}
+    for doc in documents.values():
+        traditional = doc.label == "zh" and doc.script == "Traditional"
+        expected = TRADITIONAL_CHINESE if traditional else LANGUAGE_NAMES.get(doc.label)
+        got = detect_language(doc.path.read_text(encoding="utf-8"))
+        counts["None" if got is None else "right" if got == expected else "wrong"] += 1
+        print(f"{doc.id} expected {expected} got {got}")
+    print(f"right {counts['right']}, None {counts['None']}, wrong {counts['wrong']}")
+    return 1 if counts["wrong"] else 0
+
+
+def run_self_test(kind_and_arg: Sequence[str], args: EvalArgs) -> int:
+    """``--self-test KIND [ARG]``: ``language <set>`` or ``detector``."""
     match kind_and_arg:
         case ["language", labelled_set]:
             return self_test_language(Path(labelled_set))
+        case ["detector"]:
+            if args.eval_dir is None:
+                print("refused: --self-test detector needs --eval-dir")
+                return 2
+            return self_test_detector(args.eval_dir)
         case _:
-            print("refused: --self-test takes: language <labelled set>")
+            print("refused: --self-test takes: language <labelled set> | detector")
             return 2
 
 
@@ -2498,7 +2766,7 @@ def _run_mode(args: EvalArgs) -> int:
     if args.checks is not None:
         return run_checks(args.checks, args)
     if args.self_test is not None:
-        return run_self_test(args.self_test)
+        return run_self_test(args.self_test, args)
     if args.contention is not None:
         return contention_report(args.contention)
     return _run_tier(args)

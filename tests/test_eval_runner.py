@@ -11,6 +11,7 @@ import ast
 import dataclasses
 import functools
 import hashlib
+import importlib.util
 import inspect
 import json
 import logging
@@ -31,7 +32,7 @@ import pytest
 from typing_extensions import override
 
 import docsummarizer
-from docsummarizer import model_manager, paths, provenance
+from docsummarizer import language, model_manager, paths, provenance
 from docsummarizer.model_manager import (
     SUMMARY_TYPE_BRIEF,
     SUMMARY_TYPE_DETAILED,
@@ -1729,3 +1730,256 @@ def test_scripts_index_lists_the_runner() -> None:
     """The scripts index has a row for the evaluation runner."""
     readme = (_REPO / "scripts" / "README.md").read_text(encoding="utf-8")
     assert any(line.startswith("|") and "`eval/run.py`" in line for line in readme.splitlines())
+
+
+# --------------------------------------------------------------------------- #
+# Output language: prompt budgets, the detector self-test, --detect none
+# --------------------------------------------------------------------------- #
+
+_V3_FIRST = "Write the summary in the language the body of the document is written in."
+_GERMAN_PROSE = (
+    "Write the summary in German, even when the document is written in another language."
+)
+_QUOTE_CLAUSE_END = "never translate a quote."
+_GERMAN_DOC = (
+    "Das Dorf Lindenau liegt an einem langsamen Fluss zwischen zwei Hügeln. Jeden Samstag "
+    "bringen die Bauern Äpfel, Käse und Brot auf den Marktplatz vor der alten Kirche. "
+    "Am Abend sitzen die Kinder am Ufer und zählen die Boote, die zur Mühle treiben. "
+    "Niemand weiß mehr, wann der Markt begann, aber alle sagen, dass er nie ausgefallen ist. "
+)
+
+
+def _approx_tokens(messages: Sequence[Mapping[str, str]]) -> int:
+    return sum(len(message["content"]) for message in messages) // 4
+
+
+def test_budget_rows_cover_every_step_and_directive() -> None:
+    """Every step's prompt is measured under every directive kind, against its path's budget.
+
+    Catches: a step or directive kind missing from the table, a row measured
+    against the other path's constant, or a row built from another step's prompt.
+    """
+    captured: list[Sequence[Mapping[str, str]]] = []
+
+    def count(messages: Sequence[Mapping[str, str]]) -> int:
+        captured.append(messages)
+        return _approx_tokens(messages)
+
+    rows = run.budget_rows(count)
+    _LOG.info("budget rows: %s", len(rows))
+    names = [name for name, _path, _step in run.BUDGET_STEPS]
+    directives = ("German", "auto", "40-char cuneiform")
+    assert len(set(names)) == 8
+    assert {(row.step, row.directive) for row in rows} == {
+        (name, directive) for name in names for directive in directives
+    }
+    assert len(rows) == len(captured) == 24
+    limits = {
+        "prose": model_manager._SCAFFOLD_TOKENS,
+        "json": model_manager._STRUCTURED_SCAFFOLD_TOKENS,
+    }
+    for row, messages in zip(rows, captured, strict=True):
+        assert row.limit == limits[row.path], row
+        assert row.tokens == _approx_tokens(messages)
+        user = messages[-1]["content"]
+        summary_type = row.step.split()[-1]
+        if row.path == "prose":
+            assert model_manager._SUMMARY_INSTRUCTIONS[summary_type] in user, row
+            assert ("Section summaries:" in user) == (" reduce " in row.step), row
+            if row.directive == "German":
+                assert user.endswith(_GERMAN_PROSE), row
+        else:
+            fields = '"lead" and every "text"' if summary_type == "detailed" else 'every "text"'
+            assert user.endswith(_QUOTE_CLAUSE_END), row
+            if row.directive == "German":
+                assert f"Write {fields} in German." in user, row
+            if row.directive == "auto":
+                assert _V3_FIRST in user, row
+
+
+def test_check_budgets_exit_codes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """0 rows is 2, every row within its budget is 0, and any row over it is 1.
+
+    Catches: a comparison that lets a prompt reach its budget, or a budget read
+    once at import rather than when the rows are built.
+    """
+    assert run.check_budgets([]) == 2
+    assert run.check_budgets(run.budget_rows(_approx_tokens)) == 0
+    out = capsys.readouterr().out
+    _LOG.info("%s", out)
+    assert re.search(rf"max prose \d+/{model_manager._SCAFFOLD_TOKENS}\b", out)
+    assert re.search(rf"max json \d+/{model_manager._STRUCTURED_SCAFFOLD_TOKENS}\b", out)
+
+    monkeypatch.setattr(model_manager, "_SCAFFOLD_TOKENS", 1)
+    assert run.check_budgets(run.budget_rows(_approx_tokens)) == 1
+    out = capsys.readouterr().out
+    _LOG.info("%s", out)
+    assert re.search(r"max prose \d+/1\b", out)
+
+
+def test_checks_budgets_refuses_without_a_model_or_llama_cpp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The real tokenizer needs both a model file and llama-cpp-python."""
+    code, out = _checked(tmp_path, capsys, "--checks", "budgets")
+    assert code == 2
+    assert "budgets: needs --model <gguf>" in out
+    monkeypatch.setattr(importlib.util, "find_spec", _no_spec)
+    code, out = _checked(tmp_path, capsys, "--checks", "budgets", "--model", str(_gguf(tmp_path)))
+    assert code == 2
+    assert "refused: llama_cpp not installed" in out
+
+
+def _no_spec(_name: str) -> None:
+    return None
+
+
+def test_checks_budgets_counts_through_the_model_tokenizer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only the vocabulary is loaded, and each prompt is counted through the model's template.
+
+    Catches: a full model load for a token count, or a count that skips the
+    chat template and its eos and bos text.
+    """
+    loaded: list[dict[str, object]] = []
+    formatters: list[tuple[str, str, str]] = []
+
+    class Vocab:
+        def __init__(self, *, model_path: str, **options: bool) -> None:
+            loaded.append({"model_path": model_path, **options})
+            self.metadata: dict[str, str] = {"tokenizer.chat_template": "<template>"}
+
+        def token_eos(self) -> int:
+            return 2
+
+        def token_bos(self) -> int:
+            return 1
+
+        def detokenize(self, tokens: list[int], *, special: bool = False) -> bytes:
+            assert special
+            return {1: b"<s>", 2: b"</s>"}[tokens[0]]
+
+        def tokenize(
+            self, text: bytes, *, add_bos: bool = True, special: bool = False
+        ) -> list[int]:
+            assert special
+            assert not add_bos
+            return [0] * (len(text) // 4)
+
+    class Formatter:
+        def __init__(self, *, template: str, eos_token: str, bos_token: str) -> None:
+            formatters.append((template, eos_token, bos_token))
+
+        def __call__(self, *, messages: list[dict[str, str]]) -> types.SimpleNamespace:
+            return types.SimpleNamespace(prompt="".join(m["content"] for m in messages))
+
+    pkg = types.ModuleType("llama_cpp")
+    pkg.__spec__ = importlib.util.spec_from_loader("llama_cpp", loader=None)
+    chat_format = types.ModuleType("llama_cpp.llama_chat_format")
+    monkeypatch.setattr(pkg, "Llama", Vocab, raising=False)
+    monkeypatch.setattr(chat_format, "Jinja2ChatFormatter", Formatter, raising=False)
+    monkeypatch.setitem(sys.modules, "llama_cpp", pkg)
+    monkeypatch.setitem(sys.modules, "llama_cpp.llama_chat_format", chat_format)
+    model = _gguf(tmp_path)
+
+    code, out = _checked(tmp_path, capsys, "--checks", "budgets", "--model", str(model))
+    assert code == 0
+    assert loaded == [{"model_path": str(model), "vocab_only": True, "verbose": False}]
+    assert formatters == [("<template>", "</s>", "<s>")]
+    assert "budgets: eos '</s>', bos '<s>'" in out
+    assert re.search(r"max json \d+/\d+", out)
+
+
+def test_self_test_detector_counts_right_none_wrong(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each document's detected name against the name its label expects; no text printed.
+
+    Catches: a wrong name counted as right, an undecided document counted as
+    wrong, or a manifest with no documents passing.
+    """
+    eval_dir = tmp_path / "eval"
+    right = _manifest_entry(eval_dir, "de-lit-s", _GERMAN_DOC)
+    undecided = _manifest_entry(eval_dir, "de-off-m", "1907 2318 4415 " * 20)
+    wrong = _manifest_entry(eval_dir, "fr-lit-s", _GERMAN_DOC)  # labelled fr
+
+    _ = _write_manifest(eval_dir, [right, undecided, wrong])
+    code, out = _checked(eval_dir, capsys, "--self-test", "detector")
+    assert "right 1, None 1, wrong 1" in out
+    assert "fr-lit-s expected French got German" in out
+    assert _GERMAN_DOC[:30] not in out
+    assert code == 1
+
+    _ = _write_manifest(eval_dir, [right, undecided])
+    code, out = _checked(eval_dir, capsys, "--self-test", "detector")
+    assert "right 1, None 1, wrong 0" in out
+    assert code == 0
+
+    _ = _write_manifest(eval_dir, [])
+    code, out = _checked(eval_dir, capsys, "--self-test", "detector")
+    assert code == 2
+
+    assert run.run_self_test(["detector"], run.EvalArgs()) == 2
+    assert "refused: --self-test detector needs --eval-dir" in capsys.readouterr().out
+
+
+def _first_user_turn(lines: Sequence[Mapping[str, object]]) -> str:
+    call = next(line for line in lines if line["kind"] == "call")
+    messages = cast("list[dict[str, str]]", call["messages"])
+    return messages[-1]["content"]
+
+
+@pytest.mark.usefixtures("eval_llm")
+def test_detect_none_sends_the_fallback_directive(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--detect none`` makes ``auto`` take the fallback directive, and only during the case.
+
+    Catches: the flag never reaching the request, a header that does not say
+    so, or the detector left patched after the run.
+    """
+    original = language.detect_language
+    adhoc = tmp_path / "de.txt"
+    _ = adhoc.write_text(_GERMAN_DOC * 3, encoding="utf-8")
+    model = _gguf(tmp_path)
+
+    def tier(name: str, *extra: str) -> list[dict[str, object]]:
+        eval_dir = _corpus(tmp_path / name, _SMOKE_DOCS)
+        argv = ["--eval-dir", str(eval_dir), "--model", str(model), "--tier", "smoke"]
+        adhoc_args = ["--doc", str(adhoc), "--label", "de", "--n-ctx", "2048"]
+        assert run.main([*argv, *adhoc_args, *extra]) == 0
+        _ = capsys.readouterr()
+        return _results(eval_dir)
+
+    detected = tier("on")
+    assert detected[0]["detect"] == "on"
+    assert _first_user_turn(detected).endswith(_GERMAN_PROSE)
+
+    undetected = tier("none", "--detect", "none")
+    assert undetected[0]["detect"] == "none"
+    first = _first_user_turn(undetected)
+    _LOG.info("first user turn ends: %s", first[-200:])
+    assert _V3_FIRST in first
+    assert "in German" not in first
+    assert language.detect_language is original
+
+
+@pytest.mark.usefixtures("eval_llm")
+def test_rescore_replays_a_detect_none_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A ``detect: none`` file replays under the same patch, so its prompts match.
+
+    Catches: a replay that detects the language its run never saw, which
+    refuses every ``auto`` case on a message mismatch.
+    """
+    eval_dir = _corpus(tmp_path / "eval", _SMOKE_DOCS)
+    source = _source(eval_dir, _gguf(tmp_path), "--detect", "none")
+    _ = capsys.readouterr()
+    code, out = _rescore(eval_dir, source, capsys)
+    assert "replay mismatch" not in out
+    assert code == 0
+    assert run.read_results(_rescored(eval_dir)).header["detect"] == "none"
