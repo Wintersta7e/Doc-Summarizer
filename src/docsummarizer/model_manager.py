@@ -353,12 +353,17 @@ def _json_language_directive(language: str, fields: str = _DETAILED_JSON_FIELDS)
     """The language sentence for a JSON step.
 
     It names the free-text fields its output carries, and keeps every quote in
-    the document's language.
+    the document's language. A named language comes after the quote clause: a
+    small model follows the last language it reads, and the clause ends on the
+    document's own.
     """
     language = normalize_language(language)
     if language == LANGUAGE_AUTO:
         return f"{_AUTO_LANGUAGE_DIRECTIVE} {_QUOTE_CLAUSE}"
-    return f"Write {fields} in {language}. {_QUOTE_CLAUSE}"
+    return (
+        f"{_QUOTE_CLAUSE} Write {fields} in {language}, "
+        "even when the document is written in another language."
+    )
 
 
 # Where a request's output language came from: named by the caller, detected

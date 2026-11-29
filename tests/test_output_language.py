@@ -76,8 +76,9 @@ _CLAUSE = (
 _PROSE_GERMAN = (
     "Write the summary in German, even when the document is written in another language."
 )
-_JSON_DETAILED_GERMAN = 'Write "lead" and every "text" in German. ' + _CLAUSE
-_JSON_STRUCTURED_GERMAN = 'Write every "text" in German. ' + _CLAUSE
+_EVEN_WHEN = ", even when the document is written in another language."
+_JSON_DETAILED_GERMAN = _CLAUSE + ' Write "lead" and every "text" in German' + _EVEN_WHEN
+_JSON_STRUCTURED_GERMAN = _CLAUSE + ' Write every "text" in German' + _EVEN_WHEN
 _JSON_GERMAN = {
     SUMMARY_TYPE_DETAILED: _JSON_DETAILED_GERMAN,
     SUMMARY_TYPE_STRUCTURED: _JSON_STRUCTURED_GERMAN,
@@ -229,7 +230,10 @@ def test_json_steps_carry_the_quote_clause() -> None:
     That is the shipped behaviour, where quotes came back translated.
     """
     runs = [
-        _structured_calls(summary_type, text, n_ctx, language)
+        (
+            _JSON_GERMAN[summary_type] if language == "German" else f"{_V3} {_CLAUSE}",
+            _structured_calls(summary_type, text, n_ctx, language),
+        )
         for summary_type in (SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED)
         for text, n_ctx, language in (
             (_SHORT_GERMAN, 8192, "German"),
@@ -239,16 +243,16 @@ def test_json_steps_carry_the_quote_clause() -> None:
         )
     ]
     runs.extend(
-        _structured_calls(SUMMARY_TYPE_BRIEF, _SHORT_GERMAN, 8192, language)
+        ("", _structured_calls(SUMMARY_TYPE_BRIEF, _SHORT_GERMAN, 8192, language))
         for language in ("German", LANGUAGE_AUTO)
     )
 
     counts = {"json single": 0, "json map": 0, "prose": 0}
-    for calls in runs:
+    for expected, calls in runs:
         json_calls = [call for call in calls if call["json"]]
         for call in json_calls:
             assert _CLAUSE in call["system"]
-            assert call["user"].endswith(_CLAUSE)
+            assert _directive(call) == expected
         for call in calls:
             if not call["json"]:
                 assert _CLAUSE not in call["system"]
@@ -304,7 +308,9 @@ def test_explicit_names_reach_every_step(monkeypatch: pytest.MonkeyPatch) -> Non
     assert _directive(swahili_prose[0]).startswith(
         "Write the summary in Swahili, even when the document is written in another language."
     )
-    assert _directive(swahili_json[0]) == 'Write "lead" and every "text" in Swahili. ' + _CLAUSE
+    assert _directive(swahili_json[0]) == (
+        _CLAUSE + ' Write "lead" and every "text" in Swahili' + _EVEN_WHEN
+    )
     checked += len(swahili_prose) + len(swahili_json)
 
     _LOG.info("calls checked: %d", checked)
