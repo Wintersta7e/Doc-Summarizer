@@ -237,9 +237,13 @@ _SYSTEM_PROMPT = (
     "preamble, a sign-off, or follow-up questions."
 )
 
+# Sentence range the Brief summary asks for.
+BRIEF_SENTENCES = (3, 5)
+
 _SUMMARY_INSTRUCTIONS = {
     SUMMARY_TYPE_BRIEF: (
-        "Summarize the document below in one concise paragraph (3-5 sentences), "
+        "Summarize the document below in one concise paragraph "
+        f"({BRIEF_SENTENCES[0]}-{BRIEF_SENTENCES[1]} sentences), "
         "focusing on the main topic, key findings, and conclusions."
     ),
     SUMMARY_TYPE_DETAILED: (
