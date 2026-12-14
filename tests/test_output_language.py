@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, TypedDict, cast
 from typing_extensions import override
 
 from docsummarizer import language as language_module
+from docsummarizer.gguf import N_CTX_FLOOR
 from docsummarizer.model_manager import (
     _SUMMARY_INSTRUCTIONS,
     BRIEF_SENTENCES,
@@ -54,9 +55,10 @@ def _german_paragraph(index: int) -> str:
 
 
 _SHORT_GERMAN = _german_paragraph(0)
+# 24 paragraphs: long enough to split for every summary type at N_CTX_FLOOR.
 _GERMAN = "\n\n".join(
     [f"{_german_paragraph(0)} Die {_SENTINEL} prüft jeden Morgen den Brunnen."]
-    + [_german_paragraph(i) for i in range(1, 16)]
+    + [_german_paragraph(i) for i in range(1, 24)]
 )
 _DIGITS = "\n\n".join(f"{i:04d} {i * 7:05d} {i * 13:06d}" for i in range(400))
 _ENGLISH_SENTENCES = (
@@ -216,6 +218,26 @@ def _count_detector_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return seen
 
 
+def test_long_documents_split_at_the_floor() -> None:
+    """The documents the multi-part legs below use split for every type at ``N_CTX_FLOOR``.
+
+    Catches: a shell context or document size at which a "multi-part" case
+    runs one single pass, so its leg checks nothing past the first step. A
+    usable single pass is one call; more calls mean the document was cut.
+    """
+    calls = {
+        (name, summary_type, language, run.__name__): len(
+            run(summary_type, text, N_CTX_FLOOR, language)
+        )
+        for name, text in (("german", _GERMAN), ("digits", _DIGITS))
+        for summary_type in (SUMMARY_TYPE_BRIEF, SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED)
+        for language in ("German", LANGUAGE_AUTO)
+        for run in (_prose_calls, _structured_calls)
+    }
+    _LOG.info("calls per request at n_ctx %d: %s", N_CTX_FLOOR, calls)
+    assert all(count > 1 for count in calls.values()), calls
+
+
 def test_brief_instruction_is_built_from_brief_sentences() -> None:
     """Catches: a change to the sentence range that leaves the prompt unchanged, or vice versa."""
     brief = _SUMMARY_INSTRUCTIONS[SUMMARY_TYPE_BRIEF]
@@ -240,9 +262,9 @@ def test_json_steps_carry_the_quote_clause() -> None:
         for summary_type in (SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED)
         for text, n_ctx, language in (
             (_SHORT_GERMAN, 8192, "German"),
-            (_GERMAN, 2048, "German"),
-            (_DIGITS, 2048, "German"),
-            (_DIGITS, 2048, LANGUAGE_AUTO),
+            (_GERMAN, N_CTX_FLOOR, "German"),
+            (_DIGITS, N_CTX_FLOOR, "German"),
+            (_DIGITS, N_CTX_FLOOR, LANGUAGE_AUTO),
         )
     ]
     runs.extend(
@@ -278,7 +300,7 @@ def test_explicit_names_reach_every_step(monkeypatch: pytest.MonkeyPatch) -> Non
     prose = [
         call
         for summary_type in (SUMMARY_TYPE_BRIEF, SUMMARY_TYPE_DETAILED)
-        for text, n_ctx in ((_SHORT_GERMAN, 8192), (_GERMAN, 2048))
+        for text, n_ctx in ((_SHORT_GERMAN, 8192), (_GERMAN, N_CTX_FLOOR))
         for call in _prose_calls(summary_type, text, n_ctx, "German")
         if not call["json"]  # Detailed's JSON steps are checked below
     ]
@@ -290,7 +312,7 @@ def test_explicit_names_reach_every_step(monkeypatch: pytest.MonkeyPatch) -> Non
     for summary_type, directive in _JSON_GERMAN.items():
         json_calls = [
             call
-            for text, n_ctx in ((_SHORT_GERMAN, 8192), (_GERMAN, 2048))
+            for text, n_ctx in ((_SHORT_GERMAN, 8192), (_GERMAN, N_CTX_FLOOR))
             for call in _structured_calls(summary_type, text, n_ctx, "German")
             if call["json"]
         ]
@@ -331,12 +353,14 @@ def test_auto_resolves_once_to_the_detected_name_in_every_call(
     requests: list[tuple[str, Callable[[], list[_Call]]]] = [
         (
             SUMMARY_TYPE_BRIEF,
-            partial(_prose_calls, SUMMARY_TYPE_BRIEF, _GERMAN, 2048, LANGUAGE_AUTO),
+            partial(_prose_calls, SUMMARY_TYPE_BRIEF, _GERMAN, N_CTX_FLOOR, LANGUAGE_AUTO),
         ),
         *(
             (
                 summary_type,
-                partial(_structured_calls, summary_type, _GERMAN, 2048, LANGUAGE_AUTO, reply),
+                partial(
+                    _structured_calls, summary_type, _GERMAN, N_CTX_FLOOR, LANGUAGE_AUTO, reply
+                ),
             )
             for summary_type, reply in _STRUCTURED_REQUESTS
         ),
@@ -373,10 +397,10 @@ def test_auto_resolves_once_to_the_detected_name_in_every_call(
 
 def test_undetected_document_gets_the_fallback_directive() -> None:
     """Catches: a document with no detectable language losing the relative directive."""
-    calls = _prose_calls(SUMMARY_TYPE_DETAILED, _DIGITS, 2048, LANGUAGE_AUTO)
+    calls = _prose_calls(SUMMARY_TYPE_DETAILED, _DIGITS, N_CTX_FLOOR, LANGUAGE_AUTO)
     results: list[StructuredSummary] = []
     for summary_type, reply in _STRUCTURED_REQUESTS[1:]:
-        result, run_calls = _structured(summary_type, _DIGITS, 2048, LANGUAGE_AUTO, reply)
+        result, run_calls = _structured(summary_type, _DIGITS, N_CTX_FLOOR, LANGUAGE_AUTO, reply)
         results.append(result)
         calls.extend(run_calls)
 
@@ -440,12 +464,12 @@ def test_one_language_log_line_per_request() -> None:
     app_logger.addHandler(handler)
     pattern = re.compile(r"language=\S.* \((chosen|detected|undetected)\)")
     requests: list[Callable[[], list[_Call]]] = [
-        partial(_prose_calls, summary_type, _GERMAN, 2048, language)
+        partial(_prose_calls, summary_type, _GERMAN, N_CTX_FLOOR, language)
         for summary_type in (SUMMARY_TYPE_BRIEF, SUMMARY_TYPE_DETAILED)
         for language in (LANGUAGE_AUTO, "German")
     ]
     requests.extend(
-        partial(_structured_calls, summary_type, text, 2048, language, reply)
+        partial(_structured_calls, summary_type, text, N_CTX_FLOOR, language, reply)
         for summary_type, reply in _STRUCTURED_REQUESTS
         for text, language in ((_GERMAN, LANGUAGE_AUTO), (_GERMAN, "German"), (_DIGITS, "auto"))
     )
