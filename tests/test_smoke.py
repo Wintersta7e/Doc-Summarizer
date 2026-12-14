@@ -95,7 +95,10 @@ class _Runtime(importlib.abc.MetaPathFinder, importlib.abc.Loader):
 
 
 def _install_runtime(monkeypatch: pytest.MonkeyPatch, runtime: _Runtime) -> None:
-    monkeypatch.delitem(sys.modules, "llama_cpp", raising=False)
+    # delitem records nothing for an absent key, so the stand-in module the test
+    # imports would outlive it; setitem first records the key's prior state.
+    monkeypatch.setitem(sys.modules, "llama_cpp", None)
+    monkeypatch.delitem(sys.modules, "llama_cpp")
     monkeypatch.setattr(sys, "meta_path", [runtime, *sys.meta_path])
 
 

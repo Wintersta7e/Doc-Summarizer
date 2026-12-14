@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import importlib
+import importlib.machinery
 import logging
 import os
 import re
 import struct
 import sys
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, get_type_hints
 
 import pytest
@@ -576,10 +578,14 @@ def test_ggml_library_names_per_platform(platform: str, names: tuple[str, str]) 
 
 
 def test_ggml_devices_binds_installed_library() -> None:
-    llama_cpp = cast("ModuleType", pytest.importorskip("llama_cpp"))
-    package_file = llama_cpp.__file__
-    assert package_file is not None
-    lib_dir = Path(package_file).parent / "lib"
+    # The path finder sees only the installed package, never a stand-in another
+    # test put in sys.modules or on sys.meta_path.
+    spec = importlib.machinery.PathFinder.find_spec("llama_cpp")
+    if spec is None or spec.origin is None:
+        pytest.skip("llama-cpp-python is not installed")
+    llama_cpp = importlib.import_module("llama_cpp")
+    assert getattr(llama_cpp, "__file__", None) == spec.origin
+    lib_dir = Path(spec.origin).parent / "lib"
     probe = ctypes.CDLL(str(lib_dir / hardware._ggml_library_names(sys.platform)[0]))
     if not hasattr(probe, "ggml_backend_dev_count"):
         pytest.skip("llama-cpp-python without the ggml device API")
