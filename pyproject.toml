@@ -193,7 +193,7 @@ extend-ignore-names = [
     # 124 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 76 hits: white-box tests of module-private helpers and bridge state;
+    # 84 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -216,7 +216,7 @@ extend-ignore-names = [
     # 33 hits: bootstrap() must pin sys.path and app data before any first-party
     # import (test_bootstrap_points_app_data_at_the_eval_dir).
     "PLC0415",
-    # 8 hits: the budget check drives the Summarizer's private step builders
+    # 9 hits: the budget check drives the Summarizer's private step builders
     # with a private request and reads its scaffold budgets, so it never
     # re-types a prompt; a case run counts its parts at the private part cutter.
     "SLF001",
@@ -228,9 +228,9 @@ extend-ignore-names = [
     # logged.
     "BLE001",
 ]
-# 1 hit: _run_steps turns any failure of the JSON steps into the "error" class
-# and falls back to prose; it logs the exception's class only, never its
-# message or traceback, which can carry document text.
+# 1 hit: _chat_json turns any failure of a JSON step's call into the "error"
+# class, which the step falls back from; it keeps the exception's class only,
+# never its message or traceback, which can carry document text.
 "src/docsummarizer/model_manager.py" = ["BLE001"]
 # 7 hits: sys.path must point at this checkout's src before the PySide6 and
 # first-party imports.

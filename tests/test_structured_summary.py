@@ -647,10 +647,11 @@ def test_result_fields_over_todays_paths() -> None:
         if result.degraded:
             assert result.points == [], name
             assert result.sections is None, name
-        # One JSON call per part; a raising backend stops the parts at its first call.
+        # One JSON call per part, a raising one included, and one consolidation
+        # when a multi-part run has a usable part.
         expected_calls = row.parts_total if row.summary_type != SUMMARY_TYPE_BRIEF else 0
-        if isinstance(fake, _FailingJsonLLM):
-            expected_calls = 1
+        if expected_calls > 1 and row.reason is None:
+            expected_calls += 1
         json_calls = sum("response_format" in call.kwargs for call in fake.calls)
         assert json_calls == expected_calls, name
     _LOG.info("result paths checked: %s", sorted(_RESULT_ROWS))

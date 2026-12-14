@@ -2448,15 +2448,24 @@ def _json_step(summary_type: str) -> _BudgetStep:
     return lambda s, req: s._summarize_points(req, summary_type, [("", 0)])
 
 
+def _consolidation_step(summary_type: str) -> _BudgetStep:
+    return lambda s, req: s._consolidate(req, summary_type, [])
+
+
 # Every step that builds a prompt, as (name, path, the call that builds it). The
 # path names the scaffold constant its prompt must fit: prose or JSON. A JSON
 # document's single pass and each map step share one prompt shape, as do a
-# prose single step and each map step.
+# prose single step and each map step. Consolidation's pool of points stands
+# where a document would.
 _BUDGET_TYPES = ("brief", "detailed", "structured")
 BUDGET_STEPS: tuple[tuple[str, str, _BudgetStep], ...] = (
     *((f"prose once {t}", "prose", _prose_once(t)) for t in _BUDGET_TYPES),
     *((f"prose reduce {t}", "prose", _prose_reduce(t)) for t in _BUDGET_TYPES),
     *((f"json single/map {t}", "json", _json_step(t)) for t in ("detailed", "structured")),
+    *(
+        (f"json consolidation {t}", "json", _consolidation_step(t))
+        for t in ("detailed", "structured")
+    ),
 )
 # The directive kinds, as (name, language): an explicit language, the fallback
 # for an undetected document, and the longest name normalize_language keeps.
@@ -2467,8 +2476,12 @@ BUDGET_DIRECTIVES = (
 )
 
 
-class _CapturedError(Exception):
-    """Raised in place of a completion: the step has built its first prompt."""
+class _CapturedError(BaseException):
+    """Raised in place of a completion: the step has built its first prompt.
+
+    Not an ``Exception``: a JSON step turns any ``Exception`` of its call into
+    an unusable answer and carries on, and the capture must stop it instead.
+    """
 
     def __init__(self, messages: list[dict[str, str]]) -> None:
         super().__init__("captured")

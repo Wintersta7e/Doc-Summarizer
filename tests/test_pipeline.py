@@ -7,6 +7,7 @@ import ast
 import json
 import logging
 import math
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -25,11 +26,14 @@ from docsummarizer.model_manager import (
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPE_STRUCTURED,
     CancelledRun,
+    StructuredSummary,
     SummarizationCancelledError,
     Summarizer,
+    SummaryPoint,
     _Request,
     detailed_point_count,
 )
+from docsummarizer.provenance import SourceSpan, split_sentences
 from tests.pipeline_fakes import (
     DETAILED_REPLY,
     EMPTY_REPLY,
@@ -38,10 +42,12 @@ from tests.pipeline_fakes import (
     JSON_SYSTEM_MARK,
     JUNK_REPLY,
     PATHS,
+    POOL_MARK,
     QUOTE,
     ScriptLLM,
     answer,
     classify,
+    consolidate,
     document,
     fail_json,
     long_document,
@@ -239,11 +245,14 @@ def test_reentry_raises_runtime_error() -> None:
     assert owner[0].summarize(short_document(), SUMMARY_TYPE_BRIEF) == "Prose summary 1."
 
 
-def _failures_before(path: PipelinePath, calls: Sequence[Call], j: int) -> int:
-    """JSON parts that failed before call ``j`` (1-based): the unusable path's JSON calls."""
-    if not path.label.endswith("-unusable"):
-        return 0
-    return sum(1 for call in calls[: j - 1] if _is_json(call))
+def _failures_before(path: PipelinePath, calls: Sequence[Call], k: int, j: int) -> int:
+    """Parts failed before call ``j`` (1-based): passes that a prose retry follows."""
+    steps = [classify(call, path.summary_type, k) for call in calls]
+    return sum(
+        1
+        for i, (step, then) in enumerate(pairwise(steps))
+        if i < j - 1 and step in {"J1", "JM"} and then in {"PP", "F1"}
+    )
 
 
 def _is_json(call: Call) -> bool:
@@ -301,7 +310,8 @@ def test_no_call_after_cancel_on_every_step(monkeypatch: pytest.MonkeyPatch) -> 
             assert len(llm.calls) == j, label
             assert stopped.language == done.language, label
             assert stopped.parts_total == done.parts_total, label
-            assert stopped.parts_failed == _failures_before(path, reference.calls, j), label
+            failed = _failures_before(path, reference.calls, done.parts_total, j)
+            assert stopped.parts_failed == failed, label
             assert stopped.run_stats.calls == j, label
             assert {call.kwargs.get("seed") for call in llm.calls} == {3}, label
             assert len(resolves) == 1, label
@@ -538,10 +548,14 @@ def _max_items(node: object, key: str = "") -> dict[str, int]:
     return found
 
 
+def _schema(call: Call) -> object:
+    """The schema ``call`` passed in its ``response_format``."""
+    return cast("dict[str, object]", call.kwargs["response_format"])["schema"]
+
+
 def _bounds(call: Call) -> dict[str, int]:
     """The ``maxItems`` bounds of the schema ``call`` passed in its ``response_format``."""
-    response_format = cast("dict[str, object]", call.kwargs["response_format"])
-    return _max_items(response_format["schema"])
+    return _max_items(_schema(call))
 
 
 def _filled(template: str, n: int, conclusions: int) -> str:
@@ -609,32 +623,57 @@ def test_point_counts_and_schema_bounds(monkeypatch: pytest.MonkeyPatch) -> None
     assert "{S}" in _STRUCTURED_JSON_INSTRUCTION
     assert "{C}" in _STRUCTURED_JSON_INSTRUCTION
 
-    # Each map part asks for MAP_POINT_COUNT points and MAP_CONCLUSIONS conclusions.
+    # Each map part asks for MAP_POINT_COUNT points and MAP_CONCLUSIONS
+    # conclusions; consolidation for N ids, or SECTION_POINT_MAX ids per section
+    # and 1 to CONCLUSIONS_MAX conclusions. Consolidation answers with a map
+    # reply (unusable: the deterministic pick), then with an overflowing choice.
+    n = detailed_point_count(_token_count(long_document()))
     for summary_type in (SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED):
-        llm = ScriptLLM(answer(_overflow(summary_type)))
-        result = make_summarizer(llm, 4096).summarize_structured(long_document(), summary_type)
-        assert result.parts_total > 1
-        expected = (
-            {"points": MAP_POINT_COUNT}
-            if summary_type == SUMMARY_TYPE_DETAILED
-            else {
-                **dict.fromkeys(("PURPOSE", "METHOD", "RESULTS"), SECTION_POINT_MAX),
-                "CONCLUSIONS": MAP_CONCLUSIONS,
-            }
-        )
-        template = (
-            _DETAILED_JSON_INSTRUCTION
-            if summary_type == SUMMARY_TYPE_DETAILED
-            else _STRUCTURED_JSON_INSTRUCTION
-        )
-        _LOG.info("%s JM: %s calls, bounds %s", summary_type, len(llm.calls), _bounds(llm.calls[0]))
-        for call in llm.calls:
-            assert classify(call, summary_type, result.parts_total) == "JM"
-            assert _bounds(call) == expected, summary_type
-            assert call.user.startswith(_filled(template, MAP_POINT_COUNT, MAP_CONCLUSIONS))
-        assert len(result.points) <= detailed_point_count(_token_count(long_document()))
-        for name, points in (result.sections or {}).items():
-            assert len(points) <= (CONCLUSIONS_MAX if name == "CONCLUSIONS" else SECTION_POINT_MAX)
+        for ct_reply in (_overflow(summary_type), _overflow_choice(summary_type)):
+            _check_map_and_consolidation_bounds(summary_type, ct_reply, n)
+
+
+def _overflow_choice(summary_type: str) -> str:
+    """A consolidation answer choosing more ids, and writing more conclusions, than kept."""
+    if summary_type == SUMMARY_TYPE_DETAILED:
+        return json.dumps({"lead": "The mill grinds barley.", "select": list(range(30))})
+    ids = {name: list(range(30)) for name in ("PURPOSE", "METHOD", "RESULTS")}
+    return json.dumps({"sections": ids, "conclusions": ["Busy."] * 9})
+
+
+def _check_map_and_consolidation_bounds(summary_type: str, ct_reply: str, n: int) -> None:
+    llm = ScriptLLM(consolidate(_overflow(summary_type), ct_reply))
+    result = make_summarizer(llm, 4096).summarize_structured(long_document(), summary_type)
+    k = result.parts_total
+    steps = [classify(call, summary_type, k) for call in llm.calls]
+    assert k > 1
+    assert steps == ["JM"] * k + ["CT"], steps
+    sections = dict.fromkeys(("PURPOSE", "METHOD", "RESULTS"), SECTION_POINT_MAX)
+    if summary_type == SUMMARY_TYPE_DETAILED:
+        expected, expected_ct = {"points": MAP_POINT_COUNT}, {"select": n}
+        template = _DETAILED_JSON_INSTRUCTION
+    else:
+        expected = {**sections, "CONCLUSIONS": MAP_CONCLUSIONS}
+        expected_ct = {**sections, "conclusions": CONCLUSIONS_MAX}
+        template = _STRUCTURED_JSON_INSTRUCTION
+    ct = llm.calls[-1]
+    _LOG.info(
+        "%s: %s JM bounds %s; CT bounds %s", summary_type, k, _bounds(llm.calls[0]), _bounds(ct)
+    )
+    for call in llm.calls[:-1]:
+        assert _bounds(call) == expected, summary_type
+        assert call.user.startswith(_filled(template, MAP_POINT_COUNT, MAP_CONCLUSIONS))
+    assert _bounds(ct) == expected_ct, summary_type
+    assert len(result.points) <= n
+    if summary_type == SUMMARY_TYPE_DETAILED:
+        assert len(result.points) == n, ct_reply
+        return
+    schema = cast("dict[str, dict[str, dict[str, object]]]", _schema(ct))
+    assert schema["properties"]["conclusions"]["minItems"] == 1
+    assert result.sections is not None
+    for name, points in result.sections.items():
+        assert len(points) <= (CONCLUSIONS_MAX if name == "CONCLUSIONS" else SECTION_POINT_MAX)
+    assert 1 <= len(result.sections["CONCLUSIONS"]) <= CONCLUSIONS_MAX
 
 
 _UNUSABLE = (("parse", answer(JUNK_REPLY)), ("empty", answer(EMPTY_REPLY)), ("error", fail_json))
@@ -683,3 +722,210 @@ def test_single_pass_unusable_classes_fall_back_once(caplog: pytest.LogCaptureFi
     with pytest.raises(RuntimeError, match="error message"):
         _ = make_summarizer(llm, 16384).summarize_structured(text, SUMMARY_TYPE_DETAILED)
     assert [classify(call, SUMMARY_TYPE_DETAILED, 1) for call in llm.calls] == ["J1", "F1"]
+
+
+# Consolidation: the pool, its ids and the deterministic pick (§9.7.3-§9.7.7).
+_SPREAD_N_CTX = 4928  # cuts document(1500) (N = 7) into 14 map parts
+
+
+def _body(user: str) -> str:
+    return user.split("Document:\n", 1)[1].rsplit("\n\n", 1)[0]
+
+
+def _tagged(part: int, user: str, summary_type: str) -> str:
+    """A map answer whose points name ``part`` and quote its first sentences."""
+    body = _body(user)
+    quotes = [body[start:end] for start, end in split_sentences(body)[:3]]
+    points = [{"text": f"Part {part} point {j}.", "quote": q} for j, q in enumerate(quotes)]
+    if summary_type == SUMMARY_TYPE_DETAILED:
+        return json.dumps({"lead": f"Part {part} lead.", "points": points})
+    sections = {name: [points[j]] for j, name in enumerate(("PURPOSE", "METHOD", "RESULTS"))}
+    return json.dumps({"sections": {**sections, "CONCLUSIONS": [{"text": f"Part {part} ends."}]}})
+
+
+def _part_of(point: object) -> int:
+    return int(cast("SummaryPoint", point).text.split()[1])
+
+
+def _pooled_run(
+    monkeypatch: pytest.MonkeyPatch, summary_type: str, ct_reply: str, text: str, n_ctx: int
+) -> tuple[StructuredSummary, model_manager._Pool, ScriptLLM]:
+    """One run whose map parts answer with tagged points and consolidation with ``ct_reply``."""
+    pools: list[model_manager._Pool] = []
+    build = model_manager._build_pool
+
+    def spy(mapped: Sequence[StructuredSummary | str], points: int) -> model_manager._Pool:
+        pools.append(build(mapped, points))
+        return pools[-1]
+
+    def respond(index: int, messages: Sequence[Mapping[str, str]], _k: Mapping[str, object]) -> str:
+        user = messages[-1]["content"]
+        return ct_reply if POOL_MARK in user else _tagged(index, user, summary_type)
+
+    monkeypatch.setattr(model_manager, "_build_pool", spy)
+    llm = ScriptLLM(respond)
+    result = make_summarizer(llm, n_ctx).summarize_structured(text, summary_type)
+    assert len(pools) == 1
+    return result, pools[0], llm
+
+
+def test_points_spread_over_all_parts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A long document's points come from its whole length, first part to last.
+
+    Mutation caught: taking each part's first point in turn from the start
+    (round-robin), so the end of the document never contributes.
+    """
+    text = document(1500)
+    result, _, _ = _pooled_run(monkeypatch, SUMMARY_TYPE_DETAILED, JUNK_REPLY, text, _SPREAD_N_CTX)
+    parts = [_part_of(point) for point in result.points]
+    _LOG.info("k %s, N %s; consolidation unusable: parts %s", result.parts_total, 7, parts)
+    assert result.parts_total == 14
+    assert detailed_point_count(_token_count(text)) == 7
+    assert parts == [0, 2, 4, 7, 9, 11, 13]
+    assert all(point.citation is not None for point in result.points)
+    assert result.lead == "Part 0 lead."
+
+    # 3 valid ids, plus out-of-range, negative, repeated and non-integer ones.
+    select: list[object] = [4, 22, 41, 999, -1, 22, "4", True, 2.0]
+    reply = json.dumps({"lead": "The whole record.", "select": select})
+    result, pool, _ = _pooled_run(monkeypatch, SUMMARY_TYPE_DETAILED, reply, text, _SPREAD_N_CTX)
+    # Kept: ids 4, 22, 41 (parts 1, 7, 13); topped up over parts 0, 4, 9, 13.
+    chosen = [pool.selectable[i] for i in (0, 4, 12, 22, 27, 39, 41)]
+    _LOG.info("selected %s: parts %s", select, [_part_of(p) for p in result.points])
+    assert len(result.points) == 7
+    assert all(got is pool.entries[i].point for got, i in zip(result.points, chosen, strict=True))
+    assert result.lead == "The whole record."
+
+
+_DETAILED_CHOICES: dict[str, dict[str, object]] = {
+    "valid": {"lead": "Whole.", "select": [0, 1]},
+    "out-of-pool": {"lead": "Whole.", "select": [999, -3]},
+    "duplicate": {"lead": "Whole.", "select": [1, 1, 1]},
+    "overflowing": {"lead": "Whole.", "select": list(range(60))},
+    "empty": {"lead": "", "select": []},
+    "no lead": {"lead": "", "select": [2]},
+}
+_STRUCTURED_CHOICES: dict[str, dict[str, object]] = {
+    "valid": {"sections": {"PURPOSE": [0], "METHOD": [1], "RESULTS": [2]}, "conclusions": ["C."]},
+    "wrong-section": {
+        "sections": {"PURPOSE": [1, 2], "METHOD": [], "RESULTS": []},
+        "conclusions": [],
+    },
+    "out-of-pool": {"sections": {"PURPOSE": [999]}, "conclusions": ["C."]},
+    "duplicate": {
+        "sections": {"PURPOSE": [0, 0], "METHOD": [0], "RESULTS": [2]},
+        "conclusions": [],
+    },
+    "overflowing": {
+        "sections": {name: list(range(60)) for name in ("PURPOSE", "METHOD", "RESULTS")},
+        "conclusions": ["C."] * 9,
+    },
+    "empty": {"sections": {}, "conclusions": []},
+}
+
+
+def _check_chosen_from_pool(result: StructuredSummary, pool: model_manager._Pool) -> None:
+    """Every chosen point is the pool's own object, in its own section."""
+    pooled = {id(entry.point): entry for entry in pool.entries}
+    sections = result.sections or {}
+    chosen = [(None, p) for p in result.points] + [
+        (name, p) for name, points in sections.items() if name != "CONCLUSIONS" for p in points
+    ]
+    for section, point in chosen:
+        entry = pooled[id(point)]
+        assert entry.point is point
+        assert entry.section == section
+
+
+def test_consolidation_keeps_pool_points(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Consolidation only chooses: every kept point is a pool point, text and citation unchanged.
+
+    Mutation caught: a consolidation that rewrites points, keeps an invalid id,
+    or sends a quote to the model.
+    """
+    text = long_document()
+    n = detailed_point_count(_token_count(text))
+    cases: list[str] = []
+    for summary_type, choices in (
+        (SUMMARY_TYPE_DETAILED, _DETAILED_CHOICES),
+        (SUMMARY_TYPE_STRUCTURED, _STRUCTURED_CHOICES),
+    ):
+        for case, choice in choices.items():
+            result, pool, llm = _pooled_run(
+                monkeypatch, summary_type, json.dumps(choice), text, 4096
+            )
+            label = (summary_type, case)
+            cases.append(f"{summary_type}/{case}")
+            _check_chosen_from_pool(result, pool)
+            ct = [call for call in llm.calls if POOL_MARK in call.user]
+            assert len(ct) == 1, label
+            quotes = {e.point.citation.quote for e in pool.entries if e.point.citation}
+            assert quotes, label
+            assert not any(q in m["content"] for q in quotes for m in ct[0].messages), label
+            lines = ct[0].user.split(POOL_MARK, 1)[1].rsplit("\n\n", 1)[0].splitlines()
+            assert all(line.startswith(("[", "context: ")) for line in lines), label
+            if summary_type == SUMMARY_TYPE_DETAILED:
+                assert len(result.points) == n, label
+                # The first part's lead where consolidation wrote none or chose nothing.
+                kept_lead = case in {"valid", "duplicate", "overflowing"}
+                assert result.lead == ("Whole." if kept_lead else "Part 0 lead."), label
+            else:
+                assert result.sections is not None
+                assert 1 <= len(result.sections["CONCLUSIONS"]) <= CONCLUSIONS_MAX, label
+    _LOG.info("consolidation cases run: %s", cases)
+
+    # Uncited points are selectable only while a group's cited points are fewer than it keeps.
+    span = SourceSpan(0, 5, "Entry", 1.0)
+    cited = [SummaryPoint(f"cited {i}", span) for i in range(3)]
+    loose = SummaryPoint("uncited")
+    few = model_manager._make_structured(SUMMARY_TYPE_DETAILED, "L", [*cited[:2], loose], None)
+    enough = model_manager._make_structured(SUMMARY_TYPE_DETAILED, "L", [*cited, loose], None)
+    assert model_manager._build_pool([few, "partial"], 3).selectable == [0, 1, 2]
+    assert model_manager._build_pool([enough, "partial"], 3).selectable == [0, 1, 2]
+    assert model_manager._build_pool([enough], 4).selectable == [0, 1, 2, 3]
+    structured = model_manager._make_structured(
+        SUMMARY_TYPE_STRUCTURED, None, [], {"PURPOSE": [*cited, loose], "METHOD": [loose]}
+    )
+    pool = model_manager._build_pool([structured], 7)
+    assert [pool.entries[i].point.text for i in pool.selectable] == [
+        "cited 0",
+        "cited 1",
+        "cited 2",
+        "uncited",
+    ]
+    assert pool.entries[pool.selectable[-1]].section == "METHOD"
+
+
+def test_one_part_can_fill_a_section() -> None:
+    """One part holding every RESULTS sentence fills RESULTS with its 3 cited points.
+
+    Mutation caught: cutting the map's per-section count along with the
+    conclusions count (``MAP_SECTION_POINTS = 2``): a map part could then never fill a section.
+    """
+    first = document(150)
+    results = " ".join(f"Result {i}: the mill measured {i} tons of flour." for i in range(150))
+    text = f"{first} {results}"
+
+    def respond(
+        _index: int, messages: Sequence[Mapping[str, str]], _k: Mapping[str, object]
+    ) -> str:
+        user = messages[-1]["content"]
+        if POOL_MARK in user:
+            return JUNK_REPLY
+        body = _body(user)
+        quotes = [body[s:e] for s, e in split_sentences(body)[:3]]
+        if not quotes[0].startswith("Result"):
+            point = {"text": "It records the mill.", "quote": quotes[0]}
+            return json.dumps({"sections": {"PURPOSE": [point], "CONCLUSIONS": []}})
+        points = [{"text": f"Result point {j}.", "quote": q} for j, q in enumerate(quotes)]
+        return json.dumps({"sections": {"RESULTS": points, "CONCLUSIONS": []}})
+
+    llm = ScriptLLM(respond)
+    result = make_summarizer(llm, 8192).summarize_structured(text, SUMMARY_TYPE_STRUCTURED)
+    assert result.sections is not None
+    per_section = {name: [p.text for p in points] for name, points in result.sections.items()}
+    _LOG.info("k %s; points per section: %s", result.parts_total, per_section)
+    assert result.parts_total == 2
+    got = result.sections["RESULTS"]
+    assert [p.text for p in got] == [f"Result point {j}." for j in range(3)]
+    assert all(p.citation is not None and p.citation.quote.startswith("Result") for p in got)

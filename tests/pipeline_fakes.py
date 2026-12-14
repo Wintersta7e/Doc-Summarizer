@@ -184,6 +184,33 @@ def fail_json(
     return answer(JUNK_REPLY)(index, messages, kwargs)
 
 
+# Consolidation answers choosing valid pool ids: the first part's points, whose
+# quotes are the only ones located.
+DETAILED_CT_REPLY = json.dumps({"lead": "The mill grinds barley all year.", "select": [0, 2]})
+STRUCTURED_CT_REPLY = json.dumps(
+    {
+        "sections": {"PURPOSE": [0], "METHOD": [1], "RESULTS": [2]},
+        "conclusions": ["The mill is busy all year."],
+    }
+)
+POOL_MARK = "\n\nPoints:\n"
+
+
+def consolidate(map_reply: str, ct_reply: str, *, junk_at: int | None = None) -> Respond:
+    """Map calls get ``map_reply``, consolidation ``ct_reply``; call ``junk_at`` gets junk."""
+
+    def respond(
+        index: int, messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]
+    ) -> str:
+        if index == junk_at:
+            return JUNK_REPLY
+        if "response_format" in kwargs and POOL_MARK in messages[-1]["content"]:
+            return ct_reply
+        return answer(map_reply)(index, messages, kwargs)
+
+    return respond
+
+
 class PipelinePath(NamedTuple):
     """One path through the pipeline: its label, type, document and reply script."""
 
@@ -206,6 +233,27 @@ PATHS: list[PipelinePath] = [
         "structured-1-empty-unusable", SUMMARY_TYPE_STRUCTURED, short_document, answer(EMPTY_REPLY)
     ),
     PipelinePath("detailed-1-error-unusable", SUMMARY_TYPE_DETAILED, short_document, fail_json),
+    # k > 1: the plain -k paths answer consolidation with a map reply, which
+    # selects nothing, so the deterministic pick builds the result.
+    PipelinePath(
+        "detailed-consolidated-k",
+        SUMMARY_TYPE_DETAILED,
+        long_document,
+        consolidate(DETAILED_REPLY, DETAILED_CT_REPLY),
+    ),
+    PipelinePath(
+        "structured-consolidated-k",
+        SUMMARY_TYPE_STRUCTURED,
+        long_document,
+        consolidate(STRUCTURED_REPLY, STRUCTURED_CT_REPLY),
+    ),
+    # The second part's map is unusable: its prose partial, then the next part.
+    PipelinePath(
+        "detailed-part-failed-k",
+        SUMMARY_TYPE_DETAILED,
+        long_document,
+        consolidate(DETAILED_REPLY, DETAILED_CT_REPLY, junk_at=1),
+    ),
 ]
 
 

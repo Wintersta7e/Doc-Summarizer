@@ -509,9 +509,13 @@ _QUOTE_CLAUSE = (
     'Copy each "quote" exactly as it appears in the document, in the document\'s own '
     "language; never translate a quote."
 )
-# The free-text fields each JSON shape carries; Structured has no "lead".
+# The free-text fields each JSON shape carries; Structured has no "lead". A
+# consolidation answers with ids, so it writes only its lead (Detailed) or its
+# conclusions (Structured).
 _DETAILED_JSON_FIELDS = '"lead" and every "text"'
 _STRUCTURED_JSON_FIELDS = 'every "text"'
+_DETAILED_CONSOLIDATION_FIELDS = '"lead"'
+_STRUCTURED_CONSOLIDATION_FIELDS = 'every "conclusions" entry'
 
 
 def _json_language_directive(language: str, fields: str = _DETAILED_JSON_FIELDS) -> str:
@@ -663,6 +667,29 @@ _STRUCTURED_JSON_INSTRUCTION = (
     "Give up to {S} points in each of PURPOSE, METHOD and RESULTS, "
     "and up to {C} in CONCLUSIONS."
 )
+# Consolidation chooses by id from the pool of every part's points, so the
+# summary draws on the whole document; it never rewrites a point. Detailed's
+# {N} is the request's N, at most the numbered lines.
+_DETAILED_CONSOLIDATION_INSTRUCTION = (
+    "Below are key points taken from consecutive sections of a single document, "
+    "in document order. Return a JSON object of the form "
+    '{"lead": "<one-sentence overview of the whole document>", "select": [<id>, ...]}. '
+    "Select exactly {N} ids of numbered points, choosing points that together cover "
+    "the whole document from beginning to end without repeating each other. "
+    'Lines marked "context" have no id and cannot be selected.'
+)
+_STRUCTURED_CONSOLIDATION_INSTRUCTION = (
+    "Below are key points taken from consecutive sections of a single document, "
+    "in document order; each numbered point is marked with its section. Return a "
+    'JSON object of the form {"sections": {"PURPOSE": [<id>, ...], "METHOD": [<id>, ...], '
+    '"RESULTS": [<id>, ...]}, "conclusions": ["<takeaway>", ...]}. For PURPOSE, METHOD '
+    "and RESULTS, select up to {S} ids each from the points marked with that section, "
+    "choosing points that together cover the whole document. Then write 1 to {C} "
+    "conclusions: the main takeaways of the whole document. "
+    'Lines marked "context" have no id and cannot be selected.'
+)
+# The steps that answer with pool ids.
+_CONSOLIDATION_STEPS = frozenset({"CG", "CT"})
 
 
 def detailed_point_count(document_tokens: int) -> int:
@@ -719,6 +746,50 @@ def _json_schema(summary_type: str, points: int, conclusions: int) -> dict[str, 
         "required": list(_STRUCTURED_SECTIONS),
     }
     return {"type": "object", "properties": {"sections": section_object}, "required": ["sections"]}
+
+
+def _id_items(bound: int) -> dict[str, object]:
+    """A consolidation schema's array of at most ``bound`` pool ids."""
+    return {"type": "array", "maxItems": bound, "items": {"type": "integer"}}
+
+
+def _consolidation_schema(summary_type: str, points: int) -> dict[str, object]:
+    """A consolidation's ``response_format`` schema: every key required, arrays bounded.
+
+    Detailed: a lead and at most ``points`` ids. Structured: at most
+    ``SECTION_POINT_MAX`` ids per quoted section and 1 to ``CONCLUSIONS_MAX``
+    conclusions.
+    """
+    if summary_type == SUMMARY_TYPE_DETAILED:
+        properties: dict[str, object] = {"lead": {"type": "string"}, "select": _id_items(points)}
+        return {"type": "object", "properties": properties, "required": ["lead", "select"]}
+    sections = {name: _id_items(SECTION_POINT_MAX) for name in _STRUCTURED_SECTIONS[:-1]}
+    conclusions = {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": CONCLUSIONS_MAX,
+        "items": {"type": "string"},
+    }
+    properties = {
+        "sections": {"type": "object", "properties": sections, "required": list(sections)},
+        "conclusions": conclusions,
+    }
+    return {"type": "object", "properties": properties, "required": ["sections", "conclusions"]}
+
+
+def _json_instruction(summary_type: str) -> str:
+    """The single-pass and map text of ``summary_type``, its counts not yet filled."""
+    if summary_type == SUMMARY_TYPE_DETAILED:
+        return _DETAILED_JSON_INSTRUCTION
+    return _STRUCTURED_JSON_INSTRUCTION
+
+
+def _json_fields(step: str, summary_type: str) -> str:
+    """The free-text fields step ``step``'s answer carries, named in its language directive."""
+    detailed = summary_type == SUMMARY_TYPE_DETAILED
+    if step in _CONSOLIDATION_STEPS:
+        return _DETAILED_CONSOLIDATION_FIELDS if detailed else _STRUCTURED_CONSOLIDATION_FIELDS
+    return _DETAILED_JSON_FIELDS if detailed else _STRUCTURED_JSON_FIELDS
 
 
 @dataclass(frozen=True)
@@ -1148,28 +1219,252 @@ def _make_structured(
     )
 
 
-def _select_round_robin(groups: list[list[SummaryPoint]], limit: int) -> list[SummaryPoint]:
-    """Pick up to ``limit`` points, drawing across ``groups`` (chunks) in turn.
-
-    Round-robin (first of each group, then second, ...) so a long document's
-    summary is represented by all its chunks rather than only the earliest.
-    """
-    selected: list[SummaryPoint] = []
-    depth = max((len(group) for group in groups), default=0)
-    for i in range(depth):
-        for group in groups:
-            if i < len(group):
-                selected.append(group[i])
-                if len(selected) >= limit:
-                    return selected
-    return selected
-
-
 def _is_empty_structured(summary: StructuredSummary) -> bool:
     """True when a built summary has no usable content (triggers fallback)."""
     if summary.summary_type == SUMMARY_TYPE_STRUCTURED:
         return not (summary.sections and any(summary.sections.values()))
     return not summary.points
+
+
+class _Unusable(NamedTuple):
+    """Why a JSON step's answer gave nothing to use."""
+
+    reason: DegradedReason
+    cause: str  # what the log names: the class, and for an error its exception's class
+
+
+def _usable(
+    answer: dict[str, object] | _Unusable, summary_type: str, text: str, base: int, points: int
+) -> StructuredSummary | _Unusable:
+    """A single pass's or a map part's answer built over ``text``, or why it is unusable."""
+    if isinstance(answer, _Unusable):
+        return answer
+    built = _build_structured(answer, summary_type, text, base, points)
+    return _Unusable("empty", "empty") if _is_empty_structured(built) else built
+
+
+@dataclass(frozen=True)
+class _PoolEntry:
+    """One line of the consolidation pool, from part ``part``.
+
+    ``section`` is a Structured entry's section, ``"CONCLUSIONS"`` for a map
+    conclusion; ``partial`` marks a failed part's prose. Conclusions and
+    partials are context: only points can be selected.
+    """
+
+    part: int
+    point: SummaryPoint
+    section: str | None = None
+    partial: bool = False
+
+    @property
+    def is_point(self) -> bool:
+        """Whether consolidation may choose this entry, given enough cited points."""
+        return not self.partial and self.section != "CONCLUSIONS"
+
+
+@dataclass(frozen=True)
+class _Pool:
+    """What consolidation chooses from: every part's map answer, in document order."""
+
+    entries: list[_PoolEntry]
+    selectable: list[int]  # the entry index of each pool id, in pool order
+    leads: list[str | None]  # each part's Detailed lead; None for a failed part
+
+    def first_lead(self) -> str | None:
+        """The first part's non-empty lead."""
+        return next((lead for lead in self.leads if lead), None)
+
+    def pick(self, section: str | None, n: int, chosen: Sequence[int] = ()) -> list[int]:
+        """``n`` more of ``section``'s candidates by the deterministic pick, none of ``chosen``.
+
+        The candidates are the selectable points of ``section`` (``None`` for
+        Detailed), or for ``"CONCLUSIONS"`` the map conclusions. The parts are
+        the units, failed ones included, so positions follow the document.
+        """
+        candidates = range(len(self.entries)) if section == "CONCLUSIONS" else self.selectable
+        units: list[list[int]] = [[] for _ in self.leads]
+        for index in candidates:
+            entry = self.entries[index]
+            if entry.section == section and not entry.partial and index not in chosen:
+                units[entry.part].append(index)
+        return _deterministic_pick(units, n)
+
+    def points(self, indices: Sequence[int]) -> list[SummaryPoint]:
+        """The pool's own points at ``indices``, in pool order."""
+        return [self.entries[index].point for index in sorted(indices)]
+
+
+def _selectable(entries: Sequence[_PoolEntry], points: int) -> list[int]:
+    """The entries consolidation may choose, in pool order.
+
+    Cited points always. A group's uncited points only while its cited ones
+    number fewer than it keeps: ``points`` for Detailed, ``SECTION_POINT_MAX``
+    for each Structured section.
+    """
+    groups: dict[str | None, list[int]] = {}
+    for index, entry in enumerate(entries):
+        if entry.is_point:
+            groups.setdefault(entry.section, []).append(index)
+    chosen: list[int] = []
+    for section, members in groups.items():
+        cited = [index for index in members if entries[index].point.citation is not None]
+        keeps = points if section is None else SECTION_POINT_MAX
+        chosen.extend(members if len(cited) < keeps else cited)
+    return sorted(chosen)
+
+
+def _build_pool(mapped: Sequence[StructuredSummary | str], points: int) -> _Pool:
+    """The pool over each part's map answer, or its prose partial when the map failed.
+
+    Entries are in document order: by part, then in the order the map returned
+    them. A Structured part's points carry their section.
+    """
+    entries: list[_PoolEntry] = []
+    leads: list[str | None] = []
+    for part, answer in enumerate(mapped):
+        if isinstance(answer, str):
+            leads.append(None)
+            if answer:
+                entries.append(_PoolEntry(part, SummaryPoint(answer), partial=True))
+            continue
+        leads.append(answer.lead)
+        if answer.sections is None:
+            entries.extend(_PoolEntry(part, point) for point in answer.points)
+            continue
+        entries.extend(
+            _PoolEntry(part, point, name)
+            for name in _STRUCTURED_SECTIONS
+            for point in answer.sections.get(name, [])
+        )
+    return _Pool(entries, _selectable(entries, points), leads)
+
+
+def _render_pool(pool: _Pool) -> str:
+    """One line per entry, in document order; only selectable points carry an id.
+
+    ``[id] text`` (Detailed), ``[id] SECTION: text`` (Structured), and
+    ``context: text`` for everything else. Quotes never enter the pool.
+    """
+    ids = {index: pool_id for pool_id, index in enumerate(pool.selectable)}
+    lines: list[str] = []
+    for index, entry in enumerate(pool.entries):
+        text = " ".join(entry.point.text.split())
+        pool_id = ids.get(index)
+        if pool_id is None:
+            lines.append(f"context: {text}")
+        elif entry.section is None:
+            lines.append(f"[{pool_id}] {text}")
+        else:
+            lines.append(f"[{pool_id}] {entry.section}: {text}")
+    return "\n".join(lines)
+
+
+def _nearest_unit(queues: Sequence[Sequence[int]], position: int) -> int | None:
+    """The unit nearest ``position`` that still has a candidate, the earlier on a tie."""
+    for distance in range(len(queues)):
+        for unit in (position - distance, position + distance):
+            if 0 <= unit < len(queues) and queues[unit]:
+                return unit
+    return None
+
+
+def _deterministic_pick(units: Sequence[Sequence[int]], n: int) -> list[int]:
+    """Up to ``n`` of the units' candidates, spread from the first unit to the last.
+
+    Position i of n falls on unit ⌊i·(m - 1)/(n - 1) + ½⌋ of m: the first, the
+    last and evenly between. Each position takes its unit's first candidate not
+    yet taken, else the nearest unit's that has one. Candidates are pool
+    indices, so the sorted result is in pool order.
+    """
+    queues = [list(unit) for unit in units]
+    last = len(queues) - 1
+    taken: list[int] = []
+    for i in range(n):
+        position = 0 if n == 1 else (2 * i * last + n - 1) // (2 * (n - 1))
+        unit = _nearest_unit(queues, position)
+        if unit is None:
+            break
+        taken.append(queues[unit].pop(0))
+    return sorted(taken)
+
+
+def _valid_ids(
+    value: object, pool: _Pool, section: str | None, limit: int, taken: set[int]
+) -> list[int]:
+    """The entry indices of ``value``'s valid ids, first occurrence kept, at most ``limit``.
+
+    An id outside the selectable set, already ``taken``, or of another section
+    is dropped. Each kept index is added to ``taken``.
+    """
+    if not isinstance(value, list):
+        return []
+    kept: list[int] = []
+    for item in cast("list[object]", value):
+        if len(kept) == limit:
+            break
+        if isinstance(item, bool) or not isinstance(item, int):
+            continue
+        if not 0 <= item < len(pool.selectable):
+            continue
+        index = pool.selectable[item]
+        if index not in taken and pool.entries[index].section == section:
+            taken.add(index)
+            kept.append(index)
+    return kept
+
+
+def _consolidated_detailed(
+    answer: dict[str, object], pool: _Pool, points: int
+) -> StructuredSummary | None:
+    """Detailed consolidation's choice, topped up to ``points``; ``None`` with no valid id."""
+    chosen = _valid_ids(answer.get("select"), pool, None, points, set())
+    if not chosen:
+        return None
+    chosen += pool.pick(None, points - len(chosen), chosen)
+    lead = answer.get("lead")
+    lead = lead.strip() if isinstance(lead, str) else ""
+    return _make_structured(
+        SUMMARY_TYPE_DETAILED, lead or pool.first_lead(), pool.points(chosen), None
+    )
+
+
+def _consolidated_structured(answer: dict[str, object], pool: _Pool) -> StructuredSummary | None:
+    """Structured consolidation's choice; ``None`` with no valid id and no conclusion.
+
+    Each section keeps what was selected. No written conclusion falls back to
+    the deterministic pick over the map conclusions.
+    """
+    found = answer.get("sections")
+    raw = cast("dict[str, object]", found) if isinstance(found, dict) else {}
+    taken: set[int] = set()
+    sections = {
+        name: pool.points(_valid_ids(raw.get(name), pool, name, SECTION_POINT_MAX, taken))
+        for name in _STRUCTURED_SECTIONS[:-1]
+    }
+    written = answer.get("conclusions")
+    items = cast("list[object]", written) if isinstance(written, list) else []
+    conclusions = [
+        SummaryPoint(item.strip()) for item in items if isinstance(item, str) and item.strip()
+    ][:CONCLUSIONS_MAX]
+    if not conclusions and not any(sections.values()):
+        return None
+    sections["CONCLUSIONS"] = conclusions or pool.points(pool.pick("CONCLUSIONS", CONCLUSIONS_MAX))
+    return _make_structured(SUMMARY_TYPE_STRUCTURED, None, [], sections)
+
+
+def _picked(pool: _Pool, summary_type: str, points: int) -> StructuredSummary:
+    """The whole result by the deterministic pick, when consolidation gave nothing usable."""
+    if summary_type == SUMMARY_TYPE_DETAILED:
+        chosen = pool.pick(None, points)
+        return _make_structured(SUMMARY_TYPE_DETAILED, pool.first_lead(), pool.points(chosen), None)
+    sections = {
+        name: pool.points(
+            pool.pick(name, CONCLUSIONS_MAX if name == "CONCLUSIONS" else SECTION_POINT_MAX)
+        )
+        for name in _STRUCTURED_SECTIONS
+    }
+    return _make_structured(SUMMARY_TYPE_STRUCTURED, None, [], sections)
 
 
 def get_models_directory() -> Path:
@@ -1290,36 +1585,6 @@ def download_model(
         if progress_callback:
             progress_callback(0.0, error_msg)
         return model_path, error_msg
-
-
-def _reduce_structured(
-    summary_type: str, partials: list[StructuredSummary]
-) -> StructuredSummary | None:
-    """Merge per-chunk summaries, drawing round-robin so every chunk is represented.
-
-    ``None`` when no chunk produced a point, which tells the caller to fall back.
-    """
-    if summary_type == SUMMARY_TYPE_DETAILED:
-        lead = next((partial.lead for partial in partials if partial.lead), None)
-        groups = [partial.points for partial in partials if partial.points]
-        points = _select_round_robin(groups, MAP_POINT_COUNT)
-        if not points:
-            return None
-        return _make_structured(SUMMARY_TYPE_DETAILED, lead, points, None)
-    sections = {
-        name: _select_round_robin(
-            [
-                partial.sections[name]
-                for partial in partials
-                if partial.sections and partial.sections.get(name)
-            ],
-            CONCLUSIONS_MAX if name == "CONCLUSIONS" else SECTION_POINT_MAX,
-        )
-        for name in _STRUCTURED_SECTIONS
-    }
-    if not any(sections.values()):
-        return None
-    return _make_structured(SUMMARY_TYPE_STRUCTURED, None, [], sections)
 
 
 class _Completion(NamedTuple):
@@ -1842,74 +2107,92 @@ class Summarizer:
                 degraded_reason=None,
             )
         log_info(f"Starting structured summarization: type={summary_type}, input_chars={len(text)}")
-        try:
-            result = self._summarize_points(req, summary_type, parts)
-        except SummarizationCancelledError:
-            raise  # a clean stop must not fall back to more inference
-        except Exception as exc:
-            result = "error" if req.parts_total == 1 else "all_parts"
-            # The class only: an exception's message can carry document text.
-            cause = f"error: {type(exc).__name__}"
-        else:
-            cause = result if isinstance(result, str) else ""
-        if isinstance(result, str):
-            log_warning(f"structured output unusable ({cause}); falling back to prose")
-            return self._fallback(req, text, summary_type, result)
+        result = self._summarize_points(req, summary_type, parts)
+        if isinstance(result, _Unusable):
+            log_warning(f"structured output unusable ({result.cause}); falling back to prose")
+            return self._fallback(req, text, summary_type, result.reason)
         return result
 
     def _summarize_points(
         self, req: _Request, summary_type: str, parts: list[tuple[str, int]]
-    ) -> StructuredSummary | DegradedReason:
-        """The JSON steps: J1 on a one-part document, JM on each part of a longer one.
+    ) -> StructuredSummary | _Unusable:
+        """The JSON steps: J1 on a one-part document; JM on each part, then CT, on a longer one.
 
         J1 asks for the request's N points and up to ``CONCLUSIONS_MAX``
-        conclusions; each JM part for ``MAP_POINT_COUNT`` points and
-        ``MAP_CONCLUSIONS`` conclusions. Returns a degrade reason when the
-        caller must fall back to prose.
+        conclusions. Returns why, when the caller must fall back to prose.
         """
-        template = (
-            _DETAILED_JSON_INSTRUCTION
-            if summary_type == SUMMARY_TYPE_DETAILED
-            else _STRUCTURED_JSON_INSTRUCTION
+        if len(parts) > 1:
+            mapped = self._map_parts(req, summary_type, parts)
+            if req.parts_failed == req.parts_total:
+                return _Unusable("all_parts", "all_parts")
+            result = self._consolidate(req, summary_type, mapped)
+            return replace(result, parts_total=req.parts_total, parts_failed=req.parts_failed)
+        text = parts[0][0]
+        n = req.point_count
+        prompt = f"{_fill_counts(_json_instruction(summary_type), n)}\n\nDocument:\n{text}"
+        schema = _json_schema(summary_type, n, CONCLUSIONS_MAX)
+        answer = self._chat_json(req, "J1", prompt, summary_type, schema)
+        built = _usable(answer, summary_type, text, req.offset, n)
+        if isinstance(built, _Unusable):
+            req.parts_failed = 1
+        return built
+
+    def _map_parts(
+        self, req: _Request, summary_type: str, parts: list[tuple[str, int]]
+    ) -> list[StructuredSummary | str]:
+        """JM on each part, its citations at document offsets, or PP's prose where JM is unusable.
+
+        Each part asks for ``MAP_POINT_COUNT`` points and ``MAP_CONCLUSIONS``
+        conclusions. An unusable part is logged by its class and counted, and its
+        prose partial joins the pool as context.
+        """
+        instruction = _fill_counts(
+            _json_instruction(summary_type), MAP_POINT_COUNT, MAP_CONCLUSIONS
         )
-
-        if len(parts) == 1:
-            text = parts[0][0]
-            n = req.point_count
-            prompt = f"{_fill_counts(template, n)}\n\nDocument:\n{text}"
-            schema = _json_schema(summary_type, n, CONCLUSIONS_MAX)
-            raw = self._chat_json(req, "J1", prompt, summary_type, schema)
-            parsed = parse_structured_json(raw)
-            built = (
-                None
-                if parsed is None
-                else _build_structured(parsed, summary_type, text, req.offset, n)
-            )
-            if built is None or _is_empty_structured(built):
-                req.parts_failed = 1
-                return "parse" if built is None else "empty"
-            return built
-
-        # Map each part (citations already at global offsets), keeping per-part
-        # groups. Reduce by drawing across parts round-robin, so a long document
-        # draws from its whole body rather than only the first part.
-        instruction = _fill_counts(template, MAP_POINT_COUNT, MAP_CONCLUSIONS)
         schema = _json_schema(summary_type, MAP_POINT_COUNT, MAP_CONCLUSIONS)
-        partials: list[StructuredSummary] = []
-        for chunk_text, base in parts:
-            prompt = f"{instruction}\n\nDocument:\n{chunk_text}"
-            parsed = parse_structured_json(self._chat_json(req, "JM", prompt, summary_type, schema))
-            if parsed is None:
+        brief = _SUMMARY_INSTRUCTIONS[SUMMARY_TYPE_BRIEF]
+        mapped: list[StructuredSummary | str] = []
+        for i, (text, base) in enumerate(parts, 1):
+            prompt = f"{instruction}\n\nDocument:\n{text}"
+            answer = self._chat_json(req, "JM", prompt, summary_type, schema)
+            built = _usable(answer, summary_type, text, base + req.offset, MAP_POINT_COUNT)
+            if isinstance(built, _Unusable):
+                log_warning(f"part {i}/{len(parts)}: structured output unusable ({built.cause})")
                 req.parts_failed += 1
-                continue
-            partial = _build_structured(parsed, summary_type, chunk_text, base + req.offset)
-            if _is_empty_structured(partial):
-                req.parts_failed += 1
-            partials.append(partial)
-        reduced = _reduce_structured(summary_type, partials)
-        if reduced is None:
-            return "all_parts"
-        return replace(reduced, parts_total=req.parts_total, parts_failed=req.parts_failed)
+                mapped.append(self._chat(req, "PP", f"{brief}\n\nDocument:\n{text}", summary_type))
+            else:
+                mapped.append(built)
+        return mapped
+
+    def _consolidate(
+        self, req: _Request, summary_type: str, mapped: Sequence[StructuredSummary | str]
+    ) -> StructuredSummary:
+        """CT's choice from the pool of every part's answer; the deterministic pick when unusable.
+
+        The pool carries no quote: consolidation chooses points by id and never
+        rewrites them, so every chosen point keeps its text and citation.
+        """
+        n = req.point_count
+        pool = _build_pool(mapped, n)
+        if summary_type == SUMMARY_TYPE_DETAILED:
+            template = _DETAILED_CONSOLIDATION_INSTRUCTION
+            instruction = _fill_counts(template, min(n, len(pool.selectable)))
+        else:
+            instruction = _fill_counts(_STRUCTURED_CONSOLIDATION_INSTRUCTION, n)
+        prompt = f"{instruction}\n\nPoints:\n{_render_pool(pool)}"
+        schema = _consolidation_schema(summary_type, n)
+        answer = self._chat_json(req, "CT", prompt, summary_type, schema)
+        result: StructuredSummary | None = None
+        if isinstance(answer, _Unusable):
+            cause = answer.cause
+        elif summary_type == SUMMARY_TYPE_DETAILED:
+            result, cause = _consolidated_detailed(answer, pool, n), "empty"
+        else:
+            result, cause = _consolidated_structured(answer, pool), "empty"
+        if result is None:
+            log_warning(f"consolidation unusable ({cause}); consolidation=deterministic")
+            return _picked(pool, summary_type, n)
+        return result
 
     def _fallback(
         self, req: _Request, text: str, summary_type: str, reason: DegradedReason
@@ -1976,29 +2259,33 @@ class Summarizer:
         user_content: str,
         summary_type: str,
         schema: dict[str, object],
-    ) -> str:
-        """One chat completion constrained to ``schema``, with the JSON sampling.
+    ) -> dict[str, object] | _Unusable:
+        """One chat completion constrained to ``schema``, parsed; or why it gave nothing.
 
-        Its language directive names the free-text fields of the type's shape,
-        and carries the quote clause in both turns. Its output budget is the
-        step's own for ``summary_type``.
+        Its language directive names the free-text fields the step's answer
+        carries, and carries the quote clause in both turns. Its output budget
+        is the step's own for ``summary_type``. Any failure of the call except a
+        stop is the ``error`` class, which the step falls back from.
         """
-        fields = (
-            _DETAILED_JSON_FIELDS
-            if summary_type == SUMMARY_TYPE_DETAILED
-            else _STRUCTURED_JSON_FIELDS
-        )
-        directive = _json_language_directive(req.language, fields)
-        return self._complete(
-            req,
-            step,
-            [
-                {"role": "system", "content": f"{_STRUCTURED_SYSTEM_PROMPT} {directive}"},
-                {"role": "user", "content": f"{user_content}\n\n{directive}"},
-            ],
-            max_tokens=self._max_tokens(step, summary_type, req.point_count),
-            schema=schema,
-        ).text
+        directive = _json_language_directive(req.language, _json_fields(step, summary_type))
+        try:
+            raw = self._complete(
+                req,
+                step,
+                [
+                    {"role": "system", "content": f"{_STRUCTURED_SYSTEM_PROMPT} {directive}"},
+                    {"role": "user", "content": f"{user_content}\n\n{directive}"},
+                ],
+                max_tokens=self._max_tokens(step, summary_type, req.point_count),
+                schema=schema,
+            ).text
+        except SummarizationCancelledError:
+            raise  # a clean stop must not fall back to more inference
+        except Exception as exc:
+            # The class only: an exception's message can carry document text.
+            return _Unusable("error", f"error: {type(exc).__name__}")
+        parsed = parse_structured_json(raw)
+        return _Unusable("parse", "parse") if parsed is None else parsed
 
     def _prose_once(self, req: _Request, step: str, text: str, summary_type: str) -> str:
         """Summarize text that fits within the context window in one call."""

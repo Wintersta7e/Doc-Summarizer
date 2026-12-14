@@ -84,6 +84,19 @@ _JSON_GERMAN = {
     SUMMARY_TYPE_DETAILED: _JSON_DETAILED_GERMAN,
     SUMMARY_TYPE_STRUCTURED: _JSON_STRUCTURED_GERMAN,
 }
+# Consolidation answers with ids, so it names only the fields it writes.
+_CONSOLIDATION_GERMAN = {
+    SUMMARY_TYPE_DETAILED: _CLAUSE + ' Write "lead" in German.',
+    SUMMARY_TYPE_STRUCTURED: _CLAUSE + ' Write every "conclusions" entry in German.',
+}
+
+
+def _json_german(summary_type: str, call: _Call) -> str:
+    """The German directive of JSON ``call``: a consolidation's, or the map's and single pass's."""
+    table = _CONSOLIDATION_GERMAN if "\n\nPoints:\n" in call["user"] else _JSON_GERMAN
+    return table[summary_type]
+
+
 _V3 = (
     "Write the summary in the language the body of the document is written in. "
     "Do not switch to English unless the document itself is in English. "
@@ -254,9 +267,16 @@ def test_json_steps_carry_the_quote_clause() -> None:
 
     That is the shipped behaviour, where quotes came back translated.
     """
-    runs = [
+
+    def auto(_call: _Call) -> str:
+        return f"{_V3} {_CLAUSE}"
+
+    def none(_call: _Call) -> str:
+        return ""
+
+    runs: list[tuple[Callable[[_Call], str], list[_Call]]] = [
         (
-            _JSON_GERMAN[summary_type] if language == "German" else f"{_V3} {_CLAUSE}",
+            partial(_json_german, summary_type) if language == "German" else auto,
             _structured_calls(summary_type, text, n_ctx, language),
         )
         for summary_type in (SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED)
@@ -268,16 +288,17 @@ def test_json_steps_carry_the_quote_clause() -> None:
         )
     ]
     runs.extend(
-        ("", _structured_calls(SUMMARY_TYPE_BRIEF, _SHORT_GERMAN, 8192, language))
+        (none, _structured_calls(SUMMARY_TYPE_BRIEF, _SHORT_GERMAN, 8192, language))
         for language in ("German", LANGUAGE_AUTO)
     )
 
-    counts = {"json single": 0, "json map": 0, "prose": 0}
+    counts = {"json single": 0, "json map": 0, "json consolidation": 0, "prose": 0}
     for expected, calls in runs:
         json_calls = [call for call in calls if call["json"]]
         for call in json_calls:
             assert _CLAUSE in call["system"]
-            assert _directive(call) == expected
+            assert _directive(call) == expected(call)
+            counts["json consolidation"] += "\n\nPoints:\n" in call["user"]
         for call in calls:
             if not call["json"]:
                 assert _CLAUSE not in call["system"]
@@ -309,7 +330,7 @@ def test_explicit_names_reach_every_step(monkeypatch: pytest.MonkeyPatch) -> Non
         assert _last_line(call) == _PROSE_GERMAN
     checked += len(prose)
 
-    for summary_type, directive in _JSON_GERMAN.items():
+    for summary_type in _JSON_GERMAN:
         json_calls = [
             call
             for text, n_ctx in ((_SHORT_GERMAN, 8192), (_GERMAN, N_CTX_FLOOR))
@@ -317,6 +338,7 @@ def test_explicit_names_reach_every_step(monkeypatch: pytest.MonkeyPatch) -> Non
             if call["json"]
         ]
         for call in json_calls:
+            directive = _json_german(summary_type, call)
             assert directive in call["system"]
             assert _directive(call) == directive
             if summary_type == SUMMARY_TYPE_STRUCTURED:
@@ -373,7 +395,7 @@ def test_auto_resolves_once_to_the_detected_name_in_every_call(
             assert _V3_FIRST_SENTENCE not in call["system"]
             assert _V3_FIRST_SENTENCE not in call["user"]
             if call["json"]:
-                directive = _JSON_GERMAN[summary_type]
+                directive = _json_german(summary_type, call)
                 assert directive in call["system"]
                 assert _directive(call) == directive
             else:

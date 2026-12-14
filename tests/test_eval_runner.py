@@ -521,6 +521,7 @@ def test_git_state_distinguishes_missing_git(
 # --------------------------------------------------------------------------- #
 
 _DOC_MARKER = "Document:\n"
+_POOL_MARKER = "\n\nPoints:\n"
 _SINGLE_TEXT = (
     "The river ferry leaves the wooden pier at six every morning. "
     "Its captain checks the ropes and the engine before anyone boards. "
@@ -541,7 +542,14 @@ def _document_of(messages: Sequence[Mapping[str, str]]) -> str:
 
 
 def _default_respond(messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]) -> str:
-    """Valid Detailed/Structured JSON when asked for JSON, else prose."""
+    """Valid Detailed/Structured JSON when asked for JSON, else prose.
+
+    Consolidation gets ids and a conclusion, never a point: a real one writes no quote.
+    """
+    if "response_format" in kwargs and _POOL_MARKER in messages[-1]["content"]:
+        ids = {name: [0] for name in ("PURPOSE", "METHOD", "RESULTS")}
+        lead = "A ferry serves the village and its school every single day."
+        return json.dumps({"lead": lead, "select": [0], "sections": ids, "conclusions": [lead]})
     if "response_format" in kwargs:
         sentences = provenance.split_sentences(_document_of(messages))
         doc = _document_of(messages)
@@ -1887,11 +1895,11 @@ def test_budget_rows_cover_every_step_and_directive() -> None:
     _LOG.info("budget rows: %s", len(rows))
     names = [name for name, _path, _step in run.BUDGET_STEPS]
     directives = ("German", "auto", "40-char cuneiform")
-    assert len(set(names)) == 8
+    assert len(set(names)) == 10
     assert {(row.step, row.directive) for row in rows} == {
         (name, directive) for name in names for directive in directives
     }
-    assert len(rows) == len(captured) == 24
+    assert len(rows) == len(captured) == 30
     limits = {
         "prose": model_manager._SCAFFOLD_TOKENS,
         "json": model_manager._STRUCTURED_SCAFFOLD_TOKENS,
@@ -1909,7 +1917,12 @@ def test_budget_rows_cover_every_step_and_directive() -> None:
             if row.directive == "German":
                 assert user.endswith(_GERMAN_PROSE), row
         else:
-            fields = '"lead" and every "text"' if summary_type == "detailed" else 'every "text"'
+            if " consolidation " in row.step:
+                fields = '"lead"' if summary_type == "detailed" else 'every "conclusions" entry'
+                assert "\n\nPoints:\n" in user, row
+            else:
+                fields = '"lead" and every "text"' if summary_type == "detailed" else 'every "text"'
+                assert "\n\nDocument:\n" in user, row
             assert _QUOTE_CLAUSE_END in user, row
             if row.directive == "auto":
                 assert user.endswith(_QUOTE_CLAUSE_END), row
