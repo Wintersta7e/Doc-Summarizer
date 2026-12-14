@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 
 from docsummarizer.hardware import (
-    LLAMA_SPLIT_MODE_NONE,
     ComputePlan,
     plan_from_layers,
     plan_from_request,
@@ -39,7 +38,6 @@ def test_equality_is_load_identity() -> None:
 def test_cpu_plan_triple() -> None:
     plan = plan_from_layers(0, 3, request="off", reason="user_off")
     assert plan.n_gpu_layers == 0
-    assert plan.split_mode == LLAMA_SPLIT_MODE_NONE
     assert plan.main_gpu == -1
     assert plan.n_threads == 3
     assert plan.n_threads_batch == 3

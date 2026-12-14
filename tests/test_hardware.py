@@ -11,7 +11,7 @@ import struct
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, get_type_hints
 
 import pytest
 
@@ -21,7 +21,7 @@ from docsummarizer.hardware import DeviceApi, GpuDevice, HardwareReport
 from tests.gguf_writer import write_gguf
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Mapping
 
 _LOG = logging.getLogger(__name__)
 
@@ -673,3 +673,177 @@ def test_ram_is_low() -> None:
     oversold = dataclasses.replace(report, ram_available=40 * _GIB)
     assert hardware.ram_is_low(dataclasses.replace(plan, ram_need=35 * _GIB), oversold)
     assert not hardware.ram_is_low(dataclasses.replace(plan, ram_need=10 * _GIB), report)
+
+
+def _gpu(
+    index: int, kind: str, free: int, total: int = 16 * _GIB, device_id: str | None = None
+) -> GpuDevice:
+    return GpuDevice(
+        index=index,
+        name=f"gpu{index}",
+        kind=kind,
+        vram_total=total,
+        vram_free=free,
+        device_id=device_id,
+    )
+
+
+_DISCRETE, _INTEGRATED = hardware.KIND_DISCRETE, hardware.KIND_INTEGRATED
+_BIG = _gpu(0, _DISCRETE, int(0.9 * 16 * _GIB))
+_N_CTX = 8192
+
+
+class _Row(NamedTuple):
+    """One row of the reason table: the inputs, then the plan they must give."""
+
+    name: str
+    reason: str
+    layers: int = 0
+    device: int | None = None
+    lib_set: str = "vulkan"
+    gpus: tuple[GpuDevice, ...] = (_BIG,)
+    facts: GgufFacts = _QWEN3
+    request: str = "auto"
+    guard: bool = False
+    fallback: hardware.PlanReason | None = None
+
+
+_PLAN_ROWS = [
+    _Row("no-gpu", "no_discrete_gpu", gpus=()),
+    _Row("integrated-only", "no_discrete_gpu", gpus=(_gpu(0, _INTEGRATED, 16 * _GIB),)),
+    _Row("full", "gpu_full", -1, 0),
+    _Row("partial", "gpu_partial", 23, 0, gpus=(_gpu(0, _DISCRETE, int(0.9 * 4 * _GIB)),)),
+    _Row("too-small", "gpu_too_small", gpus=(_gpu(0, _DISCRETE, _GIB),)),
+    _Row("off", "user_off", request="off"),
+    _Row("guard", "guard_suspended", guard=True),
+    _Row("fallback-load", "fallback_load", fallback="fallback_load"),
+    _Row("fallback-inference", "fallback_inference", fallback="fallback_inference"),
+    _Row("set-c", "gpu_runtime_unavailable", lib_set="cpu"),
+    _Row("legacy", "gpu_runtime_unavailable", lib_set="legacy"),
+    _Row("source-gpu", "gpu_full", -1, 0, lib_set="source"),
+    _Row("source-no-gpu", "gpu_runtime_unavailable", lib_set="source", gpus=()),
+    _Row("unrated", "model_unrated", facts=_UNRATED),
+]
+
+
+def _plan_report(row: _Row) -> HardwareReport:
+    return dataclasses.replace(_report(), lib_set=row.lib_set, gpus=row.gpus)
+
+
+def _plan(row: _Row, *, threads: int | None = None) -> hardware.ComputePlan:
+    return hardware.plan_compute(
+        _plan_report(row),
+        row.facts,
+        n_ctx=_N_CTX,
+        request=row.request,
+        threads=threads,
+        guard_suspended=row.guard,
+        session_fallback=row.fallback,
+    )
+
+
+@pytest.mark.parametrize("row", _PLAN_ROWS, ids=[row.name for row in _PLAN_ROWS])
+def test_plan_table(row: _Row) -> None:
+    _LOG.info("reason table rows: %s", len(_PLAN_ROWS))
+    plan = _plan(row)
+    device = None if plan.device is None else plan.device.index
+    assert (plan.reason, plan.n_gpu_layers, device) == (row.reason, row.layers, row.device)
+
+
+def test_two_discrete_gpus_pick_most_free() -> None:
+    gpus = (
+        _gpu(0, _DISCRETE, 6 * _GIB, device_id="a"),
+        _gpu(1, _INTEGRATED, 14 * _GIB),
+        _gpu(2, _DISCRETE, 12 * _GIB, device_id="b"),
+    )
+    plan = _plan(_Row("two", "gpu_full", gpus=gpus))
+    assert plan.device is not None
+    assert (plan.device.index, plan.main_gpu) == (2, 1)
+    repeated = (gpus[0], _gpu(1, _DISCRETE, 7 * _GIB, device_id="a"), gpus[2])
+    plan = _plan(_Row("repeated", "gpu_full", gpus=repeated))
+    assert plan.device is not None
+    assert (plan.device.index, plan.main_gpu) == (2, 1)
+    unknown_ids = (_gpu(0, _DISCRETE, 6 * _GIB), _gpu(1, _DISCRETE, 12 * _GIB))
+    assert _plan(_Row("no-ids", "gpu_full", gpus=unknown_ids)).main_gpu == 1
+    tie = (_gpu(0, _DISCRETE, 12 * _GIB), _gpu(1, _DISCRETE, 12 * _GIB))
+    assert _plan(_Row("tie", "gpu_full", gpus=tie)).main_gpu == 0
+
+
+def test_require_raises_each_cpu_reason() -> None:
+    rows = [
+        _Row("guard", "guard_suspended", guard=True),
+        _Row("set-c", "gpu_runtime_unavailable", lib_set="cpu"),
+        _Row("source-no-gpu", "gpu_runtime_unavailable", lib_set="source", gpus=()),
+        _Row("integrated", "no_discrete_gpu", gpus=(_gpu(0, _INTEGRATED, 16 * _GIB),)),
+        _Row("unrated", "model_unrated", facts=_UNRATED),
+        _Row("too-small", "gpu_too_small", gpus=(_gpu(0, _DISCRETE, _GIB),)),
+    ]
+    for row in rows:
+        with pytest.raises(hardware.GpuUnavailableError) as caught:
+            _ = _plan(row._replace(request="require"))
+        assert caught.value.reason == row.reason
+    fallback = _Row("fallback", "gpu_full", request="require", fallback="fallback_load")
+    plan = _plan(fallback)
+    assert (plan.reason, plan.n_gpu_layers) == ("gpu_full", -1)
+
+
+def test_reason_precedence_follows_table_order() -> None:
+    integrated = (_gpu(0, _INTEGRATED, 16 * _GIB),)
+    rows = [
+        _Row("off-first", "user_off", request="off", guard=True, lib_set="cpu"),
+        _Row(
+            "guard-second", "guard_suspended", guard=True, fallback="fallback_load", lib_set="cpu"
+        ),
+        _Row("fallback-third", "fallback_inference", fallback="fallback_inference", lib_set="cpu"),
+        _Row("runtime-fourth", "gpu_runtime_unavailable", lib_set="cpu", facts=_UNRATED),
+        _Row("discrete-fifth", "no_discrete_gpu", gpus=integrated, facts=_UNRATED),
+    ]
+    assert [_plan(row).reason for row in rows] == [row.reason for row in rows]
+
+
+def test_cpu_plan_and_flash_attention() -> None:
+    assert hardware.LLAMA_SPLIT_MODE_NONE == 0
+    for row in _PLAN_ROWS:
+        plan = _plan(row, threads=6)
+        if plan.n_gpu_layers == 0:
+            assert (plan.n_gpu_layers, plan.main_gpu, plan.layers_on_gpu) == (0, -1, 0)
+            assert plan.device is None
+        assert plan.flash_attn is True
+        threads = hardware.effective_threads(_plan_report(row), 6)
+        assert plan.n_threads == plan.n_threads_batch == threads
+        assert plan.ram_need == hardware.ram_need(row.facts, _N_CTX, plan.layers_on_gpu)
+        assert plan.layers_total == row.facts.n_layer + 1
+    automatic = _plan(_PLAN_ROWS[0])
+    assert automatic.n_threads == hardware.default_threads(_plan_report(_PLAN_ROWS[0]))
+
+
+def test_plan_equality_is_load_identity() -> None:
+    small = _Row("small", "gpu_partial", gpus=(_gpu(0, _DISCRETE, int(0.9 * 4 * _GIB)),))
+    full, partial = _plan(_PLAN_ROWS[2]), _plan(small)
+    assert (full.n_gpu_layers, partial.n_gpu_layers) == (-1, 23)
+    assert full == partial
+    assert _plan(small._replace(request="off")) != full
+    assert _plan(small._replace(guard=True)) != full
+    assert _plan(small._replace(fallback="fallback_load")) != full
+
+
+def test_plan_reasons_are_one_vocabulary() -> None:
+    """Mutation caught: a code dropped from or added beside the `Literal`, or a field left `str`."""
+    namespace = cast("Mapping[str, object]", vars(hardware))
+    codes = [value for key, value in namespace.items() if key.startswith("REASON_")]
+    _LOG.info("reason constants: %s %s", len(codes), codes)
+    assert codes
+    assert tuple(codes) == hardware.PLAN_REASONS
+    produced = {_plan(row).reason for row in _PLAN_ROWS}
+    assert produced <= set(hardware.PLAN_REASONS)
+    hints = cast("dict[str, object]", get_type_hints(hardware.ComputePlan))
+    assert hints["reason"] == hardware.PlanReason
+    assert hints["session_fallback"] == hardware.PlanReason | None
+
+
+def test_compute_plan_has_no_split_mode() -> None:
+    """Mutation caught: the field re-added."""
+    names = {f.name for f in dataclasses.fields(hardware.ComputePlan)}
+    _LOG.info("ComputePlan fields: %s %s", len(names), sorted(names))
+    assert names
+    assert "split_mode" not in names

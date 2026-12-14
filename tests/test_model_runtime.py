@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
+    from docsummarizer.hardware import PlanReason
+
 
 class _CallbackType:
     """``ggml_abort_callback``: wraps a Python function, or none to clear."""
@@ -114,7 +116,7 @@ def _summarizer(tmp_path: Path) -> Summarizer:
     ("layers", "mode", "reason"), [(0, "off", "user_off"), (-1, "require", "gpu_full")]
 )
 def test_the_model_loads_with_the_runtime_settings(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, layers: int, mode: str, reason: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, layers: int, mode: str, reason: PlanReason
 ) -> None:
     """Catches a construction that drops the plan's layer count or adds an unmeasured kwarg."""
     _ = _install_llama_cpp(monkeypatch)

@@ -16,7 +16,7 @@ import sys
 import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypedDict, cast, final
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypedDict, cast, final, get_args
 
 from docsummarizer.logger import log_info, log_warning
 
@@ -24,6 +24,32 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from docsummarizer.gguf import GgufFacts
+
+# Why a plan has its shape, in the order the planner checks them: the first
+# that holds decides. The interface maps each code to its explanation.
+PlanReason = Literal[
+    "user_off",
+    "guard_suspended",
+    "fallback_load",
+    "fallback_inference",
+    "gpu_runtime_unavailable",
+    "no_discrete_gpu",
+    "model_unrated",
+    "gpu_too_small",
+    "gpu_partial",
+    "gpu_full",
+]
+PLAN_REASONS: tuple[str, ...] = get_args(PlanReason)
+REASON_USER_OFF: Final[PlanReason] = "user_off"
+REASON_GUARD_SUSPENDED: Final[PlanReason] = "guard_suspended"
+REASON_FALLBACK_LOAD: Final[PlanReason] = "fallback_load"
+REASON_FALLBACK_INFERENCE: Final[PlanReason] = "fallback_inference"
+REASON_GPU_RUNTIME_UNAVAILABLE: Final[PlanReason] = "gpu_runtime_unavailable"
+REASON_NO_DISCRETE_GPU: Final[PlanReason] = "no_discrete_gpu"
+REASON_MODEL_UNRATED: Final[PlanReason] = "model_unrated"
+REASON_GPU_TOO_SMALL: Final[PlanReason] = "gpu_too_small"
+REASON_GPU_PARTIAL: Final[PlanReason] = "gpu_partial"
+REASON_GPU_FULL: Final[PlanReason] = "gpu_full"
 
 # GPU kinds, from ggml's device types.
 KIND_DISCRETE = "discrete"
@@ -490,14 +516,13 @@ class ComputePlan:
         layers_on_gpu: Layers placed on the GPU, when known.
         layers_total: The model's layer count, when known.
         main_gpu: llama.cpp's ``main_gpu`` (``-1`` on CPU).
-        split_mode: llama.cpp's ``split_mode``.
         flash_attn: Whether flash attention is requested.
         n_threads: CPU threads for generation (``0`` = llama.cpp decides).
         n_threads_batch: CPU threads for prompt processing.
         ram_need: Bytes of RAM the load is expected to take, when known.
         reason: Why the plan has this shape, a stable code.
         request: The graphics mode the user asked for.
-        guard_suspended: Whether the memory guard is off for this session.
+        guard_suspended: Whether the GPU crash guard turned the GPU off.
         session_fallback: A fallback chosen for this session, if any.
     """
 
@@ -506,19 +531,18 @@ class ComputePlan:
     layers_on_gpu: int = field(default=0, compare=False)
     layers_total: int = field(default=0, compare=False)
     main_gpu: int = field(compare=False)
-    split_mode: int = field(default=LLAMA_SPLIT_MODE_NONE, compare=False)
     flash_attn: bool = field(default=True, compare=False)
     n_threads: int = field(compare=False)
     n_threads_batch: int = field(compare=False)
     ram_need: int = field(default=0, compare=False)
-    reason: str = field(compare=False)
+    reason: PlanReason = field(compare=False)
     request: str
     guard_suspended: bool = False
-    session_fallback: str | None = None
+    session_fallback: PlanReason | None = None
 
 
 def plan_from_layers(
-    n_gpu_layers: int, n_threads: int | None, *, request: str, reason: str
+    n_gpu_layers: int, n_threads: int | None, *, request: str, reason: PlanReason
 ) -> ComputePlan:
     """Build a plan from a known layer count and thread count.
 
@@ -562,11 +586,13 @@ def plan_from_request(
         ValueError: The request is none of the three modes.
     """
     if request == "off":
-        return plan_from_layers(0, n_threads, request=request, reason="user_off")
+        return plan_from_layers(0, n_threads, request=request, reason=REASON_USER_OFF)
     if request == "require" or (request == "auto" and offload_supported):
-        return plan_from_layers(_ALL_LAYERS, n_threads, request=request, reason="gpu_full")
+        return plan_from_layers(_ALL_LAYERS, n_threads, request=request, reason=REASON_GPU_FULL)
     if request == "auto":
-        return plan_from_layers(0, n_threads, request=request, reason="gpu_runtime_unavailable")
+        return plan_from_layers(
+            0, n_threads, request=request, reason=REASON_GPU_RUNTIME_UNAVAILABLE
+        )
     msg = f"unknown graphics mode: {request!r}"
     raise ValueError(msg)
 
@@ -688,3 +714,113 @@ def max_ctx(facts: GgufFacts, budget_bytes: int) -> int | None:
 def ram_is_low(plan: ComputePlan, report: HardwareReport) -> bool:
     """Whether a plan's RAM estimate exceeds the free or the installed RAM."""
     return plan.ram_need > report.ram_available or plan.ram_need > report.ram_total
+
+
+class GpuUnavailableError(RuntimeError):
+    """A load that requires the GPU would run on the CPU.
+
+    Attributes:
+        reason: The code of the reason-table row that chose the CPU.
+    """
+
+    def __init__(self, reason: PlanReason) -> None:
+        """Carry the row's reason code."""
+        super().__init__(f"no GPU plan: {reason}")
+        self.reason: PlanReason = reason
+
+
+def _gpu_runtime_ok(report: HardwareReport) -> bool:
+    """Whether the loaded library set can offload: Vulkan, or a source build with GPUs."""
+    return report.lib_set == "vulkan" or (report.lib_set == "source" and bool(report.gpus))
+
+
+def _default_devices(gpus: tuple[GpuDevice, ...]) -> list[GpuDevice]:
+    """llama.cpp's default device list: discrete GPUs, a repeated bus id skipped."""
+    devices: list[GpuDevice] = []
+    seen: set[str] = set()
+    for gpu in gpus:
+        if gpu.kind != KIND_DISCRETE or gpu.device_id in seen:
+            continue
+        if gpu.device_id is not None:
+            seen.add(gpu.device_id)
+        devices.append(gpu)
+    return devices
+
+
+def _is_rated(facts: GgufFacts) -> bool:
+    return None not in (
+        facts.attention_layers,
+        facts.kv_bytes_per_token_per_layer,
+        facts.recurrent_state_bytes_per_layer,
+    )
+
+
+def plan_compute(
+    report: HardwareReport,
+    facts: GgufFacts,
+    *,
+    n_ctx: int,
+    request: str,
+    threads: int | None,
+    guard_suspended: bool,
+    session_fallback: PlanReason | None,
+) -> ComputePlan:
+    """Plan the device, the GPU layers and the threads of one load.
+
+    The first reason whose condition holds decides: the user's choice, the
+    crash guard, a session fallback, the runtime, the device, the model, then
+    how many layers fit the most-free discrete GPU.
+
+    Args:
+        report: The machine, refreshed after the previous model closed.
+        facts: The model file's header facts.
+        n_ctx: The context length.
+        request: ``"auto"``, ``"off"`` or ``"require"``.
+        threads: The user's thread setting; ``None`` = the default.
+        guard_suspended: Whether the crash guard turned the GPU off.
+        session_fallback: The fallback this session chose, if any.
+
+    Returns:
+        The plan; the CPU plan has no device, no GPU layers and ``main_gpu`` -1.
+
+    Raises:
+        GpuUnavailableError: ``request`` is ``"require"`` and the plan would
+            run on the CPU.
+    """
+    devices = _default_devices(report.gpus)
+    chosen = max(devices, key=lambda gpu: gpu.vram_free, default=None)
+    rated = _is_rated(facts)
+    fit = 0 if chosen is None or not rated else _layers_fit(facts, n_ctx, chosen.vram_free)
+    fallback = session_fallback if request == REQUEST_AUTO else None
+    cpu_rows: tuple[tuple[bool, PlanReason], ...] = (
+        (request == REQUEST_OFF, REASON_USER_OFF),
+        (guard_suspended, REASON_GUARD_SUSPENDED),
+        (fallback == REASON_FALLBACK_LOAD, REASON_FALLBACK_LOAD),
+        (fallback == REASON_FALLBACK_INFERENCE, REASON_FALLBACK_INFERENCE),
+        (not _gpu_runtime_ok(report), REASON_GPU_RUNTIME_UNAVAILABLE),
+        (chosen is None, REASON_NO_DISCRETE_GPU),
+        (not rated, REASON_MODEL_UNRATED),
+        (fit == 0, REASON_GPU_TOO_SMALL),
+    )
+    cpu_reason: PlanReason | None = next((reason for holds, reason in cpu_rows if holds), None)
+    if cpu_reason is not None and request == REQUEST_REQUIRE:
+        raise GpuUnavailableError(cpu_reason)
+    device = None if cpu_reason is not None else chosen
+    on_gpu = 0 if device is None else fit
+    total = facts.n_layer + 1
+    thread_count = effective_threads(report, threads)
+    return ComputePlan(
+        device=device,
+        n_gpu_layers=_ALL_LAYERS if on_gpu == total else on_gpu,
+        layers_on_gpu=on_gpu,
+        layers_total=total,
+        main_gpu=-1 if device is None else devices.index(device),
+        flash_attn=True,
+        n_threads=thread_count,
+        n_threads_batch=thread_count,
+        ram_need=ram_need(facts, n_ctx, on_gpu),
+        reason=cpu_reason or (REASON_GPU_FULL if on_gpu == total else REASON_GPU_PARTIAL),
+        request=request,
+        guard_suspended=guard_suspended,
+        session_fallback=session_fallback,
+    )
