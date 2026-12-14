@@ -100,7 +100,7 @@ def test_size_display_is_rounded(
     monkeypatch.setattr(cli, "is_model_downloaded", lambda: False)
     monkeypatch.setattr(cli, "download_model", _no_download)
     assert cli.ensure_model()
-    assert f"({DEFAULT_MODEL.size_gb:.1f} GB)" in capsys.readouterr().out
+    assert f"({DEFAULT_MODEL.size_gb:.1f} GB)" in capsys.readouterr().err
 
     qml = sorted((_SRC / "ui" / "qml" / "App").glob("*.qml"))
     uses = [
