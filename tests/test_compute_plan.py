@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: MIT
+"""The compute plan: one value carrying threads and GPU offload to the model."""
+
+from __future__ import annotations
+
+import ast
+import logging
+import os
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from docsummarizer.hardware import (
+    LLAMA_SPLIT_MODE_NONE,
+    ComputePlan,
+    plan_from_layers,
+    plan_from_request,
+)
+
+_LOG = logging.getLogger(__name__)
+
+_HARDWARE = Path(__file__).resolve().parents[1] / "src" / "docsummarizer" / "hardware.py"
+
+
+def test_equality_is_load_identity() -> None:
+    """Catches a plan comparing layer counts: a reload key would then churn on free VRAM."""
+    base = plan_from_layers(-1, 6, request="auto", reason="gpu_full")
+    shifted = replace(
+        base, n_gpu_layers=20, n_threads=3, n_threads_batch=3, main_gpu=-1, reason="x"
+    )
+    assert shifted == base
+    assert hash(shifted) == hash(base)
+    assert replace(base, request="off") != base
+    assert replace(base, guard_suspended=True) != base
+    assert replace(base, session_fallback="cpu") != base
+
+
+def test_cpu_plan_triple() -> None:
+    plan = plan_from_layers(0, 3, request="off", reason="user_off")
+    assert plan.n_gpu_layers == 0
+    assert plan.split_mode == LLAMA_SPLIT_MODE_NONE
+    assert plan.main_gpu == -1
+    assert plan.n_threads == 3
+    assert plan.n_threads_batch == 3
+    assert plan_from_layers(-1, 3, request="auto", reason="gpu_full").main_gpu == 0
+
+
+def test_threads_default_and_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "cpu_count", lambda: 12)
+    assert plan_from_layers(0, None, request="off", reason="user_off").n_threads == 6
+    monkeypatch.setattr(os, "cpu_count", lambda: 2)
+    assert plan_from_layers(0, None, request="off", reason="user_off").n_threads == 4
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    assert plan_from_layers(0, None, request="off", reason="user_off").n_threads == 4
+    assert plan_from_layers(0, 0, request="off", reason="user_off").n_threads == 0
+
+
+@pytest.mark.parametrize(
+    ("request_", "supported", "layers", "reason"),
+    [
+        ("off", True, 0, "user_off"),
+        ("require", False, -1, "gpu_full"),
+        ("auto", True, -1, "gpu_full"),
+        ("auto", False, 0, "gpu_runtime_unavailable"),
+    ],
+    ids=["off", "require", "auto-offload", "auto-cpu-only"],
+)
+def test_plan_from_request_mapping(
+    request_: str, *, supported: bool, layers: int, reason: str
+) -> None:
+    plan: ComputePlan = plan_from_request(request_, 5, offload_supported=supported)
+    assert (plan.n_gpu_layers, plan.reason, plan.request, plan.n_threads) == (
+        layers,
+        reason,
+        request_,
+        5,
+    )
+
+
+def test_plan_from_request_rejects_unknown() -> None:
+    with pytest.raises(ValueError, match="sometimes"):
+        _ = plan_from_request("sometimes", None, offload_supported=True)
+
+
+def test_hardware_imports_no_llama() -> None:
+    tree = ast.parse(_HARDWARE.read_text(encoding="utf-8"))
+    modules = [
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    ] + [node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
+    _LOG.info("hardware.py imports: %s %s", len(modules), modules)
+    assert modules
+    assert not [name for name in modules if name.split(".")[0] == "llama_cpp"]

@@ -296,7 +296,7 @@ layers = [
     "ui | cli",
     "settings",
     "model_manager",
-    "document_parser | provenance | io_helpers | language",
+    "document_parser | provenance | io_helpers | language | hardware",
     "logger",
     "paths",
 ]
@@ -306,6 +306,7 @@ name = "The core never imports a front end or Qt"
 type = "forbidden"
 source_modules = [
     "docsummarizer.document_parser",
+    "docsummarizer.hardware",
     "docsummarizer.io_helpers",
     "docsummarizer.language",
     "docsummarizer.logger",
