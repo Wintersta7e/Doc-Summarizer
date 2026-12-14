@@ -518,10 +518,7 @@ def test_ggml_devices_against_fake_cdll(monkeypatch: pytest.MonkeyPatch, tmp_pat
     ggml, base = install(props=True)
     api = hardware.ggml_devices(tmp_path)
     _LOG.info("opened: %s", opened)
-    windows = sys.platform == "win32"
-    assert sorted(opened) == (
-        ["ggml-base.dll", "ggml.dll"] if windows else ["libggml-base.so", "libggml.so"]
-    )
+    assert sorted(opened) == sorted(hardware._ggml_library_names(sys.platform))
     assert _bound(ggml, "count", "restype") is ctypes.c_size_t
     assert _bound(ggml, "get", "argtypes") == [ctypes.c_size_t]
     assert _bound(ggml, "get", "restype") is ctypes.c_void_p
@@ -561,12 +558,25 @@ def test_ggml_devices_against_fake_cdll(monkeypatch: pytest.MonkeyPatch, tmp_pat
         _ = hardware.ggml_devices(tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("platform", "names"),
+    [
+        ("win32", ("ggml.dll", "ggml-base.dll")),
+        ("darwin", ("libggml.dylib", "libggml-base.dylib")),
+        ("linux", ("libggml.so", "libggml-base.so")),
+    ],
+)
+def test_ggml_library_names_per_platform(platform: str, names: tuple[str, str]) -> None:
+    """Catches macOS given the Linux names: the binding fails and its GPU is never seen."""
+    assert hardware._ggml_library_names(platform) == names
+
+
 def test_ggml_devices_binds_installed_library() -> None:
     llama_cpp = cast("ModuleType", pytest.importorskip("llama_cpp"))
     package_file = llama_cpp.__file__
     assert package_file is not None
     lib_dir = Path(package_file).parent / "lib"
-    probe = ctypes.CDLL(str(lib_dir / ("ggml.dll" if sys.platform == "win32" else "libggml.so")))
+    probe = ctypes.CDLL(str(lib_dir / hardware._ggml_library_names(sys.platform)[0]))
     if not hasattr(probe, "ggml_backend_dev_count"):
         pytest.skip("llama-cpp-python without the ggml device API")
     api = hardware.ggml_devices(lib_dir)

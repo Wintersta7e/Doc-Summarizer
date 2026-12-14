@@ -58,10 +58,13 @@ _GGML_TYPE_GPU = 1
 _GGML_TYPE_IGPU = 2
 _KIND_BY_GGML_TYPE = {_GGML_TYPE_GPU: KIND_DISCRETE, _GGML_TYPE_IGPU: KIND_INTEGRATED}
 
-# The ggml libraries llama_cpp maps: the device registry, then the device calls.
-_GGML_LIBRARIES = (
-    ("ggml.dll", "ggml-base.dll") if sys.platform == "win32" else ("libggml.so", "libggml-base.so")
-)
+
+def _ggml_library_names(platform: str) -> tuple[str, str]:
+    """The ggml libraries llama_cpp maps: the device registry, then the device calls."""
+    if platform == "win32":
+        return "ggml.dll", "ggml-base.dll"
+    suffix = "dylib" if platform == "darwin" else "so"
+    return f"libggml.{suffix}", f"libggml-base.{suffix}"
 
 
 @dataclass(frozen=True)
@@ -194,7 +197,7 @@ def ggml_devices(lib_dir: Path) -> DeviceApi:
         OSError: A library is missing.
         AttributeError: The library has no device API (an older ggml).
     """
-    registry, device_calls = _GGML_LIBRARIES
+    registry, device_calls = _ggml_library_names(sys.platform)
     ggml = ctypes.CDLL(str(lib_dir / registry))
     base = ctypes.CDLL(str(lib_dir / device_calls))
     return _GgmlDevices(ggml, base)
