@@ -14,9 +14,163 @@ import os
 import struct
 import sys
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import TYPE_CHECKING, Protocol, TypedDict, cast, final
+
+from docsummarizer.logger import log_info, log_warning
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+# GPU kinds, from ggml's device types.
+KIND_DISCRETE = "discrete"
+KIND_INTEGRATED = "integrated"
+_GGML_TYPE_GPU = 1
+_GGML_TYPE_IGPU = 2
+_KIND_BY_GGML_TYPE = {_GGML_TYPE_GPU: KIND_DISCRETE, _GGML_TYPE_IGPU: KIND_INTEGRATED}
+
+# The ggml libraries llama_cpp maps: the device registry, then the device calls.
+_GGML_LIBRARIES = (
+    ("ggml.dll", "ggml-base.dll") if sys.platform == "win32" else ("libggml.so", "libggml-base.so")
+)
+
+
+@dataclass(frozen=True)
+class GpuDevice:
+    """One GPU as ggml sees it.
+
+    Attributes:
+        index: ggml's device index.
+        name: The device's name.
+        kind: ``KIND_DISCRETE`` or ``KIND_INTEGRATED``.
+        vram_total: Bytes of device memory.
+        vram_free: Bytes of device memory free when last read.
+        device_id: The device's bus id, when ggml reports one.
+    """
+
+    index: int
+    name: str
+    kind: str
+    vram_total: int
+    vram_free: int
+    device_id: str | None
+
+
+class DeviceApi(Protocol):
+    """ggml's device enumeration, by device index."""
+
+    def count(self) -> int:
+        """Devices registered, the CPU included."""
+        ...
+
+    def kind(self, index: int) -> int:
+        """Ggml's device type (0 CPU, 1 GPU, 2 integrated GPU, 3 accelerator)."""
+        ...
+
+    def name(self, index: int) -> str:
+        """The device's name."""
+        ...
+
+    def memory(self, index: int) -> tuple[int, int]:
+        """Free and total bytes of device memory."""
+        ...
+
+    def device_id(self, index: int) -> str | None:
+        """The device's bus id, or ``None``."""
+        ...
+
+
+@final
+class _DevProps(ctypes.Structure):
+    """``ggml_backend_dev_props``; ``description`` only fixes the offsets after it."""
+
+    _fields_ = (
+        ("name", ctypes.c_char_p),
+        ("description", ctypes.c_char_p),
+        ("memory_free", ctypes.c_size_t),
+        ("memory_total", ctypes.c_size_t),
+        ("type", ctypes.c_int),
+        ("device_id", ctypes.c_char_p),
+        ("caps", ctypes.c_bool * 4),
+    )
+
+
+def _decode(raw: bytes) -> str:
+    return raw.decode("utf-8", errors="replace")
+
+
+@final
+class _GgmlDevices:
+    """``DeviceApi`` over the ggml libraries the runtime already loaded."""
+
+    def __init__(self, ggml: ctypes.CDLL, base: ctypes.CDLL) -> None:
+        ggml.ggml_backend_dev_count.restype = ctypes.c_size_t
+        ggml.ggml_backend_dev_get.argtypes = [ctypes.c_size_t]
+        ggml.ggml_backend_dev_get.restype = ctypes.c_void_p
+        base.ggml_backend_dev_type.argtypes = [ctypes.c_void_p]
+        base.ggml_backend_dev_type.restype = ctypes.c_int
+        base.ggml_backend_dev_name.argtypes = [ctypes.c_void_p]
+        base.ggml_backend_dev_name.restype = ctypes.c_char_p
+        base.ggml_backend_dev_memory.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        base.ggml_backend_dev_memory.restype = None
+        # Older ggml builds lack the props call; the device id is then unknown.
+        self._has_props = hasattr(base, "ggml_backend_dev_get_props")
+        if self._has_props:
+            base.ggml_backend_dev_get_props.argtypes = [ctypes.c_void_p, ctypes.POINTER(_DevProps)]
+            base.ggml_backend_dev_get_props.restype = None
+        self._ggml = ggml
+        self._base = base
+
+    def _device(self, index: int) -> int | None:
+        return cast("int | None", self._ggml.ggml_backend_dev_get(index))
+
+    def count(self) -> int:
+        return cast("int", self._ggml.ggml_backend_dev_count())
+
+    def kind(self, index: int) -> int:
+        return cast("int", self._base.ggml_backend_dev_type(self._device(index)))
+
+    def name(self, index: int) -> str:
+        raw = cast("bytes | None", self._base.ggml_backend_dev_name(self._device(index)))
+        return _decode(raw or b"")
+
+    def memory(self, index: int) -> tuple[int, int]:
+        free = ctypes.c_size_t(0)
+        total = ctypes.c_size_t(0)
+        self._base.ggml_backend_dev_memory(
+            self._device(index), ctypes.byref(free), ctypes.byref(total)
+        )
+        return free.value, total.value
+
+    def device_id(self, index: int) -> str | None:
+        if not self._has_props:
+            return None
+        props = _DevProps()
+        self._base.ggml_backend_dev_get_props(self._device(index), ctypes.byref(props))
+        raw = cast("bytes | None", props.device_id)
+        return None if raw is None else _decode(raw)
+
+
+def ggml_devices(lib_dir: Path) -> DeviceApi:
+    """Bind ggml's device API in the libraries the runtime loaded from ``lib_dir``.
+
+    Call only after ``llama_cpp`` is imported, so these attach to the loaded
+    libraries instead of loading a second copy.
+
+    Raises:
+        OSError: A library is missing.
+        AttributeError: The library has no device API (an older ggml).
+    """
+    registry, device_calls = _GGML_LIBRARIES
+    ggml = ctypes.CDLL(str(lib_dir / registry))
+    base = ctypes.CDLL(str(lib_dir / device_calls))
+    return _GgmlDevices(ggml, base)
+
 
 # llama.cpp's split mode for "the whole model on one device".
 LLAMA_SPLIT_MODE_NONE = 0
@@ -53,6 +207,9 @@ class HardwareReport:
         ram_available: Bytes of RAM available when the report was read.
         lib_set: The native library set the runtime was loaded from.
         lib_reason: Why that set was chosen.
+        gpus: The GPUs ggml offers, in device-index order.
+        device_api: The binding the GPUs were read through; ``refresh``
+            re-reads free memory with it.
     """
 
     cpu_logical: int
@@ -62,6 +219,8 @@ class HardwareReport:
     ram_available: int
     lib_set: str
     lib_reason: str
+    gpus: tuple[GpuDevice, ...]
+    device_api: DeviceApi | None = field(default=None, compare=False, repr=False)
 
 
 class _CpuRam(TypedDict):
@@ -198,6 +357,99 @@ def _detect_cpu_ram() -> _CpuRam:
     }
 
 
+def _ram_available() -> int:
+    import psutil
+
+    return cast("int", psutil.virtual_memory().available)
+
+
+def _read_gpus(api: DeviceApi) -> tuple[GpuDevice, ...]:
+    """The GPUs and integrated GPUs among ggml's devices, in index order."""
+    gpus: list[GpuDevice] = []
+    for index in range(api.count()):
+        kind = _KIND_BY_GGML_TYPE.get(api.kind(index))
+        if kind is None:
+            continue
+        free, total = api.memory(index)
+        gpus.append(
+            GpuDevice(
+                index=index,
+                name=api.name(index),
+                kind=kind,
+                vram_total=total,
+                vram_free=free,
+                device_id=api.device_id(index),
+            )
+        )
+    return tuple(gpus)
+
+
+def _startup_line(report: HardwareReport) -> str:
+    gpus = "; ".join(
+        f"GPU {g.index} {g.name} ({g.kind}, {g.vram_total} B total, {g.vram_free} B free)"
+        for g in report.gpus
+    )
+    return (
+        f"Hardware: library set {report.lib_set} ({report.lib_reason}); "
+        f"{gpus or 'no GPU'}; CPU {report.cpu_logical} logical, "
+        f"{report.cpu_physical} physical, {report.cpu_performance} performance; "
+        f"RAM {report.ram_total} B total"
+    )
+
+
+def detect_hardware(
+    *,
+    lib_set: str,
+    lib_reason: str,
+    lib_dir: Path,
+    gpu_device_count: int,
+    device_api: Callable[[Path], DeviceApi] = ggml_devices,
+) -> HardwareReport:
+    """Read the machine once per process; later calls return that report.
+
+    Call after the chosen library set's ``llama_cpp`` import, so the device
+    binding attaches to the libraries already loaded.
+
+    Args:
+        lib_set: The native library set the runtime was loaded from.
+        lib_reason: Why that set was chosen.
+        lib_dir: The directory holding that set's ggml libraries.
+        gpu_device_count: GPU devices the runtime reported; ``0`` skips the
+            device binding entirely.
+        device_api: Binds ggml's device API in ``lib_dir``.
+
+    Returns:
+        The report, the same object for the rest of the process.
+    """
+    with _STATE.lock:
+        if _STATE.report is not None:
+            return _STATE.report
+        api: DeviceApi | None = None
+        gpus: tuple[GpuDevice, ...] = ()
+        if gpu_device_count > 0:
+            try:
+                api = device_api(lib_dir)
+                gpus = _read_gpus(api)
+            except (OSError, AttributeError) as exc:
+                log_warning(f"GPU devices unreadable ({type(exc).__name__}); using the CPU")
+                api, gpus = None, ()
+        report = HardwareReport(
+            **_detect_cpu_ram(), lib_set=lib_set, lib_reason=lib_reason, gpus=gpus, device_api=api
+        )
+        _STATE.report = report
+    log_info(_startup_line(report))
+    return report
+
+
+def refresh(report: HardwareReport) -> HardwareReport:
+    """Re-read free RAM and each GPU's free memory; everything else is kept."""
+    gpus = report.gpus
+    api = report.device_api
+    if api is not None:
+        gpus = tuple(replace(g, vram_free=api.memory(g.index)[0]) for g in gpus)
+    return replace(report, ram_available=_ram_available(), gpus=gpus)
+
+
 def default_threads(report: HardwareReport) -> int:
     """The thread count a load uses when the user set none.
 
@@ -247,7 +499,7 @@ class ComputePlan:
         session_fallback: A fallback chosen for this session, if any.
     """
 
-    device: object | None = field(default=None, compare=False)
+    device: GpuDevice | None = field(default=None, compare=False)
     n_gpu_layers: int = field(compare=False)
     layers_on_gpu: int = field(default=0, compare=False)
     layers_total: int = field(default=0, compare=False)
