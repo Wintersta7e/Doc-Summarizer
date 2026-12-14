@@ -1902,7 +1902,9 @@ def test_budget_rows_cover_every_step_and_directive() -> None:
         user = messages[-1]["content"]
         summary_type = row.step.split()[-1]
         if row.path == "prose":
-            assert model_manager._SUMMARY_INSTRUCTIONS[summary_type] in user, row
+            instruction = model_manager._SUMMARY_INSTRUCTIONS[summary_type]
+            assert instruction.replace("{N}", "3").replace("{S}", "3").replace("{C}", "3") in user
+            assert "{" not in user, row
             assert ("Section summaries:" in user) == (" reduce " in row.step), row
             if row.directive == "German":
                 assert user.endswith(_GERMAN_PROSE), row

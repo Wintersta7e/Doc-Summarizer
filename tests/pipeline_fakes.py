@@ -156,6 +156,10 @@ STRUCTURED_REPLY = json.dumps(
     }
 )
 JUNK_REPLY = "not json {{{ at all"
+# Parses, but carries no point in any shape: the "empty" class.
+EMPTY_REPLY = json.dumps({"lead": "", "points": [], "sections": {}})
+# The message of a failing JSON call: stands for document text an exception can carry.
+ERROR_MARKER = "Entry 0: the river mill ground barley in an error message."
 
 
 def answer(json_reply: str) -> Respond:
@@ -169,6 +173,15 @@ def answer(json_reply: str) -> Respond:
         return f"Prose summary {index}."
 
     return respond
+
+
+def fail_json(
+    index: int, messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]
+) -> str:
+    """JSON calls raise ``RuntimeError(ERROR_MARKER)``: the "error" class; prose calls answer."""
+    if "response_format" in kwargs:
+        raise RuntimeError(ERROR_MARKER)
+    return answer(JUNK_REPLY)(index, messages, kwargs)
 
 
 class PipelinePath(NamedTuple):
@@ -187,7 +200,12 @@ PATHS: list[PipelinePath] = [
     PipelinePath("detailed-k", SUMMARY_TYPE_DETAILED, long_document, answer(DETAILED_REPLY)),
     PipelinePath("structured-1", SUMMARY_TYPE_STRUCTURED, short_document, answer(STRUCTURED_REPLY)),
     PipelinePath("structured-k", SUMMARY_TYPE_STRUCTURED, long_document, answer(STRUCTURED_REPLY)),
+    # J1 unusable in each class, then F1: parse, empty, error.
     PipelinePath("detailed-1-unusable", SUMMARY_TYPE_DETAILED, short_document, answer(JUNK_REPLY)),
+    PipelinePath(
+        "structured-1-empty-unusable", SUMMARY_TYPE_STRUCTURED, short_document, answer(EMPTY_REPLY)
+    ),
+    PipelinePath("detailed-1-error-unusable", SUMMARY_TYPE_DETAILED, short_document, fail_json),
 ]
 
 

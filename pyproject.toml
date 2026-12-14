@@ -193,7 +193,7 @@ extend-ignore-names = [
     # 124 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 73 hits: white-box tests of module-private helpers and bridge state;
+    # 76 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -228,6 +228,10 @@ extend-ignore-names = [
     # logged.
     "BLE001",
 ]
+# 1 hit: _run_steps turns any failure of the JSON steps into the "error" class
+# and falls back to prose; it logs the exception's class only, never its
+# message or traceback, which can carry document text.
+"src/docsummarizer/model_manager.py" = ["BLE001"]
 # 7 hits: sys.path must point at this checkout's src before the PySide6 and
 # first-party imports.
 "scripts/render_qml.py" = ["E402"]

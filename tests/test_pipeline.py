@@ -4,15 +4,23 @@
 from __future__ import annotations
 
 import ast
+import json
 import logging
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
 from docsummarizer import model_manager
 from docsummarizer.model_manager import (
+    _DETAILED_JSON_INSTRUCTION,
+    _STRUCTURED_JSON_INSTRUCTION,
+    _SUMMARY_INSTRUCTIONS,
+    CONCLUSIONS_MAX,
+    MAP_CONCLUSIONS,
+    MAP_POINT_COUNT,
+    SECTION_POINT_MAX,
     SUMMARY_TYPE_BRIEF,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPE_STRUCTURED,
@@ -20,17 +28,22 @@ from docsummarizer.model_manager import (
     SummarizationCancelledError,
     Summarizer,
     _Request,
+    detailed_point_count,
 )
 from tests.pipeline_fakes import (
     DETAILED_REPLY,
+    EMPTY_REPLY,
+    ERROR_MARKER,
     JSON_STEPS,
     JSON_SYSTEM_MARK,
     JUNK_REPLY,
     PATHS,
+    QUOTE,
     ScriptLLM,
     answer,
     classify,
     document,
+    fail_json,
     long_document,
     make_summarizer,
     short_document,
@@ -361,10 +374,9 @@ def test_cancelled_and_fallback_run_stats_count_calls() -> None:
 
 
 # §9.5's output budgets T(s), typed here so the test never reads the code's table.
-# Until point counts scale with length, a Detailed single pass asks for 3 points.
+# A Detailed single pass asks for 256 tokens per point, plus one for the lead.
 _T_PROSE = {"B1": 1024, "BM": 1024, "BR": 1024, "PP": 512, "FR": 512, "F1": 1024, "FS": 1024}
 _T_JSON = {
-    ("J1", SUMMARY_TYPE_DETAILED): 256 * (3 + 1),
     ("JM", SUMMARY_TYPE_DETAILED): 1024,
     ("J1", SUMMARY_TYPE_STRUCTURED): 3072,
     ("JM", SUMMARY_TYPE_STRUCTURED): 3072,
@@ -377,9 +389,19 @@ _SCAFFOLD = {False: 560, True: 910}  # prose, JSON (§8.5)
 _MIN_INPUT = 512
 
 
-def _expected_max_tokens(step: str, summary_type: str, n_ctx: int) -> int:
+def _points_for(document_tokens: int) -> int:
+    """§9.7.1's N, typed here: 3 below 8,000 tokens, 5 up to 32,000, then 7."""
+    if document_tokens < 8000:
+        return 3
+    return 5 if document_tokens <= 32000 else 7
+
+
+def _expected_max_tokens(step: str, summary_type: str, n_ctx: int, n: int) -> int:
     is_json = step in JSON_STEPS
-    wanted = _T_JSON[step, summary_type] if is_json else _T_PROSE[step]
+    if (step, summary_type) == ("J1", SUMMARY_TYPE_DETAILED):
+        wanted = 256 * (n + 1)
+    else:
+        wanted = _T_JSON[step, summary_type] if is_json else _T_PROSE[step]
     return min(wanted, n_ctx - _SCAFFOLD[is_json] - _MIN_INPUT)
 
 
@@ -394,13 +416,16 @@ def test_every_call_fits_and_carries_its_step_budget() -> None:
         for path in PATHS:
             llm = ScriptLLM(path.respond)
             s = make_summarizer(llm, n_ctx)
-            result = s.summarize_structured(path.document(), path.summary_type)
+            text = path.document()
+            n = _points_for(_token_count(text.strip()))
+            result = s.summarize_structured(text, path.summary_type)
             for call in llm.calls:
                 step = classify(call, result.summary_type, result.parts_total)
                 max_tokens = call.kwargs["max_tokens"]
                 assert isinstance(max_tokens, int)
                 where = (n_ctx, path.label, step)
-                assert max_tokens == _expected_max_tokens(step, result.summary_type, n_ctx), where
+                expected = _expected_max_tokens(step, result.summary_type, n_ctx, n)
+                assert max_tokens == expected, where
                 assert call.prompt_tokens + max_tokens <= n_ctx, where
                 checked += 1
     _LOG.info("calls checked: %s", checked)
@@ -432,42 +457,52 @@ def _token_count(text: str) -> int:
     return len(tokens(text.encode("utf-8")))
 
 
-def test_parts_cut_at_the_map_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_parts_cut_at_the_map_budget() -> None:
     """Parts are cut at the map step's budget, and a document fitting one map part is halved.
 
     Mutation caught: a document longer than its single pass but within one map
-    part run as one call, or cut at a headroom-shrunk half that leaves a small
-    third part.
+    part run as one call, cut at a headroom-shrunk half that leaves a small
+    third part, or cut at the single pass's smaller budget (``min`` with J1's),
+    which costs the long document an extra map call.
     """
     # A long document: as many parts as the map budget, less the cut headroom, needs.
     llm = ScriptLLM(answer(DETAILED_REPLY))
     s = make_summarizer(llm, 8192)
     text = document(1500)
     doc_tokens = _token_count(text)
+    n = _points_for(doc_tokens)
+    single = s._input_budget("J1", SUMMARY_TYPE_DETAILED, n)
     budget = s._input_budget("JM", SUMMARY_TYPE_DETAILED, 3)
     expected = math.ceil(doc_tokens / (budget * model_manager._CHUNK_HEADROOM))
+    # Cutting at the single pass's smaller budget would need more parts.
+    at_single = math.ceil(doc_tokens / (single * model_manager._CHUNK_HEADROOM))
     result = s.summarize_structured(text, SUMMARY_TYPE_DETAILED)
     parts = _document_parts(llm, "JM", SUMMARY_TYPE_DETAILED, result.parts_total)
     _LOG.info(
-        "long: %s tokens, map budget %s, expected %s, k %s, parts %s",
+        "long: %s tokens, N %s, map budget %s (J1 %s), expected %s (at J1 %s), k %s, parts %s",
         doc_tokens,
+        n,
         budget,
+        single,
         expected,
+        at_single,
         len(parts),
         [_token_count(part) for part in parts],
     )
+    assert at_single > expected
     assert len(parts) == result.parts_total == expected
     assert all(_token_count(part) <= budget for part in parts)
 
     # A single pass asking for more points leaves less input than one map part,
     # so a document between the two budgets is halved: exactly two map calls.
-    monkeypatch.setattr(model_manager, "_DETAILED_POINT_COUNT", 7)
     llm = ScriptLLM(answer(DETAILED_REPLY))
-    s = make_summarizer(llm, 8192)
-    single = s._input_budget("J1", SUMMARY_TYPE_DETAILED, 7)
-    budget = s._input_budget("JM", SUMMARY_TYPE_DETAILED, 7)
-    text = document(240)
+    s = make_summarizer(llm, 16384)
+    text = document(595)
     doc_tokens = _token_count(text)
+    n = _points_for(doc_tokens)
+    single = s._input_budget("J1", SUMMARY_TYPE_DETAILED, n)
+    budget = s._input_budget("JM", SUMMARY_TYPE_DETAILED, 3)
+    assert n == 5
     assert single < doc_tokens <= budget, (single, doc_tokens, budget)
     result = s.summarize_structured(text, SUMMARY_TYPE_DETAILED)
     parts = _document_parts(llm, "JM", SUMMARY_TYPE_DETAILED, result.parts_total)
@@ -487,3 +522,164 @@ def test_parts_cut_at_the_map_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     # A text with no sentence boundary (one unbroken CJK run) is cut at its middle.
     unbroken = "字" * 11
     assert model_manager._halves(unbroken) == [(unbroken[:6], 0), (unbroken[6:], 6)]
+
+
+def _max_items(node: object, key: str = "") -> dict[str, int]:
+    """Each bounded array in a JSON schema: its property name -> ``maxItems``."""
+    found: dict[str, int] = {}
+    if not isinstance(node, dict):
+        return found
+    fields = cast("dict[str, object]", node)
+    bound = fields.get("maxItems")
+    if isinstance(bound, int):
+        found[key] = bound
+    for name, value in fields.items():
+        found.update(_max_items(value, key if name in {"properties", "items"} else name))
+    return found
+
+
+def _bounds(call: Call) -> dict[str, int]:
+    """The ``maxItems`` bounds of the schema ``call`` passed in its ``response_format``."""
+    response_format = cast("dict[str, object]", call.kwargs["response_format"])
+    return _max_items(response_format["schema"])
+
+
+def _filled(template: str, n: int, conclusions: int) -> str:
+    return (
+        template.replace("{N}", str(n))
+        .replace("{S}", str(SECTION_POINT_MAX))
+        .replace("{C}", str(conclusions))
+    )
+
+
+def _overflow(summary_type: str) -> str:
+    """A reply carrying more points, and more per section, than any bound allows."""
+    point = {"text": "The mill reports a day.", "quote": QUOTE}
+    if summary_type == SUMMARY_TYPE_DETAILED:
+        return json.dumps({"lead": "The mill grinds barley.", "points": [point] * 9})
+    sections = {name: [point] * 9 for name in ("PURPOSE", "METHOD", "RESULTS")}
+    return json.dumps({"sections": {**sections, "CONCLUSIONS": [{"text": "Busy."}] * 9}})
+
+
+def test_point_counts_and_schema_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """N scales with the document's tokens; each JSON step's schema and text ask for its count.
+
+    Mutation caught: N read from the character count, a schema without its
+    ``maxItems``, a map part asking for N or for ``CONCLUSIONS_MAX``
+    conclusions, or the code keeping the model's overflow.
+    """
+    assert [detailed_point_count(t) for t in (7999, 8000, 32000, 32001)] == [3, 5, 5, 7]
+
+    counted: list[str] = []
+    count = Summarizer._count_tokens
+
+    def spy(self: Summarizer, text: str) -> int:
+        counted.append(text)
+        return count(self, text)
+
+    monkeypatch.setattr(Summarizer, "_count_tokens", spy)
+    # Above 8,000 characters but below 8,000 tokens, then above 8,000 tokens.
+    for sentences, n in ((300, 3), (400, 5)):
+        text = document(sentences)
+        assert len(text) >= 8000
+        for summary_type in (SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED):
+            counted.clear()
+            llm = ScriptLLM(answer(_overflow(summary_type)))
+            result = make_summarizer(llm, 16384).summarize_structured(f" {text} ", summary_type)
+            label = (sentences, summary_type)
+            _LOG.info(
+                "%s: tokens %s, J1 bounds %s", label, _token_count(text), _bounds(llm.calls[0])
+            )
+            assert counted[0] == text, label
+            assert result.parts_total == 1
+            assert len(llm.calls) == 1, label
+            if summary_type == SUMMARY_TYPE_DETAILED:
+                assert _bounds(llm.calls[0]) == {"points": n}, label
+                assert llm.calls[0].user.startswith(_filled(_DETAILED_JSON_INSTRUCTION, n, 3))
+                assert len(result.points) == n, label
+            else:
+                sections = dict.fromkeys(("PURPOSE", "METHOD", "RESULTS"), SECTION_POINT_MAX)
+                assert _bounds(llm.calls[0]) == {**sections, "CONCLUSIONS": CONCLUSIONS_MAX}
+                user = llm.calls[0].user
+                assert user.startswith(_filled(_STRUCTURED_JSON_INSTRUCTION, n, CONCLUSIONS_MAX))
+                assert result.sections is not None
+                kept = {name: len(points) for name, points in result.sections.items()}
+                assert kept == {**sections, "CONCLUSIONS": CONCLUSIONS_MAX}, label
+    assert "{N}" in _DETAILED_JSON_INSTRUCTION
+    assert "{S}" in _STRUCTURED_JSON_INSTRUCTION
+    assert "{C}" in _STRUCTURED_JSON_INSTRUCTION
+
+    # Each map part asks for MAP_POINT_COUNT points and MAP_CONCLUSIONS conclusions.
+    for summary_type in (SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED):
+        llm = ScriptLLM(answer(_overflow(summary_type)))
+        result = make_summarizer(llm, 4096).summarize_structured(long_document(), summary_type)
+        assert result.parts_total > 1
+        expected = (
+            {"points": MAP_POINT_COUNT}
+            if summary_type == SUMMARY_TYPE_DETAILED
+            else {
+                **dict.fromkeys(("PURPOSE", "METHOD", "RESULTS"), SECTION_POINT_MAX),
+                "CONCLUSIONS": MAP_CONCLUSIONS,
+            }
+        )
+        template = (
+            _DETAILED_JSON_INSTRUCTION
+            if summary_type == SUMMARY_TYPE_DETAILED
+            else _STRUCTURED_JSON_INSTRUCTION
+        )
+        _LOG.info("%s JM: %s calls, bounds %s", summary_type, len(llm.calls), _bounds(llm.calls[0]))
+        for call in llm.calls:
+            assert classify(call, summary_type, result.parts_total) == "JM"
+            assert _bounds(call) == expected, summary_type
+            assert call.user.startswith(_filled(template, MAP_POINT_COUNT, MAP_CONCLUSIONS))
+        assert len(result.points) <= detailed_point_count(_token_count(long_document()))
+        for name, points in (result.sections or {}).items():
+            assert len(points) <= (CONCLUSIONS_MAX if name == "CONCLUSIONS" else SECTION_POINT_MAX)
+
+
+_UNUSABLE = (("parse", answer(JUNK_REPLY)), ("empty", answer(EMPTY_REPLY)), ("error", fail_json))
+
+
+def test_single_pass_unusable_classes_fall_back_once(caplog: pytest.LogCaptureFixture) -> None:
+    """An unusable single pass, in each class, falls back once to the prose text of its shape.
+
+    Mutation caught: the fallback re-running a whole-document request, or
+    swallowing a second exception, or logging the exception's message.
+    """
+    assert "{N}" in _SUMMARY_INSTRUCTIONS[SUMMARY_TYPE_DETAILED]
+    assert "{S}" in _SUMMARY_INSTRUCTIONS[SUMMARY_TYPE_STRUCTURED]
+    assert "{C}" in _SUMMARY_INSTRUCTIONS[SUMMARY_TYPE_STRUCTURED]
+    text = document(400)  # N = 5, one part at 16384
+    assert detailed_point_count(_token_count(text)) == 5
+    for reason, respond in _UNUSABLE:
+        for summary_type in (SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED):
+            caplog.clear()
+            llm = ScriptLLM(respond)
+            with caplog.at_level(logging.INFO):
+                result = make_summarizer(llm, 16384).summarize_structured(text, summary_type)
+            label = (reason, summary_type)
+            steps = [classify(call, summary_type, result.parts_total) for call in llm.calls]
+            _LOG.info("%s: steps %s", label, steps)
+            assert steps == ["J1", "F1"], label
+            instruction = _filled(_SUMMARY_INSTRUCTIONS[summary_type], 5, CONCLUSIONS_MAX)
+            assert llm.calls[1].user.startswith(f"{instruction}\n\nDocument:\n{text}"), label
+            assert result.degraded_reason == reason, label
+            assert result.points == [], label
+            assert result.sections is None, label
+            assert result.parts_failed == result.parts_total == 1, label
+            records = [(r.getMessage(), r.exc_text, str(r.exc_info)) for r in caplog.records]
+            assert not any(ERROR_MARKER in str(record) for record in records), label
+            if reason == "error":
+                named = [m for m, _, _ in records if "RuntimeError" in m]
+                _LOG.info("error records: %s", named)
+                assert len(named) == 1, records
+                assert "(error: RuntimeError)" in named[0]
+
+    # A second exception, from the fallback itself, propagates: no third call.
+    def fail_all(_index: int, _m: Sequence[Mapping[str, str]], _k: Mapping[str, object]) -> str:
+        raise RuntimeError(ERROR_MARKER)
+
+    llm = ScriptLLM(fail_all)
+    with pytest.raises(RuntimeError, match="error message"):
+        _ = make_summarizer(llm, 16384).summarize_structured(text, SUMMARY_TYPE_DETAILED)
+    assert [classify(call, SUMMARY_TYPE_DETAILED, 1) for call in llm.calls] == ["J1", "F1"]

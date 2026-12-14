@@ -1127,12 +1127,12 @@ def _m12a(first: CaseRun | None, rerun: CaseRun) -> M12aScore | None:
 
 def _counting_parts(
     summarizer: Summarizer, observed: list[int]
-) -> Callable[[str, str], list[tuple[str, int]]]:
+) -> Callable[[str, str, int, int], list[tuple[str, int]]]:
     """The request's part cutter, recording how many parts it cut."""
     original = summarizer._cut
 
-    def counting(text: str, summary_type: str) -> list[tuple[str, int]]:
-        parts = original(text, summary_type)
+    def counting(text: str, summary_type: str, tokens: int, n: int) -> list[tuple[str, int]]:
+        parts = original(text, summary_type, tokens, n)
         observed.append(len(parts))
         return parts
 

@@ -149,7 +149,9 @@ def test_detailed_requests_json_at_low_temperature() -> None:
     s = _shell(fake)
     _ = s.summarize_structured(_SOURCE, SUMMARY_TYPE_DETAILED)
     kwargs = fake.calls[0].kwargs
-    assert kwargs["response_format"] == {"type": "json_object"}
+    response_format = kwargs["response_format"]
+    assert isinstance(response_format, dict)
+    assert cast("dict[str, object]", response_format)["type"] == "json_object"
     temperature = kwargs["temperature"]
     assert isinstance(temperature, float)
     assert temperature <= 0.15

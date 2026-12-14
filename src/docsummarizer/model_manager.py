@@ -414,20 +414,18 @@ _SUMMARY_INSTRUCTIONS = {
         f"({BRIEF_SENTENCES[0]}-{BRIEF_SENTENCES[1]} sentences), "
         "focusing on the main topic, key findings, and conclusions."
     ),
+    # The prose fallbacks ask for the shape the JSON step would have given:
+    # {N}, {S} and {C} are filled per request by _fill_counts.
     SUMMARY_TYPE_DETAILED: (
-        "Provide a detailed summary of the document below. Include the main topic "
-        "and purpose, the key points and arguments, important findings or "
-        "conclusions, and any significant methods or approaches mentioned."
+        "Summarize the document below. On the first line, write one sentence that "
+        "gives an overview of the whole document. Then write exactly {N} key points, "
+        'each on its own line starting with "- ".'
     ),
     SUMMARY_TYPE_STRUCTURED: (
-        "Analyze the document below and provide a structured summary with these "
-        "sections, each on its own line:\n"
-        "**Title/Topic:** What is this document about?\n"
-        "**Purpose:** Why was this written?\n"
-        "**Key Points:** Main arguments or findings, as bullet points.\n"
-        "**Methods:** If applicable, how the work was conducted.\n"
-        "**Conclusions:** The main takeaways.\n"
-        "**Significance:** Why it matters."
+        "Summarize the document below under four headings, each on its own line and "
+        "written exactly as shown: PURPOSE, METHOD, RESULTS, CONCLUSIONS. Under "
+        "PURPOSE, METHOD and RESULTS write up to {S} points each, and under "
+        'CONCLUSIONS 1 to {C}; write each point on its own line starting with "- ".'
     ),
 }
 
@@ -634,24 +632,93 @@ _JSON_STEPS = frozenset({"J1", "JM", "CG", "CT"})
 # the response than the prose path's _SCAFFOLD_TOKENS does. It also pays for
 # the JSON language directive, quote clause included, stated twice.
 _STRUCTURED_SCAFFOLD_TOKENS = 910
-_DETAILED_POINT_COUNT = 3
+# Point counts. A Detailed single pass asks for more points the longer the
+# document; each map part asks for MAP_POINT_COUNT, and a Structured map part
+# for MAP_CONCLUSIONS conclusions, so a part's answer stays small.
+MAP_POINT_COUNT = 3
+SECTION_POINT_MAX = 3
+CONCLUSIONS_MAX = 3
+MAP_CONCLUSIONS = 1
+# (documents below this many tokens, points they ask for); longer ones ask for
+# _LONGEST_POINT_COUNT. The one table of these thresholds.
+_POINT_COUNT_STEPS = ((8_000, 3), (32_001, 5))
+_LONGEST_POINT_COUNT = 7
 # Structured-summary sections, in render order. CONCLUSIONS is a synthesis with
 # no single supporting sentence, so it carries no quote.
 _STRUCTURED_SECTIONS = ("PURPOSE", "METHOD", "RESULTS", "CONCLUSIONS")
 
+# {N}, {S} and {C} are filled per request by _fill_counts.
 _DETAILED_JSON_INSTRUCTION = (
     "Summarize the document as a JSON object of the form "
     '{"lead": "<one-sentence overview>", "points": [{"text": "<key point>", '
     '"quote": "<verbatim supporting sentence from the document>"}]}. '
-    f"Provide exactly {_DETAILED_POINT_COUNT} points, each with a verbatim quote."
+    "Provide exactly {N} points, each with a verbatim quote."
 )
 _STRUCTURED_JSON_INSTRUCTION = (
     "Summarize the document as a JSON object of the form "
     '{"sections": {"PURPOSE": [{"text": "...", "quote": "<verbatim sentence>"}], '
     '"METHOD": [...], "RESULTS": [...], "CONCLUSIONS": [{"text": "..."}]}}. '
     "Every PURPOSE, METHOD, and RESULTS point must include a verbatim quote from "
-    "the document; CONCLUSIONS is a synthesis and needs no quote."
+    "the document; CONCLUSIONS is a synthesis and needs no quote. "
+    "Give up to {S} points in each of PURPOSE, METHOD and RESULTS, "
+    "and up to {C} in CONCLUSIONS."
 )
+
+
+def detailed_point_count(document_tokens: int) -> int:
+    """The points a Detailed summary asks for: 3 below 8,000 tokens, 5 up to 32,000, then 7."""
+    return next(
+        (count for bound, count in _POINT_COUNT_STEPS if document_tokens < bound),
+        _LONGEST_POINT_COUNT,
+    )
+
+
+def _fill_counts(template: str, points: int, conclusions: int = CONCLUSIONS_MAX) -> str:
+    """``template`` with its point count, per-section cap and conclusions bound written in."""
+    return (
+        template.replace("{N}", str(points))
+        .replace("{S}", str(SECTION_POINT_MAX))
+        .replace("{C}", str(conclusions))
+    )
+
+
+def _point_items(*, quoted: bool) -> dict[str, object]:
+    """One point object of a JSON schema: its text, and its quote when ``quoted``."""
+    fields = ("text", "quote") if quoted else ("text",)
+    return {
+        "type": "object",
+        "properties": {name: {"type": "string"} for name in fields},
+        "required": list(fields),
+    }
+
+
+def _json_schema(summary_type: str, points: int, conclusions: int) -> dict[str, object]:
+    """A JSON step's ``response_format`` schema: every key required, arrays bounded.
+
+    Detailed: at most ``points`` points. Structured: at most ``SECTION_POINT_MAX``
+    per quoted section and ``conclusions`` conclusions.
+    """
+    if summary_type == SUMMARY_TYPE_DETAILED:
+        properties: dict[str, object] = {
+            "lead": {"type": "string"},
+            "points": {"type": "array", "maxItems": points, "items": _point_items(quoted=True)},
+        }
+        return {"type": "object", "properties": properties, "required": ["lead", "points"]}
+    sections: dict[str, object] = {
+        name: {"type": "array", "maxItems": SECTION_POINT_MAX, "items": _point_items(quoted=True)}
+        for name in _STRUCTURED_SECTIONS[:-1]
+    }
+    sections["CONCLUSIONS"] = {
+        "type": "array",
+        "maxItems": conclusions,
+        "items": _point_items(quoted=False),
+    }
+    section_object = {
+        "type": "object",
+        "properties": sections,
+        "required": list(_STRUCTURED_SECTIONS),
+    }
+    return {"type": "object", "properties": {"sections": section_object}, "required": ["sections"]}
 
 
 @dataclass(frozen=True)
@@ -976,25 +1043,28 @@ def _ground_points(
 
 
 def _build_structured(
-    parsed: dict[str, object], summary_type: str, text: str, base: int
+    parsed: dict[str, object],
+    summary_type: str,
+    text: str,
+    base: int,
+    points: int = MAP_POINT_COUNT,
 ) -> StructuredSummary:
     """Build a ``StructuredSummary`` from one parsed JSON response over ``text``.
 
-    Points (and each section) are capped to ``_DETAILED_POINT_COUNT`` so a
-    single pass and a map-reduce pass agree on the per-section bound.
+    Whatever the model returned, at most ``points`` Detailed points,
+    ``SECTION_POINT_MAX`` per section and ``CONCLUSIONS_MAX`` conclusions are
+    kept, in returned order.
     """
     sentences = split_sentences(text)
     if summary_type == SUMMARY_TYPE_DETAILED:
         lead = str(parsed.get("lead", "")).strip() or None
-        points = _ground_points(read_raw_points(parsed.get("points")), text, base, sentences)[
-            :_DETAILED_POINT_COUNT
-        ]
-        return _make_structured(SUMMARY_TYPE_DETAILED, lead, points, None)
+        grounded = _ground_points(read_raw_points(parsed.get("points")), text, base, sentences)
+        return _make_structured(SUMMARY_TYPE_DETAILED, lead, grounded[:points], None)
     found = parsed.get("sections")
     raw_sections = cast("dict[str, object]", found) if isinstance(found, dict) else {}
     sections = {
         name: _ground_points(read_raw_points(raw_sections.get(name)), text, base, sentences)[
-            :_DETAILED_POINT_COUNT
+            : CONCLUSIONS_MAX if name == "CONCLUSIONS" else SECTION_POINT_MAX
         ]
         for name in _STRUCTURED_SECTIONS
     }
@@ -1232,7 +1302,7 @@ def _reduce_structured(
     if summary_type == SUMMARY_TYPE_DETAILED:
         lead = next((partial.lead for partial in partials if partial.lead), None)
         groups = [partial.points for partial in partials if partial.points]
-        points = _select_round_robin(groups, _DETAILED_POINT_COUNT)
+        points = _select_round_robin(groups, MAP_POINT_COUNT)
         if not points:
             return None
         return _make_structured(SUMMARY_TYPE_DETAILED, lead, points, None)
@@ -1243,7 +1313,7 @@ def _reduce_structured(
                 for partial in partials
                 if partial.sections and partial.sections.get(name)
             ],
-            _DETAILED_POINT_COUNT,
+            CONCLUSIONS_MAX if name == "CONCLUSIONS" else SECTION_POINT_MAX,
         )
         for name in _STRUCTURED_SECTIONS
     }
@@ -1300,6 +1370,7 @@ class _Request:
     offset: int = 0
     parts_total: int = 1
     parts_failed: int = 0  # parts that gave no usable answer so far
+    point_count: int = MAP_POINT_COUNT  # N: the points a Detailed single pass asks for
     stats: _RunStatsAccumulator = field(default_factory=_RunStatsAccumulator)
 
 
@@ -1695,7 +1766,9 @@ class Summarizer:
         self._request = req
         try:
             stripped = text.strip()
-            parts = self._cut(stripped, summary_type)
+            tokens = self._count_tokens(stripped)
+            req.point_count = detailed_point_count(tokens)
+            parts = self._cut(stripped, summary_type, tokens, req.point_count)
             req.parts_total = len(parts)
             if seed == 0:
                 llm.reset()
@@ -1731,22 +1804,21 @@ class Summarizer:
         """Document tokens step ``step``'s prompt has room for, beside its scaffold and output."""
         return self.n_ctx - _scaffold_tokens(step) - self._max_tokens(step, summary_type, n)
 
-    def _cut(self, text: str, summary_type: str) -> list[tuple[str, int]]:
-        """The request's parts, ``(text, offset)``.
+    def _cut(self, text: str, summary_type: str, tokens: int, n: int) -> list[tuple[str, int]]:
+        """The request's parts, ``(text, offset)``, of a ``tokens``-token text.
 
-        One part when the document fits its single pass. Otherwise parts are cut
-        at the map step's budget, and a document that fits one map part is
-        halved: a document too long for its single pass always gets two map
-        calls, never one map call over the whole text.
+        One part when the document fits its single pass, which asks for ``n``
+        points. Otherwise parts are cut at the map step's budget, and a document
+        that fits one map part is halved: a document too long for its single
+        pass always gets two map calls, never one map call over the whole text.
         """
         if summary_type == SUMMARY_TYPE_BRIEF:
             single, map_step, split = "B1", "BM", _paragraph_chunks
         else:
             single, map_step, split = "J1", "JM", _split_into_chunks_with_offsets
-        tokens = self._count_tokens(text)
-        if tokens <= self._input_budget(single, summary_type, _DETAILED_POINT_COUNT):
+        if tokens <= self._input_budget(single, summary_type, n):
             return [(text, 0)]
-        budget = self._input_budget(map_step, summary_type, _DETAILED_POINT_COUNT)
+        budget = self._input_budget(map_step, summary_type, MAP_POINT_COUNT)
         if tokens <= budget:
             return _halves(text)
         return self.chunks_within(text, budget, split)
@@ -1774,11 +1846,14 @@ class Summarizer:
             result = self._summarize_points(req, summary_type, parts)
         except SummarizationCancelledError:
             raise  # a clean stop must not fall back to more inference
-        except Exception:
-            logger = get_logger()
-            logger.warning("Structured summarization failed; falling back to prose", exc_info=True)
+        except Exception as exc:
             result = "error" if req.parts_total == 1 else "all_parts"
+            # The class only: an exception's message can carry document text.
+            cause = f"error: {type(exc).__name__}"
+        else:
+            cause = result if isinstance(result, str) else ""
         if isinstance(result, str):
+            log_warning(f"structured output unusable ({cause}); falling back to prose")
             return self._fallback(req, text, summary_type, result)
         return result
 
@@ -1787,21 +1862,28 @@ class Summarizer:
     ) -> StructuredSummary | DegradedReason:
         """The JSON steps: J1 on a one-part document, JM on each part of a longer one.
 
-        Returns a degrade reason when the caller must fall back to prose.
+        J1 asks for the request's N points and up to ``CONCLUSIONS_MAX``
+        conclusions; each JM part for ``MAP_POINT_COUNT`` points and
+        ``MAP_CONCLUSIONS`` conclusions. Returns a degrade reason when the
+        caller must fall back to prose.
         """
-        if summary_type == SUMMARY_TYPE_DETAILED:
-            instruction, fields = _DETAILED_JSON_INSTRUCTION, _DETAILED_JSON_FIELDS
-        else:
-            instruction, fields = _STRUCTURED_JSON_INSTRUCTION, _STRUCTURED_JSON_FIELDS
+        template = (
+            _DETAILED_JSON_INSTRUCTION
+            if summary_type == SUMMARY_TYPE_DETAILED
+            else _STRUCTURED_JSON_INSTRUCTION
+        )
 
         if len(parts) == 1:
             text = parts[0][0]
-            prompt = f"{instruction}\n\nDocument:\n{text}"
-            parsed = parse_structured_json(self._chat_json(req, "J1", prompt, fields, summary_type))
+            n = req.point_count
+            prompt = f"{_fill_counts(template, n)}\n\nDocument:\n{text}"
+            schema = _json_schema(summary_type, n, CONCLUSIONS_MAX)
+            raw = self._chat_json(req, "J1", prompt, summary_type, schema)
+            parsed = parse_structured_json(raw)
             built = (
                 None
                 if parsed is None
-                else _build_structured(parsed, summary_type, text, req.offset)
+                else _build_structured(parsed, summary_type, text, req.offset, n)
             )
             if built is None or _is_empty_structured(built):
                 req.parts_failed = 1
@@ -1811,10 +1893,12 @@ class Summarizer:
         # Map each part (citations already at global offsets), keeping per-part
         # groups. Reduce by drawing across parts round-robin, so a long document
         # draws from its whole body rather than only the first part.
+        instruction = _fill_counts(template, MAP_POINT_COUNT, MAP_CONCLUSIONS)
+        schema = _json_schema(summary_type, MAP_POINT_COUNT, MAP_CONCLUSIONS)
         partials: list[StructuredSummary] = []
         for chunk_text, base in parts:
             prompt = f"{instruction}\n\nDocument:\n{chunk_text}"
-            parsed = parse_structured_json(self._chat_json(req, "JM", prompt, fields, summary_type))
+            parsed = parse_structured_json(self._chat_json(req, "JM", prompt, summary_type, schema))
             if parsed is None:
                 req.parts_failed += 1
                 continue
@@ -1839,7 +1923,7 @@ class Summarizer:
         if req.parts_total == 1:
             summary = self._prose_once(req, "F1", text, summary_type)
         else:
-            budget = self._input_budget("PP", summary_type, _DETAILED_POINT_COUNT)
+            budget = self._input_budget("PP", summary_type, req.point_count)
             chunks = self.chunks_within(text, budget, _paragraph_chunks)
             summary = self._prose(
                 req, [chunk for chunk, _ in chunks], summary_type, _FALLBACK_STEPS
@@ -1870,8 +1954,8 @@ class Summarizer:
         single, map_step, reduce_step = steps
         if len(chunks) == 1:
             return self._prose_once(req, single, chunks[0], summary_type)
-        map_budget = self._input_budget(map_step, summary_type, _DETAILED_POINT_COUNT)
-        reduce_budget = self._input_budget(reduce_step, summary_type, _DETAILED_POINT_COUNT)
+        map_budget = self._input_budget(map_step, summary_type, req.point_count)
+        reduce_budget = self._input_budget(reduce_step, summary_type, req.point_count)
         while True:
             log_info(f"Document exceeds context budget; summarizing in {len(chunks)} chunks")
             partials: list[str] = []
@@ -1886,14 +1970,24 @@ class Summarizer:
             chunks = [chunk for chunk, _ in pieces]
 
     def _chat_json(
-        self, req: _Request, step: str, user_content: str, fields: str, summary_type: str
+        self,
+        req: _Request,
+        step: str,
+        user_content: str,
+        summary_type: str,
+        schema: dict[str, object],
     ) -> str:
-        """One chat completion constrained to a JSON object, with the JSON sampling.
+        """One chat completion constrained to ``schema``, with the JSON sampling.
 
-        Its language directive names ``fields``, the free-text fields of the
-        requested shape, and carries the quote clause in both turns. Its output
-        budget is the step's own for ``summary_type``.
+        Its language directive names the free-text fields of the type's shape,
+        and carries the quote clause in both turns. Its output budget is the
+        step's own for ``summary_type``.
         """
+        fields = (
+            _DETAILED_JSON_FIELDS
+            if summary_type == SUMMARY_TYPE_DETAILED
+            else _STRUCTURED_JSON_FIELDS
+        )
         directive = _json_language_directive(req.language, fields)
         return self._complete(
             req,
@@ -1902,17 +1996,18 @@ class Summarizer:
                 {"role": "system", "content": f"{_STRUCTURED_SYSTEM_PROMPT} {directive}"},
                 {"role": "user", "content": f"{user_content}\n\n{directive}"},
             ],
-            max_tokens=self._max_tokens(step, summary_type, _DETAILED_POINT_COUNT),
+            max_tokens=self._max_tokens(step, summary_type, req.point_count),
+            schema=schema,
         ).text
 
     def _prose_once(self, req: _Request, step: str, text: str, summary_type: str) -> str:
         """Summarize text that fits within the context window in one call."""
-        instruction = _SUMMARY_INSTRUCTIONS[summary_type]
+        instruction = _fill_counts(_SUMMARY_INSTRUCTIONS[summary_type], req.point_count)
         return self._chat(req, step, f"{instruction}\n\nDocument:\n{text}", summary_type)
 
     def _synthesize(self, req: _Request, step: str, partials_text: str, summary_type: str) -> str:
         """Combine per-chunk summaries into one coherent summary."""
-        instruction = _SUMMARY_INSTRUCTIONS[summary_type]
+        instruction = _fill_counts(_SUMMARY_INSTRUCTIONS[summary_type], req.point_count)
         prompt = (
             "Below are summaries of consecutive sections of a single document. "
             "Combine them into one coherent summary, removing redundancy.\n\n"
@@ -1939,7 +2034,7 @@ class Summarizer:
                 {"role": "system", "content": f"{_SYSTEM_PROMPT} {directive}"},
                 {"role": "user", "content": f"{user_content}\n\n{directive}"},
             ],
-            max_tokens=self._max_tokens(step, summary_type, _DETAILED_POINT_COUNT),
+            max_tokens=self._max_tokens(step, summary_type, req.point_count),
         ).text
 
     def close(self) -> None:
