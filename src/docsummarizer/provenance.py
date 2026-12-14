@@ -44,12 +44,14 @@ _CJK_CHAR = re.compile(rf"[{_CJK}]")
 # Full stops of scripts written without a space after them (CJK, halfwidth,
 # Arabic, Urdu, Devanagari) end a sentence with or without whitespace; a run
 # of terminators and the closing quotes or brackets right after it stay with
-# the sentence. An ASCII ``.!?`` ends one only at the whitespace after it
-# (newlines included), so decimals, initials and abbreviations stay whole.
+# the sentence. An ASCII ``.!?`` ends one only at whitespace (newlines
+# included), right after it or after the closing quotes or brackets that follow
+# it and stay with the sentence, so decimals, initials and abbreviations stay
+# whole; only a match starting on whitespace can be an abbreviation's dot.
 _TERMINATORS = "\u3002\uff01\uff1f\uff61\u061f\u06d4\u0964\u0965"
 _CLOSERS = "\"'\u201d\u2019\u300d\u300f\uff09)\u3011\u300b\u3009"
 _SENTENCE_BOUNDARY = re.compile(
-    rf"[{_TERMINATORS}][{_TERMINATORS}.!?]*[{_CLOSERS}]*\s*|(?<=[.!?])\s+"
+    rf"[{_TERMINATORS}][{_TERMINATORS}.!?]*[{_CLOSERS}]*\s*|(?<=[.!?])[{_CLOSERS}]*\s+"
 )
 
 # A period after one of these (or after a single uppercase initial) is an

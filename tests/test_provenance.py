@@ -317,6 +317,72 @@ def test_locate_quote_grounds_sentence_with_abbreviation() -> None:
     assert source[span.start : span.end] == quote
 
 
+# Invented dialogue; curly quotes are escaped so they cannot read as ASCII ones.
+_DIALOGUE = (
+    "“The kettle is boiling,” said Mara. “Take it off the stove.” Ivo shrugged.\n\n"
+    "“Why me?” he asked. “You are closer to it.”\n\n"
+    "“Because I said so!” She laughed."
+)
+
+
+@pytest.mark.parametrize(
+    ("text", "sentences"),
+    [
+        (
+            _DIALOGUE,
+            [
+                "“The kettle is boiling,” said Mara.",
+                "“Take it off the stove.”",
+                "Ivo shrugged.",
+                "“Why me?”",
+                "he asked.",
+                "“You are closer to it.”",
+                "“Because I said so!”",
+                "She laughed.",
+            ],
+        ),
+        # Paragraphs of nothing but quoted speech: every sentence ends on a closer.
+        (
+            "“We leave at dawn.”\n\n“Who decided that?”\n\n“I did.”",
+            ["“We leave at dawn.”", "“Who decided that?”", "“I did.”"],
+        ),
+        (
+            "He said “no.” Then he left.",
+            ["He said “no.”", "Then he left."],
+        ),
+        ('She asked "now?" Nobody moved.', ['She asked "now?"', "Nobody moved."]),
+        (
+            "It rained (as forecast.) The match went on.",
+            ["It rained (as forecast.)", "The match went on."],
+        ),
+        # Nested closers stay together with the sentence they close.
+        ("He wrote (“done.”) We cheered.", ["He wrote (“done.”)", "We cheered."]),
+        # Abbreviations and initials inside a quote still do not split it.
+        (
+            "“Ask Dr. Smith about U.S. policy.” She nodded.",
+            ["“Ask Dr. Smith about U.S. policy.”", "She nodded."],
+        ),
+    ],
+    ids=["dialogue", "quotes-only", "curly", "straight", "bracket", "nested", "abbreviation"],
+)
+def test_split_sentences_ends_a_sentence_after_its_closing_quote(
+    text: str, sentences: list[str]
+) -> None:
+    """A full stop followed by closing quotes or brackets and whitespace ends a sentence.
+
+    Mutation caught: ending an ASCII sentence only at whitespace right after
+    ``.!?``, which makes quoted dialogue one sentence up to the span cap.
+    """
+    assert [text[s:e] for s, e in split_sentences(text)] == sentences
+
+
+def test_locate_quote_from_dialogue_is_its_own_sentence() -> None:
+    span = locate_quote("Take it off the stove.", _DIALOGUE)
+    assert span is not None
+    assert span.quote == "“Take it off the stove.”"
+    assert _DIALOGUE[span.start : span.end] == span.quote
+
+
 def test_max_span_chars_is_the_span_cap() -> None:
     assert MAX_SPAN_CHARS == 1000
 
@@ -351,13 +417,13 @@ _BOUNDARY_CASES: list[tuple[str, list[str]]] = [
     ("यह किताब है।वह कलम है॥", ["यह किताब है।", "वह कलम है॥"]),
     # Mixed scripts: each rule where it applies.
     ("第一句。Second one. 第三句\uff01", ["第一句。", "Second one.", "第三句\uff01"]),
-    # ASCII splits as before: abbreviations, initials and decimals stay whole,
-    # and a full stop ends a sentence only at the whitespace after it.
+    # ASCII splits at whitespace: abbreviations, initials and decimals stay whole,
+    # and a full stop ends a sentence only at whitespace, after any closers.
     (
         "Dr. Reed paid 3.5 dollars. A. B. Lane agreed! Was it fair, vs. last year? Yes.",
         ["Dr. Reed paid 3.5 dollars.", "A. B. Lane agreed!", "Was it fair, vs. last year?", "Yes."],
     ),
-    ('He said "stop." Then he left.', ['He said "stop." Then he left.']),
+    ('He said "stop." Then he left.', ['He said "stop."', "Then he left."]),
     ("Version 2.0 shipped.It works", ["Version 2.0 shipped.It works"]),
 ]
 
@@ -382,7 +448,7 @@ def _wrapped(sentences: list[str], width: int) -> tuple[str, list[tuple[int, int
 
 
 def test_cjk_terminators_split_without_whitespace() -> None:
-    """CJK and other unspaced full stops end sentences; ASCII text splits as before.
+    """CJK and other unspaced full stops end sentences; ASCII text splits at whitespace.
 
     Mutation caught: ending sentences only at whitespace after ``.!?``, which
     makes a whole CJK document one sentence.
