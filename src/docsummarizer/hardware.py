@@ -38,7 +38,7 @@ from docsummarizer.logger import get_logger, log_info, log_warning
 from docsummarizer.paths import app_data_dir
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import Callable, Generator, Mapping, Sequence
 
     from docsummarizer.gguf import GgufFacts
 
@@ -1244,3 +1244,98 @@ def is_gpu_fatal_decode(exc: BaseException) -> bool:
         return False
     match = _DECODE_FAILURE.fullmatch(str(exc))
     return match is not None and int(match.group(1)) < _LAST_NON_FATAL_DECODE
+
+
+class TierEntry(Protocol):
+    """What the tier recommendation reads of a catalog entry (GiB, 2**30 bytes)."""
+
+    @property
+    def id(self) -> str:
+        """The entry's id."""
+        ...
+
+    @property
+    def min_ram_gb(self) -> float:
+        """RAM the entry needs."""
+        ...
+
+    @property
+    def min_vram_gb(self) -> float | None:
+        """Graphics memory a GPU tier needs; ``None`` for a processor tier."""
+        ...
+
+    @property
+    def retired(self) -> bool:
+        """Whether the entry is no longer offered."""
+        ...
+
+
+@dataclass(frozen=True)
+class TierRecommendation:
+    """The model a machine should start with.
+
+    Attributes:
+        entry_id: The recommended entry's id.
+        below_minimum: Whether the machine is below every entry's RAM.
+        device: The discrete GPU with the most memory; ``None`` without one.
+    """
+
+    entry_id: str
+    below_minimum: bool
+    device: str | None
+
+
+def recommend_tier(
+    report: HardwareReport,
+    entries: Sequence[TierEntry],
+    request: str,
+    *,
+    guard_suspended: bool,
+) -> TierRecommendation:
+    """Recommend a catalog entry from the machine's total RAM and graphics memory.
+
+    Totals decide, never free memory: what is free is a load-time question.
+    A GPU tier needs a usable GPU runtime, a discrete card with its graphics
+    memory and the RAM its load uses; otherwise the largest processor tier
+    the RAM holds wins, else the smallest one.
+
+    Args:
+        report: The machine.
+        entries: The catalog entries, in catalog order; retired ones are skipped.
+        request: The graphics mode: ``"auto"``, ``"off"`` or ``"require"``.
+        guard_suspended: Whether the GPU crash guard turned the GPU off.
+
+    Returns:
+        The entry, whether the machine is below every entry, and the card compared.
+
+    Raises:
+        ValueError: No live processor tier exists.
+    """
+    live = [entry for entry in entries if not entry.retired]
+    cpu_tiers = [entry for entry in live if entry.min_vram_gb is None]
+    if not cpu_tiers:
+        msg = "the catalog has no processor tier"
+        raise ValueError(msg)
+    ram_gib = report.ram_total / _GIB
+    discrete = [gpu for gpu in report.gpus if gpu.kind == KIND_DISCRETE]
+    card = max(discrete, key=lambda gpu: gpu.vram_total, default=None)
+    device = None if card is None else card.name
+    gpu_usable = request == REQUEST_AUTO and not guard_suspended and _gpu_runtime_ok(report)
+    if card is not None and gpu_usable:
+        vram_gib = card.vram_total / _GIB
+        gpu_tiers = [
+            entry
+            for entry in live
+            if entry.min_vram_gb is not None
+            and vram_gib >= entry.min_vram_gb
+            and ram_gib >= entry.min_ram_gb
+        ]
+        if gpu_tiers:
+            best = max(gpu_tiers, key=lambda entry: entry.min_vram_gb or 0.0)
+            return TierRecommendation(entry_id=best.id, below_minimum=False, device=device)
+    fitting = [entry for entry in cpu_tiers if entry.min_ram_gb <= ram_gib]
+    if fitting:
+        best = max(fitting, key=lambda entry: entry.min_ram_gb)
+        return TierRecommendation(entry_id=best.id, below_minimum=False, device=device)
+    smallest = min(cpu_tiers, key=lambda entry: entry.min_ram_gb)
+    return TierRecommendation(entry_id=smallest.id, below_minimum=True, device=device)

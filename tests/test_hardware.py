@@ -18,6 +18,7 @@ import pytest
 from docsummarizer import hardware, settings
 from docsummarizer.gguf import GgufFacts, inspect_gguf
 from docsummarizer.hardware import DeviceApi, GpuDevice, HardwareReport
+from docsummarizer.model_manager import DEFAULT_MODEL, ModelConfig
 from docsummarizer.paths import app_data_dir
 from tests.gguf_writer import write_gguf
 
@@ -1087,3 +1088,138 @@ def test_is_gpu_fatal_decode() -> None:
     assert not hardware.is_gpu_fatal_decode(RuntimeError("llama_decode returned -3 (fatal)"))
     assert not hardware.is_gpu_fatal_decode(RuntimeError("out of memory"))
     assert not hardware.is_gpu_fatal_decode(ValueError("llama_decode returned -3"))
+
+
+def _entry(
+    entry_id: str, ram: float, vram: float | None = None, *, retired: bool = False
+) -> ModelConfig:
+    return dataclasses.replace(
+        DEFAULT_MODEL, id=entry_id, min_ram_gb=ram, min_vram_gb=vram, retired=retired
+    )
+
+
+def _tier_report(
+    ram_gib: float, gpus: tuple[GpuDevice, ...] = (), lib_set: str = "vulkan"
+) -> HardwareReport:
+    return dataclasses.replace(_report(), ram_total=int(ram_gib * _GIB), lib_set=lib_set, gpus=gpus)
+
+
+def _recommend(
+    report: HardwareReport,
+    entries: list[ModelConfig],
+    request: str = "auto",
+    *,
+    guard_suspended: bool = False,
+) -> hardware.TierRecommendation:
+    return hardware.recommend_tier(report, entries, request, guard_suspended=guard_suspended)
+
+
+_SMALL, _LARGE = _entry("tier-small", 4.0), _entry("tier-large", 14.0)
+
+
+def test_tier_recommendation_fields() -> None:
+    """Mutation caught: `reasons` or a tier code constant re-added."""
+    names = [f.name for f in dataclasses.fields(hardware.TierRecommendation)]
+    _LOG.info("TierRecommendation fields: %s", names)
+    assert names == ["entry_id", "below_minimum", "device"]
+    attributes = list(vars(hardware))
+    _LOG.info("hardware attributes: %s", len(attributes))
+    assert attributes
+    assert not [name for name in attributes if name.startswith("TIER_")]
+
+
+def test_ram_rule_picks_largest_eligible() -> None:
+    entries = [_SMALL, _entry("tier-mid", 8.0), _LARGE, _entry("tier-mid-later", 8.0)]
+    picks = [_recommend(_tier_report(ram), entries) for ram in (16, 13.9, 8.0)]
+    assert [(p.entry_id, p.below_minimum) for p in picks] == [
+        ("tier-large", False),
+        ("tier-mid", False),
+        ("tier-mid", False),
+    ]
+
+
+def test_below_every_entry() -> None:
+    entries = [_entry("tier-mid", 8.0), _SMALL, _LARGE, _entry("tier-small-later", 4.0)]
+    pick = _recommend(_tier_report(2.0), entries)
+    assert (pick.entry_id, pick.below_minimum, pick.device) == ("tier-small", True, None)
+
+
+def test_gpu_tier_uses_total_not_free() -> None:
+    """Mutation caught: free VRAM compared, or the card chosen by free VRAM."""
+    card = _gpu(1, _DISCRETE, 2 * _GIB, total=16 * _GIB)
+    roomier = _gpu(2, _DISCRETE, 7 * _GIB, total=8 * _GIB)
+    report = _tier_report(
+        32, gpus=(_gpu(0, _INTEGRATED, 20 * _GIB, total=24 * _GIB), roomier, card)
+    )
+    entries = [_SMALL, _LARGE, _entry("tier-gpu", 12.0, 14.0)]
+    pick = _recommend(report, entries)
+    assert (pick.entry_id, pick.below_minimum, pick.device) == ("tier-gpu", False, card.name)
+    bigger = [*entries, _entry("tier-gpu-xl", 12.0, 15.0), _entry("tier-gpu-xl-later", 12.0, 15.0)]
+    assert _recommend(report, bigger).entry_id == "tier-gpu-xl"
+
+
+class _Blocked(NamedTuple):
+    """One reason a GPU tier is not recommended, as the inputs that cause it."""
+
+    name: str
+    request: str = "auto"
+    guard: bool = False
+    lib_set: str = "vulkan"
+    card: GpuDevice = _gpu(0, _DISCRETE, 16 * _GIB, total=16 * _GIB)
+    gpu_min_ram: float = 12.0
+
+
+_BLOCKED_ROWS = [
+    _Blocked("off", request="off"),
+    _Blocked("guard-suspended", guard=True),
+    _Blocked("set-c", lib_set="cpu"),
+    _Blocked("integrated-only", card=_gpu(0, _INTEGRATED, 16 * _GIB, total=16 * _GIB)),
+    _Blocked("card-below-tier", card=_gpu(0, _DISCRETE, 8 * _GIB, total=8 * _GIB)),
+    _Blocked("ram-below-gpu-tier", gpu_min_ram=24.0),
+]
+
+
+@pytest.mark.parametrize("row", _BLOCKED_ROWS, ids=[row.name for row in _BLOCKED_ROWS])
+def test_gpu_tier_blocked(row: _Blocked) -> None:
+    _LOG.info("blocked row: %s", row.name)
+    entries = [_SMALL, _LARGE, _entry("tier-gpu", row.gpu_min_ram, 14.0)]
+    report = _tier_report(16, gpus=(row.card,), lib_set=row.lib_set)
+    pick = _recommend(report, entries, row.request, guard_suspended=row.guard)
+    assert (pick.entry_id, pick.below_minimum) == ("tier-large", False)
+    unblocked = _recommend(
+        _tier_report(32, gpus=(_gpu(0, _DISCRETE, 0, total=16 * _GIB),)), entries
+    )
+    assert unblocked.entry_id == "tier-gpu"
+
+
+def test_source_set_with_gpu_is_eligible() -> None:
+    card = _gpu(0, _DISCRETE, 16 * _GIB, total=16 * _GIB)
+    entries = [_SMALL, _LARGE, _entry("tier-gpu", 12.0, 14.0)]
+    pick = _recommend(_tier_report(16, gpus=(card,), lib_set="source"), entries)
+    assert (pick.entry_id, pick.device) == ("tier-gpu", card.name)
+    assert _recommend(_tier_report(16, lib_set="source"), entries).entry_id == "tier-large"
+
+
+def test_retired_never_recommended() -> None:
+    retired = [
+        _entry("retired-gpu", 1.0, 1.0, retired=True),
+        _entry("retired-ram", 15.0, retired=True),
+        _entry("retired-tiny", 1.0, retired=True),
+    ]
+    entries = [*retired, _SMALL, _LARGE]
+    card = _gpu(0, _DISCRETE, 16 * _GIB, total=16 * _GIB)
+    picks = [
+        _recommend(_tier_report(16, gpus=(card,)), entries),
+        _recommend(_tier_report(0.5), entries),
+    ]
+    assert [(p.entry_id, p.below_minimum) for p in picks] == [
+        ("tier-large", False),
+        ("tier-small", True),
+    ]
+
+
+def test_no_processor_tier_is_an_error() -> None:
+    card = _gpu(0, _DISCRETE, 16 * _GIB, total=16 * _GIB)
+    for entries in ([_entry("tier-gpu", 1.0, 1.0)], [_entry("retired", 1.0, retired=True)]):
+        with pytest.raises(ValueError, match="no processor tier"):
+            _ = _recommend(_tier_report(16, gpus=(card,)), entries)
