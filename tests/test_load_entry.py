@@ -128,8 +128,8 @@ def _phases(bridge: ConsoleBridge) -> list[str]:
 def test_startup_same_target_twice_builds_once() -> None:
     """Catches a load entry that rebuilds what is already loaded."""
     factory = _Factory()
+    _ = install_model()  # before the bridge: the file's arrival is not a load phase
     bridge = _bridge(factory)
-    _ = install_model()
     phases = _phases(bridge)
 
     bridge.checkModel()

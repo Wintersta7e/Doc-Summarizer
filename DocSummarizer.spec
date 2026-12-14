@@ -61,6 +61,7 @@ a = Analysis(
         "docsummarizer.ui.bridge",
         "docsummarizer.ui.workers",
         "docsummarizer.cli",
+        "docsummarizer.acquisition",
         "docsummarizer.document_parser",
         "docsummarizer.gguf",
         "docsummarizer.hardware",

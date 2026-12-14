@@ -24,6 +24,7 @@ from typing import Literal, Protocol, TypeVar, cast
 from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QUrl, Signal, Slot
 
 from docsummarizer import document_parser
+from docsummarizer.acquisition import DownloadInfo, DownloadState, idle_download_info
 from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.hardware import ComputePlan, plan_from_request
 from docsummarizer.io_helpers import (
@@ -37,6 +38,7 @@ from docsummarizer.io_helpers import (
 from docsummarizer.logger import get_logger, log_debug, log_error, log_info
 from docsummarizer.model_manager import (
     DEFAULT_MODEL,
+    DEFAULT_MODEL_ID,
     OUTPUT_LANGUAGES,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPES,
@@ -92,6 +94,23 @@ LoadTrigger = Literal["startup", "acquired", "graphics", "switch"]
 LoadPhase = Literal["idle", "building", "warming"]
 LoadErrorKind = Literal["load-failed", "out-of-memory", "refused"]
 LoadError = tuple[LoadErrorKind, str]
+ModelState = Literal["missing", "downloading", "loading", "preparing", "ready", "failed"]
+
+# Download states that decide the model state ahead of a load error...
+_ACTIVE_DOWNLOAD_STATES: dict[DownloadState, ModelState] = {
+    "downloading": "downloading",
+    "importing": "loading",
+    "verifying": "loading",
+}
+# ...and the ones a load error overrides.
+_AT_REST_DOWNLOAD_STATES: dict[DownloadState, ModelState] = {
+    "damaged": "failed",
+    "verified": "loading",
+    "imported": "loading",
+    "missing": "missing",
+    "partial": "missing",
+    "failed": "missing",
+}
 
 # A new download or another model stops the running call; a graphics reload waits.
 _STOPPING_TRIGGERS: frozenset[LoadTrigger] = frozenset({"acquired", "switch"})
@@ -115,6 +134,31 @@ class _LoadJob:
 
     request: _LoadRequest
     key: tuple[Path, int, ComputePlan]
+
+
+def model_state(
+    *,
+    loaded: bool,
+    load_phase: LoadPhase,
+    load_error: LoadError | None,
+    download_state: DownloadState,
+) -> ModelState:
+    """Return the one model state the screens show; first matching rule wins.
+
+    Raises:
+        KeyError: ``download_state`` has no row in either table.
+    """
+    if load_phase == "building":
+        return "loading"
+    if load_phase == "warming":
+        return "preparing"
+    if loaded:
+        return "ready"
+    active = _ACTIVE_DOWNLOAD_STATES.get(download_state)
+    if active is not None:
+        return active
+    at_rest = _AT_REST_DOWNLOAD_STATES[download_state]
+    return "failed" if load_error is not None else at_rest
 
 
 def _load_key(record: ModelRecord, plan: ComputePlan) -> tuple[Path, int, ComputePlan]:
@@ -263,6 +307,12 @@ class ConsoleBridge(QObject):
         self._reload_armed: bool = False
         self._download_pct: float = 0.0
         self._downloading: bool = False
+        self._download_info: DownloadInfo = idle_download_info(
+            state="imported" if get_model_path().is_file() else "missing",
+            model_id=DEFAULT_MODEL_ID,
+            name=DEFAULT_MODEL.name,
+            bytes_total=float(DEFAULT_MODEL.size_bytes),
+        )
         self._batch_rows: list[dict[str, object]] = []
         self._last_summary: StructuredSummary | None = None
         self._cancel_requested: bool = False
@@ -317,7 +367,7 @@ class ConsoleBridge(QObject):
     def _on_worker_failed(self, message: str) -> None:
         if self._downloading:
             self._downloading = False
-            self.downloadChanged.emit()
+            self._set_download_state("failed", error=message)
         self._finish(f"Error: {message}", "error")
         self.summaryError.emit(message)
 
@@ -449,6 +499,21 @@ class ConsoleBridge(QObject):
 
     downloadPercent: Property = Property(float, _get_download_pct, notify=downloadChanged)
 
+    def _get_model_state(self) -> str:
+        return model_state(
+            loaded=self._get_summarizer() is not None,
+            load_phase=self.load_phase,
+            load_error=self.load_error,
+            download_state=self._download_info["state"],
+        )
+
+    modelState: Property = Property(str, _get_model_state, notify=modelReadyChanged)
+
+    def _get_download_info(self) -> dict[str, object]:
+        return dict(self._download_info)
+
+    downloadInfo: Property = Property(dict, _get_download_info, notify=downloadChanged)
+
     def _get_batch_rows(self) -> list[dict[str, object]]:
         return self._batch_rows
 
@@ -459,6 +524,7 @@ class ConsoleBridge(QObject):
         if self._busy != busy:
             self._busy = busy
             self.busyChanged.emit()
+            self._set_download_info(self._download_info.copy())  # re-derives "allowed"
         if not busy:
             self._drain()  # the slot is free: run what waited for it
 
@@ -471,6 +537,26 @@ class ConsoleBridge(QObject):
         """Clear the busy flag and publish a final status (operation done)."""
         self._set_busy(busy=False)
         self._set_status(status, color)
+
+    def _set_download_info(self, info: DownloadInfo) -> None:
+        """Store the download map; the model state re-derives when its state moved.
+
+        ``allowed`` is derived here: no download running and the slot free.
+        """
+        info["allowed"] = info["state"] != "downloading" and not self._busy
+        if info == self._download_info:
+            return
+        moved = info["state"] != self._download_info["state"]
+        self._download_info = info
+        self.downloadChanged.emit()
+        if moved:
+            self.modelReadyChanged.emit()
+
+    def _set_download_state(self, state: DownloadState, *, error: str = "") -> None:
+        info = self._download_info.copy()
+        info["state"] = state
+        info["error"] = error
+        self._set_download_info(info)
 
     def _get_summarizer(self) -> SummaryEngine | None:
         self._mutex.lock()
@@ -499,6 +585,7 @@ class ConsoleBridge(QObject):
         """Publish whether the default model is on disk, and request its load when it is."""
 
         def done(record: ModelRecord) -> None:
+            self._set_download_state("imported" if record.present else "missing")
             if record.present:
                 self._set_status(f"{DEFAULT_MODEL.name} ready", "ok")
             else:
@@ -695,11 +782,17 @@ class ConsoleBridge(QObject):
         self._downloading = True
         self._download_pct = 0.0
         self._set_status("Downloading model…", "ok")
-        self.downloadChanged.emit()
+        info = self._download_info.copy()
+        info["state"] = "downloading"
+        info["bytesDone"] = 0.0
+        info["error"] = ""
+        self._set_download_info(info)
 
         def on_progress(pct: float, message: str) -> None:
             self._download_pct = pct
-            self.downloadChanged.emit()
+            progress = self._download_info.copy()
+            progress["bytesDone"] = pct * progress["bytesTotal"] / 100
+            self._set_download_info(progress)
             self.progress.emit(pct, message)
 
         def work() -> tuple[Path, str | None]:
@@ -711,7 +804,7 @@ class ConsoleBridge(QObject):
         def done(result: tuple[Path, str | None]) -> None:
             _path, error = result
             self._downloading = False
-            self.downloadChanged.emit()
+            self._set_download_state("failed" if error else "imported", error=error or "")
             if error:
                 self._set_status(error, "error")
                 self.toast.emit("Download failed")
