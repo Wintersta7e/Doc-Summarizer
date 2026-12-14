@@ -14,12 +14,15 @@ from itertools import pairwise
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    Concatenate,
     Literal,
     NamedTuple,
     NoReturn,
     NotRequired,
+    ParamSpec,
     Protocol,
     TypedDict,
+    TypeVar,
     cast,
     final,
     get_args,
@@ -1733,6 +1736,26 @@ class _Request:
             self.on_progress(SummaryProgress(stage, self.finished, self.steps))
 
 
+_Self = TypeVar("_Self")
+_Options = ParamSpec("_Options")
+
+
+def _rendered_as_text(
+    entry: Callable[Concatenate[_Self, _Options], StructuredSummary],
+) -> Callable[Concatenate[_Self, _Options], str]:
+    """The plain-text entry point of ``entry``: the same request, its ``.text``.
+
+    It runs no step of its own, so each type keeps one definition, and the
+    keyword options are written once, on ``entry``.
+    """
+
+    def summarize(self: _Self, /, *args: _Options.args, **kwargs: _Options.kwargs) -> str:
+        """The plain-text rendering of ``summarize_structured``'s result for the same request."""
+        return entry(self, *args, **kwargs).text
+
+    return summarize
+
+
 @final
 class Summarizer:
     """Handles text summarization using the local LLM."""
@@ -2089,22 +2112,7 @@ class Summarizer:
         req = _Request(language, seed, should_cancel, on_progress=on_progress)
         return self._run_request(text, summary_type, req)
 
-    def summarize(
-        self,
-        text: str,
-        summary_type: str = SUMMARY_TYPE_DETAILED,
-        *,
-        should_cancel: Callable[[], bool] | None = None,
-        language: str = LANGUAGE_AUTO,
-        seed: int = 0,
-        on_progress: Callable[[SummaryProgress], None] | None = None,
-    ) -> str:
-        """The plain-text rendering of ``summarize_structured``'s result for the same request.
-
-        It runs no step of its own, so each type has one definition.
-        """
-        req = _Request(language, seed, should_cancel, on_progress=on_progress)
-        return self._run_request(text, summary_type, req).text
+    summarize = _rendered_as_text(summarize_structured)
 
     def _run_request(self, text: str, summary_type: str, req: _Request) -> StructuredSummary:
         """The one request both entry points run; ``req`` holds the caller's options.

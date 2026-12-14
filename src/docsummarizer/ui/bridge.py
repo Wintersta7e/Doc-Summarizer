@@ -31,6 +31,7 @@ from docsummarizer.hardware import ComputePlan, plan_from_request
 from docsummarizer.io_helpers import (
     SKIPPED_EXISTS,
     FolderRunRefusedError,
+    ItemSummarizer,
     PlannedOutput,
     export_summary,
     format_for_path,
@@ -68,21 +69,8 @@ from docsummarizer.settings import (
 from docsummarizer.ui.workers import Worker
 
 
-class SummaryEngine(Protocol):
+class SummaryEngine(ItemSummarizer, Protocol):
     """The part of ``Summarizer`` the bridge calls; previews and tests pass stand-ins."""
-
-    def summarize_structured(
-        self,
-        text: str,
-        summary_type: str,
-        /,
-        *,
-        should_cancel: Callable[[], bool] | None,
-        language: str,
-        on_progress: Callable[[SummaryProgress], None] | None = None,
-    ) -> StructuredSummary:
-        """The summary of ``text`` with a citation per point."""
-        ...
 
     def close(self) -> None:
         """Free the model."""

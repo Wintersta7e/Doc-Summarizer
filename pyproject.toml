@@ -236,8 +236,8 @@ extend-ignore-names = [
     # class, which the step falls back from; it keeps the exception's class only,
     # never its message or traceback, which can carry document text.
     "BLE001",
-    # 2 hits: summarize_structured, summarize — the spec's contract signatures;
-    # later plans call them by keyword.
+    # 1 hit: summarize_structured — the spec's contract signature; later plans
+    # call it by keyword (summarize takes the same options through it).
     "PLR0913",
 ]
 "src/docsummarizer/io_helpers.py" = [
