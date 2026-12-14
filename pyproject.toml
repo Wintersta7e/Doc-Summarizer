@@ -299,7 +299,8 @@ layers = [
     "ui | cli",
     "settings",
     "model_manager",
-    "document_parser | provenance | io_helpers | language | hardware | gguf | acquisition",
+    "document_parser | provenance | io_helpers | language | hardware | acquisition",
+    "gguf",
     "logger",
     "paths",
 ]
