@@ -23,6 +23,8 @@ from docsummarizer.logger import log_info, log_warning
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from docsummarizer.gguf import GgufFacts
+
 # GPU kinds, from ggml's device types.
 KIND_DISCRETE = "discrete"
 KIND_INTEGRATED = "integrated"
@@ -567,3 +569,122 @@ def plan_from_request(
         return plan_from_layers(0, n_threads, request=request, reason="gpu_runtime_unavailable")
     msg = f"unknown graphics mode: {request!r}"
     raise ValueError(msg)
+
+
+# The memory model. Integer bytes throughout, each product taken before its
+# floor division, so an estimate is the same on every machine.
+_MIB = 2**20
+_GIB = 2**30
+# The logits buffer of one micro-batch (512 tokens, f32), plus a residual that
+# covers the measured compute buffer on CPU, partial and full offload.
+_UBATCH_TOKENS = 512
+_F32_BYTES = 4
+_COMPUTE_RESIDUAL = 32 * _MIB
+# Free VRAM left unplanned: llama.cpp's own default fit margin.
+_VRAM_MARGIN = _GIB
+# The app itself: Python, Qt and the runtime's per-batch score array.
+_APP_BYTES = 512 * _MIB
+_CTX_STEP = 1024
+
+
+def _compute_bytes(facts: GgufFacts) -> int:
+    return facts.n_vocab * _UBATCH_TOKENS * _F32_BYTES + _COMPUTE_RESIDUAL
+
+
+def _weight_bytes(facts: GgufFacts, layers: int) -> int:
+    """Weights of ``layers`` repeating layers (the output tensor excluded)."""
+    return (layers * (facts.file_bytes - facts.output_tensor_bytes)) // facts.n_layer
+
+
+def _layer_state_bytes(facts: GgufFacts, n_ctx: int, layers: int) -> int:
+    """KV cache and recurrent state of ``layers`` layers; 0 for an unrated model."""
+    attention = facts.attention_layers
+    kv = facts.kv_bytes_per_token_per_layer
+    state = facts.recurrent_state_bytes_per_layer
+    if attention is None or kv is None or state is None:
+        return 0
+    n_layer = facts.n_layer
+    return (layers * (kv * n_ctx * attention + state * (n_layer - attention))) // n_layer
+
+
+def _gpu_need(facts: GgufFacts, n_ctx: int, layers: int) -> int:
+    """Device bytes for ``layers`` offloaded layers, the output layer counted first.
+
+    llama.cpp offloads the output layer before any repeating layer, so one
+    layer is the output alone and ``n_layer + 1`` is the whole model.
+    """
+    if layers == 0:
+        return 0
+    repeating = min(layers - 1, facts.n_layer)
+    return (
+        _compute_bytes(facts)
+        + facts.output_tensor_bytes
+        + _weight_bytes(facts, repeating)
+        + _layer_state_bytes(facts, n_ctx, repeating)
+    )
+
+
+def _layers_fit(facts: GgufFacts, n_ctx: int, vram_free: int) -> int:
+    """The most layers whose need fits in free VRAM less the margin; 0 when none.
+
+    Call for a rated model only: an unrated one gets the CPU plan.
+    """
+    budget = vram_free - _VRAM_MARGIN
+    fitting = [
+        layers for layers in range(facts.n_layer + 2) if _gpu_need(facts, n_ctx, layers) <= budget
+    ]
+    return max(fitting, default=0)
+
+
+def ram_need(facts: GgufFacts, n_ctx: int, layers_on_gpu: int) -> int:
+    """Bytes of RAM a load is expected to take; errs high, since it backs a warning.
+
+    Args:
+        facts: The model file's header facts.
+        n_ctx: The context length.
+        layers_on_gpu: Layers offloaded, the output layer counted first.
+
+    Returns:
+        CPU-resident weights, their repacked copy, the CPU layers' KV cache
+        and state (0 for an unrated model), the compute buffer and the app.
+    """
+    repeating = max(0, min(layers_on_gpu - 1, facts.n_layer))
+    on_gpu = (facts.output_tensor_bytes if layers_on_gpu >= 1 else 0) + _weight_bytes(
+        facts, repeating
+    )
+    on_cpu = facts.file_bytes - on_gpu
+    return (
+        on_cpu
+        + max(0, on_cpu - facts.output_tensor_bytes)
+        + _layer_state_bytes(facts, n_ctx, facts.n_layer - repeating)
+        + _compute_bytes(facts)
+        + _APP_BYTES
+    )
+
+
+def max_ctx(facts: GgufFacts, budget_bytes: int) -> int | None:
+    """The largest context, a multiple of 1,024, whose CPU-plan RAM fits the budget.
+
+    Computed on the CPU plan, where a load can always fall back.
+
+    Args:
+        facts: The model file's header facts.
+        budget_bytes: The RAM the load may use (the machine's total).
+
+    Returns:
+        The ceiling, or ``None`` for a model whose KV cache is unknown or zero.
+    """
+    attention = facts.attention_layers
+    kv = facts.kv_bytes_per_token_per_layer
+    if attention is None or kv is None or facts.recurrent_state_bytes_per_layer is None:
+        return None
+    slope = kv * attention
+    if slope == 0:
+        return None
+    base = ram_need(facts, 0, 0)
+    return max(0, (budget_bytes - base) // slope // _CTX_STEP * _CTX_STEP)
+
+
+def ram_is_low(plan: ComputePlan, report: HardwareReport) -> bool:
+    """Whether a plan's RAM estimate exceeds the free or the installed RAM."""
+    return plan.ram_need > report.ram_available or plan.ram_need > report.ram_total

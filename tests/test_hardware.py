@@ -16,7 +16,9 @@ from typing import TYPE_CHECKING, Protocol, cast
 import pytest
 
 from docsummarizer import hardware, settings
+from docsummarizer.gguf import GgufFacts, inspect_gguf
 from docsummarizer.hardware import DeviceApi, GpuDevice, HardwareReport
+from tests.gguf_writer import write_gguf
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -572,3 +574,102 @@ def test_ggml_devices_binds_installed_library() -> None:
     _LOG.info("ggml devices: %s %s", api.count(), devices)
     assert api.count() >= 1
     assert 0 in [kind for _, kind, _ in devices]
+
+
+_MIB = 2**20
+_BOS, _EOS = "<s>", "</s>"
+# Qwen3-4B's header facts (the worked figures the layer fit was checked against).
+_QWEN3 = GgufFacts(
+    architecture="qwen3",
+    name=None,
+    license=None,
+    file_bytes=2_497_281_120,
+    n_layer=36,
+    n_vocab=151_936,
+    trained_ctx=262_144,
+    output_tensor_bytes=319_065_600,
+    attention_layers=36,
+    kv_bytes_per_token_per_layer=4_096,
+    recurrent_state_bytes_per_layer=0,
+    chat_template=None,
+    bos_token=_BOS,
+    eos_token=_EOS,
+    eos_token_id=None,
+)
+_UNRATED = dataclasses.replace(
+    _QWEN3,
+    architecture="other",
+    attention_layers=None,
+    kv_bytes_per_token_per_layer=None,
+    recurrent_state_bytes_per_layer=None,
+)
+
+
+def test_layer_fit_matches_worked_figures() -> None:
+    """Mutation caught: the output layer not counted first, or the 1 GiB margin dropped."""
+    fits = [hardware._layers_fit(_QWEN3, 8192, int(0.9 * g * _GIB)) for g in (16, 6, 4, 2)]
+    assert fits == [37, 37, 23, 3]
+    assert hardware._layers_fit(_QWEN3, 8192, 1_657 * _MIB) == 0
+    assert hardware._layers_fit(_QWEN3, 8192, 1_658 * _MIB) == 1
+    assert hardware._gpu_need(_QWEN3, 8192, 0) == 0
+
+
+def test_ram_need_formula() -> None:
+    assert hardware.ram_need(_QWEN3, 8192, 0) == 6_765_046_464
+    assert hardware.ram_need(_QWEN3, 8192, 23) == 2_726_454_348
+    assert hardware.ram_need(_QWEN3, 8192, 37) == 881_590_272
+    fb, wo = _QWEN3.file_bytes, _QWEN3.output_tensor_bytes
+    compute = _QWEN3.n_vocab * 512 * 4 + 32 * _MIB
+    assert hardware.ram_need(_UNRATED, 8192, 0) == 2 * fb - wo + compute + 512 * _MIB
+
+
+def test_max_ctx_is_the_largest_fitting_multiple() -> None:
+    budgets = [8 * _GIB - 635 * _MIB, 16 * _GIB, 6 * _GIB]
+    ceilings = [hardware.max_ctx(_QWEN3, b) for b in budgets]
+    assert ceilings == [15_360, 77_824, 5_120]
+    for budget, ceiling in zip(budgets, ceilings, strict=True):
+        assert ceiling is not None
+        assert hardware.ram_need(_QWEN3, ceiling, 0) <= budget
+        assert budget < hardware.ram_need(_QWEN3, ceiling + 1024, 0)
+    assert hardware.max_ctx(_UNRATED, 16 * _GIB) is None
+    no_attention = dataclasses.replace(_QWEN3, kv_bytes_per_token_per_layer=0)
+    assert hardware.max_ctx(no_attention, 16 * _GIB) is None
+    assert hardware.max_ctx(_QWEN3, hardware.ram_need(_QWEN3, 0, 0) - 1) == 0
+
+
+def test_hybrid_state_counts_once_per_recurrent_layer(tmp_path: Path) -> None:
+    path = write_gguf(
+        tmp_path / "hybrid.gguf",
+        kv={
+            "general.architecture": "qwen35",
+            "qwen35.block_count": 32,
+            "qwen35.embedding_length": 8,
+            "qwen35.attention.head_count": 2,
+            "qwen35.full_attention_interval": 4,
+            "qwen35.ssm.conv_kernel": 4,
+            "qwen35.ssm.inner_size": 4096,
+            "qwen35.ssm.group_count": 16,
+            "qwen35.ssm.state_size": 128,
+            "tokenizer.ggml.tokens": [f"t{index}" for index in range(16)],
+        },
+        tensors=[("token_embd.weight", [8, 16], 0, 512)],
+    )
+    facts = inspect_gguf(path)
+    assert facts.recurrent_state_bytes_per_layer == 2_195_456
+    stateless = dataclasses.replace(facts, recurrent_state_bytes_per_layer=0)
+    full = facts.n_layer + 1
+    deltas = [
+        hardware._gpu_need(facts, n_ctx, full) - hardware._gpu_need(stateless, n_ctx, full)
+        for n_ctx in (512, 8192, 32768)
+    ]
+    _LOG.info("recurrent state at full offload: %s", deltas)
+    assert deltas == [int(50.25 * _MIB)] * 3
+
+
+def test_ram_is_low() -> None:
+    report = dataclasses.replace(_report(), ram_total=32 * _GIB, ram_available=16 * _GIB)
+    plan = hardware.plan_from_layers(0, 4, request="off", reason="user_off")
+    assert hardware.ram_is_low(dataclasses.replace(plan, ram_need=20 * _GIB), report)
+    oversold = dataclasses.replace(report, ram_available=40 * _GIB)
+    assert hardware.ram_is_low(dataclasses.replace(plan, ram_need=35 * _GIB), oversold)
+    assert not hardware.ram_is_low(dataclasses.replace(plan, ram_need=10 * _GIB), report)
