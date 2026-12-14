@@ -18,6 +18,7 @@ import pytest
 from docsummarizer import hardware, settings
 from docsummarizer.gguf import GgufFacts, inspect_gguf
 from docsummarizer.hardware import DeviceApi, GpuDevice, HardwareReport
+from docsummarizer.paths import app_data_dir
 from tests.gguf_writer import write_gguf
 
 if TYPE_CHECKING:
@@ -857,3 +858,232 @@ def test_compute_plan_has_no_split_mode() -> None:
     _LOG.info("ComputePlan fields: %s %s", len(names), sorted(names))
     assert names
     assert "split_mode" not in names
+
+
+class _Summarizer:
+    """A built model that records its warm-up and close into the build's call list."""
+
+    def __init__(self, calls: list[str], warm_error: Exception | None) -> None:
+        self.calls: list[str] = calls
+        self.warm_error: Exception | None = warm_error
+
+    def warm_up(self) -> None:
+        self.calls.append("warm_up")
+        if self.warm_error is not None:
+            raise self.warm_error
+
+    def close(self) -> None:
+        self.calls.append("close")
+
+
+class _Built(NamedTuple):
+    """What one factory call saw."""
+
+    plan: hardware.ComputePlan
+    markers: list[str]
+    handling_nothing: bool
+
+
+class _BuildFactory:
+    """A summarizer factory whose first build can fail at construction or warm-up."""
+
+    def __init__(
+        self, *, construct_error: Exception | None = None, warm_error: Exception | None = None
+    ) -> None:
+        self.calls: list[str] = []
+        self.built: list[_Built] = []
+        self.construct_error: Exception | None = construct_error
+        self.warm_error: Exception | None = warm_error
+
+    def __call__(self, record: str, plan: hardware.ComputePlan, n_ctx: int) -> _Summarizer:
+        assert (record, n_ctx) == ("record", _N_CTX)
+        first = not self.built
+        self.calls.append("factory")
+        markers = sorted(p.name for p in app_data_dir("config").glob("gpu-inflight-*.json"))
+        self.built.append(_Built(plan, markers, sys.exc_info() == (None, None, None)))
+        if first and self.construct_error is not None:
+            raise self.construct_error
+        return _Summarizer(self.calls, self.warm_error if first else None)
+
+
+_GPU_PLAN = _plan(_PLAN_ROWS[2])
+_OFF_PLAN = _plan(_PLAN_ROWS[5])
+_FALLBACK_PLAN = _plan(_PLAN_ROWS[2]._replace(fallback="fallback_load"))
+
+
+def _build(
+    factory: _BuildFactory,
+    plan: hardware.ComputePlan,
+    *,
+    allow_fallback: bool = True,
+    ceiling: int | None = 15_360,
+) -> hardware.Loaded[_Summarizer]:
+    def on_preparing() -> None:
+        factory.calls.append("on_preparing")
+
+    def plan_cpu() -> hardware.ComputePlan:
+        factory.calls.append("plan_cpu")
+        return _FALLBACK_PLAN
+
+    return hardware.build_summarizer(
+        factory,
+        "record",
+        n_ctx=_N_CTX,
+        plan=plan,
+        allow_fallback=allow_fallback,
+        on_preparing=on_preparing,
+        plan_cpu=plan_cpu,
+        ceiling=ceiling,
+    )
+
+
+def _log_lines(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == level]
+
+
+def test_gpu_build_order() -> None:
+    assert _GPU_PLAN.device is not None
+    factory = _BuildFactory()
+    loaded = _build(factory, _GPU_PLAN)
+    assert factory.calls == ["factory", "on_preparing", "warm_up"]
+    assert factory.built[0].markers == [f"gpu-inflight-{os.getpid()}.json"]
+    assert list(app_data_dir("config").glob("gpu-inflight-*.json")) == []
+    assert (loaded.plan, loaded.fallback_reason) == (_GPU_PLAN, None)
+    assert loaded.summarizer.calls is factory.calls
+
+
+def test_cpu_build_never_warms() -> None:
+    assert _OFF_PLAN.device is None
+    factory = _BuildFactory()
+    loaded = _build(factory, _OFF_PLAN)
+    assert factory.calls == ["factory"]
+    assert factory.built[0].markers == []
+    assert (loaded.plan, loaded.fallback_reason) == (_OFF_PLAN, None)
+
+
+def test_fallback_after_construct_raises(caplog: pytest.LogCaptureFixture) -> None:
+    """Mutation caught: the CPU build made while the GPU failure is still being handled."""
+    factory = _BuildFactory(construct_error=RuntimeError("device lost"))
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        loaded = _build(factory, _GPU_PLAN)
+    assert factory.calls == ["factory", "plan_cpu", "factory"]
+    gpu, cpu = factory.built
+    assert gpu.plan is _GPU_PLAN
+    assert cpu.plan is _FALLBACK_PLAN
+    assert cpu.handling_nothing
+    assert cpu.markers == []
+    assert loaded.plan.reason == "fallback_load"
+    assert loaded.plan is _FALLBACK_PLAN
+    assert loaded.fallback_reason == "RuntimeError: device lost"
+    warnings = _log_lines(caplog, logging.WARNING)
+    assert len(warnings) == 1
+    assert "RuntimeError: device lost" in warnings[0]
+
+
+def test_fallback_after_warm_up_raises_closes_first() -> None:
+    """Mutation caught: the half-built model left open while the CPU one is built."""
+    factory = _BuildFactory(warm_error=RuntimeError("shader compile failed"))
+    loaded = _build(factory, _GPU_PLAN)
+    assert factory.calls == ["factory", "on_preparing", "warm_up", "close", "plan_cpu", "factory"]
+    assert factory.built[1].handling_nothing
+    assert loaded.fallback_reason == "RuntimeError: shader compile failed"
+    assert list(app_data_dir("config").glob("gpu-inflight-*.json")) == []
+
+
+def test_require_propagates() -> None:
+    error = RuntimeError("device lost")
+    factory = _BuildFactory(construct_error=error)
+    with pytest.raises(RuntimeError) as caught:
+        _ = _build(factory, _GPU_PLAN, allow_fallback=False)
+    assert caught.value is error
+    assert factory.calls == ["factory"]
+    warm_error = RuntimeError("shader compile failed")
+    factory = _BuildFactory(warm_error=warm_error)
+    with pytest.raises(RuntimeError) as caught:
+        _ = _build(factory, _GPU_PLAN, allow_fallback=False)
+    assert caught.value is warm_error
+    assert factory.calls == ["factory", "on_preparing", "warm_up", "close"]
+    assert list(app_data_dir("config").glob("gpu-inflight-*.json")) == []
+
+
+@pytest.mark.parametrize(
+    ("error", "available", "kind"),
+    [
+        (MemoryError(), 64 * _GIB, "out-of-memory"),
+        (ValueError("failed to load model"), _GIB, "out-of-memory"),
+        (ValueError("failed to load model"), 64 * _GIB, "load-failed"),
+    ],
+    ids=["memory-error", "ram-need-above-available", "other"],
+)
+def test_cpu_failure_kinds(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, available: int, kind: str
+) -> None:
+    assert _GIB < _OFF_PLAN.ram_need < 64 * _GIB
+    monkeypatch.setattr("psutil.virtual_memory", lambda: SimpleNamespace(available=available))
+    factory = _BuildFactory(construct_error=error)
+    with pytest.raises(hardware.LoadFailedError) as caught:
+        _ = _build(factory, _OFF_PLAN)
+    assert caught.value.kind == kind
+    assert caught.value.message == f"{type(error).__name__}: {error}"
+    assert caught.value.__context__ is None
+    assert caught.value.__cause__ is None
+
+
+def test_cpu_failure_after_fallback_is_a_load_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("psutil.virtual_memory", lambda: SimpleNamespace(available=_GIB))
+    factory = _BuildFactory(warm_error=RuntimeError("shader compile failed"))
+
+    def failing(record: str, plan: hardware.ComputePlan, n_ctx: int) -> _Summarizer:
+        if plan is _FALLBACK_PLAN:
+            raise MemoryError
+        return factory(record, plan, n_ctx)
+
+    with pytest.raises(hardware.LoadFailedError) as caught:
+        _ = hardware.build_summarizer(
+            failing,
+            "record",
+            n_ctx=_N_CTX,
+            plan=_GPU_PLAN,
+            allow_fallback=True,
+            on_preparing=lambda: None,
+            plan_cpu=lambda: _FALLBACK_PLAN,
+            ceiling=None,
+        )
+    assert caught.value.kind == "out-of-memory"
+    assert caught.value.__context__ is None
+
+
+def test_build_log_line(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        _ = _build(_BuildFactory(), _GPU_PLAN)
+        _ = _build(_BuildFactory(), _OFF_PLAN, ceiling=None)
+    gpu_line, cpu_line = _log_lines(caplog, logging.INFO)
+    _LOG.info("build lines: %s | %s", gpu_line, cpu_line)
+    assert _GPU_PLAN.device is not None
+    for line, plan, device, ceiling in (
+        (gpu_line, _GPU_PLAN, _GPU_PLAN.device.name, "15360"),
+        (cpu_line, _OFF_PLAN, "CPU", "none"),
+    ):
+        assert device in line
+        assert f"layers {plan.layers_on_gpu}/{plan.layers_total}" in line
+        assert f"threads {plan.n_threads}" in line
+        assert "flash attention on" in line
+        assert f"n_ctx {_N_CTX}" in line
+        assert f"ram_need {plan.ram_need}" in line
+        assert f"ceiling {ceiling}" in line
+        assert f"reason {plan.reason}" in line
+    assert "layers 37/37" in gpu_line
+    assert "layers 0/37" in cpu_line
+    assert not [r for r in caplog.records if "GPU offload enabled" in r.getMessage()]
+
+
+def test_is_gpu_fatal_decode() -> None:
+    def decode(code: int) -> RuntimeError:
+        return RuntimeError(f"llama_decode returned {code}")
+
+    assert hardware.is_gpu_fatal_decode(decode(-3))
+    assert hardware.is_gpu_fatal_decode(decode(-2))
+    assert not [code for code in (1, 2, -1, 0) if hardware.is_gpu_fatal_decode(decode(code))]
+    assert not hardware.is_gpu_fatal_decode(RuntimeError("llama_decode returned -3 (fatal)"))
+    assert not hardware.is_gpu_fatal_decode(RuntimeError("out of memory"))
+    assert not hardware.is_gpu_fatal_decode(ValueError("llama_decode returned -3"))

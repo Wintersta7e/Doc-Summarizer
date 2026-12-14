@@ -13,6 +13,7 @@ import contextlib
 import ctypes
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -20,9 +21,20 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal, Protocol, TypedDict, cast, final, get_args
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Generic,
+    Literal,
+    Protocol,
+    TypedDict,
+    TypeVar,
+    cast,
+    final,
+    get_args,
+)
 
-from docsummarizer.logger import log_info, log_warning
+from docsummarizer.logger import get_logger, log_info, log_warning
 from docsummarizer.paths import app_data_dir
 
 if TYPE_CHECKING:
@@ -1066,3 +1078,169 @@ def resume_gpu(report: HardwareReport, *, rearm: Callable[[], None]) -> bool:
     restart = not any(gpu.kind == KIND_DISCRETE for gpu in report.gpus)
     log_info(f"GPU resumed by the user; restart needed: {restart}")
     return restart
+
+
+# Building a model: the load sequence around the summarizer factory.
+LoadFailureKind = Literal["load-failed", "out-of-memory"]
+
+
+class BuiltSummarizer(Protocol):
+    """What the build needs of a constructed summarizer."""
+
+    def warm_up(self) -> None:
+        """Run one content-free completion, so the first summary starts warm."""
+        ...
+
+    def close(self) -> None:
+        """Release the native model."""
+        ...
+
+
+S = TypeVar("S", bound=BuiltSummarizer)
+R = TypeVar("R")
+
+
+@dataclass(frozen=True)
+class Loaded(Generic[S]):
+    """A built summarizer and the plan it was built with.
+
+    Attributes:
+        summarizer: The summarizer.
+        plan: The plan built: the one asked for, or the CPU plan after a fallback.
+        fallback_reason: Why the GPU build failed, when the CPU plan replaced it.
+    """
+
+    summarizer: S
+    plan: ComputePlan
+    fallback_reason: str | None
+
+
+class LoadFailedError(RuntimeError):
+    """A build on the CPU failed; nothing is left to fall back to.
+
+    Attributes:
+        kind: ``"out-of-memory"`` when memory was the cause, else ``"load-failed"``.
+        message: The failure, as the error's type and text.
+    """
+
+    def __init__(self, kind: LoadFailureKind, message: str) -> None:
+        """Carry the failure's kind and text."""
+        super().__init__(message)
+        self.kind: LoadFailureKind = kind
+        self.message: str = message
+
+
+def _log_build(plan: ComputePlan, n_ctx: int, ceiling: int | None) -> None:
+    device = "CPU" if plan.device is None else plan.device.name
+    log_info(
+        f"Model built on {device}: layers {plan.layers_on_gpu}/{plan.layers_total}, "
+        f"threads {plan.n_threads}, flash attention {'on' if plan.flash_attn else 'off'}, "
+        f"n_ctx {n_ctx}, ram_need {plan.ram_need}, "
+        f"ceiling {'none' if ceiling is None else ceiling}, reason {plan.reason}"
+    )
+
+
+def _build_cpu(
+    factory: Callable[[R, ComputePlan, int], S],
+    record: R,
+    n_ctx: int,
+    plan: ComputePlan,
+    ceiling: int | None,
+) -> S:
+    """Construct on the CPU: no marker, no warm-up; a failure says whether memory caused it."""
+    available = _ram_available()
+    try:
+        summarizer = factory(record, plan, n_ctx)
+    except Exception as exc:
+        out_of_memory = isinstance(exc, MemoryError) or plan.ram_need > available
+        kind: LoadFailureKind = "out-of-memory" if out_of_memory else "load-failed"
+        message = f"{type(exc).__name__}: {exc}"
+        # The traceback goes to the log file only; the error raised below
+        # carries none of it, so the failed load's memory is freed with it.
+        logger = get_logger()
+        logger.debug("Building the model on the CPU failed", exc_info=True)
+    else:
+        _log_build(plan, n_ctx, ceiling)
+        return summarizer
+    raise LoadFailedError(kind, message)
+
+
+def build_summarizer(
+    factory: Callable[[R, ComputePlan, int], S],
+    record: R,
+    *,
+    n_ctx: int,
+    plan: ComputePlan,
+    allow_fallback: bool,
+    on_preparing: Callable[[], None],
+    plan_cpu: Callable[[], ComputePlan],
+    ceiling: int | None,
+) -> Loaded[S]:
+    """Build a summarizer as ``factory(record, plan, n_ctx)``, with the load sequence around it.
+
+    A GPU plan builds inside the crash guard's marker, then warms up. When
+    that fails and a fallback is allowed, the CPU plan is built once, only
+    after the failure is no longer being handled: the failed load's memory
+    stays allocated while its exception is alive.
+
+    Args:
+        factory: Constructs a summarizer for a model record and a plan.
+        record: The model to build.
+        n_ctx: The context length.
+        plan: The plan to build with.
+        allow_fallback: Whether a failed GPU build falls back to the CPU.
+        on_preparing: Called before the warm-up of a GPU build.
+        plan_cpu: Returns the CPU plan to fall back to.
+        ceiling: The model's context ceiling for this machine, for the log.
+
+    Returns:
+        The summarizer, the plan it was built with, and why the GPU build
+        failed when the CPU plan replaced it.
+
+    Raises:
+        LoadFailedError: The CPU build failed.
+    """
+    if plan.device is None:
+        summarizer = _build_cpu(factory, record, n_ctx, plan, ceiling)
+        return Loaded(summarizer=summarizer, plan=plan, fallback_reason=None)
+    half_built: S | None = None
+    try:
+        with gpu_call_guard(plan):
+            half_built = factory(record, plan, n_ctx)
+            on_preparing()
+            half_built.warm_up()
+    except Exception as exc:
+        if not allow_fallback:
+            if half_built is not None:
+                half_built.close()
+            raise
+        failure = f"{type(exc).__name__}: {exc}"
+    else:
+        _log_build(plan, n_ctx, ceiling)
+        return Loaded(summarizer=half_built, plan=plan, fallback_reason=None)
+    if half_built is not None:
+        half_built.close()
+    log_warning(f"GPU build on {plan.device.name} failed ({failure}); building on the CPU")
+    cpu_plan = plan_cpu()
+    summarizer = _build_cpu(factory, record, n_ctx, cpu_plan, ceiling)
+    return Loaded(summarizer=summarizer, plan=cpu_plan, fallback_reason=failure)
+
+
+# llama-cpp-python's text for a failed decode; codes below -1 are fatal errors.
+_DECODE_FAILURE = re.compile(r"llama_decode returned (-?\d+)")
+_LAST_NON_FATAL_DECODE = -1
+
+
+def is_gpu_fatal_decode(exc: BaseException) -> bool:
+    """Whether an inference error is a fatal decode failure, not a full context or a Stop.
+
+    Args:
+        exc: The error a completion raised.
+
+    Returns:
+        ``True`` for ``RuntimeError("llama_decode returned N")`` with ``N`` below -1.
+    """
+    if not isinstance(exc, RuntimeError):
+        return False
+    match = _DECODE_FAILURE.fullmatch(str(exc))
+    return match is not None and int(match.group(1)) < _LAST_NON_FATAL_DECODE
