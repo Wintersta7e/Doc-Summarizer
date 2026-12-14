@@ -72,6 +72,9 @@ dev = [
     # The GGUF format's reference writer and type table: the header reader's test
     # oracle. Frozen at the release its table was checked against, not the newest.
     "gguf==0.19.0",
+    # A CommonMark renderer: the export tests read a Markdown summary the way a
+    # viewer would, to prove document text displays literally.
+    "markdown-it-py==4.3.0",
     # Mutation testing (scripts/mutation.py); runs on Linux and macOS only.
     "mutmut==3.8.1",
     # In the dev environment, so the git hooks' local steps see its tools.
@@ -190,7 +193,7 @@ extend-ignore-names = [
     # 326 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 124 hits: an assert compares against the literal the behaviour must
+    # 149 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
     # 84 hits: white-box tests of module-private helpers and bridge state;
@@ -292,8 +295,8 @@ reportPrivateUsage = false
 
 # --------------------------------------------------------------------------- #
 # import-linter: the package's layers, from its real import graph
-# (ui | cli -> settings -> model_manager -> parsing/provenance/io -> logger
-# -> paths). PySide6 is an external package, so it must be in the graph.
+# (ui | cli -> settings | io -> model_manager -> parsing/provenance/hardware
+# -> gguf -> logger -> paths). PySide6 is an external package, so it must be in the graph.
 # --------------------------------------------------------------------------- #
 [tool.importlinter]
 root_packages = ["docsummarizer"]
@@ -305,12 +308,14 @@ type = "layers"
 containers = ["docsummarizer"]
 exhaustive = true
 # settings validates the saved output language through the summarizer's
-# normalize_language, so it sits above model_manager.
+# normalize_language, and io_helpers writes the summarizer's result objects
+# into files, so both sit above model_manager. hardware reads model headers
+# through gguf, so gguf sits a layer below hardware.
 layers = [
     "ui | cli",
-    "settings",
+    "settings | io_helpers",
     "model_manager",
-    "document_parser | provenance | io_helpers | language | hardware | acquisition",
+    "document_parser | provenance | language | hardware | acquisition",
     "gguf",
     "logger",
     "paths",

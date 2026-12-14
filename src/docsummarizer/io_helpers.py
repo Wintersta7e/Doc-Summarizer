@@ -8,11 +8,18 @@ target and goes through `publish`, so no file is ever half-written or
 replaced unless the caller asked for that.
 """
 
+import functools
 import os
+import re
 import secrets
+import string
 import sys
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
+
+from docsummarizer.model_manager import StructuredSummary, SummaryPoint
 
 # Why a folder run left an input's output alone (shared by the CLI and GUI).
 SKIPPED_EXISTS = "summary exists"
@@ -138,3 +145,175 @@ def write_summary_docx(
         doc.save(str(tmp))
 
     return _write_and_publish(Path(output_path), write, replace=replace)
+
+
+# Every summary file format, in the order the surfaces offer them.
+EXPORT_FORMATS: tuple[str, ...] = ("txt", "md", "docx")
+
+_BlockKind = Literal["para", "point", "quote", "section"]
+_Block = tuple[_BlockKind, str]
+
+# CommonMark lets a backslash escape every ASCII punctuation character.
+_MD_PUNCTUATION = frozenset(string.punctuation)
+# CommonMark's line endings.
+_MD_LINE_END = re.compile(r"\r\n?|\n")
+# An image opener whose `!` is not already escaped: an even run of backslashes
+# before it only escapes itself.
+_MD_IMAGE = re.compile(r"(?<!\\)((?:\\\\)*)!\[")
+# What XML 1.0 cannot hold: C0 controls except tab, LF and CR, lone
+# surrogates, U+FFFE and U+FFFF. Word's XML refuses the file otherwise.
+_XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
+
+
+def format_for_path(path: Path) -> str | None:
+    """The export format `path`'s extension names, in any case; None for any other."""
+    suffix = path.suffix[1:].lower()
+    return suffix if suffix in EXPORT_FORMATS else None
+
+
+def _point_blocks(points: list[SummaryPoint]) -> list[_Block]:
+    blocks: list[_Block] = []
+    for point in points:
+        blocks.append(("point", point.text))
+        if point.citation is not None:
+            blocks.append(("quote", point.citation.quote))
+    return blocks
+
+
+def _blocks(summary: StructuredSummary) -> list[_Block]:
+    """The content a file carries, in reading order; never run metadata."""
+    if summary.degraded:
+        return [("para", summary.text)]
+    blocks: list[_Block] = []
+    if summary.lead:
+        blocks.append(("para", summary.lead))
+    if summary.sections is not None:
+        for name, points in summary.sections.items():
+            if points:
+                blocks.append(("section", name.title()))
+                blocks.extend(_point_blocks(points))
+    else:
+        blocks.extend(_point_blocks(summary.points))
+    return blocks
+
+
+def _lines(blocks: list[_Block], render: Callable[[_BlockKind, str], str]) -> list[str]:
+    """Each block rendered; a blank line before a paragraph or section, and after a paragraph."""
+    lines: list[str] = []
+    previous: _BlockKind | None = None
+    for kind, text in blocks:
+        if previous is not None and (kind in {"para", "section"} or previous == "para"):
+            lines.append("")
+        lines.append(render(kind, text))
+        previous = kind
+    return lines
+
+
+def _txt_block(kind: _BlockKind, text: str) -> str:
+    if kind == "point":
+        return f"- {text}"
+    if kind == "quote":
+        return "\n".join(f"    {line}" for line in f'"{text}"'.split("\n"))
+    if kind == "section":
+        return f"{text}:"
+    return text
+
+
+def _md_literal(text: str) -> str:
+    """Document text that a CommonMark renderer displays as written."""
+    return "".join(f"\\{char}" if char in _MD_PUNCTUATION else char for char in text)
+
+
+def _md_model(text: str) -> str:
+    """Model Markdown without raw HTML, autolinks or images: a viewer fetches nothing."""
+    return _MD_IMAGE.sub(r"\1\\![", text.replace("<", "&lt;"))
+
+
+def _md_block(kind: _BlockKind, text: str) -> str:
+    if kind == "point":
+        return f"- {_md_model(text)}"
+    if kind == "quote":
+        # Leading whitespace goes first: four spaces after the marker would
+        # open an indented code block, showing every escape backslash.
+        lines = _MD_LINE_END.split(text)
+        return "\n".join(f"  > {_md_literal(line.lstrip())}" for line in lines)
+    if kind == "section":
+        return f"## {text}"
+    return _md_model(text)
+
+
+def render_summary(summary: StructuredSummary, *, source_name: str, fmt: str) -> str:
+    """Render `summary` as `txt` or `md` text: one `str`, LF line ends.
+
+    `.txt` writes model text and quotes verbatim. `.md` escapes document text
+    (quotes and `source_name`) so it displays literally, and keeps model text
+    as Markdown with its raw HTML and images defused.
+
+    Raises:
+        ValueError: For any other `fmt`; a `.docx` is only ever a file.
+    """
+    blocks = _blocks(summary)
+    if fmt == "txt":
+        body = "\n".join(_lines(blocks, _txt_block))
+        return summary_txt(source_name, body + "\n", summary.summary_type)
+    if fmt == "md":
+        header = [f"# {_md_literal(source_name)}", "", f"Type: {summary.summary_type}", ""]
+        return "\n".join([*header, *_lines(blocks, _md_block)]) + "\n"
+    msg = f"render_summary renders txt or md, not {fmt!r}"
+    raise ValueError(msg)
+
+
+def _xml_safe(text: str) -> str:
+    return _XML_ILLEGAL.sub("", text)
+
+
+def _save_docx(summary: StructuredSummary, source_name: str, path: Path) -> None:
+    # Imported lazily: only a Word export needs python-docx.
+    from docx import Document
+    from docx.shared import Cm
+
+    doc = Document()
+    _ = doc.add_heading(_xml_safe(f"Summary: {source_name}"), 0)
+    _ = doc.add_paragraph(f"Type: {summary.summary_type}")
+    for kind, text in _blocks(summary):
+        clean = _xml_safe(text)
+        if kind == "section":
+            _ = doc.add_heading(clean, 1)
+        elif kind == "point":
+            _ = doc.add_paragraph(clean, style="List Bullet")
+        elif kind == "quote":
+            quote = doc.add_paragraph()
+            quote.add_run(clean).italic = True
+            quote.paragraph_format.left_indent = Cm(1)
+        else:
+            _ = doc.add_paragraph(clean)
+    # python-docx's template names itself as author and description; the
+    # source name belongs in the body only.
+    props = doc.core_properties
+    props.author = props.comments = props.last_modified_by = ""
+    props.created = props.modified = datetime.now(UTC)
+    doc.save(str(path))
+
+
+def _save_bytes(data: bytes, path: Path) -> None:
+    _ = path.write_bytes(data)
+
+
+def export_summary(
+    path: Path, summary: StructuredSummary, *, source_name: str, fmt: str, replace: bool
+) -> bool:
+    """Write `summary` to `path` as `fmt`, through a temp file and `publish`.
+
+    `txt` and `md` are `render_summary`'s text as UTF-8 without a BOM. A
+    `docx` drops the characters XML cannot hold and blanks its identity
+    properties. Returns False when `replace` is False and `path` exists.
+
+    Raises:
+        ValueError: For a `fmt` outside `EXPORT_FORMATS`.
+    """
+    if fmt == "docx":
+        write = functools.partial(_save_docx, summary, source_name)
+    else:
+        data = render_summary(summary, source_name=source_name, fmt=fmt).encode("utf-8")
+        write = functools.partial(_save_bytes, data)
+    return _write_and_publish(path, write, replace=replace)

@@ -18,20 +18,41 @@ import socket
 import stat
 import sys
 import threading
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
 import pytest
+from markdown_it import MarkdownIt
+from markdown_it.renderer import RendererHTML
 
 from docsummarizer import cli, io_helpers
 from docsummarizer.document_parser import find_documents
-from docsummarizer.io_helpers import publish, same_file, write_summary_txt
+from docsummarizer.io_helpers import (
+    EXPORT_FORMATS,
+    export_summary,
+    format_for_path,
+    publish,
+    render_summary,
+    same_file,
+)
+from docsummarizer.model_manager import (
+    SUMMARY_TYPE_BRIEF,
+    SUMMARY_TYPE_DETAILED,
+    SUMMARY_TYPE_STRUCTURED,
+    StructuredSummary,
+    SummaryPoint,
+)
+from docsummarizer.provenance import SourceSpan
 from tests.gguf_writer import install_model
 
 _LOG = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
-    from pathlib import Path
+
+    from markdown_it.token import Token
 
 SENTINEL = b"a file the user wrote\n"
 
@@ -121,7 +142,7 @@ def test_interrupted_write_leaves_no_partial(
     target = tmp_path / "out.txt"
 
     with pytest.raises(KeyboardInterrupt):
-        _ = write_summary_txt(target, source_name="a.txt", summary="body", replace=False)
+        _ = export_summary(target, _brief("body"), source_name="a.txt", fmt="txt", replace=False)
 
     assert not target.exists()
     assert _partials(tmp_path) == []
@@ -134,9 +155,342 @@ def test_published_file_mode_matches_plain_open(tmp_path: Path) -> None:
     _ = plain.write_text("x", encoding="utf-8")
     target = tmp_path / "out.txt"
 
-    _ = write_summary_txt(target, source_name="a.txt", summary="body", replace=False)
+    _ = export_summary(target, _brief("body"), source_name="a.txt", fmt="txt", replace=False)
 
     assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
+
+
+def _brief(text: str) -> StructuredSummary:
+    return StructuredSummary(
+        SUMMARY_TYPE_BRIEF, text, [], None, text, 1, 0, cut_short=False, degraded_reason=None
+    )
+
+
+def _detailed(lead: str, points: list[SummaryPoint]) -> StructuredSummary:
+    return StructuredSummary(
+        SUMMARY_TYPE_DETAILED, lead, points, None, lead, 1, 0, cut_short=False, degraded_reason=None
+    )
+
+
+def _structured(sections: dict[str, list[SummaryPoint]]) -> StructuredSummary:
+    return StructuredSummary(
+        SUMMARY_TYPE_STRUCTURED, None, [], sections, "", 1, 0, cut_short=False, degraded_reason=None
+    )
+
+
+def _cited(text: str, quote: str) -> SummaryPoint:
+    return SummaryPoint(text, SourceSpan(0, len(quote), quote, 1.0))
+
+
+def _docx_paragraphs(path: Path) -> list[tuple[str, str, bool]]:
+    """(style name, text, every run italic) per paragraph."""
+    from docx import Document
+
+    rows: list[tuple[str, str, bool]] = []
+    for paragraph in Document(str(path)).paragraphs:
+        style = paragraph.style.name if paragraph.style is not None else ""
+        italic = bool(paragraph.runs) and all(run.italic for run in paragraph.runs)
+        rows.append((style or "", paragraph.text, italic))
+    return rows
+
+
+# A 1 cm left indent, in the twentieths of a point Word stores.
+ONE_CM_INDENT = '<w:ind w:left="567"/>'
+
+
+def _docx_body(path: Path) -> str:
+    with zipfile.ZipFile(path) as package:
+        return package.read("word/document.xml").decode("utf-8")
+
+
+def _commonmark(source: str) -> tuple[str, list[Token]]:
+    """``source`` rendered to HTML by a CommonMark viewer, and its token stream."""
+    parser = MarkdownIt("commonmark")
+    env: dict[str, object] = {}
+    tokens = parser.parse(source, env)
+    return RendererHTML().render(tokens, parser.options, env), tokens
+
+
+AC_QUOTE = "see *x* and [a](http://203.0.113.9/p) <b>"
+AC_NAME = "_draft_ #1.txt"
+AC_MODEL = "**bold** <img src=http://203.0.113.9/i.png> ![i](http://203.0.113.9/j.png)"
+
+
+def _document_text_elements(tokens: list[Token]) -> tuple[int, int]:
+    """(elements, inline tokens inspected) inside the quote and the name heading."""
+    elements = inspected = 0
+    depth = 0
+    for token in tokens:
+        if token.type in {"blockquote_open", "heading_open"} and token.tag in {"blockquote", "h1"}:
+            depth += 1
+        elif token.type in {"blockquote_close", "heading_close"} and token.tag in {
+            "blockquote",
+            "h1",
+        }:
+            depth -= 1
+        elif depth and token.type == "inline":
+            for child in token.children or []:
+                inspected += 1
+                if child.type not in {"text", "softbreak", "hardbreak"}:
+                    elements += 1
+    return elements, inspected
+
+
+def test_md_export_displays_document_text_literally(tmp_path: Path) -> None:
+    """Catches document text or raw HTML reaching a Markdown file unescaped."""
+    summary = _detailed(AC_MODEL, [_cited("A cited point.", AC_QUOTE)])
+    md_path = tmp_path / "out.md"
+
+    assert export_summary(md_path, summary, source_name=AC_NAME, fmt="md", replace=False)
+
+    html, tokens = _commonmark(md_path.read_text(encoding="utf-8"))
+    elements, inspected = _document_text_elements(tokens)
+    images = html.count("<img")
+    _LOG.info("img=%d document-text elements=%d inspected=%d", images, elements, inspected)
+    assert images == 0
+    assert elements == 0
+    assert inspected > 0
+    assert "see *x* and [a](http://203.0.113.9/p) &lt;b&gt;" in html
+    assert "<h1>_draft_ #1.txt</h1>" in html
+    assert "<strong>bold</strong>" in html
+    assert "&lt;img src=http://203.0.113.9/i.png&gt;" in html
+    assert '<a href="http://203.0.113.9/j.png">i</a>' in html
+
+    txt_path = tmp_path / "out.txt"
+    assert export_summary(txt_path, summary, source_name=AC_NAME, fmt="txt", replace=False)
+    raw = txt_path.read_bytes()
+    assert AC_QUOTE.encode() in raw
+    assert AC_MODEL.encode() in raw
+
+
+def test_md_model_text_never_embeds_an_image() -> None:
+    """Catches an image escape that a backslash already in the model text undoes."""
+    lead = (
+        "![a](http://203.0.113.9/1.png) \\![b](http://203.0.113.9/2.png) "
+        "\\\\![c](http://203.0.113.9/3.png)"
+    )
+    html, _tokens = _commonmark(render_summary(_brief(lead), source_name="a.txt", fmt="md"))
+
+    assert "<img" not in html
+    assert html.count("<a href=") == 3
+
+
+RULE = "=" * 50
+
+
+def test_render_layout_per_format(tmp_path: Path) -> None:
+    """Catches a format whose layout drifts from the other two, or that writes run metadata."""
+    detailed = StructuredSummary(
+        SUMMARY_TYPE_DETAILED,
+        "The lead.",
+        [_cited("First point.", "Line one.\nLine two."), SummaryPoint("Uncited point.")],
+        None,
+        "The lead.",
+        parts_total=3,
+        parts_failed=1,
+        cut_short=True,
+        degraded_reason=None,
+        language="Klingon",
+    )
+    structured = _structured(
+        {
+            "PURPOSE": [_cited("Why.", "The aim.")],
+            "METHOD": [],
+            "CONCLUSIONS": [SummaryPoint("So.")],
+        }
+    )
+    degraded = StructuredSummary(
+        SUMMARY_TYPE_DETAILED,
+        None,
+        [],
+        None,
+        "Fallback prose.",
+        parts_total=2,
+        parts_failed=2,
+        cut_short=False,
+        degraded_reason="all_parts",
+    )
+
+    txt = render_summary(detailed, source_name="a.txt", fmt="txt")
+    assert txt == (
+        f"Summary of: a.txt\nType: detailed\n{RULE}\n\nThe lead.\n\n"
+        '- First point.\n    "Line one.\n    Line two."\n- Uncited point.\n'
+    )
+    assert render_summary(structured, source_name="a.txt", fmt="txt").endswith(
+        f'{RULE}\n\nPurpose:\n- Why.\n    "The aim."\n\nConclusions:\n- So.\n'
+    )
+    assert render_summary(_brief("One paragraph."), source_name="a.txt", fmt="txt").endswith(
+        f"Type: brief\n{RULE}\n\nOne paragraph.\n"
+    )
+    assert render_summary(degraded, source_name="a.txt", fmt="txt").endswith(
+        f"{RULE}\n\nFallback prose.\n"
+    )
+
+    md = render_summary(detailed, source_name="a.txt", fmt="md")
+    assert md == (
+        "# a\\.txt\n\nType: detailed\n\nThe lead.\n\n"
+        "- First point.\n  > Line one\\.\n  > Line two\\.\n- Uncited point.\n"
+    )
+    assert render_summary(structured, source_name="a.txt", fmt="md").endswith(
+        "Type: structured\n\n## Purpose\n- Why.\n  > The aim\\.\n\n## Conclusions\n- So.\n"
+    )
+    assert render_summary(degraded, source_name="a.txt", fmt="md").endswith(
+        "Type: detailed\n\nFallback prose.\n"
+    )
+    for text in (txt, md):
+        lowered = text.lower()
+        for metadata in ("klingon", "parts", "cut", "degraded", "language", "seconds"):
+            assert metadata not in lowered
+
+    detailed_docx = tmp_path / "detailed.docx"
+    assert export_summary(detailed_docx, detailed, source_name="a.txt", fmt="docx", replace=False)
+    assert _docx_paragraphs(detailed_docx) == [
+        ("Title", "Summary: a.txt", False),
+        ("Normal", "Type: detailed", False),
+        ("Normal", "The lead.", False),
+        ("List Bullet", "First point.", False),
+        ("Normal", "Line one.\nLine two.", True),
+        ("List Bullet", "Uncited point.", False),
+    ]
+    assert _docx_body(detailed_docx).count(ONE_CM_INDENT) == 1
+    structured_docx = tmp_path / "structured.docx"
+    assert export_summary(
+        structured_docx, structured, source_name="a.txt", fmt="docx", replace=False
+    )
+    assert _docx_paragraphs(structured_docx)[2:] == [
+        ("Heading 1", "Purpose", False),
+        ("List Bullet", "Why.", False),
+        ("Normal", "The aim.", True),
+        ("Heading 1", "Conclusions", False),
+        ("List Bullet", "So.", False),
+    ]
+
+    for fmt in ("docx", "pdf"):
+        with pytest.raises(ValueError, match=fmt):
+            _ = render_summary(detailed, source_name="a.txt", fmt=fmt)
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, PermissionError])
+def test_export_removes_temp_on_any_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[BaseException]
+) -> None:
+    """Catches a write that raises leaving its ``.partial`` temp behind."""
+
+    def failing_save(*_args: object, **_kwargs: object) -> NoReturn:
+        raise error
+
+    from docx.document import Document as DocxDocument
+
+    monkeypatch.setattr(DocxDocument, "save", failing_save)
+    target = tmp_path / "out.docx"
+
+    with pytest.raises(error):
+        _ = export_summary(target, _brief("body"), source_name="a.txt", fmt="docx", replace=True)
+
+    assert not target.exists()
+    assert _partials(tmp_path) == []
+
+
+@pytest.mark.parametrize("fmt", EXPORT_FORMATS)
+def test_export_create_if_absent_returns_false_when_target_exists(tmp_path: Path, fmt: str) -> None:
+    """Catches create-if-absent export replacing a file that exists."""
+    target = tmp_path / f"out.{fmt}"
+    _ = target.write_bytes(SENTINEL)
+
+    assert (
+        export_summary(target, _brief("new"), source_name="a.txt", fmt=fmt, replace=False) is False
+    )
+    assert target.read_bytes() == SENTINEL
+    assert export_summary(target, _brief("new"), source_name="a.txt", fmt=fmt, replace=True) is True
+    assert target.read_bytes() != SENTINEL
+    assert _partials(tmp_path) == []
+
+
+def test_format_for_path_is_case_insensitive() -> None:
+    """Catches an extension check that only knows lower case, or guesses a format."""
+    assert EXPORT_FORMATS == ("txt", "md", "docx")
+    assert format_for_path(Path("REPORT.DOCX")) == "docx"
+    assert format_for_path(Path("report.MD")) == "md"
+    assert format_for_path(Path("notes.Txt")) == "txt"
+    assert format_for_path(Path("x.pdf")) is None
+    assert format_for_path(Path("x")) is None
+
+
+def _xml_legal(text: str) -> str:
+    """``text`` without the code points XML 1.0's Char production excludes."""
+    return "".join(
+        c
+        for c in text
+        if c in "\t\n\r" or " " <= c <= "\ud7ff" or "\ue000" <= c <= "\ufffd" or c >= "\U00010000"
+    )
+
+
+def test_docx_drops_xml_illegal_characters(tmp_path: Path) -> None:
+    """Mutation: writing model text or quotes into the Word XML unsanitized."""
+    quote = "Form\x0cfeed\x00 and\ud800 tab\tkept\ufffe."
+    point = "Point\x01 text\uffff with \x1fcontrol\x0b."
+    summary = _detailed("Lead\x00.", [_cited(point, quote)])
+    target = tmp_path / "out.docx"
+
+    assert export_summary(target, summary, source_name="a\x07.txt", fmt="docx", replace=False)
+
+    texts = [text for _style, text, _italic in _docx_paragraphs(target)]
+    assert texts == [
+        "Summary: a.txt",
+        "Type: detailed",
+        "Lead.",
+        _xml_legal(point),
+        _xml_legal(quote),
+    ]
+    assert _xml_legal(quote) == "Formfeed and tab\tkept."
+
+
+def test_docx_core_properties_carry_no_identity(tmp_path: Path) -> None:
+    """Mutation: keeping python-docx's default core properties."""
+    target = tmp_path / "out.docx"
+    before = datetime.now(UTC).replace(microsecond=0)
+
+    assert export_summary(
+        target, _brief("Body."), source_name="private-name.txt", fmt="docx", replace=False
+    )
+
+    with zipfile.ZipFile(target) as package:
+        core = package.read("docProps/core.xml").decode("utf-8")
+    assert "python-docx" not in core
+    assert "private-name" not in core
+    from docx import Document
+
+    props = Document(str(target)).core_properties
+    assert (props.author, props.comments, props.last_modified_by) == ("", "", "")
+    assert props.created is not None
+    assert props.created == props.modified
+    assert abs((props.created - before).total_seconds()) < 60
+
+
+def test_md_quote_lines_never_open_a_code_block(tmp_path: Path) -> None:
+    """Mutation: escaping a quote line before stripping its leading whitespace.
+
+    The escapes then render literally inside an indented code block.
+    """
+    quote = "    four spaces()\n\ttab *line*\n\u00a0no-break space\n        deeper_code()"
+    target = tmp_path / "out.md"
+
+    assert export_summary(
+        target,
+        _detailed("Lead.", [_cited("Point.", quote)]),
+        source_name="a.txt",
+        fmt="md",
+        replace=False,
+    )
+
+    source = target.read_text(encoding="utf-8")
+    quote_lines = [line for line in source.split("\n") if line.startswith("  > ")]
+    _LOG.info("quote lines checked=%d: %r", len(quote_lines), quote_lines)
+    assert len(quote_lines) == 4
+    assert all(not line[4:5].isspace() for line in quote_lines)
+    html, _tokens = _commonmark(source)
+    assert "<pre" not in html
+    assert "<code" not in html
 
 
 @posix_only
