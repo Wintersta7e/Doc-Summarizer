@@ -130,13 +130,17 @@ def test_split_documents_exceed_the_split_budget() -> None:
     Catches a split context whose budget a ~2-3k-token document fits in one
     part, so the split pass measures nothing multi-part.
     """
-    max_tokens = model_manager._OUTPUT_TOKENS
-    prose = cases.SPLIT_N_CTX - max_tokens - model_manager._SCAFFOLD_TOKENS
-    json_budget = cases.SPLIT_N_CTX - max_tokens - model_manager._STRUCTURED_SCAFFOLD_TOKENS
-    _LOG.info("split budgets at %s: prose %s, json %s", cases.SPLIT_N_CTX, prose, json_budget)
+    shell = _shell(object(), cases.SPLIT_N_CTX)
+    singles = {
+        summary_type: shell._input_budget(
+            "B1" if summary_type == SUMMARY_TYPE_BRIEF else "J1", summary_type, 3
+        )
+        for summary_type in SUMMARY_TYPES
+    }
+    _LOG.info("single-pass budgets at %s: %s", cases.SPLIT_N_CTX, singles)
 
     split_docs = sorted({case.doc for case in cases.TIERS["lang"] if case.split})
-    budget = max(prose, json_budget)
+    budget = max(singles.values())
     for doc in split_docs:
         margin = cases.DOCUMENTS[doc].tokens - budget
         _LOG.info("%s: margin %s", doc, margin)
@@ -640,7 +644,7 @@ def test_case_loop_captures_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(run, "snapshot_now", counted)
 
     fake = _EvalLLM()
-    summarizer = _shell(fake, 2048)
+    summarizer = _shell(fake, 4096)
     specs = [
         run.RunSpec(cases.Case(doc, summary_type, "auto"), 0)
         for doc in ("single", "multi")
@@ -703,7 +707,7 @@ def test_case_runs_sample_at_their_own_seed(monkeypatch: pytest.MonkeyPatch) -> 
     specs = [run.RunSpec(cases.Case("multi", "brief", "auto"), seed) for seed in (0, 2)]
     texts = {"multi": _MULTI_TEXT}
     targets = {spec.case.id: metrics.Target("en", None) for spec in specs}
-    runs = run.run_cases(_shell(fake, 2048), specs, texts, targets)
+    runs = run.run_cases(_shell(fake, 4096), specs, texts, targets)
     seeds = [{call.kwargs.get("seed") for call in case_run.calls} for case_run in runs]
     _LOG.info("seeds sent per run: %s; events: %s", seeds, fake.events)
     assert seeds == [{0}, {2}]
@@ -849,13 +853,13 @@ _SMOKE_DOCS = ("zh-lit-s", "zh-mix-s", "de-lit-s", "en-lit-s", "zh-lit-m")
 def _corpus(tmp_path: Path, ids: tuple[str, ...], long: tuple[str, ...] = ()) -> Path:
     """An eval dir with project-written documents and their manifest.
 
-    zh texts are long enough to split at ``--n-ctx 2048``; a ``long`` document
+    zh texts are long enough to split at ``--n-ctx 4096``; a ``long`` document
     also splits at ``SPLIT_N_CTX``.
     """
     entries: list[dict[str, object]] = []
     for doc_id in ids:
         shape = cases.DOCUMENTS[doc_id]
-        repeats = 160 if doc_id in long else (40 if shape.label == "zh" else 3)
+        repeats = 200 if doc_id in long else (180 if shape.label == "zh" else 3)
         text = _SENTENCES[shape.label] * repeats
         script = shape.script or "Simplified"
         fields: dict[str, object] = {"script": script} if shape.label == "zh" else {}
@@ -890,7 +894,7 @@ def test_cli_smoke_tier_writes_a_complete_results_file(
 ) -> None:
     eval_dir = _corpus(tmp_path / "eval", _SMOKE_DOCS)
     argv = ["--eval-dir", str(eval_dir), "--tier", "smoke", "--model", str(_gguf(tmp_path))]
-    code = run.main([*argv, "--n-ctx", "2048"])
+    code = run.main([*argv, "--n-ctx", "4096"])
     out = capsys.readouterr().out
     _LOG.info("%s", out)
     assert code == 0
@@ -905,7 +909,7 @@ def test_cli_smoke_tier_writes_a_complete_results_file(
     assert set(run.HEADER_FIELDS) <= set(header), set(run.HEADER_FIELDS) - set(header)
     assert len(_case_runs(lines)) == 17
     assert sum(1 for line in lines if line["kind"] == "call") == eval_llm.completions
-    assert header["n_ctx"] == 2048
+    assert header["n_ctx"] == 4096
     assert header["tier"] == "smoke"
 
     for column in ("M1", "M2", "M4", "M7", "M12a"):
@@ -923,7 +927,7 @@ def test_cli_refuses_zero_and_bad_selectors(
 ) -> None:
     eval_dir = _corpus(tmp_path / "eval", _SMOKE_DOCS)
     model = _gguf(tmp_path)
-    base = ["--eval-dir", str(eval_dir), "--model", str(model), "--n-ctx", "2048"]
+    base = ["--eval-dir", str(eval_dir), "--model", str(model), "--n-ctx", "4096"]
 
     def refused(argv: list[str]) -> str:
         code = run.main(argv)
@@ -972,7 +976,7 @@ def test_cli_case_and_doc_restrict_the_run(
     ) -> list[dict[str, object]]:
         eval_dir = _corpus(tmp_path / name, ids)
         argv = ["--eval-dir", str(eval_dir), "--model", str(model), "--tier", tier, *extra]
-        assert run.main([*argv, "--n-ctx", "2048"]) == 0
+        assert run.main([*argv, "--n-ctx", "4096"]) == 0
         _ = capsys.readouterr()
         lines = _results(eval_dir)
         _LOG.info("%s: %s", extra, [line["case"] for line in _case_runs(lines)])
@@ -1044,7 +1048,7 @@ def test_repeat_scopes_to_cold_auto_runs(
 
     eval_dir = _corpus(tmp_path / "eval", _SMOKE_DOCS)
     argv = ["--eval-dir", str(eval_dir), "--model", str(_gguf(tmp_path)), "--tier", "smoke"]
-    assert run.main([*argv, "--n-ctx", "2048", "--repeat", "3"]) == 0
+    assert run.main([*argv, "--n-ctx", "4096", "--repeat", "3"]) == 0
     out = capsys.readouterr().out
     lines = _results(eval_dir)
     _LOG.info("case_run lines: %s", len(_case_runs(lines)))
@@ -1064,11 +1068,11 @@ def test_lang_tier_runs_the_split_pass(
     eval_dir = _corpus(tmp_path / "eval", cases.LANGUAGE_SET_IDS, long=("de-cred-s",))
     argv = ["--eval-dir", str(eval_dir), "--model", str(_gguf(tmp_path)), "--tier", "lang"]
     selection = ["--case", "de-cred-s", "--case", "fr-lit-s"]
-    assert run.main([*argv, *selection, "--n-ctx", "2048"]) == 0
+    assert run.main([*argv, *selection, "--n-ctx", "8192"]) == 0
     out = capsys.readouterr().out
     _LOG.info("%s", out)
     _LOG.info("builds: %s", eval_llm.built)
-    assert eval_llm.built == [2048, cases.SPLIT_N_CTX]
+    assert eval_llm.built == [8192, cases.SPLIT_N_CTX]
 
     lines = _results(eval_dir)
     header = lines[0]
@@ -1102,9 +1106,9 @@ def test_read_results_refuses_a_line_that_is_not_an_object(tmp_path: Path) -> No
 
 
 def _source(eval_dir: Path, model: Path, *extra: str) -> Path:
-    """Run the smoke tier at ``--n-ctx 2048`` and return its results file."""
+    """Run the smoke tier at ``--n-ctx 4096`` and return its results file."""
     argv = ["--eval-dir", str(eval_dir), "--model", str(model), "--tier", "smoke"]
-    assert run.main([*argv, "--n-ctx", "2048", *extra]) == 0
+    assert run.main([*argv, "--n-ctx", "4096", *extra]) == 0
     files = sorted((eval_dir / "results").glob("*.jsonl"))
     assert len(files) == 1, files
     return files[0]
@@ -2032,7 +2036,7 @@ def test_detect_none_sends_the_fallback_directive(
     def tier(name: str, *extra: str) -> list[dict[str, object]]:
         eval_dir = _corpus(tmp_path / name, _SMOKE_DOCS)
         argv = ["--eval-dir", str(eval_dir), "--model", str(model), "--tier", "smoke"]
-        adhoc_args = ["--doc", str(adhoc), "--label", "de", "--n-ctx", "2048"]
+        adhoc_args = ["--doc", str(adhoc), "--label", "de", "--n-ctx", "4096"]
         assert run.main([*argv, *adhoc_args, *extra]) == 0
         _ = capsys.readouterr()
         return _results(eval_dir)

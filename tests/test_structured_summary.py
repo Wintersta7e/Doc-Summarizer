@@ -292,7 +292,7 @@ def test_long_document_grounds_points_at_global_offsets() -> None:
     text = "\n\n".join([text] * 3)
     payload = json.dumps({"lead": "x", "points": [{"text": "central idea", "quote": marker}]})
     fake = _JsonLLM(payload)
-    s = _shell(fake, n_ctx=1024)  # forces multiple chunks
+    s = _shell(fake, n_ctx=4096)  # forces multiple chunks
 
     result = s.summarize_structured(text, SUMMARY_TYPE_DETAILED)
 
@@ -362,7 +362,7 @@ def test_detailed_map_reduce_covers_multiple_chunks() -> None:
             return _completion(content)
 
     fake = _IndexedLLM()
-    s = _shell(fake, n_ctx=1024)
+    s = _shell(fake, n_ctx=4096)
     result = s.summarize_structured(text, SUMMARY_TYPE_DETAILED)
 
     assert len(fake.calls) >= 2
@@ -386,7 +386,7 @@ def test_structured_map_reduce_grounds_sections_at_global_offsets() -> None:
         }
     )
     fake = _JsonLLM(payload)
-    s = _shell(fake, n_ctx=1024)
+    s = _shell(fake, n_ctx=4096)
     result = s.summarize_structured(text, SUMMARY_TYPE_STRUCTURED)
 
     assert len(fake.calls) >= 2
@@ -559,11 +559,13 @@ class _ResultRow:
 
 
 _MARKER = "The central claim recurs verbatim across every part of the body."
-# At n_ctx 1024 the multi-part document cuts into 6 prose parts and 5 JSON parts.
-_PROSE_PARTS = 6
+# At n_ctx 4096 the multi-part document of this many blocks cuts into 4 prose
+# parts and 5 JSON parts.
+_LONG_BLOCKS = 12
+_PROSE_PARTS = 4
 _JSON_PARTS = 5
-# Six of these overflow the prose reduce budget; two fit per part of the second pass.
-_LONG_PARTIAL = "word " * 80
+# Four of these overflow the prose reduce budget; the second pass cuts them into two parts.
+_LONG_PARTIAL = "word " * 450
 _JUNK = "not json {{{ at all"
 _EMPTY_DETAILED = json.dumps({"lead": "x", "points": []})
 
@@ -632,8 +634,8 @@ def test_result_fields_over_todays_paths() -> None:
     """
     for name, row in _RESULT_ROWS.items():
         fake = row.llm()
-        text = _multi_chunk_text(_MARKER) if row.long else _SOURCE
-        result = _shell(fake, n_ctx=1024 if row.long else 8192).summarize_structured(
+        text = _multi_chunk_text(_MARKER, _LONG_BLOCKS) if row.long else _SOURCE
+        result = _shell(fake, n_ctx=4096 if row.long else 8192).summarize_structured(
             text, row.summary_type
         )
         observed = (result.parts_total, result.parts_failed, result.degraded_reason)

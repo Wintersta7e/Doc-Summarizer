@@ -291,31 +291,6 @@ class _FakeLLM:
         return _completion(text)
 
 
-class _ContextLLM(_FakeLLM):
-    """A fake that enforces the context window the way llama.cpp does.
-
-    llama-cpp-python raises when the prompt alone fills ``n_ctx`` and silently
-    truncates the reply when prompt + max_tokens overflows it; every prompt's
-    token count is recorded so a test can assert neither happened.
-    """
-
-    def __init__(self, n_ctx: int, content: str | None = None) -> None:
-        super().__init__(content)
-        self.n_ctx: int = n_ctx
-        self.prompt_tokens: list[int] = []
-
-    @override
-    def create_chat_completion(
-        self, *, messages: Sequence[Mapping[str, str]], **kwargs: object
-    ) -> CreateChatCompletionResponse:
-        tokens = sum(len(self.tokenize(m["content"].encode("utf-8"))) for m in messages)
-        self.prompt_tokens.append(tokens)
-        if tokens >= self.n_ctx:
-            msg = f"Requested tokens ({tokens}) exceed context window of {self.n_ctx}"
-            raise ValueError(msg)
-        return super().create_chat_completion(messages=messages, **kwargs)
-
-
 def _shell(fake_llm: object, n_ctx: int = 8192) -> Summarizer:
     """Build a Summarizer without running __init__ (no llama-cpp needed)."""
     s = object.__new__(Summarizer)
@@ -445,39 +420,6 @@ def test_summarize_single_pass_uses_chat_completion() -> None:
 # --------------------------------------------------------------------------- #
 # Context budgeting: measured in the model's tokens, never guessed from chars
 # --------------------------------------------------------------------------- #
-def _cjk_document(paragraphs: int = 12) -> str:
-    """~500 CJK characters per paragraph, each tagged so its arrival is checkable."""
-    return "\n\n".join(f"第{i}段。" + "这是关于模型的内容。" * 50 for i in range(paragraphs))
-
-
-def test_summarize_budgets_cjk_text_in_tokens() -> None:
-    # CJK text costs ~1 token per character, not the ~3 of Latin text: a Chinese
-    # document that "fit" a chars-per-token estimate overflowed the real window.
-    fake = _ContextLLM(n_ctx=4096)
-    s = _shell(fake, n_ctx=4096)
-
-    _ = s.summarize(_cjk_document(), SUMMARY_TYPE_DETAILED)
-
-    assert max(fake.prompt_tokens) + 1024 <= 4096  # 1024 = summarize's default max_tokens
-    map_calls = [c for c in fake.calls if "Document:" in c["messages"][1]["content"]]
-    assert len(map_calls) > 1
-    sent = "".join(c["messages"][1]["content"] for c in map_calls)
-    assert all(f"第{i}段" in sent for i in range(12))
-
-
-def test_summarize_structured_budgets_cjk_text_in_tokens() -> None:
-    payload = json.dumps(
-        {"lead": "概述", "points": [{"text": "要点", "quote": "这是关于模型的内容。"}]}
-    )
-    fake = _ContextLLM(n_ctx=4096, content=payload)
-    s = _shell(fake, n_ctx=4096)
-
-    result = s.summarize_structured(_cjk_document(), SUMMARY_TYPE_DETAILED)
-
-    assert max(fake.prompt_tokens) + 1024 <= 4096
-    assert result.points  # the prose fallback carries no points
-
-
 def test_chunks_within_recuts_dense_regions_and_keeps_offsets() -> None:
     # The Latin half sets a ~2 chars/token average, so the first cut is too
     # coarse for the CJK half; those pieces must be cut again, offsets intact.
@@ -556,7 +498,7 @@ def test_language_survives_map_reduce() -> None:
     back to a prose map-reduce: both paths run in one request.
     """
     fake = _FakeLLM()
-    s = _shell(fake, n_ctx=2048)
+    s = _shell(fake, n_ctx=4096)
 
     para = ("word " * 80).strip()
     _ = s.summarize("\n\n".join([para] * 30), SUMMARY_TYPE_DETAILED, language="Japanese")
@@ -664,7 +606,7 @@ def test_run_stats_counts_from_perf_counters(monkeypatch: pytest.MonkeyPatch) ->
     # (c) Detailed, multi-part.
     fake = _PerfLLM(_DETAILED_JSON)
     _fake_llama_cpp(monkeypatch, fake)
-    r = _shell(fake, n_ctx=2048).summarize_structured(_bakery_document(), SUMMARY_TYPE_DETAILED)
+    r = _shell(fake, n_ctx=4096).summarize_structured(_bakery_document(), SUMMARY_TYPE_DETAILED)
     _LOG.info("calls counted: c %s", _stats(r).calls)
     assert _stats(r).calls == len(fake.calls) > 1
     _assert_counter_sums(_stats(r), fake.calls)
@@ -672,7 +614,7 @@ def test_run_stats_counts_from_perf_counters(monkeypatch: pytest.MonkeyPatch) ->
     # (d) Brief delegates to summarize(): the nested call shares the scope.
     fake = _PerfLLM()
     _fake_llama_cpp(monkeypatch, fake)
-    r = _shell(fake, n_ctx=2048).summarize_structured(_bakery_document(), SUMMARY_TYPE_BRIEF)
+    r = _shell(fake, n_ctx=4096).summarize_structured(_bakery_document(), SUMMARY_TYPE_BRIEF)
     _LOG.info("calls counted: d %s", _stats(r).calls)
     assert _stats(r).calls == len(fake.calls) > 1
     _assert_counter_sums(_stats(r), fake.calls)
@@ -766,9 +708,9 @@ def _long_document() -> str:
 _LogShape = tuple[str, str, str, "Callable[[], str]", int, str | None, bool]
 _LOG_SHAPES: list[_LogShape] = [
     ("brief-single", "structured", SUMMARY_TYPE_BRIEF, _short_document, 8192, None, True),
-    ("brief-multi", "structured", SUMMARY_TYPE_BRIEF, _long_document, 2048, None, False),
+    ("brief-multi", "structured", SUMMARY_TYPE_BRIEF, _long_document, 4096, None, False),
     ("detailed-single", "structured", SUMMARY_TYPE_DETAILED, _short_document, 8192, "json", True),
-    ("detailed-multi", "structured", SUMMARY_TYPE_DETAILED, _long_document, 2048, "json", False),
+    ("detailed-multi", "structured", SUMMARY_TYPE_DETAILED, _long_document, 4096, "json", False),
     ("fallback", "structured", SUMMARY_TYPE_DETAILED, _short_document, 8192, "not json", False),
     ("cli-prose", "prose", SUMMARY_TYPE_DETAILED, _short_document, 8192, "json", True),
 ]
@@ -868,7 +810,7 @@ def test_run_stats_partial_on_cancel_and_fallback(
         fake = _CancellingLLM(_DETAILED_JSON, after_first_chunk=after_first_chunk)
         _fake_llama_cpp(monkeypatch, fake)
         with pytest.raises(model_manager.SummarizationCancelledError):
-            _ = _shell(fake, n_ctx=2048).summarize_structured(
+            _ = _shell(fake, n_ctx=4096).summarize_structured(
                 _bakery_document(), SUMMARY_TYPE_DETAILED, should_cancel=lambda f=fake: f.flag
             )
         records = _run_stats_records(caplog)
@@ -882,7 +824,7 @@ def test_run_stats_partial_on_cancel_and_fallback(
     caplog.clear()
     fake = _PerfLLM("not json")
     _fake_llama_cpp(monkeypatch, fake)
-    result = _shell(fake, n_ctx=2048).summarize_structured(
+    result = _shell(fake, n_ctx=4096).summarize_structured(
         _bakery_document(), SUMMARY_TYPE_DETAILED
     )
     json_calls = sum(1 for c in fake.calls if "response_format" in c["kwargs"])

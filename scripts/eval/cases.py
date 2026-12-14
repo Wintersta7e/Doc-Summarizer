@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from docsummarizer.gguf import N_CTX_FLOOR
 from docsummarizer.model_manager import (
     LANGUAGE_AUTO,
     SUMMARY_TYPE_BRIEF,
@@ -83,8 +84,9 @@ EXPLICIT_CASES: tuple[tuple[str, str], ...] = (
     ("zht-lit-s", "German"),
 )
 
-# The lang tier's second pass. It stays fixed so split runs compare across the phase.
-SPLIT_N_CTX: int = 4096
+# The lang tier's second pass, at the smallest context a model loads at: the
+# app's own floor, so split runs compare across the phase and never sit below it.
+SPLIT_N_CTX: int = N_CTX_FLOOR
 
 TIER_TYPES: dict[str, tuple[str, ...]] = {
     "smoke": (SUMMARY_TYPE_BRIEF, SUMMARY_TYPE_DETAILED),

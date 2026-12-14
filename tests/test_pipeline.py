@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,7 @@ from docsummarizer import model_manager
 from docsummarizer.model_manager import (
     SUMMARY_TYPE_BRIEF,
     SUMMARY_TYPE_DETAILED,
+    SUMMARY_TYPE_STRUCTURED,
     CancelledRun,
     SummarizationCancelledError,
     Summarizer,
@@ -28,9 +30,11 @@ from tests.pipeline_fakes import (
     ScriptLLM,
     answer,
     classify,
+    document,
     long_document,
     make_summarizer,
     short_document,
+    tokens,
 )
 
 if TYPE_CHECKING:
@@ -354,3 +358,132 @@ def test_cancelled_and_fallback_run_stats_count_calls() -> None:
     assert prose_calls > 0
     assert result.run_stats is not None
     assert result.run_stats.calls == json_calls + prose_calls
+
+
+# §9.5's output budgets T(s), typed here so the test never reads the code's table.
+# Until point counts scale with length, a Detailed single pass asks for 3 points.
+_T_PROSE = {"B1": 1024, "BM": 1024, "BR": 1024, "PP": 512, "FR": 512, "F1": 1024, "FS": 1024}
+_T_JSON = {
+    ("J1", SUMMARY_TYPE_DETAILED): 256 * (3 + 1),
+    ("JM", SUMMARY_TYPE_DETAILED): 1024,
+    ("J1", SUMMARY_TYPE_STRUCTURED): 3072,
+    ("JM", SUMMARY_TYPE_STRUCTURED): 3072,
+    ("CG", SUMMARY_TYPE_DETAILED): 512,
+    ("CT", SUMMARY_TYPE_DETAILED): 512,
+    ("CG", SUMMARY_TYPE_STRUCTURED): 1024,
+    ("CT", SUMMARY_TYPE_STRUCTURED): 1024,
+}
+_SCAFFOLD = {False: 560, True: 910}  # prose, JSON (§8.5)
+_MIN_INPUT = 512
+
+
+def _expected_max_tokens(step: str, summary_type: str, n_ctx: int) -> int:
+    is_json = step in JSON_STEPS
+    wanted = _T_JSON[step, summary_type] if is_json else _T_PROSE[step]
+    return min(wanted, n_ctx - _SCAFFOLD[is_json] - _MIN_INPUT)
+
+
+def test_every_call_fits_and_carries_its_step_budget() -> None:
+    """Every completion fits the window and asks for its own step's output budget.
+
+    Mutation caught: a step passing a fixed ``max_tokens``, or an input floor
+    letting prompt + output exceed ``n_ctx``.
+    """
+    checked = 0
+    for n_ctx in (4096, 8192, 16384):
+        for path in PATHS:
+            llm = ScriptLLM(path.respond)
+            s = make_summarizer(llm, n_ctx)
+            result = s.summarize_structured(path.document(), path.summary_type)
+            for call in llm.calls:
+                step = classify(call, result.summary_type, result.parts_total)
+                max_tokens = call.kwargs["max_tokens"]
+                assert isinstance(max_tokens, int)
+                where = (n_ctx, path.label, step)
+                assert max_tokens == _expected_max_tokens(step, result.summary_type, n_ctx), where
+                assert call.prompt_tokens + max_tokens <= n_ctx, where
+                checked += 1
+    _LOG.info("calls checked: %s", checked)
+    assert checked > 0
+
+    # §9.5's derived invariants: a part that fit its JSON step fits the prose
+    # retry, and every reduce group holds at least two partials.
+    for n_ctx in range(4096, 32769, 1024):
+        s = make_summarizer(ScriptLLM(answer(JUNK_REPLY)), n_ctx)
+        for summary_type in (SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED):
+            assert s._input_budget("PP", summary_type, 3) >= s._input_budget("JM", summary_type, 3)
+            assert s._input_budget("F1", summary_type, 3) >= s._input_budget("J1", summary_type, 3)
+            pp_out = s._max_tokens("PP", summary_type, 3)
+            assert s._input_budget("FR", summary_type, 3) >= 2 * pp_out, n_ctx
+        br_out = s._max_tokens("BR", SUMMARY_TYPE_BRIEF, 3)
+        assert s._input_budget("BR", SUMMARY_TYPE_BRIEF, 3) >= 2 * br_out, n_ctx
+
+
+def _document_parts(llm: ScriptLLM, step: str, summary_type: str, k: int) -> list[str]:
+    """The document text of each ``step`` call, in call order."""
+    return [
+        call.user.split("Document:\n", 1)[1].rsplit("\n\n", 1)[0]
+        for call in llm.calls
+        if classify(call, summary_type, k) == step
+    ]
+
+
+def _token_count(text: str) -> int:
+    return len(tokens(text.encode("utf-8")))
+
+
+def test_parts_cut_at_the_map_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Parts are cut at the map step's budget, and a document fitting one map part is halved.
+
+    Mutation caught: a document longer than its single pass but within one map
+    part run as one call, or cut at a headroom-shrunk half that leaves a small
+    third part.
+    """
+    # A long document: as many parts as the map budget, less the cut headroom, needs.
+    llm = ScriptLLM(answer(DETAILED_REPLY))
+    s = make_summarizer(llm, 8192)
+    text = document(1500)
+    doc_tokens = _token_count(text)
+    budget = s._input_budget("JM", SUMMARY_TYPE_DETAILED, 3)
+    expected = math.ceil(doc_tokens / (budget * model_manager._CHUNK_HEADROOM))
+    result = s.summarize_structured(text, SUMMARY_TYPE_DETAILED)
+    parts = _document_parts(llm, "JM", SUMMARY_TYPE_DETAILED, result.parts_total)
+    _LOG.info(
+        "long: %s tokens, map budget %s, expected %s, k %s, parts %s",
+        doc_tokens,
+        budget,
+        expected,
+        len(parts),
+        [_token_count(part) for part in parts],
+    )
+    assert len(parts) == result.parts_total == expected
+    assert all(_token_count(part) <= budget for part in parts)
+
+    # A single pass asking for more points leaves less input than one map part,
+    # so a document between the two budgets is halved: exactly two map calls.
+    monkeypatch.setattr(model_manager, "_DETAILED_POINT_COUNT", 7)
+    llm = ScriptLLM(answer(DETAILED_REPLY))
+    s = make_summarizer(llm, 8192)
+    single = s._input_budget("J1", SUMMARY_TYPE_DETAILED, 7)
+    budget = s._input_budget("JM", SUMMARY_TYPE_DETAILED, 7)
+    text = document(240)
+    doc_tokens = _token_count(text)
+    assert single < doc_tokens <= budget, (single, doc_tokens, budget)
+    result = s.summarize_structured(text, SUMMARY_TYPE_DETAILED)
+    parts = _document_parts(llm, "JM", SUMMARY_TYPE_DETAILED, result.parts_total)
+    sentence = max(_token_count(part) for part in text.split(". "))
+    _LOG.info(
+        "half: %s tokens between %s and %s, k %s, parts %s",
+        doc_tokens,
+        single,
+        budget,
+        len(parts),
+        [_token_count(part) for part in parts],
+    )
+    assert len(parts) == result.parts_total == 2
+    assert all(_token_count(part) <= math.ceil(doc_tokens / 2) + sentence for part in parts)
+    assert "".join(parts).replace(" ", "") == text.replace(" ", "")
+
+    # A text with no sentence boundary (one unbroken CJK run) is cut at its middle.
+    unbroken = "字" * 11
+    assert model_manager._halves(unbroken) == [(unbroken[:6], 0), (unbroken[6:], 6)]

@@ -1125,25 +1125,16 @@ def _m12a(first: CaseRun | None, rerun: CaseRun) -> M12aScore | None:
     }
 
 
-def _counting_chunks(
+def _counting_parts(
     summarizer: Summarizer, observed: list[int]
-) -> Callable[[str, int, Callable[[str, int], list[tuple[str, int]]]], list[tuple[str, int]]]:
-    """``chunks_within``, recording the piece count of each top-level call."""
-    original = summarizer.chunks_within
-    depth = 0
+) -> Callable[[str, str], list[tuple[str, int]]]:
+    """The request's part cutter, recording how many parts it cut."""
+    original = summarizer._cut
 
-    def counting(
-        text: str, budget_tokens: int, split: Callable[[str, int], list[tuple[str, int]]]
-    ) -> list[tuple[str, int]]:
-        nonlocal depth
-        depth += 1
-        try:
-            pieces = original(text, budget_tokens, split)
-        finally:
-            depth -= 1
-        if depth == 0:
-            observed.append(len(pieces))
-        return pieces
+    def counting(text: str, summary_type: str) -> list[tuple[str, int]]:
+        parts = original(text, summary_type)
+        observed.append(len(parts))
+        return parts
 
     return counting
 
@@ -1157,7 +1148,7 @@ def _run_one(
     capture.set_seed(spec.seed)
     observed: list[int] = []
     # An instance attribute shadows the method for this run; the del below drops it.
-    vars(summarizer)["chunks_within"] = _counting_chunks(summarizer, observed)
+    vars(summarizer)["_cut"] = _counting_parts(summarizer, observed)
     result: StructuredSummary | None = None
     error: str | None = None
     start = snapshot_now()
@@ -1174,7 +1165,7 @@ def _run_one(
         error = f"{type(exc).__name__}: {exc}"  # recorded in the results file, never logged
     finally:
         end = snapshot_now()
-        del summarizer.chunks_within
+        del vars(summarizer)["_cut"]
     parts = getattr(result, "parts_total", None) or (observed[0] if observed else 0)
     return result, error, parts, count_contention(start, end)
 

@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -29,7 +30,7 @@ from huggingface_hub import hf_hub_download
 from typing_extensions import override
 
 from docsummarizer import language as _language_detection
-from docsummarizer.gguf import GgufFacts, IncompatibleModelError, inspect_gguf
+from docsummarizer.gguf import N_CTX_FLOOR, GgufFacts, IncompatibleModelError, inspect_gguf
 from docsummarizer.hardware import ComputePlan
 from docsummarizer.logger import (
     get_logger,
@@ -349,11 +350,47 @@ _CHUNK_HEADROOM = 0.9
 # (system prompt, instruction, the language directive stated twice, chat-template
 # overhead).
 _SCAFFOLD_TOKENS = 560
-# Floor on the per-chunk token budget, so a tiny n_ctx can't yield degenerate
-# one-character chunks.
+# The document room every step keeps: a step's output budget is capped so its
+# input never drops below this, and prompt plus output always fit the window.
 _MIN_CHUNK_TOKENS = 512
-# Every step's output budget, until each step gets its own.
-_OUTPUT_TOKENS = 1024
+# Each step's output budget before the window caps it, by step id. A prose step
+# asks the same of every type. J1 Detailed is absent: it scales with the points
+# it asks for. CG / CT ask for ids (Detailed) or whole points (Structured).
+# JM Structured asks for a whole Structured summary's shape until its map
+# output is measured.
+_STEP_OUTPUT_TOKENS: dict[tuple[str, str], int] = {
+    **{(step, kind): 1024 for step in ("B1", "BM", "BR", "F1", "FS") for kind in SUMMARY_TYPES},
+    **{(step, kind): 512 for step in ("PP", "FR") for kind in SUMMARY_TYPES},
+    ("JM", SUMMARY_TYPE_DETAILED): 1024,
+    ("J1", SUMMARY_TYPE_STRUCTURED): 3072,
+    ("JM", SUMMARY_TYPE_STRUCTURED): 3072,
+    ("CG", SUMMARY_TYPE_DETAILED): 512,
+    ("CT", SUMMARY_TYPE_DETAILED): 512,
+    ("CG", SUMMARY_TYPE_STRUCTURED): 1024,
+    ("CT", SUMMARY_TYPE_STRUCTURED): 1024,
+}
+# J1 Detailed's output budget per point asked, plus one for the lead.
+_TOKENS_PER_POINT = 256
+# A local file's context window at most: its trained window can be far larger
+# than the memory a summary needs.
+LOCAL_N_CTX = 8192
+
+
+def resolve_n_ctx(model_n_ctx: int, ceiling: int | None) -> int:
+    """The context a model loads at: its own, under the memory ceiling, never below the floor.
+
+    ``ceiling`` only guards against running out of memory; ``None`` means no cap.
+    A ceiling below the floor still loads at the floor.
+    """
+    capped = model_n_ctx if ceiling is None else min(model_n_ctx, ceiling)
+    return max(N_CTX_FLOOR, capped)
+
+
+def local_n_ctx(trained_ctx: int | None) -> int:
+    """A local file's context window: its trained one, capped at ``LOCAL_N_CTX``."""
+    return LOCAL_N_CTX if trained_ctx is None else min(LOCAL_N_CTX, trained_ctx)
+
+
 # A prose summary's (single, map, reduce) steps: Brief, and the fallback of a
 # document whose every part failed.
 _BRIEF_STEPS = ("B1", "BM", "BR")
@@ -849,6 +886,25 @@ def _split_into_chunks_with_offsets(text: str, max_chars: int) -> list[tuple[str
     return chunks
 
 
+def _halves(text: str) -> list[tuple[str, int]]:
+    """``text`` as two ``(part, offset)`` parts that meet at the sentence end nearest its middle.
+
+    A text with no sentence boundary is cut at its middle character.
+    """
+    middle = len(text) / 2
+    joints = [(end, start) for (_, end), (start, _) in pairwise(split_sentences(text))]
+    if not joints:
+        cut = -(-len(text) // 2)
+        return [(text[:cut], 0), (text[cut:], cut)]
+    end, start = min(joints, key=lambda joint: abs(joint[0] - middle))
+    return [(text[:end], 0), (text[start:], start)]
+
+
+def _scaffold_tokens(step: str) -> int:
+    """The tokens step ``step``'s prompt spends on everything but the document."""
+    return _STRUCTURED_SCAFFOLD_TOKENS if step in _JSON_STEPS else _SCAFFOLD_TOKENS
+
+
 def parse_structured_json(raw: str) -> dict[str, object] | None:
     """Parse a JSON object from a model response, tolerantly.
 
@@ -1266,7 +1322,14 @@ class Summarizer:
                 are summarized via map-reduce chunking.
             plan: How the load uses the machine: CPU threads and GPU offload
                 come from the compute plan, never from the caller.
+
+        Raises:
+            ValueError: ``n_ctx`` is below ``N_CTX_FLOOR``, where the step budgets
+                leave a step no room; checked before the model is built.
         """
+        if n_ctx < N_CTX_FLOOR:
+            msg = f"n_ctx {n_ctx} is below the floor of {N_CTX_FLOOR} tokens"
+            raise ValueError(msg)
         llama = _load_llama_cpp().Llama
 
         self.facts = facts
@@ -1653,16 +1716,40 @@ class Summarizer:
             _log_run_stats(req.stats.finish())
         return replace(result, run_stats=req.stats.finish(), language=resolved)
 
-    def _prose_budget(self) -> int:
-        """Document tokens one prose step's prompt has room for."""
-        return max(self.n_ctx - _OUTPUT_TOKENS - _SCAFFOLD_TOKENS, _MIN_CHUNK_TOKENS)
+    def _max_tokens(self, step: str, summary_type: str, n: int) -> int:
+        """Step ``step``'s output budget: its own, capped so the window keeps room for input.
+
+        ``n`` is the number of points a Detailed single pass asks for.
+        """
+        if (step, summary_type) == ("J1", SUMMARY_TYPE_DETAILED):
+            wanted = _TOKENS_PER_POINT * (n + 1)
+        else:
+            wanted = _STEP_OUTPUT_TOKENS[step, summary_type]
+        return min(wanted, self.n_ctx - _scaffold_tokens(step) - _MIN_CHUNK_TOKENS)
+
+    def _input_budget(self, step: str, summary_type: str, n: int) -> int:
+        """Document tokens step ``step``'s prompt has room for, beside its scaffold and output."""
+        return self.n_ctx - _scaffold_tokens(step) - self._max_tokens(step, summary_type, n)
 
     def _cut(self, text: str, summary_type: str) -> list[tuple[str, int]]:
-        """The request's parts, ``(text, offset)``: Brief at the prose budget, else the JSON one."""
+        """The request's parts, ``(text, offset)``.
+
+        One part when the document fits its single pass. Otherwise parts are cut
+        at the map step's budget, and a document that fits one map part is
+        halved: a document too long for its single pass always gets two map
+        calls, never one map call over the whole text.
+        """
         if summary_type == SUMMARY_TYPE_BRIEF:
-            return self.chunks_within(text, self._prose_budget(), _paragraph_chunks)
-        budget = max(self.n_ctx - _OUTPUT_TOKENS - _STRUCTURED_SCAFFOLD_TOKENS, _MIN_CHUNK_TOKENS)
-        return self.chunks_within(text, budget, _split_into_chunks_with_offsets)
+            single, map_step, split = "B1", "BM", _paragraph_chunks
+        else:
+            single, map_step, split = "J1", "JM", _split_into_chunks_with_offsets
+        tokens = self._count_tokens(text)
+        if tokens <= self._input_budget(single, summary_type, _DETAILED_POINT_COUNT):
+            return [(text, 0)]
+        budget = self._input_budget(map_step, summary_type, _DETAILED_POINT_COUNT)
+        if tokens <= budget:
+            return _halves(text)
+        return self.chunks_within(text, budget, split)
 
     def _run_steps(
         self, req: _Request, text: str, summary_type: str, parts: list[tuple[str, int]]
@@ -1710,7 +1797,7 @@ class Summarizer:
         if len(parts) == 1:
             text = parts[0][0]
             prompt = f"{instruction}\n\nDocument:\n{text}"
-            parsed = parse_structured_json(self._chat_json(req, "J1", prompt, fields))
+            parsed = parse_structured_json(self._chat_json(req, "J1", prompt, fields, summary_type))
             built = (
                 None
                 if parsed is None
@@ -1727,7 +1814,7 @@ class Summarizer:
         partials: list[StructuredSummary] = []
         for chunk_text, base in parts:
             prompt = f"{instruction}\n\nDocument:\n{chunk_text}"
-            parsed = parse_structured_json(self._chat_json(req, "JM", prompt, fields))
+            parsed = parse_structured_json(self._chat_json(req, "JM", prompt, fields, summary_type))
             if parsed is None:
                 req.parts_failed += 1
                 continue
@@ -1752,7 +1839,8 @@ class Summarizer:
         if req.parts_total == 1:
             summary = self._prose_once(req, "F1", text, summary_type)
         else:
-            chunks = self.chunks_within(text, self._prose_budget(), _paragraph_chunks)
+            budget = self._input_budget("PP", summary_type, _DETAILED_POINT_COUNT)
+            chunks = self.chunks_within(text, budget, _paragraph_chunks)
             summary = self._prose(
                 req, [chunk for chunk, _ in chunks], summary_type, _FALLBACK_STEPS
             )
@@ -1782,7 +1870,8 @@ class Summarizer:
         single, map_step, reduce_step = steps
         if len(chunks) == 1:
             return self._prose_once(req, single, chunks[0], summary_type)
-        budget = self._prose_budget()
+        map_budget = self._input_budget(map_step, summary_type, _DETAILED_POINT_COUNT)
+        reduce_budget = self._input_budget(reduce_step, summary_type, _DETAILED_POINT_COUNT)
         while True:
             log_info(f"Document exceeds context budget; summarizing in {len(chunks)} chunks")
             partials: list[str] = []
@@ -1790,16 +1879,20 @@ class Summarizer:
                 log_info(f"Summarizing chunk {i}/{len(chunks)} ({len(chunk)} chars)")
                 partials.append(self._prose_once(req, map_step, chunk, summary_type))
             combined = "\n\n".join(partials)
-            if self._count_tokens(combined) <= budget:
+            if self._count_tokens(combined) <= reduce_budget:
                 return self._synthesize(req, reduce_step, combined, summary_type)
             log_info("Combined section summaries still exceed budget; reducing again")
-            chunks = [chunk for chunk, _ in self.chunks_within(combined, budget, _paragraph_chunks)]
+            pieces = self.chunks_within(combined, map_budget, _paragraph_chunks)
+            chunks = [chunk for chunk, _ in pieces]
 
-    def _chat_json(self, req: _Request, step: str, user_content: str, fields: str) -> str:
+    def _chat_json(
+        self, req: _Request, step: str, user_content: str, fields: str, summary_type: str
+    ) -> str:
         """One chat completion constrained to a JSON object, with the JSON sampling.
 
         Its language directive names ``fields``, the free-text fields of the
-        requested shape, and carries the quote clause in both turns.
+        requested shape, and carries the quote clause in both turns. Its output
+        budget is the step's own for ``summary_type``.
         """
         directive = _json_language_directive(req.language, fields)
         return self._complete(
@@ -1809,13 +1902,13 @@ class Summarizer:
                 {"role": "system", "content": f"{_STRUCTURED_SYSTEM_PROMPT} {directive}"},
                 {"role": "user", "content": f"{user_content}\n\n{directive}"},
             ],
-            max_tokens=_OUTPUT_TOKENS,
+            max_tokens=self._max_tokens(step, summary_type, _DETAILED_POINT_COUNT),
         ).text
 
     def _prose_once(self, req: _Request, step: str, text: str, summary_type: str) -> str:
         """Summarize text that fits within the context window in one call."""
         instruction = _SUMMARY_INSTRUCTIONS[summary_type]
-        return self._chat(req, step, f"{instruction}\n\nDocument:\n{text}")
+        return self._chat(req, step, f"{instruction}\n\nDocument:\n{text}", summary_type)
 
     def _synthesize(self, req: _Request, step: str, partials_text: str, summary_type: str) -> str:
         """Combine per-chunk summaries into one coherent summary."""
@@ -1825,9 +1918,9 @@ class Summarizer:
             "Combine them into one coherent summary, removing redundancy.\n\n"
             f"{instruction}\n\nSection summaries:\n{partials_text}"
         )
-        return self._chat(req, step, prompt)
+        return self._chat(req, step, prompt, summary_type)
 
-    def _chat(self, req: _Request, step: str, user_content: str) -> str:
+    def _chat(self, req: _Request, step: str, user_content: str, summary_type: str) -> str:
         """Run one chat completion, applying the model's own chat template.
 
         Using ``create_chat_completion`` (rather than a raw prompt string) lets
@@ -1846,7 +1939,7 @@ class Summarizer:
                 {"role": "system", "content": f"{_SYSTEM_PROMPT} {directive}"},
                 {"role": "user", "content": f"{user_content}\n\n{directive}"},
             ],
-            max_tokens=_OUTPUT_TOKENS,
+            max_tokens=self._max_tokens(step, summary_type, _DETAILED_POINT_COUNT),
         ).text
 
     def close(self) -> None:
