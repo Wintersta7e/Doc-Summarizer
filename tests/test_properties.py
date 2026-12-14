@@ -18,10 +18,12 @@ from hypothesis import assume, given
 from hypothesis import strategies as st
 
 from docsummarizer.document_parser import _EXTRACTORS, extract_from_txt, extract_text
-from docsummarizer.io_helpers import summary_filename, write_summary_docx, write_text
+from docsummarizer.io_helpers import export_summary, summary_filename
 from docsummarizer.model_manager import (
     _MAX_LANGUAGE_LEN,
+    SUMMARY_TYPE_BRIEF,
     SUMMARY_TYPES,
+    StructuredSummary,
     _split_into_chunks,
     _split_into_chunks_with_offsets,
     normalize_language,
@@ -188,12 +190,18 @@ def test_an_export_without_replace_never_overwrites_a_file(
     target = out / f"document.pdf.detailed.{fmt}"
     _ = target.write_bytes(existing)
 
-    if fmt == "txt":
-        written = write_text(target, "a new summary", replace=False)
-    else:
-        written = write_summary_docx(
-            target, source_name="document.pdf", summary="a new summary", replace=False
-        )
+    summary = StructuredSummary(
+        SUMMARY_TYPE_BRIEF,
+        "a new summary",
+        [],
+        None,
+        "a new summary",
+        1,
+        0,
+        cut_short=False,
+        degraded_reason=None,
+    )
+    written = export_summary(target, summary, source_name="document.pdf", fmt=fmt, replace=False)
 
     assert written is False
     assert target.read_bytes() == existing

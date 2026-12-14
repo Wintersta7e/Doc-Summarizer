@@ -56,7 +56,7 @@ flowchart TD
     E --> F
     F --> G["Summary<br/>brief / detailed / structured"]
     G --> H["Provenance grounding<br/>point → source sentence"]
-    H --> I["GUI / CLI output<br/>(.txt · .docx)"]
+    H --> I["GUI / CLI output<br/>(.txt · .md · .docx)"]
 ```
 
 | Layer | Module | Responsibility |

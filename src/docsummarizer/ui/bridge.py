@@ -13,6 +13,7 @@ plain dict (a ``QVariant`` map) since QML cannot consume a frozen dataclass.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import time
@@ -28,13 +29,14 @@ from docsummarizer.acquisition import DownloadInfo, DownloadState, idle_download
 from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.hardware import ComputePlan, plan_from_request
 from docsummarizer.io_helpers import (
-    SKIPPED_APPEARED,
     SKIPPED_EXISTS,
     FolderRunRefusedError,
     PlannedOutput,
+    export_summary,
+    format_for_path,
     plan_folder_run,
-    write_summary_docx,
-    write_summary_txt,
+    step_label,
+    summarize_item,
 )
 from docsummarizer.logger import get_logger, log_debug, log_error, log_info
 from docsummarizer.model_manager import (
@@ -68,10 +70,6 @@ from docsummarizer.ui.workers import Worker
 
 class SummaryEngine(Protocol):
     """The part of ``Summarizer`` the bridge calls; previews and tests pass stand-ins."""
-
-    def summarize(self, text: str, summary_type: str, /, *, language: str) -> str:
-        """The plain-text summary of ``text``."""
-        ...
 
     def summarize_structured(
         self,
@@ -244,11 +242,18 @@ def _batch_rows(planned: list[PlannedOutput]) -> list[dict[str, object]]:
     inference: its row starts ``SKIPPED`` and the run leaves the file alone.
     """
     return [
-        {"name": p.name, "status": "SKIPPED", "tokens": 0, "reason": SKIPPED_EXISTS}
+        {"name": p.name, "status": "SKIPPED", "tokens": 0, "reason": SKIPPED_EXISTS, "step": ""}
         if p.exists
-        else {"name": p.name, "status": "QUEUED", "tokens": 0, "reason": ""}
+        else {"name": p.name, "status": "QUEUED", "tokens": 0, "reason": "", "step": ""}
         for p in planned
     ]
+
+
+def _publish_txt(item: PlannedOutput, result: StructuredSummary) -> bool:
+    """Write a Batch result to its planned ``.txt``; never replaces a file."""
+    return export_summary(
+        item.target, result, source_name=item.source.name, fmt="txt", replace=False
+    )
 
 
 # Qt takes a C++ type name where the stub types Signal's arguments as Python
@@ -919,8 +924,10 @@ class ConsoleBridge(QObject):
 
     @Slot(str)
     def saveSummary(self, file_path: str) -> None:
-        """Write the summary on screen to ``file_path``: .docx by its suffix, else .txt."""
-        as_docx = file_path.endswith(".docx")
+        """Write the summary on screen to ``file_path`` in the format its extension names.
+
+        ``.txt``, ``.md`` or ``.docx`` in any case; any other extension writes text.
+        """
         # Write the summary already on screen — never re-run inference (that both
         # wasted compute and could save text different from what the user saw,
         # and a second concurrent run is unsafe on the shared llama context).
@@ -928,27 +935,18 @@ class ConsoleBridge(QObject):
         if summary is None:
             self.toast.emit("Generate a summary first")
             return
-        path = _url_to_path(file_path)
+        path = Path(_url_to_path(file_path))
+        fmt = format_for_path(path) or "txt"
         source = self._current_file
-        summary_type = summary.summary_type
         self._set_status("Saving summary…", "ok")
 
         def work() -> None:
-            if as_docx:
-                # The save dialog already confirmed replacing an existing file,
-                # so the "already exists" result cannot occur.
-                _ = write_summary_docx(path, source_name=source, summary=summary.text, replace=True)
-            else:
-                _ = write_summary_txt(
-                    path,
-                    source_name=source,
-                    summary=summary.text,
-                    summary_type=summary_type,
-                    replace=True,
-                )
+            # The save dialog already confirmed replacing an existing file, so
+            # the "already exists" result cannot occur.
+            _ = export_summary(path, summary, source_name=source, fmt=fmt, replace=True)
 
         def done(_result: None) -> None:
-            self.toast.emit(f"Saved: {Path(path).name}")
+            self.toast.emit(f"Saved: {path.name}")
 
         self._run(work, done)
 
@@ -1004,9 +1002,11 @@ class ConsoleBridge(QObject):
 
         Each output is named ``<name>.<type>.txt``; one that already exists is
         left alone and its input skipped without inference. Maintains
-        ``batchRows`` (a list of {name, status, tokens, reason}) so the UI can
-        show per-file QUEUED → PROCESSING → DONE/FAILED/SKIPPED status as work
-        proceeds; ``reason`` says why a row was skipped.
+        ``batchRows`` (a list of {name, status, tokens, reason, step}) so the UI
+        can show per-file QUEUED → PROCESSING → DONE/FAILED/SKIPPED status as
+        work proceeds. ``reason`` says why a row was skipped or failed, or
+        carries a DONE summary's notes; ``step`` is ``"k/m"`` while a
+        many-step summary runs, else ``""``.
         """
         summarizer = self._get_summarizer()
         if summarizer is None or self._busy:
@@ -1050,10 +1050,19 @@ class ConsoleBridge(QObject):
         self._run(work, done)
 
     def _set_batch_row(self, index: int, status: str, tokens: int = 0, reason: str = "") -> None:
-        rows = [dict(r) for r in self._batch_rows]
-        rows[index].update(status=status, reason=reason)
+        changes: dict[str, object] = {"status": status, "reason": reason, "step": ""}
         if tokens:
-            rows[index]["tokens"] = tokens
+            changes["tokens"] = tokens
+        self._update_batch_row(index, **changes)
+
+    def _set_batch_step(self, index: int, progress: SummaryProgress) -> None:
+        label = step_label(progress)
+        if label != self._batch_rows[index]["step"]:
+            self._update_batch_row(index, step=label)
+
+    def _update_batch_row(self, index: int, **changes: object) -> None:
+        rows = [dict(r) for r in self._batch_rows]
+        rows[index].update(changes)
         self._batch_rows = rows
         self.batchRowsChanged.emit()
 
@@ -1071,33 +1080,25 @@ class ConsoleBridge(QObject):
         for index, item in enumerate(planned):
             if self._batch_rows[index]["status"] == "SKIPPED":  # planned skip
                 continue
-            path, target = item.source, item.target
             self._set_batch_row(index, "PROCESSING")
             self.batchProgress.emit(index, total, item.name)
-            text, error = document_parser.extract_text(str(path))
-            if error:
-                self._set_batch_row(index, "FAILED")
-                failures.append({"name": item.name, "error": error})
-                continue
-            try:
-                summary = summarizer.summarize(text, summary_type, language=language)
-                written = write_summary_txt(
-                    target,
-                    source_name=path.name,
-                    summary=summary,
-                    summary_type=summary_type,
-                    replace=False,
-                )
-                if written:
-                    self._set_batch_row(index, "DONE", max(len(summary) // 4, 1))
-                    done_count += 1
-                else:  # another writer created it after the check
-                    self._set_batch_row(index, "SKIPPED", reason=SKIPPED_APPEARED)
-            except Exception as exc:  # one bad file must not abort the batch
-                logger = get_logger()
-                logger.debug("Batch file failed", exc_info=True)
-                self._set_batch_row(index, "FAILED")
-                failures.append({"name": item.name, "error": str(exc)})
+            outcome = summarize_item(
+                summarizer,
+                item.source,
+                summary_type=summary_type,
+                language=language,
+                publish=functools.partial(_publish_txt, item),
+                on_progress=functools.partial(self._set_batch_step, index),
+            )
+            if outcome.status == "written" and outcome.result is not None:
+                tokens = max(len(outcome.result.text) // 4, 1)
+                self._set_batch_row(index, "DONE", tokens, "; ".join(outcome.notes))
+                done_count += 1
+            elif outcome.status == "skipped":  # another writer created it after the check
+                self._set_batch_row(index, "SKIPPED", reason=outcome.reason)
+            else:
+                self._set_batch_row(index, "FAILED", reason=outcome.reason)
+                failures.append({"name": item.name, "error": outcome.reason})
         return done_count, failures
 
     @Slot()

@@ -190,13 +190,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 321 hits: a test's name states the behaviour it checks; a docstring that
+    # 316 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 149 hits: an assert compares against the literal the behaviour must
+    # 152 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 84 hits: white-box tests of module-private helpers and bridge state;
+    # 85 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -238,6 +238,16 @@ extend-ignore-names = [
     "BLE001",
     # 2 hits: summarize_structured, summarize — the spec's contract signatures;
     # later plans call them by keyword.
+    "PLR0913",
+]
+"src/docsummarizer/io_helpers.py" = [
+    # 1 hit: summarize_item turns any failure of one input's summary or write
+    # into a "failed" outcome, so the rest of a Batch or CLI run goes on; it
+    # keeps the exception's class only, never its message or traceback, which
+    # can carry document text.
+    "BLE001",
+    # 1 hit: summarize_item — the spec's contract signature; later plans call
+    # it by keyword.
     "PLR0913",
 ]
 # 7 hits: sys.path must point at this checkout's src before the PySide6 and

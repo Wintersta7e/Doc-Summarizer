@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 """I/O helpers shared between the GUI and CLI.
 
-Both entry points need to write summaries to text or docx files with the
-same header format. Keeping that here means the format only has to be
-maintained in one place. Every write renders into a temp file beside its
+One item step, one renderer and one writer serve every surface: Batch, the
+CLI and Save summarize through the same entry point and write the same
+bytes for the same result. Every write renders into a temp file beside its
 target and goes through `publish`, so no file is ever half-written or
 replaced unless the caller asked for that.
 """
@@ -18,10 +18,16 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
-from docsummarizer.document_parser import SUPPORTED_EXTENSION_SET, find_documents
-from docsummarizer.model_manager import StructuredSummary, SummaryPoint
+from docsummarizer.document_parser import SUPPORTED_EXTENSION_SET, extract_text, find_documents
+from docsummarizer.logger import get_logger
+from docsummarizer.model_manager import (
+    StructuredSummary,
+    SummarizationCancelledError,
+    SummaryPoint,
+    SummaryProgress,
+)
 
 # Why a folder run left an input's output alone (shared by the CLI and GUI).
 SKIPPED_EXISTS = "summary exists"
@@ -160,9 +166,7 @@ def plan_folder_run(
     return planned
 
 
-def summary_txt(
-    source_name: str, summary: str, summary_type: str | None = None, separator_width: int = 50
-) -> str:
+def summary_txt(source_name: str, summary: str, summary_type: str | None = None) -> str:
     """Return `summary` under the standard text header.
 
     The header is:
@@ -174,59 +178,7 @@ def summary_txt(
         <summary body>
     """
     type_line = f"Type: {summary_type}\n" if summary_type else ""
-    return f"Summary of: {source_name}\n{type_line}" + "=" * separator_width + "\n\n" + summary
-
-
-def write_text(output_path: str | Path, text: str, *, replace: bool) -> bool:
-    """Write `text` to a UTF-8 file.
-
-    Returns False when `replace` is False and the file already exists.
-    """
-
-    def write(tmp: Path) -> None:
-        with tmp.open("w", encoding="utf-8") as f:
-            _ = f.write(text)
-
-    return _write_and_publish(Path(output_path), write, replace=replace)
-
-
-def write_summary_txt(
-    output_path: str | Path,
-    *,
-    source_name: str,
-    summary: str,
-    summary_type: str | None = None,
-    replace: bool,
-) -> bool:
-    """Write `summary` under the standard header (see `summary_txt`) to a UTF-8 file.
-
-    Returns False when `replace` is False and the file already exists.
-    """
-    return write_text(output_path, summary_txt(source_name, summary, summary_type), replace=replace)
-
-
-def write_summary_docx(
-    output_path: str | Path,
-    *,
-    source_name: str,
-    summary: str,
-    replace: bool,
-) -> bool:
-    """Write `summary` to a `.docx` file with `source_name` as the heading.
-
-    Returns False when `replace` is False and the file already exists.
-    """
-    # Imported lazily; python-docx is only needed when the user opts into
-    # docx output, and the CLI shouldn't pay for the import.
-    from docx import Document
-
-    def write(tmp: Path) -> None:
-        doc = Document()
-        _ = doc.add_heading(f"Summary: {source_name}", 0)
-        _ = doc.add_paragraph(summary)
-        doc.save(str(tmp))
-
-    return _write_and_publish(Path(output_path), write, replace=replace)
+    return f"Summary of: {source_name}\n{type_line}" + "=" * 50 + "\n\n" + summary
 
 
 # Every summary file format, in the order the surfaces offer them.
@@ -399,3 +351,98 @@ def export_summary(
         data = render_summary(summary, source_name=source_name, fmt=fmt).encode("utf-8")
         write = functools.partial(_save_bytes, data)
     return _write_and_publish(path, write, replace=replace)
+
+
+class ItemSummarizer(Protocol):
+    """The summarizer method the item step calls; the GUI's engine and the CLI's model have it."""
+
+    def summarize_structured(
+        self,
+        text: str,
+        summary_type: str,
+        /,
+        *,
+        should_cancel: Callable[[], bool] | None,
+        language: str,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
+    ) -> StructuredSummary:
+        """The summary of `text` with a citation per point."""
+        ...
+
+
+ItemStatus = Literal["written", "skipped", "failed", "stopped"]
+
+
+@dataclass(frozen=True)
+class ItemOutcome:
+    """What the item step did with one input.
+
+    `reason` says why an input was skipped or failed, for the user. `notes`
+    describe a written result's gaps; they go beside the file, never in it.
+    `error_class` names the exception a failure came from, never its message.
+    """
+
+    status: ItemStatus
+    reason: str
+    notes: tuple[str, ...]
+    result: StructuredSummary | None
+    error_class: str = ""
+
+
+def step_label(progress: SummaryProgress) -> str:
+    """`"k/m"`, the call in progress of a request planned at more than one; else `""`."""
+    if progress.steps <= 1:
+        return ""
+    return f"{min(progress.step + 1, progress.steps)}/{progress.steps}"
+
+
+def _notes(result: StructuredSummary) -> tuple[str, ...]:
+    notes: list[str] = []
+    if result.parts_failed:
+        notes.append(f"{result.parts_failed} of {result.parts_total} parts could not be summarized")
+    if result.degraded:
+        notes.append("the summary has no source sentences, because its points could not be built")
+    if result.cut_short:
+        notes.append("the summary was cut short at the length limit")
+    return tuple(notes)
+
+
+def summarize_item(
+    summarizer: ItemSummarizer,
+    source: Path,
+    *,
+    summary_type: str,
+    language: str,
+    publish: Callable[[StructuredSummary], bool],
+    should_cancel: Callable[[], bool] | None = None,
+    on_progress: Callable[[SummaryProgress], None] | None = None,
+) -> ItemOutcome:
+    """Extract, summarize and publish one input; the one path of Batch and the CLI.
+
+    `publish` writes or prints the result and returns False when its target
+    appeared during the run. A stop request gives `stopped`; any other
+    failure gives `failed` and leaves the rest of a run going.
+    """
+    text, error = extract_text(str(source))
+    if error:
+        return ItemOutcome("failed", error, (), None)
+    result: StructuredSummary | None = None
+    try:
+        result = summarizer.summarize_structured(
+            text,
+            summary_type,
+            should_cancel=should_cancel,
+            language=language,
+            on_progress=on_progress,
+        )
+        written = publish(result)
+    except SummarizationCancelledError:
+        return ItemOutcome("stopped", "", (), None)
+    except Exception as exc:  # one bad input must not end the run
+        error_class = type(exc).__name__
+        # The class only: an exception's message can carry document text.
+        get_logger().warning("Summarizing an input failed (%s)", error_class)
+        return ItemOutcome("failed", str(exc), (), result, error_class)
+    if not written:
+        return ItemOutcome("skipped", SKIPPED_APPEARED, (), result)
+    return ItemOutcome("written", "", _notes(result), result)

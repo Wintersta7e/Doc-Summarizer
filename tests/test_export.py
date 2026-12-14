@@ -554,13 +554,16 @@ def cli_harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CliHarness]:
         def __init__(self, *_args: object, **_kwargs: object) -> None:
             harness.constructions += 1
 
-        def summarize(self, text: str, **_options: str) -> str:
+        def summarize_structured(
+            self, text: str, summary_type: str, /, **_options: object
+        ) -> StructuredSummary:
             harness.calls += 1
+            lead = f"summary of {text}"
             if harness.hook is not None:
-                result = harness.hook(text)
-                if result is not None:
-                    return result
-            return f"summary of {text}"
+                lead = harness.hook(text) or lead
+            return StructuredSummary(
+                summary_type, lead, [], None, lead, 1, 0, cut_short=False, degraded_reason=None
+            )
 
         def close(self) -> None:
             pass
@@ -616,7 +619,7 @@ def test_folder_run_never_replaces_unchecked_files(
     mtimes = {p: p.stat().st_mtime_ns for p in (planned, user_file)}
 
     assert _run_cli(monkeypatch, str(src), "-o", str(out)) == 0
-    printed = capsys.readouterr().out
+    printed = capsys.readouterr().err
 
     identical = sum(
         p.read_bytes() == SENTINEL and p.stat().st_mtime_ns == mtimes[p] for p in mtimes
@@ -640,7 +643,7 @@ def test_named_single_input_replaces_its_output(
 
     assert _run_cli(monkeypatch, str(tmp_path / "a.txt"), "-o", str(target)) == 0
 
-    assert target.read_text(encoding="utf-8").endswith("summary of content of a.txt")
+    assert target.read_text(encoding="utf-8").endswith("summary of content of a.txt\n")
 
 
 def test_folder_run_overwrite_replaces_planned_outputs_only(
@@ -657,7 +660,7 @@ def test_folder_run_overwrite_replaces_planned_outputs_only(
 
     assert _run_cli(monkeypatch, str(src), "-o", str(out), "--overwrite") == 0
 
-    assert planned.read_text(encoding="utf-8").endswith("summary of content of c.txt")
+    assert planned.read_text(encoding="utf-8").endswith("summary of content of c.txt\n")
     assert user_file.read_bytes() == SENTINEL
     assert cli_harness.calls == 3
 
@@ -717,7 +720,7 @@ def test_folder_run_never_scans_its_outputs(
     first_calls = cli_harness.calls
     _ = capsys.readouterr()
     assert _run_cli(monkeypatch, str(src), "-o", str(out)) == 0
-    second = capsys.readouterr().out
+    second = capsys.readouterr().err
 
     _LOG.info("scanned per run: %s", scanned)
     assert scanned == [3, 3]
@@ -810,7 +813,7 @@ def test_two_writers_appeared_during_run_cli(
     assert _run_cli(monkeypatch, str(src), "-o", str(out)) == 0
 
     assert target.read_bytes() == SENTINEL
-    assert "b.md: skipped (appeared during run)" in capsys.readouterr().out
+    assert "b.md: skipped (appeared during run)" in capsys.readouterr().err
     assert _partials(out) == []
 
 
@@ -843,7 +846,7 @@ def test_two_writers_concurrent_cli(
             t.start()
         for t in threads:
             t.join(timeout=60)
-        printed = capsys.readouterr().out
+        printed = capsys.readouterr().err
 
         for name in names:
             checked += 1
@@ -851,7 +854,7 @@ def test_two_writers_concurrent_cli(
             saved = printed.count(f"Saved to: {target}")
             appeared = printed.count(f"{name}: skipped (appeared during run)")
             content = target.read_text(encoding="utf-8") if target.exists() else ""
-            enders = sum(content.endswith(f"rendered by w{i}") for i in range(2))
+            enders = sum(content.endswith(f"rendered by w{i}\n") for i in range(2))
             if (saved, appeared, enders) != (1, 1, 1) or _partials(out):
                 violations += 1
 

@@ -90,9 +90,6 @@ class _FakeSummarizer:
     ) -> StructuredSummary:
         return _sample_summary()
 
-    def summarize(self, _text: str, _summary_type: str, /, **_options: object) -> str:
-        return _sample_summary().lead or ""
-
     def close(self) -> None:
         pass
 

@@ -26,6 +26,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlEngine, QQmlExpression
 from PySide6.QtQuick import QQuickItem, QQuickWindow
 
+from docsummarizer import io_helpers
 from docsummarizer.model_manager import (
     SUMMARY_TYPE_BRIEF,
     SUMMARY_TYPE_DETAILED,
@@ -376,14 +377,19 @@ def _check_exports(app: _App, tmp_path: Path, source: Path, summary: dict[str, o
     txt = tmp_path / f"out-{summary_type}.txt"
     _save(app, txt)
     written = txt.read_text(encoding="utf-8")
+    shown = app.bridge._last_summary
+    assert shown is not None
+    assert shown.text == text
     assert written.splitlines()[:2] == [f"Summary of: {source.name}", f"Type: {summary_type}"]
-    assert written.endswith(text)
+    assert written == io_helpers.render_summary(shown, source_name=source.name, fmt="txt")
     word = tmp_path / f"out-{summary_type}.docx"
     _save(app, word)
     from docx import Document
 
     paragraphs = [paragraph.text for paragraph in Document(str(word)).paragraphs]
-    assert paragraphs == [f"Summary: {source.name}", text]
+    assert paragraphs[:2] == [f"Summary: {source.name}", f"Type: {summary_type}"]
+    assert len(paragraphs) > 2
+    assert all(paragraph in written for paragraph in paragraphs[2:])
 
 
 @pytest.mark.parametrize("suffix", sorted(_WRITERS))

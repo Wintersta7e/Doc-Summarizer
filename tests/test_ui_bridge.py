@@ -112,11 +112,6 @@ class _FakeSummarizer(SummaryEngine):
         )
 
     @override
-    def summarize(self, text: str, summary_type: str, /, *, language: str) -> str:
-        self.language = language
-        return "FAKE PLAIN SUMMARY"
-
-    @override
     def close(self) -> None:
         self.closed = True
 
@@ -601,7 +596,7 @@ _SENTINEL = b"a file the user wrote\n"
 
 
 class _CountingSummarizer(_FakeSummarizer):
-    """Counts plain summaries and runs an optional hook inside each model call."""
+    """Counts summaries and runs an optional hook inside each model call."""
 
     def __init__(self, hook: Callable[[str], None] | None = None) -> None:
         super().__init__()
@@ -609,11 +604,26 @@ class _CountingSummarizer(_FakeSummarizer):
         self.hook: Callable[[str], None] | None = hook
 
     @override
-    def summarize(self, text: str, summary_type: str, /, *, language: str) -> str:
+    def summarize_structured(
+        self,
+        text: str,
+        summary_type: str,
+        /,
+        *,
+        should_cancel: Callable[[], bool] | None,
+        language: str,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
+    ) -> StructuredSummary:
         self.calls += 1
         if self.hook is not None:
             self.hook(text)
-        return super().summarize(text, summary_type, language=language)
+        return super().summarize_structured(
+            text,
+            summary_type,
+            should_cancel=should_cancel,
+            language=language,
+            on_progress=on_progress,
+        )
 
 
 def _batch_bridge(fake: _FakeSummarizer) -> ConsoleBridge:

@@ -1,26 +1,33 @@
 # SPDX-License-Identifier: MIT
-"""DocSummarizer's command line interface, for users who prefer a terminal to the GUI."""
+"""DocSummarizer's command line interface, for users who prefer a terminal to the GUI.
+
+stdout carries summaries and nothing else; every status, progress and error
+line goes to stderr, so a summary can be piped or redirected on its own.
+"""
 
 import argparse
 import os
 import sys
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NoReturn
 
 from docsummarizer import __version__
-from docsummarizer.document_parser import extract_text, find_documents, get_document_info
+from docsummarizer.document_parser import find_documents, get_document_info
 from docsummarizer.hardware import plan_from_request
 from docsummarizer.io_helpers import (
-    SKIPPED_APPEARED,
     SKIPPED_EXISTS,
     FolderRunRefusedError,
+    export_summary,
+    format_for_path,
     plan_folder_run,
+    render_summary,
     same_file,
+    step_label,
+    summarize_item,
     summary_filename,
-    summary_txt,
-    write_text,
 )
 from docsummarizer.logger import get_logger
 from docsummarizer.model_manager import (
@@ -29,7 +36,9 @@ from docsummarizer.model_manager import (
     OUTPUT_LANGUAGES,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPES,
+    StructuredSummary,
     Summarizer,
+    SummaryProgress,
     build_model_record,
     download_model,
     get_model_path,
@@ -44,14 +53,19 @@ from docsummarizer.settings import Settings, load_settings
 _COMPLETE_PERCENT = 100
 
 
+def _status(line: str = "") -> None:
+    """Print a line that is not a summary: to stderr."""
+    print(line, file=sys.stderr)
+
+
 def print_progress(percent: float, message: str) -> None:
-    """Print progress to console."""
+    """Print download progress to stderr."""
     bar_length = 40
     filled = int(bar_length * percent / _COMPLETE_PERCENT)
     bar = "=" * filled + "-" * (bar_length - filled)
-    print(f"\r[{bar}] {percent:.1f}% - {message}", end="", flush=True)
+    print(f"\r[{bar}] {percent:.1f}% - {message}", end="", flush=True, file=sys.stderr)
     if percent >= _COMPLETE_PERCENT:
-        print()
+        _status()
 
 
 def ensure_model() -> bool:
@@ -59,16 +73,18 @@ def ensure_model() -> bool:
     if is_model_downloaded():
         return True
 
-    print(f"Model not found. Downloading {DEFAULT_MODEL.name} ({DEFAULT_MODEL.size_gb:.1f} GB)...")
-    print("This is a one-time download.\n")
+    _status(
+        f"Model not found. Downloading {DEFAULT_MODEL.name} ({DEFAULT_MODEL.size_gb:.1f} GB)..."
+    )
+    _status("This is a one-time download.\n")
 
     _path, error = download_model(progress_callback=print_progress)
 
     if error:
-        print(f"\nError: {error}")
+        _status(f"\nError: {error}")
         return False
 
-    print("Model downloaded successfully!\n")
+    _status("Model downloaded successfully!\n")
     return True
 
 
@@ -89,61 +105,70 @@ class RunOptions:
 PlannedInput = tuple[Path, Path | None, bool]
 
 
-def summarize_file(
-    filepath: str,
-    summarizer: Summarizer,
-    target: Path | None = None,
-    options: RunOptions | None = None,
-) -> Outcome:
-    """Summarize a single file into `target`, or to the console without one.
+def _publisher(
+    source: Path, target: Path | None, options: RunOptions, *, separate: bool
+) -> Callable[[StructuredSummary], bool]:
+    """Write a result to `target` in the format its extension names, or print it."""
 
-    With `options.replace` false an output that appeared since the run checked it is
-    kept and the input counts as skipped.
-    """
-    if options is None:
-        options = RunOptions()
-    info = get_document_info(filepath)
-    print(f"Processing: {info['name']} ({info['size_mb']} MB)")
-
-    text, error = extract_text(filepath)
-    if error:
-        print(f"  Error: {error}")
-        return "failed"
-
-    print(f"  Extracted {len(text)} characters")
-
-    print("  Generating summary...")
-    summary_type = options.summary_type
-    try:
-        summary = summarizer.summarize(text, summary_type=summary_type, language=options.language)
-    except Exception as e:  # one bad file must not end the run
-        logger = get_logger()
-        logger.exception("Summarizing a file failed")
-        print(f"  Error: {e!s}")
-        return "failed"
-
-    if target is None:
-        print("\n" + "=" * 60)
-        print(f"SUMMARY ({summary_type})")
-        print("=" * 60 + "\n")
-        print(summary)
-        print("\n" + "=" * 60)
-        return "written"
-
-    try:
-        written = write_text(
-            target,
-            summary_txt(info["name"], summary, summary_type, separator_width=60),
-            replace=options.replace,
+    def publish(result: StructuredSummary) -> bool:
+        if target is None:
+            rendering = render_summary(result, source_name=source.name, fmt="txt")
+            print(("\n" if separate else "") + rendering, end="")
+            return True
+        fmt = format_for_path(target) or "txt"
+        return export_summary(
+            target, result, source_name=source.name, fmt=fmt, replace=options.replace
         )
-    except OSError as e:  # e.g. a locked target; the rest of the run goes on
-        print(f"  Error: could not write {target}: {e}")
-        return "failed"
-    if not written:
-        print(f"{info['name']}: skipped ({SKIPPED_APPEARED})")
+
+    return publish
+
+
+def _step_printer() -> Callable[[SummaryProgress], None]:
+    """Print `step k/m` once per step of a request planned at more than one."""
+    shown: list[str] = []
+
+    def on_progress(progress: SummaryProgress) -> None:
+        label = step_label(progress)
+        if label and label not in shown[-1:]:
+            shown.append(label)
+            _status(f"  step {label}")
+
+    return on_progress
+
+
+def _summarize_input(
+    source: Path,
+    target: Path | None,
+    summarizer: Summarizer,
+    options: RunOptions,
+    *,
+    separate: bool,
+) -> Outcome:
+    """Summarize one input into `target`, or to stdout without one; report it on stderr."""
+    info = get_document_info(str(source))
+    _status(f"Processing: {info['name']} ({info['size_mb']} MB)")
+    outcome = summarize_item(
+        summarizer,
+        source,
+        summary_type=options.summary_type,
+        language=options.language,
+        publish=_publisher(source, target, options, separate=separate),
+        on_progress=_step_printer(),
+    )
+    if outcome.status == "written":
+        if target is not None:
+            _status(f"  Saved to: {target}")
+        if outcome.notes:
+            _status(f"  Note: {'; '.join(outcome.notes)}")
+        return "written"
+    if outcome.status == "skipped":
+        _status(f"{source.name}: skipped ({outcome.reason})")
         return "skipped"
-    print(f"  Saved to: {target}")
-    return "written"
+    if outcome.result is not None and target is not None:  # the summary ran; the write failed
+        _status(f"  Error: could not write {target}: {outcome.reason}")
+    else:
+        _status(f"  Error: {outcome.reason}")
+    return "failed"
 
 
 class CliArgs(argparse.Namespace):
@@ -188,7 +213,10 @@ Examples:
         help=f"Summary type (default: {SUMMARY_TYPE_DETAILED})",
     )
     _ = parser.add_argument(
-        "-o", "--output", help="Output file or directory (default: print to console)"
+        "-o",
+        "--output",
+        help="Output file or directory (default: print to console). A file's extension "
+        "(.txt, .md, .docx) picks its format; any other is written as text.",
     )
     # Free-form rather than `choices=`: the model handles far more languages
     # than the list the GUI offers, so any name is passed straight through.
@@ -307,7 +335,7 @@ def _plan_run(args: CliArgs, input_path: Path) -> tuple[list[PlannedInput], bool
         return _plan_folder_run(args, input_path, args.output), args.overwrite
     files = find_documents(input_path)
     if not files:
-        print(f"Error: No supported documents found in: {args.input}")
+        _status(f"Error: No supported documents found in: {args.input}")
         sys.exit(1)
     if args.output is None:
         return [(f, None, False) for f in files], True
@@ -318,13 +346,16 @@ def _run_plan(
     plan: list[PlannedInput], summarizer: Summarizer, options: RunOptions
 ) -> Counter[Outcome]:
     counts: Counter[Outcome] = Counter()
+    printed = 0  # renderings on stdout so far; a blank line goes between two
     for filepath, target, exists in plan:
         if exists:
-            print(f"{filepath.name}: skipped: {SKIPPED_EXISTS}")
+            _status(f"{filepath.name}: skipped: {SKIPPED_EXISTS}")
             counts["skipped"] += 1
         else:
-            counts[summarize_file(str(filepath), summarizer, target, options)] += 1
-        print()
+            outcome = _summarize_input(filepath, target, summarizer, options, separate=printed > 0)
+            printed += target is None and outcome == "written"
+            counts[outcome] += 1
+        _status()
     return counts
 
 
@@ -337,7 +368,7 @@ def main() -> None:
         sys.exit(1)
 
     if args.download_only:
-        print("Model is ready.")
+        _status("Model is ready.")
         sys.exit(0)
 
     if args.input is None:
@@ -345,7 +376,7 @@ def main() -> None:
 
     input_path = Path(args.input)
     if not input_path.exists():
-        print(f"Error: Path does not exist: {args.input}")
+        _status(f"Error: Path does not exist: {args.input}")
         sys.exit(1)
 
     plan, replace = _plan_run(args, input_path)
@@ -355,21 +386,21 @@ def main() -> None:
     compute = plan_from_request(request, n_threads, offload_supported=gpu_offload_supported())
     language = _resolve_language(args, settings)
 
-    print(f"Loading model ({'GPU' if compute.n_gpu_layers else 'CPU'})...")
+    _status(f"Loading model ({'GPU' if compute.n_gpu_layers else 'CPU'})...")
     record = build_model_record(get_model_path(), DEFAULT_MODEL)
     if record.facts is None:
-        print(f"Error loading model: {record.refusal or 'model file missing'}")
+        _status(f"Error loading model: {record.refusal or 'model file missing'}")
         sys.exit(1)
     try:
         summarizer = summarizer_factory(record, compute, DEFAULT_MODEL.n_ctx)
     except Exception as e:  # the native loader's errors have no common base
         logger = get_logger()
         logger.exception("Loading the model failed")
-        print(f"Error loading model: {e}")
+        _status(f"Error loading model: {e}")
         sys.exit(1)
 
-    print(f"Model loaded. Processing {len(plan)} file(s)...")
-    print(
+    _status(f"Model loaded. Processing {len(plan)} file(s)...")
+    _status(
         "Summary language: "
         + ("matching each document" if language == LANGUAGE_AUTO else language)
         + "\n"
@@ -380,7 +411,7 @@ def main() -> None:
     finally:
         summarizer.close()
 
-    print(
+    _status(
         f"Done. {counts['written']} written, {counts['skipped']} skipped, "
         f"{counts['failed']} failed."
     )
