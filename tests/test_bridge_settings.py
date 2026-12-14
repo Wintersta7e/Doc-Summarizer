@@ -13,6 +13,7 @@ from PySide6.QtTest import QSignalSpy
 
 from docsummarizer.settings import settings_path
 from docsummarizer.ui.bridge import ConsoleBridge
+from tests.gguf_writer import install_model
 from tests.test_ui_bridge import _FakeSummarizer
 
 _LOG = logging.getLogger(__name__)
@@ -57,7 +58,8 @@ def _on_disk() -> dict[str, object]:
 def test_setters_keep_unknown_keys() -> None:
     _write(dict(_UNKNOWN))
     bridge = _bridge()
-    bridge._set_summarizer(_FakeSummarizer())  # a loaded model, so a reload is armed
+    _ = install_model()
+    bridge.checkModel()  # a loaded model, so a reload is armed
     bridge.setAppearance("Dark")
     bridge.setOutputLanguage("German")
     bridge.toggleGpu()

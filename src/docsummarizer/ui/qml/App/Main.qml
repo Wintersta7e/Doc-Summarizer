@@ -168,7 +168,6 @@ ApplicationWindow {
         visible: shown
         onEnter: {
             win.forceFirstRun = false;
-            win.bridge.checkModel();
         }
     }
 

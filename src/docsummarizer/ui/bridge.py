@@ -17,12 +17,14 @@ import os
 import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, TypeVar, cast
+from typing import Literal, Protocol, TypeVar, cast
 
 from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QUrl, Signal, Slot
 
 from docsummarizer import document_parser
+from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.hardware import ComputePlan, plan_from_request
 from docsummarizer.io_helpers import (
     SKIPPED_APPEARED,
@@ -85,6 +87,48 @@ class SummaryEngine(Protocol):
 
 
 SummarizerFactory = Callable[[ModelRecord, ComputePlan, int], SummaryEngine]
+
+LoadTrigger = Literal["startup", "acquired", "graphics", "switch"]
+LoadPhase = Literal["idle", "building", "warming"]
+LoadErrorKind = Literal["load-failed", "out-of-memory", "refused"]
+LoadError = tuple[LoadErrorKind, str]
+
+# A new download or another model stops the running call; a graphics reload waits.
+_STOPPING_TRIGGERS: frozenset[LoadTrigger] = frozenset({"acquired", "switch"})
+# The initial load still reports through loadComplete.
+_REPORTED_TRIGGERS: frozenset[LoadTrigger] = frozenset({"startup", "acquired"})
+
+
+@dataclass(frozen=True)
+class _LoadRequest:
+    """A load waiting for the slot."""
+
+    record: ModelRecord
+    trigger: LoadTrigger
+    on_failed: Callable[[LoadError], None] | None
+    stop: bool
+
+
+@dataclass(frozen=True)
+class _LoadJob:
+    """A load building or loaded, with the key that makes a repeat request a no-op."""
+
+    request: _LoadRequest
+    key: tuple[Path, int, ComputePlan]
+
+
+def _load_key(record: ModelRecord, plan: ComputePlan) -> tuple[Path, int, ComputePlan]:
+    return (record.path.resolve(), DEFAULT_MODEL.n_ctx, plan)
+
+
+def _default_record() -> ModelRecord:
+    """The default model's record; it reads the file's header, so not on the GUI thread."""
+    return build_model_record(get_model_path(), DEFAULT_MODEL)
+
+
+def _error_text(exc: BaseException) -> str:
+    return str(exc) or type(exc).__name__
+
 
 _T = TypeVar("_T")
 
@@ -226,6 +270,14 @@ class ConsoleBridge(QObject):
         # reference, so without this the Worker (and its signals) is GC'd before
         # run() finishes and the done/failed signal is silently lost.
         self._active_workers: set[Worker] = set()
+        # The load entry point: what is loaded, building and waiting for the slot.
+        self.load_phase: LoadPhase = "idle"
+        self.load_error: LoadError | None = None
+        self._loaded: _LoadJob | None = None
+        self._inflight: _LoadJob | None = None
+        self._pending: _LoadRequest | None = None
+        self._queued: list[Callable[[], None]] = []
+        self._quitting: bool = False
         # canSummarize depends on model-ready as well as the document, but a
         # Qt Property has a single NOTIFY; re-fire docChanged on model changes so
         # the Summarize/Save buttons re-evaluate when the model finishes loading.
@@ -407,6 +459,8 @@ class ConsoleBridge(QObject):
         if self._busy != busy:
             self._busy = busy
             self.busyChanged.emit()
+        if not busy:
+            self._drain()  # the slot is free: run what waited for it
 
     def _set_status(self, text: str, color: str = "ok") -> None:
         self._status_text = text
@@ -441,54 +495,185 @@ class ConsoleBridge(QObject):
             self.reloadArmedChanged.emit()
 
     # -- model lifecycle ---------------------------------------------------- #
-    @Slot()
     def checkModel(self) -> None:
-        """Publish whether the model is downloaded, and load it when it is."""
-        if is_model_downloaded():
-            self._set_status(f"{DEFAULT_MODEL.name} ready", "ok")
-            self.loadModel()
-        else:
-            self._set_status(f"{DEFAULT_MODEL.name} not downloaded", "warn")
-        self.modelReadyChanged.emit()
+        """Publish whether the default model is on disk, and request its load when it is."""
 
-    def _build_summarizer_async(self, status: str, *, free_old: bool, emit_complete: bool) -> None:
-        """Build the model off-thread, then publish it as the active summarizer.
+        def done(record: ModelRecord) -> None:
+            if record.present:
+                self._set_status(f"{DEFAULT_MODEL.name} ready", "ok")
+            else:
+                self._set_status(f"{DEFAULT_MODEL.name} not downloaded", "warn")
+            self.request_load(record if record.present else None, "startup")
+            self.modelReadyChanged.emit()
 
-        ``free_old`` releases the current model before building so two never
-        coexist (avoids VRAM OOM on reload); ``emit_complete`` fires
-        ``loadComplete`` for the initial load.
+        self._run(_default_record, done)
+
+    def request_load(
+        self,
+        target: ModelRecord | None,
+        trigger: LoadTrigger,
+        *,
+        on_failed: Callable[[LoadError], None] | None = None,
+    ) -> None:
+        """Ask for ``target`` to become the loaded model.
+
+        One load runs at a time and one request waits for the slot; a newer
+        request replaces the waiting one. A request for what is loaded or
+        loading is a no-op. ``None`` re-requests the waiting target, else the
+        loaded one. ``on_failed`` receives the failure after ``load_error``
+        holds it.
         """
-        self._set_busy(busy=True)
-        self._set_status(status, "ok")
-        plan = plan_from_request(
+        if self._quitting:
+            return
+        if target is None:
+            current = self._pending or (self._loaded.request if self._loaded else None)
+            if current is None:
+                log_debug(f"load ({trigger}): nothing to load")
+                return
+            target = current.record
+        key = _load_key(target, self._plan())
+        if any(job is not None and job.key == key for job in (self._loaded, self._inflight)):
+            log_debug(f"load ({trigger}): already loaded or loading")
+            return
+        stop = trigger in _STOPPING_TRIGGERS or (self._pending is not None and self._pending.stop)
+        self._pending = _LoadRequest(target, trigger, on_failed, stop=stop)
+        if not self._busy:
+            self._drain()
+        elif stop:
+            self.cancelSummarize()
+
+    def release_model(self) -> None:
+        """Free the loaded model as soon as no call holds it."""
+        self._enqueue(self._unload)
+
+    def run_model_file_op(self, path: Path, op: Callable[[], None]) -> bool:
+        """Run ``op`` on a model file once nothing uses it; ``False`` = refused.
+
+        While ``path`` is being loaded or waits to be, nothing runs or queues
+        and nothing is emitted. The loaded file is unloaded first: a running
+        call is stopped and ends before that. ``op`` runs off the GUI thread,
+        holding the slot.
+        """
+        target = path.resolve()
+        loading = (self._pending, self._inflight.request if self._inflight else None)
+        if any(
+            request is not None and request.record.path.resolve() == target for request in loading
+        ):
+            log_debug("model file operation refused: the file is being loaded")
+            return False
+        unload = self._loaded is not None and self._loaded.request.record.path.resolve() == target
+        if unload:
+            self.cancelSummarize()
+
+        def run() -> None:
+            if unload:
+                self._unload()
+            self._set_busy(busy=True)
+            self._run(op, lambda _: self._set_busy(busy=False))
+
+        self._enqueue(run)
+        return True
+
+    def _plan(self) -> ComputePlan:
+        return plan_from_request(
             self._settings.gpu_mode,
             self._settings.n_threads,
             offload_supported=gpu_offload_supported(),
         )
-        if free_old:
-            self._set_summarizer(None)
 
-        def work() -> SummaryEngine:
-            record = build_model_record(get_model_path(), DEFAULT_MODEL)
-            return self._factory(record, plan, DEFAULT_MODEL.n_ctx)
+    def _enqueue(self, action: Callable[[], None]) -> None:
+        self._queued.append(action)
+        if not self._busy:
+            self._drain()
 
-        def done(summarizer: SummaryEngine) -> None:
-            self._set_summarizer(summarizer)
-            self._finish("Ready")
-            if emit_complete:
-                self._emit_load_complete(ok=True)
+    def _drain(self) -> None:
+        """With the slot free: queued releases and file ops in arrival order, then the load."""
+        while self._queued and not self._busy:
+            self._queued.pop(0)()
+        if self._pending is not None and not self._busy:
+            self._start_load_job()
 
-        self._run(work, done)
+    def _unload(self) -> None:
+        self._loaded = None
+        self._set_summarizer(None)
 
-    def _emit_load_complete(self, *, ok: bool, error: str = "") -> None:
-        self.loadComplete.emit(ok, error)
-
-    @Slot()
-    def loadModel(self) -> None:
-        """Load the downloaded model off-thread, unless busy."""
-        if self._busy or not is_model_downloaded():
+    def _start_load_job(self) -> None:
+        """Start the waiting load, re-keyed with the plan now; free the old model first."""
+        request = self._pending
+        self._pending = None
+        if request is None or self._quitting:
             return
-        self._build_summarizer_async("Loading model…", free_old=False, emit_complete=True)
+        plan = self._plan()
+        key = _load_key(request.record, plan)
+        if self._loaded is not None and self._loaded.key == key:
+            log_debug(f"load ({request.trigger}): already loaded")
+            return
+        n_ctx = key[1]
+        self._set_busy(busy=True)
+        self._inflight = _LoadJob(request, key)
+        self._set_load_phase("building")
+        self._unload()  # two models never coexist (a reload would run out of VRAM)
+        self._set_status("Reloading…" if request.trigger == "graphics" else "Loading model…", "ok")
+        self._run(
+            lambda: self._load_job_worker(request.record, plan, n_ctx), self._on_load_job_done
+        )
+
+    def _load_job_worker(
+        self, record: ModelRecord, plan: ComputePlan, n_ctx: int
+    ) -> SummaryEngine | LoadError:
+        """Build the model off the GUI thread; a failure comes back as its ``LoadError``."""
+        if record.facts is None:
+            return ("refused", record.refusal or "model file missing")
+        try:
+            return self._factory(record, plan, n_ctx)
+        except MemoryError as exc:
+            return ("out-of-memory", _error_text(exc))
+        except IncompatibleModelError as exc:
+            return ("refused", _error_text(exc))
+        except Exception as exc:  # the native loader's errors have no common base
+            logger = get_logger()
+            logger.debug("Loading the model failed", exc_info=True)
+            return ("load-failed", _error_text(exc))
+
+    def _on_load_job_done(self, result: SummaryEngine | LoadError) -> None:
+        """Publish the model or record why it failed, tell the caller, then free the slot."""
+        job = self._inflight
+        self._inflight = None
+        if job is None:
+            return
+        error, model = (result, None) if isinstance(result, tuple) else (None, result)
+        if self._quitting:
+            if model is not None:
+                model.close()
+            self._set_load_phase("idle")
+            self._set_busy(busy=False)
+            return
+        if model is not None:
+            self._loaded = job
+            self._set_summarizer(model)
+        self._set_load_error(error)
+        self._set_load_phase("idle")
+        request = job.request
+        if error is not None:
+            log_error(f"Loading the model failed ({error[0]}): {error[1]}")
+            if request.on_failed is not None:
+                request.on_failed(error)
+        if request.trigger in _REPORTED_TRIGGERS:
+            self.loadComplete.emit(error is None, "" if error is None else error[1])
+        if error is None:
+            self._finish("Ready")
+        else:
+            self._finish(f"Error: {error[1]}", "error")
+
+    def _set_load_phase(self, phase: LoadPhase) -> None:
+        if self.load_phase != phase:
+            self.load_phase = phase
+            self.modelReadyChanged.emit()
+
+    def _set_load_error(self, error: LoadError | None) -> None:
+        if self.load_error != error:
+            self.load_error = error
+            self.modelReadyChanged.emit()
 
     @Slot()
     def reloadModel(self) -> None:
@@ -498,11 +683,13 @@ class ConsoleBridge(QObject):
         _ = save_settings(self._settings, "n_threads")
         self._reload_armed = False
         self.reloadArmedChanged.emit()
-        self._build_summarizer_async("Reloading…", free_old=True, emit_complete=False)
+        previous = self._loaded.request.record if self._loaded is not None else None
+        self.release_model()
+        self.request_load(previous, "graphics")
 
     @Slot()
     def beginDownload(self) -> None:
-        """Download the model off-thread, reporting progress, then load it."""
+        """Download the model off-thread, reporting progress, then request its load."""
         if self._downloading:
             return
         self._downloading = True
@@ -518,6 +705,9 @@ class ConsoleBridge(QObject):
         def work() -> tuple[Path, str | None]:
             return download_model(progress_callback=on_progress)
 
+        def acquired(record: ModelRecord) -> None:
+            self.request_load(record if record.present else None, "acquired")
+
         def done(result: tuple[Path, str | None]) -> None:
             _path, error = result
             self._downloading = False
@@ -525,10 +715,12 @@ class ConsoleBridge(QObject):
             if error:
                 self._set_status(error, "error")
                 self.toast.emit("Download failed")
-            else:
-                self._set_status("Model downloaded", "ok")
-                self.modelReadyChanged.emit()
-                self.loadModel()
+                return
+            self._set_status("Model downloaded", "ok")
+            self.modelReadyChanged.emit()
+            nothing_loaded = self._get_summarizer() is None
+            if nothing_loaded and self._inflight is None and self._pending is None:
+                self._run(_default_record, acquired)
 
         self._run(work, done)
 
@@ -831,9 +1023,12 @@ class ConsoleBridge(QObject):
 
     @Slot()
     def shutdown(self) -> None:
-        """Release the model as the app quits."""
+        """Release the model as the app quits; drop every request still waiting."""
         log_info("UI shutting down; releasing model")
-        self._set_summarizer(None)
+        self._quitting = True
+        self._pending = None
+        self._queued.clear()
+        self._unload()
 
 
 def _auto_threads() -> int:
