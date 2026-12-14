@@ -184,3 +184,171 @@ def test_reset_forgets_the_guard_state() -> None:
     hardware._STATE.guard = hardware.GuardState(suspended=True, device="gpu0")
     hardware._reset_process_state()
     assert hardware._STATE.guard is None
+
+
+_GUARD_KEYS = {"suspended_for", "device"}
+_MARKER_KEYS = {"pid", "create_time", "device"}
+
+
+def _guard_file() -> Path:
+    return _config() / "gpu-guard.json"
+
+
+def _write(path: Path, payload: object) -> None:
+    _ = path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _dead_identity() -> tuple[int, float]:
+    """A process that ran and is gone: its pid and start time."""
+    import psutil
+
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]) as child:
+        create_time = psutil.Process(child.pid).create_time()
+        child.kill()
+        _ = child.wait()
+    return child.pid, create_time
+
+
+def _marker(pid: int, create_time: float, device: str = "Card A") -> Path:
+    path = hardware._marker_path(_config(), pid)
+    _write(path, {"pid": pid, "create_time": create_time, "device": device})
+    return path
+
+
+def _infos(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+
+
+class _Counter:
+    def __init__(self) -> None:
+        self.calls: int = 0
+
+    def __call__(self) -> None:
+        self.calls += 1
+
+
+def test_dead_marker_suspends_and_is_deleted(caplog: pytest.LogCaptureFixture) -> None:
+    marker = _marker(*_dead_identity())
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        state = hardware.gpu_guard_check("9.9.9")
+    assert state == hardware.GuardState(suspended=True, device="Card A")
+    assert not marker.exists()
+    assert _read(_guard_file()) == {"suspended_for": "9.9.9", "device": "Card A"}
+    tripped = [line for line in _infos(caplog) if "GPU guard tripped" in line]
+    assert len(tripped) == 1
+    assert "Card A" in tripped[0]
+
+
+def test_reused_pid_with_other_start_time_suspends() -> None:
+    pid, create_time = hardware.process_identity()
+    marker = _marker(pid, create_time - 1.0)
+    assert hardware.gpu_guard_check("2.0.0").suspended
+    assert not marker.exists()
+
+
+def test_live_marker_is_left_alone() -> None:
+    marker = _marker(*hardware.process_identity())
+    assert hardware.gpu_guard_check("2.0.0") == hardware.GuardState(suspended=False, device=None)
+    assert marker.exists()
+    assert not _guard_file().exists()
+
+
+def test_other_version_clears_without_writing() -> None:
+    _write(_guard_file(), {"suspended_for": "1.0.0", "device": "X"})
+    before = _guard_file().read_bytes()
+    assert hardware.gpu_guard_check("2.0.0") == hardware.GuardState(suspended=False, device=None)
+    assert _guard_file().read_bytes() == before
+
+
+def test_same_version_stays_suspended() -> None:
+    _write(_guard_file(), {"suspended_for": "2.0.0", "device": "X"})
+    before = _guard_file().read_bytes()
+    assert hardware.gpu_guard_check("2.0.0") == hardware.GuardState(suspended=True, device="X")
+    assert _guard_file().read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "text", ["{nope", "[1]", "\udcff"], ids=["not-json", "not-object", "bad-utf8"]
+)
+def test_corrupt_guard_file_is_not_suspended(text: str, caplog: pytest.LogCaptureFixture) -> None:
+    _ = _guard_file().write_bytes(text.encode("utf-8", errors="surrogateescape"))
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        assert not hardware.gpu_guard_check("2.0.0").suspended
+    assert len(_warnings(caplog)) == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [[1], {"create_time": 1.0}, {"pid": 1, "create_time": "x"}],
+    ids=["list", "no-pid", "str-time"],
+)
+def test_malformed_marker_is_left_with_a_warning(
+    payload: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    marker = hardware._marker_path(_config(), 1)
+    _write(marker, payload)
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        assert not hardware.gpu_guard_check("2.0.0").suspended
+    assert marker.exists()
+    assert len(_warnings(caplog)) == 1
+
+
+def test_unrecordable_trip_keeps_markers(caplog: pytest.LogCaptureFixture) -> None:
+    _guard_file().mkdir()
+    marker = _marker(*_dead_identity())
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        state = hardware.gpu_guard_check("2.0.0")
+    assert state == hardware.GuardState(suspended=True, device="Card A")
+    assert marker.exists()
+    warnings = _warnings(caplog)
+    assert len(warnings) == 2
+    assert "not recorded" in warnings[1]
+
+
+def test_check_is_cached() -> None:
+    assert not hardware.gpu_guard_check("2.0.0").suspended
+    _write(_guard_file(), {"suspended_for": "2.0.0", "device": "X"})
+    assert not hardware.gpu_guard_check("2.0.0").suspended
+    hardware._reset_process_state()
+    assert hardware.gpu_guard_check("2.0.0").suspended
+
+
+def test_resume_on_set_c() -> None:
+    _write(_guard_file(), {"suspended_for": "2.0.0", "device": "X"})
+    assert hardware.gpu_guard_check("2.0.0").suspended
+    counter = _Counter()
+    assert hardware.resume_gpu(_report(), rearm=counter) is True
+    assert counter.calls == 1
+    assert _read(_guard_file()) == {"suspended_for": None, "device": None}
+    assert hardware.gpu_guard_check("2.0.0").suspended is False
+    with_gpu = dataclasses.replace(_report(), lib_set="vulkan", gpus=(_BIG,))
+    assert hardware.resume_gpu(with_gpu, rearm=counter) is False
+    assert counter.calls == 2
+
+
+def test_guard_survives_a_missing_or_unwritable_config(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _guard_file().mkdir()
+    counter = _Counter()
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        assert hardware.resume_gpu(_report(), rearm=counter) is True
+    assert counter.calls == 1
+    assert len(_warnings(caplog)) == 1
+    caplog.clear()
+    hardware._reset_process_state()
+    monkeypatch.setattr(hardware, "_config_dir", lambda: None)
+    assert hardware.gpu_guard_check("2.0.0") == hardware.GuardState(suspended=False, device=None)
+    assert hardware.resume_gpu(_report(), rearm=counter) is True
+    assert counter.calls == 2
+
+
+def test_guard_files_hold_only_their_keys() -> None:
+    """Catches any extra key, document content included, in the guard's files."""
+    with hardware.gpu_call_guard(_plan()):
+        assert set(_read(_markers()[0])) == _MARKER_KEYS
+    _ = _marker(*_dead_identity())
+    assert hardware.gpu_guard_check("2.0.0").suspended
+    assert set(_read(_guard_file())) == _GUARD_KEYS
+    _ = hardware.resume_gpu(_report(), rearm=_Counter())
+    assert set(_read(_guard_file())) == _GUARD_KEYS

@@ -954,3 +954,115 @@ def clear_inflight_marker() -> None:
     """
     with contextlib.suppress(OSError):
         _marker_path(app_data_dir("config"), os.getpid()).unlink(missing_ok=True)
+
+
+_GUARD_FILE = "gpu-guard.json"
+_NOT_SUSPENDED = GuardState(suspended=False, device=None)
+
+
+def _read_json_object(path: Path) -> dict[str, object] | None:
+    """A JSON object file's contents; ``None`` (with a warning) for anything else."""
+    try:
+        data = cast("object", json.loads(path.read_bytes()))
+    except (OSError, ValueError) as exc:
+        log_warning(f"{path.name} unreadable ({type(exc).__name__}); ignored")
+        return None
+    if not isinstance(data, dict):
+        log_warning(f"{path.name} is not a JSON object; ignored")
+        return None
+    return cast("dict[str, object]", data)
+
+
+def _dead_marker_devices(config: Path) -> tuple[list[Path], list[str | None]]:
+    """The in-flight markers whose process is gone, and the devices they name.
+
+    A marker without an integer pid and a numeric start time is left in place.
+    """
+    markers: list[Path] = []
+    devices: list[str | None] = []
+    for marker in sorted(config.glob(f"{_MARKER_PREFIX}*.json")):
+        data = _read_json_object(marker)
+        if data is None:
+            continue
+        pid, create_time, device = data.get("pid"), data.get("create_time"), data.get("device")
+        if not isinstance(pid, int) or not isinstance(create_time, (int, float)):
+            log_warning(f"{marker.name} has no process identity; left in place")
+            continue
+        if not process_alive(pid, create_time):
+            markers.append(marker)
+            devices.append(device if isinstance(device, str) else None)
+    return markers, devices
+
+
+def _check_guard(app_version: str) -> GuardState:
+    config = _config_dir()
+    if config is None:
+        return _NOT_SUSPENDED
+    guard_file = config / _GUARD_FILE
+    data = (_read_json_object(guard_file) if guard_file.exists() else None) or {}
+    stored = data.get("device")
+    state = _NOT_SUSPENDED
+    if data.get("suspended_for") == app_version:
+        state = GuardState(suspended=True, device=stored if isinstance(stored, str) else None)
+    markers, devices = _dead_marker_devices(config)
+    if not markers:
+        return state
+    tripped = GuardState(suspended=True, device=devices[0])
+    try:
+        _write_json_atomic(guard_file, {"suspended_for": app_version, "device": tripped.device})
+    except OSError as exc:
+        log_warning(f"GPU guard trip not recorded ({type(exc).__name__}); markers kept")
+        return tripped
+    for marker in markers:
+        with contextlib.suppress(OSError):
+            marker.unlink(missing_ok=True)
+    log_info(
+        f"GPU guard tripped: a process died inside a GPU call on {tripped.device}; "
+        f"GPU off for version {app_version}"
+    )
+    return tripped
+
+
+def gpu_guard_check(app_version: str) -> GuardState:
+    """Whether a crash inside a GPU call turned the GPU off, read once per process.
+
+    A dead process's in-flight marker suspends the GPU for ``app_version``; a
+    suspension recorded for another version no longer applies and is left
+    as it is.
+
+    Args:
+        app_version: The running app's version.
+
+    Returns:
+        The guard state, the same for the rest of the process unless
+        ``resume_gpu`` clears it.
+    """
+    with _STATE.lock:
+        if _STATE.guard is None:
+            _STATE.guard = _check_guard(app_version)
+        return _STATE.guard
+
+
+def resume_gpu(report: HardwareReport, *, rearm: Callable[[], None]) -> bool:
+    """Turn the GPU back on after a guard trip, at the user's request.
+
+    Args:
+        report: The machine as this process loaded it.
+        rearm: Re-arms the GPU library probe for the next launch.
+
+    Returns:
+        Whether a restart is needed before the GPU can be used: ``True``
+        unless this process already offers a discrete GPU.
+    """
+    config = _config_dir()
+    if config is not None:
+        try:
+            _write_json_atomic(config / _GUARD_FILE, {"suspended_for": None, "device": None})
+        except OSError as exc:
+            log_warning(f"GPU guard reset not recorded ({type(exc).__name__})")
+    rearm()
+    with _STATE.lock:
+        _STATE.guard = _NOT_SUSPENDED
+    restart = not any(gpu.kind == KIND_DISCRETE for gpu in report.gpus)
+    log_info(f"GPU resumed by the user; restart needed: {restart}")
+    return restart
