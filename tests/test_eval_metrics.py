@@ -356,7 +356,8 @@ def test_m7_hit_rate_tracks_the_production_predicate(monkeypatch: pytest.MonkeyP
     accepted = _m7_of_grounded_points()
     _LOG.info("m7 accept-all: %s hit_rate=%s", accepted, accepted.hit_rate)
     assert accepted.cited == len(_M7_QUOTES)
-    assert accepted.tight == accepted.cited - 1
+    # The span cap narrows the long sentence's citation, so every cited point is tight.
+    assert accepted.tight == accepted.cited
     assert accepted.hit_rate == accepted.tight / accepted.points
 
 

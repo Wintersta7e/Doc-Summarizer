@@ -326,3 +326,147 @@ def test_source_span_is_frozen() -> None:
     for field in dataclasses.fields(span):
         with pytest.raises(FrozenInstanceError):
             setattr(span, field.name, 3)
+
+
+# --------------------------------------------------------------------------- #
+# Sentence boundaries without whitespace, and the span cap
+# --------------------------------------------------------------------------- #
+# Fullwidth punctuation and the Urdu full stop are escaped: they read as ASCII look-alikes.
+_BOUNDARY_CASES: list[tuple[str, list[str]]] = [
+    # Full stops without a following space.
+    (
+        "今天下雨。我们在家\uff01你去吗\uff1f好",
+        ["今天下雨。", "我们在家\uff01", "你去吗\uff1f", "好"],
+    ),
+    ("見た｡次だ", ["見た｡", "次だ"]),
+    # Closing brackets and quotes after a terminator stay with its sentence.
+    ("他说\uff1a「走吧\uff01」然后离开了。", ["他说\uff1a「走吧\uff01」", "然后离开了。"]),
+    ("\uff08完。\uff09下一章”开始。”结束", ["\uff08完。\uff09", "下一章”开始。”", "结束"]),
+    # A run of terminators stays together.
+    ("真的吗\uff1f\uff01是的。。。好吧", ["真的吗\uff1f\uff01", "是的。。。", "好吧"]),
+    ("什么?\uff01对", ["什么?\uff01", "对"]),
+    # Arabic, Urdu and Devanagari stops, with and without a space after them.
+    ("هل أنت هنا؟نعم", ["هل أنت هنا؟", "نعم"]),
+    ("یہ کتاب ہے\u06d4 وہ قلم ہے\u06d4", ["یہ کتاب ہے\u06d4", "وہ قلم ہے\u06d4"]),
+    ("यह किताब है।वह कलम है॥", ["यह किताब है।", "वह कलम है॥"]),
+    # Mixed scripts: each rule where it applies.
+    ("第一句。Second one. 第三句\uff01", ["第一句。", "Second one.", "第三句\uff01"]),
+    # ASCII splits as before: abbreviations, initials and decimals stay whole,
+    # and a full stop ends a sentence only at the whitespace after it.
+    (
+        "Dr. Reed paid 3.5 dollars. A. B. Lane agreed! Was it fair, vs. last year? Yes.",
+        ["Dr. Reed paid 3.5 dollars.", "A. B. Lane agreed!", "Was it fair, vs. last year?", "Yes."],
+    ),
+    ('He said "stop." Then he left.', ['He said "stop." Then he left.']),
+    ("Version 2.0 shipped.It works", ["Version 2.0 shipped.It works"]),
+]
+
+
+def _wrapped(sentences: list[str], width: int) -> tuple[str, list[tuple[int, int]]]:
+    """``sentences`` joined with a newline after every ``width`` characters, and their spans."""
+    raw: list[str] = []
+    spans: list[tuple[int, int]] = []
+    count = 0
+    for sentence in sentences:
+        start = len(raw)
+        for char in sentence:
+            raw.append(char)
+            count += 1
+            if count % width == 0:
+                raw.append("\n")
+        end = len(raw)
+        while raw[end - 1].isspace():
+            end -= 1
+        spans.append((start, end))
+    return "".join(raw), spans
+
+
+def test_cjk_terminators_split_without_whitespace() -> None:
+    """CJK and other unspaced full stops end sentences; ASCII text splits as before.
+
+    Mutation caught: ending sentences only at whitespace after ``.!?``, which
+    makes a whole CJK document one sentence.
+    """
+    for text, expected in _BOUNDARY_CASES:
+        assert [text[s:e] for s, e in split_sentences(text)] == expected, text
+
+    sentences = [
+        f"第{i}号记录\uff1a河边的磨坊今天磨了{i}袋大麦\uff0c工人们在傍晚前清点了仓库里的存货。"
+        for i in range(170)
+    ]
+    text, spans = _wrapped(sentences, 23)
+    assert len(text) > 6000
+    target = 57
+    span = locate_quote(sentences[target], text)
+    assert span is not None
+    assert (span.start, span.end) == spans[target]
+    assert "\n" in span.quote  # the source wraps inside the sentence the quote copied whole
+
+
+_MAX_CASE_WORDS = 625  # 8 characters a word with its space: a 4,999-character text
+
+
+def _clean_words(first: int, last: int, skip: tuple[int, ...] = ()) -> str:
+    return " ".join(f"row{i:04d}" for i in range(first, last) if i not in skip)
+
+
+def _longest_block(quote: str, text: str) -> tuple[int, int]:
+    """The longest block's first ``MAX_SPAN_CHARS`` characters in ``text``, trimmed."""
+    blocks = SequenceMatcher(None, quote, text, autojunk=False).get_matching_blocks()
+    longest = max(blocks, key=lambda block: block.size)
+    start, end = longest.b, longest.b + min(longest.size, MAX_SPAN_CHARS)
+    while text[start].isspace():
+        start += 1
+    while text[end - 1].isspace():
+        end -= 1
+    return start, end
+
+
+def test_span_never_exceeds_cap() -> None:
+    """A sentence over the cap narrows to a verified window aligned on the quote.
+
+    Mutation caught: returning the whole sentence however long, which cites
+    thousands of characters for one quote.
+    """
+    # Lowercase, single-spaced ASCII: normalized text equals the raw text.
+    clean = _clean_words(0, _MAX_CASE_WORDS)
+    cases: list[tuple[str, str, str, str | None]] = [
+        # (label, text, quote, the exact span a verbatim quote must give)
+        ("verbatim", clean, _clean_words(100, 112), _clean_words(100, 112)),
+        ("two words short", clean, _clean_words(300, 340, (305, 310)), None),
+        ("over the cap", clean, _clean_words(400, 550), None),
+        ("far over the cap", clean, _clean_words(0, 300), None),
+        ("unrelated", clean, "the harbour ferry crosses without a keel", None),
+    ]
+    irregular = "".join(
+        f"Row{i:04d}" + ("\n   " if i % 7 == 6 else " ") for i in range(_MAX_CASE_WORDS)
+    )
+    verbatim = irregular[irregular.index("Row0200") : irregular.index("Row0216") - 1].strip()
+    cases.append(("verbatim, irregular spacing", irregular, verbatim, verbatim))
+    # Fullwidth digits: a wrap between two ASCII digits would normalize to a space.
+    fullwidth = str.maketrans("0123456789", "".join(chr(0xFF10 + d) for d in range(10)))
+    pieces = [f"第{i}号磨坊磨了{i}袋大麦\uff0c".translate(fullwidth) for i in range(500)]
+    cjk, spans = _wrapped(pieces, 31)
+    wanted = cjk[spans[200][0] : spans[203][1]]
+    cases.append(("verbatim CJK, wraps removed", cjk, "".join(pieces[200:204]), wanted))
+
+    located: list[str] = []
+    for label, text, quote, exact in cases:
+        assert len(text) >= 4999, label
+        assert len(split_sentences(text)) == 1, label  # one sentence: the cap must narrow it
+        span = locate_quote(quote, text)
+        located.append(f"{label}: {None if span is None else (span.start, span.end)}")
+        if span is None:
+            assert label in {"far over the cap", "unrelated"}, label
+            continue
+        assert span.quote == text[span.start : span.end], label
+        assert span.end - span.start <= MAX_SPAN_CHARS, label
+        assert is_verified_match(quote, span.quote), label
+        if exact is not None:
+            assert span.quote == exact, label
+        if text is clean:
+            block_start, block_end = _longest_block(quote, text)
+            assert span.start <= block_start, label
+            assert block_end <= span.end, label
+    _LOG.info("span cap cases: %s", located)
+    assert len(located) == len(cases)

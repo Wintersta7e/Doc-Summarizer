@@ -38,7 +38,7 @@ from docsummarizer.model_manager import (
     _Request,
     detailed_point_count,
 )
-from docsummarizer.provenance import SourceSpan, split_sentences
+from docsummarizer.provenance import SourceSpan, is_verified_match, split_sentences
 from tests.pipeline_fakes import (
     DETAILED_CT_REPLY,
     DETAILED_REPLY,
@@ -1617,3 +1617,106 @@ def test_logs_carry_counts_only(caplog: pytest.LogCaptureFixture) -> None:
     checked += len(caplog.records)
     _LOG.info("log records checked: %s", checked)
     assert checked > 0
+
+
+# §9.8.1's invariant over every point-producing path, and its one matcher.
+_SLOPPY_QUOTE = "the river mill on north bank ground 0 sacks of barley"
+_UNRELATED_QUOTE = "The harbour ferry crosses the channel without a keel."
+_FED_QUOTES = (QUOTE, _SLOPPY_QUOTE, _UNRELATED_QUOTE)
+
+
+def _quoted_points(reply: object) -> list[dict[str, object]]:
+    """The point objects of a parsed map reply that carry a quote."""
+    if not isinstance(reply, dict):
+        return []
+    fields = cast("dict[str, object]", reply)
+    entries: list[object] = []
+    points = fields.get("points")
+    if isinstance(points, list):
+        entries.extend(cast("list[object]", points))
+    sections = fields.get("sections")
+    if isinstance(sections, dict):
+        for section in cast("dict[str, object]", sections).values():
+            if isinstance(section, list):
+                entries.extend(cast("list[object]", section))
+    quoted = [cast("dict[str, object]", e) for e in entries if isinstance(e, dict)]
+    return [point for point in quoted if "quote" in point]
+
+
+def _mixed_quotes(respond: Respond, fed: dict[str, str]) -> Respond:
+    """``respond`` with each JSON reply's quotes cycled verbatim, sloppy, unrelated.
+
+    ``fed`` records the quote each point text was given.
+    """
+
+    def mixed(
+        index: int, messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]
+    ) -> str:
+        reply = respond(index, messages, kwargs)
+        if "response_format" not in kwargs:
+            return reply
+        try:
+            parsed = cast("object", json.loads(reply))
+        except json.JSONDecodeError:
+            return reply
+        for j, point in enumerate(_quoted_points(parsed)):
+            quote = _FED_QUOTES[j % len(_FED_QUOTES)]
+            assert fed.setdefault(str(point["text"]), quote) == quote
+            point["quote"] = quote
+        return json.dumps(parsed)
+
+    return mixed
+
+
+def test_every_citation_is_verified() -> None:
+    """Every citation verifiably holds its point's quote and is the document's own text.
+
+    Each path's JSON replies mix verbatim, sloppy and unrelated quotes; the
+    document starts with whitespace the runner strips, so offsets must add it back.
+
+    Mutation caught: a citation kept from an unverified sentence, or offsets
+    into the stripped text instead of the caller's.
+    """
+    checked: dict[str, int] = dict.fromkeys(_FED_QUOTES, 0)
+    uncited = 0
+    for path in PATHS:
+        fed: dict[str, str] = {}
+        text = "\n  " + path.document()
+        llm = ScriptLLM(_mixed_quotes(path.respond, fed))
+        result = make_summarizer(llm, 4096).summarize_structured(text, path.summary_type)
+        for point in _result_points(result):
+            citation = point.citation
+            if citation is None:
+                uncited += 1
+                continue
+            # A long point's text is shortened in the result; its start names it.
+            quotes = {q for fed_text, q in fed.items() if fed_text.startswith(point.text)}
+            assert len(quotes) == 1, (path.label, point.text)
+            quote = quotes.pop()
+            assert quote != _UNRELATED_QUOTE, (path.label, point.text)
+            assert is_verified_match(quote, citation.quote), (path.label, point.text)
+            assert text[citation.start : citation.end] == citation.quote, path.label
+            checked[quote] += 1
+    _LOG.info("citations checked per fed quote: %s; uncited points: %s", checked, uncited)
+    assert checked[QUOTE] > 0
+    assert checked[_SLOPPY_QUOTE] > 0
+    assert uncited > 0
+
+
+def test_one_matcher() -> None:
+    """Fuzzy matching lives only in provenance.py.
+
+    Mutation caught: a second matcher under ``src/``, which could cite what
+    the verified-match predicate rejects.
+    """
+    src = Path(__file__).resolve().parents[1] / "src"
+    names = ("SequenceMatcher", "get_matching_blocks", "find_longest_match")
+    files = sorted(src.rglob("*.py"))
+    hits: dict[str, list[str]] = {}
+    for file in files:
+        found = [name for name in names if name in file.read_text(encoding="utf-8")]
+        if found:
+            hits[file.relative_to(src).as_posix()] = found
+    _LOG.info("files scanned: %s; hits: %s", len(files), hits)
+    assert files
+    assert set(hits) == {"docsummarizer/provenance.py"}

@@ -5,8 +5,9 @@ Pure, dependency-free (stdlib only) so it is fully unit-testable without the
 LLM. The model emits a ``quote`` alongside each summary point; we re-locate
 that quote in the *full* source document by fuzzy-matching it against the
 document's sentences, and record the char offsets of the best sentence that
-verifiably contains the quote (:func:`is_verified_match`). A quote no sentence
-verifiably contains yields ``None`` — we never fabricate an offset.
+verifiably contains the quote (:func:`is_verified_match`); a sentence longer
+than ``MAX_SPAN_CHARS`` narrows to the window aligned on the quote. A quote no
+span verifiably contains yields ``None`` — we never fabricate an offset.
 """
 
 from __future__ import annotations
@@ -38,11 +39,18 @@ MAX_SPAN_CHARS = 1000
 # Unicode normalization of this file cannot fold a range endpoint).
 _CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f\uac00-\ud7af"
 _SPACE_BY_CJK = re.compile(rf"(?<=[{_CJK}])\s+|\s+(?=[{_CJK}])")
+_CJK_CHAR = re.compile(rf"[{_CJK}]")
 
-# Split on whitespace that follows sentence-terminal punctuation. Keeps the
-# terminator with the sentence it ends. Newlines count as whitespace, so this
-# also breaks on line boundaries after a full stop.
-_SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?])\s+")
+# Full stops of scripts written without a space after them (CJK, halfwidth,
+# Arabic, Urdu, Devanagari) end a sentence with or without whitespace; a run
+# of terminators and the closing quotes or brackets right after it stay with
+# the sentence. An ASCII ``.!?`` ends one only at the whitespace after it
+# (newlines included), so decimals, initials and abbreviations stay whole.
+_TERMINATORS = "\u3002\uff01\uff1f\uff61\u061f\u06d4\u0964\u0965"
+_CLOSERS = "\"'\u201d\u2019\u300d\u300f\uff09)\u3011\u300b\u3009"
+_SENTENCE_BOUNDARY = re.compile(
+    rf"[{_TERMINATORS}][{_TERMINATORS}.!?]*[{_CLOSERS}]*\s*|(?<=[.!?])\s+"
+)
 
 # A period after one of these (or after a single uppercase initial) is an
 # abbreviation, not a sentence end — splitting there would fragment a sentence
@@ -127,9 +135,10 @@ def split_sentences(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     pos = 0
     for boundary in _SENTENCE_BOUNDARY.finditer(text):
-        if _is_abbreviation_boundary(text, boundary.start()):
+        # Only the ASCII rule's match starts on whitespace; it alone can be an abbreviation dot.
+        if text[boundary.start()].isspace() and _is_abbreviation_boundary(text, boundary.start()):
             continue
-        seg_start, seg_end = _trim(text, pos, boundary.start())
+        seg_start, seg_end = _trim(text, pos, boundary.end())
         if seg_end > seg_start:
             spans.append((seg_start, seg_end))
         pos = boundary.end()
@@ -144,6 +153,34 @@ def _normalize(s: str) -> str:
     return _SPACE_BY_CJK.sub("", " ".join(s.lower().split()))
 
 
+def _normalized_with_offsets(s: str) -> tuple[str, list[int]]:
+    """``_normalize(s)`` and, for each of its characters, the index in ``s`` it came from."""
+    lowered = s.lower()  # whole-string, so a final sigma lowers as _normalize lowers it
+    chars: list[str] = []
+    owners: list[int] = []
+    gap: int | None = None  # where the whitespace run before the next character began
+    pos = 0
+    for i, raw in enumerate(s):
+        piece = lowered[pos : pos + len(raw.lower())]
+        pos += len(piece)
+        if raw.isspace():
+            if gap is None and chars:
+                gap = i
+            continue
+        if gap is not None and not (_CJK_CHAR.match(chars[-1]) or _CJK_CHAR.match(piece[0])):
+            chars.append(" ")
+            owners.append(gap)
+        gap = None
+        chars.extend(piece)
+        owners.extend([i] * len(piece))
+    return "".join(chars), owners
+
+
+def _block_sizes(normalized_quote: str, span_text: str) -> list[int]:
+    matcher = SequenceMatcher(None, normalized_quote, _normalize(span_text), autojunk=False)
+    return [block.size for block in matcher.get_matching_blocks()]
+
+
 def is_verified_match(quote: str, span_text: str) -> bool:
     """True if ``span_text`` verifiably contains ``quote``.
 
@@ -154,10 +191,25 @@ def is_verified_match(quote: str, span_text: str) -> bool:
     q = _normalize(quote)
     if len(q) < _MIN_QUOTE_CHARS:
         return False
-    matcher = SequenceMatcher(None, q, _normalize(span_text), autojunk=False)
-    sizes = [block.size for block in matcher.get_matching_blocks()]
+    sizes = _block_sizes(q, span_text)
     coverage = sum(sizes) / len(q)
     return coverage >= DEFAULT_THRESHOLD and max(sizes) >= VERIFIED_LONGEST_FRACTION * len(q)
+
+
+def _aligned_window(normalized_quote: str, text: str, start: int, end: int) -> tuple[int, int]:
+    """The window of the sentence ``text[start:end]`` aligned on the quote's longest block.
+
+    In normalized text it starts at the block's sentence offset minus its
+    quote offset and runs the quote's length, clamped to the sentence; it is
+    mapped back to offsets into ``text``, trimmed, and cut to ``MAX_SPAN_CHARS``.
+    """
+    sentence, owners = _normalized_with_offsets(text[start:end])
+    blocks = SequenceMatcher(None, normalized_quote, sentence, autojunk=False)
+    longest = max(blocks.get_matching_blocks(), key=lambda block: block.size)
+    first = max(longest.b - longest.a, 0)
+    last = min(longest.b - longest.a + len(normalized_quote), len(sentence))
+    w_start, w_end = _trim(text, start + owners[first], start + owners[last - 1] + 1)
+    return _trim(text, w_start, min(w_end, w_start + MAX_SPAN_CHARS))
 
 
 def locate_quote(
@@ -173,7 +225,9 @@ def locate_quote(
     sentence) reaches ``threshold`` are ranked by coverage, then by how tightly
     they fit; the earlier sentence wins a full tie. The first one that
     :func:`is_verified_match` accepts is returned as a :class:`SourceSpan`
-    (offsets into ``text``), otherwise ``None``. ``threshold`` can only raise
+    (offsets into ``text``), otherwise ``None``. A sentence longer than
+    ``MAX_SPAN_CHARS`` narrows to its window aligned on the quote, which must
+    pass the same check or the result is ``None``. ``threshold`` can only raise
     the coverage bar: below ``DEFAULT_THRESHOLD`` it raises ``ValueError``.
     Pass precomputed ``sentences`` to avoid re-splitting when locating many
     quotes against the same source.
@@ -201,6 +255,14 @@ def locate_quote(
     # sort is stable, so the earlier sentence wins a full tie.
     candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
     for coverage, _ratio, start, end in candidates:
-        if is_verified_match(quote, text[start:end]):
+        if not is_verified_match(quote, text[start:end]):
+            continue
+        if end - start <= MAX_SPAN_CHARS:
             return SourceSpan(start=start, end=end, quote=text[start:end], score=round(coverage, 4))
+        w_start, w_end = _aligned_window(normalized_quote, text, start, end)
+        window = text[w_start:w_end]
+        if not is_verified_match(quote, window):
+            return None
+        score = sum(_block_sizes(normalized_quote, window)) / len(normalized_quote)
+        return SourceSpan(start=w_start, end=w_end, quote=window, score=round(score, 4))
     return None
