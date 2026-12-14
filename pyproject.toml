@@ -69,6 +69,9 @@ dev = [
     "import-linter==2.17",
     "deptry==0.25.1",
     "vulture==2.16",
+    # The GGUF format's reference writer and type table: the header reader's test
+    # oracle. Frozen at the release its table was checked against, not the newest.
+    "gguf==0.19.0",
     # Mutation testing (scripts/mutation.py); runs on Linux and macOS only.
     "mutmut==3.8.1",
     # In the dev environment, so the git hooks' local steps see its tools.
@@ -184,13 +187,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 307 hits: a test's name states the behaviour it checks; a docstring that
+    # 311 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 116 hits: an assert compares against the literal the behaviour must
+    # 118 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 42 hits: white-box tests of module-private helpers and bridge state;
+    # 43 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -263,7 +266,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 57 hits: white-box tests of module-private helpers and bridge state; making
+# 59 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
@@ -296,7 +299,7 @@ layers = [
     "ui | cli",
     "settings",
     "model_manager",
-    "document_parser | provenance | io_helpers | language | hardware",
+    "document_parser | provenance | io_helpers | language | hardware | gguf",
     "logger",
     "paths",
 ]
@@ -306,6 +309,7 @@ name = "The core never imports a front end or Qt"
 type = "forbidden"
 source_modules = [
     "docsummarizer.document_parser",
+    "docsummarizer.gguf",
     "docsummarizer.hardware",
     "docsummarizer.io_helpers",
     "docsummarizer.language",

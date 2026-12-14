@@ -62,6 +62,7 @@ a = Analysis(
         "docsummarizer.ui.workers",
         "docsummarizer.cli",
         "docsummarizer.document_parser",
+        "docsummarizer.gguf",
         "docsummarizer.hardware",
         "docsummarizer.provenance",
         "docsummarizer.language",
