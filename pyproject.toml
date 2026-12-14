@@ -190,13 +190,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 316 hits: a test's name states the behaviour it checks; a docstring that
+    # 370 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 152 hits: an assert compares against the literal the behaviour must
+    # 174 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 85 hits: white-box tests of module-private helpers and bridge state;
+    # 141 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -306,7 +306,8 @@ reportPrivateUsage = false
 # --------------------------------------------------------------------------- #
 # import-linter: the package's layers, from its real import graph
 # (ui | cli -> settings | io -> model_manager -> parsing/provenance/hardware
-# -> gguf -> logger -> paths). PySide6 is an external package, so it must be in the graph.
+# -> gguf -> logger -> paths). PySide6 is an external package, so it must be
+# in the graph.
 # --------------------------------------------------------------------------- #
 [tool.importlinter]
 root_packages = ["docsummarizer"]
