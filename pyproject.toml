@@ -190,7 +190,7 @@ extend-ignore-names = [
     # 311 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 118 hits: an assert compares against the literal the behaviour must
+    # 119 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
     # 43 hits: white-box tests of module-private helpers and bridge state;

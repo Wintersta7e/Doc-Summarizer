@@ -27,6 +27,7 @@ from huggingface_hub import hf_hub_download
 from typing_extensions import override
 
 from docsummarizer import language as _language_detection
+from docsummarizer.gguf import GgufFacts, IncompatibleModelError, inspect_gguf
 from docsummarizer.logger import (
     get_logger,
     get_memory_usage_mb,
@@ -194,27 +195,132 @@ def _raise_if_cancelled(should_cancel: Callable[[], bool] | None) -> None:
         raise SummarizationCancelledError
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ModelConfig:
-    """Static metadata for a GGUF model on HuggingFace."""
+    """A pinned catalog entry: the bytes it names are identified by `sha256` at `revision`."""
 
+    id: str
+    name: str
     repo_id: str
     filename: str
-    name: str
-    size_gb: float
+    revision: str
+    sha256: str
+    size_bytes: int
+    license: str
+    n_ctx: int
+    min_ram_gb: float
+    min_vram_gb: float | None
+    peak_rss_mb: int
+    retired: bool
+
+    @property
+    def size_gb(self) -> float:
+        """The file size in decimal gigabytes."""
+        return self.size_bytes / 10**9
 
 
-# Qwen3 4B Instruct (2507 refresh): a non-thinking instruct model that, in
-# side-by-side testing, produced markedly more structured and faithful
-# summaries than the previous Mistral 7B v0.2 default while being smaller
-# (2.5 GB vs 4.4 GB) and faster. GGUFs are sourced from Unsloth, since the
-# old TheBloke repos are no longer maintained.
-DEFAULT_MODEL = ModelConfig(
-    repo_id="unsloth/Qwen3-4B-Instruct-2507-GGUF",
-    filename="Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
-    name="Qwen3 4B Instruct 2507",
-    size_gb=2.5,
+DEFAULT_MODEL_ID = "qwen3-4b-instruct-2507-q4_k_m"
+
+CATALOG: tuple[ModelConfig, ...] = (
+    # Qwen3 4B Instruct (2507 refresh): a non-thinking instruct model that, in
+    # side-by-side testing, produced markedly more structured and faithful
+    # summaries than the previous Mistral 7B v0.2 default while being smaller
+    # (2.5 GB vs 4.4 GB) and faster. GGUFs are sourced from Unsloth, since the
+    # old TheBloke repos are no longer maintained.
+    ModelConfig(
+        id=DEFAULT_MODEL_ID,
+        name="Qwen3 4B Instruct 2507",
+        repo_id="unsloth/Qwen3-4B-Instruct-2507-GGUF",
+        filename="Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        revision="a06e946bb6b655725eafa393f4a9745d460374c9",
+        sha256="3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+        size_bytes=2497281120,
+        license="Apache-2.0",
+        n_ctx=8192,
+        min_ram_gb=14.0,
+        min_vram_gb=None,
+        peak_rss_mb=5716,
+        retired=False,
+    ),
 )
+
+DEFAULT_MODEL: ModelConfig = next(entry for entry in CATALOG if entry.id == DEFAULT_MODEL_ID)
+
+
+@dataclass(frozen=True)
+class ModelRecord:
+    """One model file as the app sees it: its catalog entry, if any, and its header facts.
+
+    Attributes:
+        key: The catalog id, or the file's absolute path for a local file.
+        config: The catalog entry, or ``None`` for a local file.
+        path: Where the file is (or would be).
+        present: Whether the file exists.
+        size_bytes: The catalog size; for a local file its size on disk (0 when absent).
+        name: The display name.
+        license: The catalog license, else the header's, else ``None``.
+        facts: The header facts; ``None`` when absent or refused.
+        render: The chat-template check's verdict; ``None`` until checked.
+        refusal: Why the header was refused, as a stable code; ``None`` otherwise.
+    """
+
+    key: str
+    config: ModelConfig | None
+    path: Path
+    present: bool
+    size_bytes: int
+    name: str
+    license: str | None
+    facts: GgufFacts | None
+    render: Literal["ok", "merge_system"] | None
+    refusal: str | None
+
+
+def build_model_record(path: Path, config: ModelConfig | None) -> ModelRecord:
+    """Describe a model file: a catalog entry's or a local file's.
+
+    Args:
+        path: The file; it need not exist.
+        config: The catalog entry the file belongs to, or ``None`` for a local file.
+
+    Returns:
+        The record. A file whose header is refused carries ``facts None`` and the
+        refusal code.
+    """
+    present = path.is_file()
+    facts: GgufFacts | None = None
+    refusal: str | None = None
+    if present:
+        try:
+            facts = inspect_gguf(path)
+        except IncompatibleModelError as exc:
+            refusal = exc.reason
+    if config is not None:
+        return ModelRecord(
+            key=config.id,
+            config=config,
+            path=path,
+            present=present,
+            size_bytes=config.size_bytes,
+            name=config.name,
+            license=config.license,
+            facts=facts,
+            render=None,
+            refusal=refusal,
+        )
+    return ModelRecord(
+        key=str(path.absolute()),
+        config=None,
+        path=path,
+        present=present,
+        size_bytes=path.stat().st_size if present else 0,
+        name=(facts.name if facts is not None else None) or path.stem,
+        license=facts.license if facts is not None else None,
+        facts=facts,
+        render=None,
+        refusal=refusal,
+    )
+
 
 # Summarization tuning -------------------------------------------------------
 # Chunks are cut by characters at the document's own measured chars-per-token
@@ -916,11 +1022,11 @@ def download_model(
 
     try:
         log_info(f"Starting download: {model_config.repo_id}/{model_config.filename}")
-        log_info(f"Expected size: ~{model_config.size_gb} GB")
+        log_info(f"Expected size: ~{model_config.size_gb:.1f} GB")
 
         if progress_callback:
             progress_callback(
-                0.0, f"Downloading {model_config.name} (~{model_config.size_gb} GB)..."
+                0.0, f"Downloading {model_config.name} (~{model_config.size_gb:.1f} GB)..."
             )
 
         start_time = time.time()

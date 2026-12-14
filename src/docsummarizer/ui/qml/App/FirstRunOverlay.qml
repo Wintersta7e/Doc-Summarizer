@@ -149,7 +149,7 @@ Item {
                         }
                         Text {
                             Layout.fillWidth: true
-                            text: screen.bridge.modelQuant + " · " + screen.bridge.modelSizeGb + " GB · ONE-TIME"
+                            text: screen.bridge.modelQuant + " · " + screen.bridge.modelSizeGb.toFixed(1) + " GB · ONE-TIME"
                             color: Theme.faint
                             font.family: Theme.mono
                             font.pixelSize: 10

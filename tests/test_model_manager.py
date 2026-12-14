@@ -107,10 +107,19 @@ def test_get_model_path_default(default_model_filename: str) -> None:
 
 def test_get_model_path_with_custom_config() -> None:
     custom = ModelConfig(
-        repo_id="irrelevant",
-        filename="custom-model.gguf",
+        id="custom-model",
         name="custom",
-        size_gb=1.0,
+        repo_id="organization/irrelevant",
+        filename="custom-model.gguf",
+        revision="0" * 40,
+        sha256="0" * 64,
+        size_bytes=1_000_000_000,
+        license="MIT",
+        n_ctx=8192,
+        min_ram_gb=7.0,
+        min_vram_gb=None,
+        peak_rss_mb=4096,
+        retired=False,
     )
     p = model_manager.get_model_path(custom)
     assert p.name == "custom-model.gguf"

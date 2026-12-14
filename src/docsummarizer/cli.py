@@ -55,7 +55,7 @@ def ensure_model() -> bool:
     if is_model_downloaded():
         return True
 
-    print(f"Model not found. Downloading {DEFAULT_MODEL.name} ({DEFAULT_MODEL.size_gb} GB)...")
+    print(f"Model not found. Downloading {DEFAULT_MODEL.name} ({DEFAULT_MODEL.size_gb:.1f} GB)...")
     print("This is a one-time download.\n")
 
     _path, error = download_model(progress_callback=print_progress)
