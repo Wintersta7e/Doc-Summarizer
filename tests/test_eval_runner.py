@@ -719,7 +719,17 @@ def _call(
 
 def test_score_case_run_scores_every_call() -> None:
     brief = cases.Case("de-lit-s", SUMMARY_TYPE_BRIEF, "auto")
-    result = model_manager.StructuredSummary(SUMMARY_TYPE_BRIEF, _DE_UNITS, [], None, _DE_UNITS)
+    result = model_manager.StructuredSummary(
+        SUMMARY_TYPE_BRIEF,
+        _DE_UNITS,
+        [],
+        None,
+        _DE_UNITS,
+        parts_total=1,
+        parts_failed=0,
+        cut_short=False,
+        degraded_reason=None,
+    )
     calls = [_call(0, _EN_UNITS), _call(1, _DE_UNITS, finish="length"), _call(2, "")]
     asked = run.ScoringInput(brief, _DE_UNITS, metrics.Target("de", None), 2)
     scored = run.score_case_run(asked, result, calls)
@@ -744,6 +754,10 @@ def test_score_case_run_scores_every_call() -> None:
         [model_manager.SummaryPoint(point_text, span)],
         None,
         "rendered text is never scored",
+        parts_total=1,
+        parts_failed=0,
+        cut_short=False,
+        degraded_reason=None,
     )
     detailed = cases.Case("de-lit-s", SUMMARY_TYPE_DETAILED, "auto")
     json_calls = [
@@ -1125,6 +1139,42 @@ def test_rescore_reproduces_every_metric(
     assert header["rescored_from"] == str(source)
     assert header["arms"] == list(run.RESCORE_ARMS)
     assert f"replayed case_runs=17 calls={len(before.calls)}" in out
+
+
+_PART_KEYS = ("parts_total", "parts_failed", "cut_short", "degraded_reason")
+
+
+@pytest.mark.usefixtures("eval_llm")
+def test_results_written_before_the_part_counts_still_read(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A results file whose result lines lack the part counts still rescores and compares.
+
+    Catches a reader that requires the four keys, which would refuse every
+    baseline written before the summary carried them.
+    """
+    eval_dir = _corpus(tmp_path / "eval", _SMOKE_DOCS)
+    source = _source(eval_dir, _gguf(tmp_path))
+    records = _json_lines(source)
+    stripped = 0
+    for record in records:
+        result = record.get("result")
+        if isinstance(result, dict):
+            fields = cast("dict[str, object]", result)
+            assert set(_PART_KEYS) <= set(fields)
+            for key in _PART_KEYS:
+                del fields[key]
+            stripped += 1
+    old = tmp_path / "old.jsonl"
+    _ = old.write_text("".join(f"{json.dumps(r)}\n" for r in records), encoding="utf-8")
+    _LOG.info("result lines written without the part counts: %s", stripped)
+    assert stripped
+    _ = capsys.readouterr()
+
+    code, out = _rescore(eval_dir, old, capsys)
+    assert code == 0, out
+    code, out = _compared(eval_dir, old, source, capsys)
+    assert code == 0, out
 
 
 _ARMS_SENTENCES = (
@@ -1717,7 +1767,16 @@ def test_result_record_is_the_summary_without_its_run_stats() -> None:
     bare = model_manager.SummaryPoint("Ohne Quelle.")
     stats = model_manager.RunStats(1, 0, None, None, None, 3, None, 0.5)
     result = model_manager.StructuredSummary(
-        SUMMARY_TYPE_DETAILED, "Lead.", [cited], {"Kern": [cited, bare]}, quote, stats
+        SUMMARY_TYPE_DETAILED,
+        "Lead.",
+        [cited],
+        {"Kern": [cited, bare]},
+        quote,
+        parts_total=3,
+        parts_failed=1,
+        cut_short=False,
+        degraded_reason=None,
+        run_stats=stats,
     )
     expected = dataclasses.asdict(result)
     del expected["run_stats"]

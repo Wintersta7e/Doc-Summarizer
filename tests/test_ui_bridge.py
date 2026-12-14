@@ -106,6 +106,10 @@ class _FakeSummarizer(SummaryEngine):
             [SummaryPoint("a point", SourceSpan(0, 5, "Hello", 1.0))],
             None,
             "rendered text",
+            parts_total=1,
+            parts_failed=0,
+            cut_short=False,
+            degraded_reason=None,
         )
 
     @override
@@ -148,6 +152,10 @@ def test_summary_to_variant_shapes_points_and_sections() -> None:
             "CONCLUSIONS": [SummaryPoint("c", None)],
         },
         "txt",
+        parts_total=1,
+        parts_failed=0,
+        cut_short=False,
+        degraded_reason=None,
     )
     variant = _as_variant(summary_to_variant(summary))
     assert variant["summaryType"] == "structured"

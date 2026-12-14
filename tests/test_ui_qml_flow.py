@@ -144,11 +144,33 @@ def _render_everything(
             [SummaryPoint(_payload(port, "POINTMARK"))],
             None,
             "t",
+            parts_total=1,
+            parts_failed=0,
+            cut_short=False,
+            degraded_reason=None,
         ),
         StructuredSummary(
-            "structured", None, [], {"PURPOSE": [SummaryPoint(_payload(port, "SECTIONMARK"))]}, "t"
+            "structured",
+            None,
+            [],
+            {"PURPOSE": [SummaryPoint(_payload(port, "SECTIONMARK"))]},
+            "t",
+            parts_total=1,
+            parts_failed=0,
+            cut_short=False,
+            degraded_reason=None,
         ),
-        StructuredSummary("brief", _payload(port, "PROSEMARK"), [], None, "t"),
+        StructuredSummary(
+            "brief",
+            _payload(port, "PROSEMARK"),
+            [],
+            None,
+            "t",
+            parts_total=1,
+            parts_failed=0,
+            cut_short=False,
+            degraded_reason=None,
+        ),
     ):
         bridge.summaryReady.emit(summary_to_variant(summary))
         settle()
@@ -336,6 +358,10 @@ def test_summary_text_loads_no_local_file_image(
                 [SummaryPoint(_local_image_payload("POINTMARK"))],
                 None,
                 "t",
+                parts_total=1,
+                parts_failed=0,
+                cut_short=False,
+                degraded_reason=None,
             ),
             StructuredSummary(
                 "structured",
@@ -343,6 +369,10 @@ def test_summary_text_loads_no_local_file_image(
                 [],
                 {"PURPOSE": [SummaryPoint(_local_image_payload("SECTIONMARK"))]},
                 "t",
+                parts_total=1,
+                parts_failed=0,
+                cut_short=False,
+                degraded_reason=None,
             ),
         ):
             bridge.summaryReady.emit(summary_to_variant(summary))

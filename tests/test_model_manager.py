@@ -712,12 +712,22 @@ def test_run_stats_counts_from_perf_counters(monkeypatch: pytest.MonkeyPatch) ->
 def test_structured_summary_run_stats_and_language_are_last_and_defaulted() -> None:
     """``run_stats`` then ``language`` are appended last and defaulted.
 
-    So positional builds still work.
+    So a build that names only the required fields leaves both ``None``.
     """
     trailing = dataclasses.fields(StructuredSummary)[-2:]
     assert [field.name for field in trailing] == ["run_stats", "language"]
     assert all(field.default is None for field in trailing)
-    summary = StructuredSummary("brief", "x", [], None, "x")
+    summary = StructuredSummary(
+        "brief",
+        "x",
+        [],
+        None,
+        "x",
+        parts_total=1,
+        parts_failed=0,
+        cut_short=False,
+        degraded_reason=None,
+    )
     assert summary.run_stats is None
     assert summary.language is None
 

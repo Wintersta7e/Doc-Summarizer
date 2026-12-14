@@ -20,6 +20,7 @@ from typing import (
     TypedDict,
     cast,
     final,
+    get_args,
     overload,
 )
 
@@ -181,7 +182,16 @@ class _PerfCounters(Protocol):
 
 
 class SummarizationCancelledError(Exception):
-    """Raised between chunks when the caller requests a clean stop."""
+    """Raised between chunks when the caller requests a clean stop.
+
+    Attributes:
+        result: What the run had done when it stopped, when the raiser knows it.
+    """
+
+    def __init__(self, result: "CancelledRun | None" = None) -> None:
+        """Record the stopped run's counts, if any."""
+        super().__init__()
+        self.result: CancelledRun | None = result
 
 
 def _binding(module: object, name: str) -> Callable[..., object] | None:
@@ -600,6 +610,20 @@ class RunStats:
 
 
 @dataclass(frozen=True)
+class CancelledRun:
+    """What a stopped run had done: its language, parts so far and cost.
+
+    Never a ``StructuredSummary``: a stopped run's every-part-failed counts would
+    break that type's invariants.
+    """
+
+    language: str
+    parts_total: int
+    parts_failed: int
+    run_stats: RunStats
+
+
+@dataclass(frozen=True)
 class _PerfSnapshot:
     """llama.cpp's cumulative perf counters at one instant."""
 
@@ -683,6 +707,11 @@ class _RunStatsAccumulator:
         return self._final
 
 
+# Why a points summary fell back to prose: its one part's JSON did not parse,
+# parsed to nothing, or raised; or every part of a multi-part document failed.
+DegradedReason = Literal["parse", "empty", "error", "all_parts"]
+
+
 @dataclass(frozen=True)
 class StructuredSummary:
     """A structured summary the GUI can render with per-point provenance.
@@ -693,9 +722,16 @@ class StructuredSummary:
 
     ``text`` is the plain-text rendering, kept so the CLI and the Save path can
     write a structured summary the same way they write a prose one.
+    ``parts_total`` is how many parts the document was cut into (at least 1);
+    ``parts_failed`` how many of them gave no usable points (0 for Brief).
+    ``cut_short`` says the prose result hit its token limit. ``degraded_reason``
+    is set exactly when a points summary fell back to prose: every part failed.
     ``run_stats`` is what the request cost, set by ``Summarizer.summarize_structured``.
     ``language`` is the language every step was told to write in: a name, or
     ``"auto"`` when none was detected.
+
+    Raises:
+        ValueError: On build, when the counts, the reason and the content disagree.
     """
 
     summary_type: str
@@ -703,8 +739,41 @@ class StructuredSummary:
     points: list[SummaryPoint]
     sections: dict[str, list[SummaryPoint]] | None
     text: str
+    parts_total: int
+    parts_failed: int
+    cut_short: bool
+    degraded_reason: DegradedReason | None
     run_stats: RunStats | None = None
     language: str | None = None
+
+    def __post_init__(self) -> None:
+        """Refuse a result whose counts, degrade reason and content disagree."""
+        problem = self._invariant_problem()
+        if problem is not None:
+            msg = f"StructuredSummary: {problem}"
+            raise ValueError(msg)
+
+    def _invariant_problem(self) -> str | None:
+        reason = self.degraded_reason
+        if reason is not None and reason not in get_args(DegradedReason):
+            return f"unknown degraded_reason {reason!r}"
+        if not 0 <= self.parts_failed <= self.parts_total or self.parts_total < 1:
+            return f"parts_failed {self.parts_failed} of parts_total {self.parts_total}"
+        all_failed = self.summary_type != SUMMARY_TYPE_BRIEF and (
+            self.parts_failed == self.parts_total
+        )
+        if self.degraded != all_failed:
+            return (
+                f"degraded_reason {reason!r} with {self.parts_failed} of {self.parts_total} failed"
+            )
+        if self.degraded and (self.points or self.sections is not None):
+            return "a degraded result carries points or sections"
+        return None
+
+    @property
+    def degraded(self) -> bool:
+        """Whether a points summary fell back to prose."""
+        return self.degraded_reason is not None
 
 
 def _split_into_chunks_with_offsets(text: str, max_chars: int) -> list[tuple[str, int]]:
@@ -904,7 +973,8 @@ def _make_structured(
     """Assemble a ``StructuredSummary``, rendering its ``text`` form once.
 
     Keeps the plain-text ``text`` field in lockstep with the structured fields
-    at every build site, so the two can't drift apart.
+    at every build site, so the two can't drift apart. One part's build counts
+    as one usable part.
     """
     return StructuredSummary(
         summary_type,
@@ -912,6 +982,10 @@ def _make_structured(
         points,
         sections,
         _render_structured(summary_type, lead, points, sections),
+        parts_total=1,
+        parts_failed=0,
+        cut_short=False,
+        degraded_reason=None,
     )
 
 
@@ -1096,6 +1170,9 @@ class Summarizer:
     # The open request's accumulator; a class default so every instance starts
     # without one.
     _run_stats: _RunStatsAccumulator | None = None
+    # How many parts the open points request cut its document into; a class
+    # default so a request that fails before cutting counts one part.
+    _parts_total: int = 1
 
     def __init__(
         self,
@@ -1434,7 +1511,8 @@ class Summarizer:
 
         with self._request_stats():
             self._language, _ = _resolve_output_language(language, text)
-            return self._summarize_prose(text, summary_type, max_tokens, should_cancel)
+            summary, _ = self._summarize_prose(text, summary_type, max_tokens, should_cancel)
+            return summary
 
     def _summarize_prose(
         self,
@@ -1442,8 +1520,12 @@ class Summarizer:
         summary_type: str,
         max_tokens: int,
         should_cancel: Callable[[], bool] | None,
-    ) -> str:
-        """The prose path of one request, in the language already resolved for it."""
+    ) -> tuple[str, int]:
+        """The prose path of one request, in the language already resolved for it.
+
+        Returns:
+            The summary and how many parts the text was cut into at the top level.
+        """
         self._cancel_check = should_cancel
         text = text.strip()
         log_info(f"Starting summarization: type={summary_type}, input_chars={len(text)}")
@@ -1452,7 +1534,7 @@ class Summarizer:
         chunks = [chunk for chunk, _ in self.chunks_within(text, budget_tokens, _paragraph_chunks)]
 
         if len(chunks) == 1:
-            return self._summarize_once(text, summary_type, max_tokens)
+            return self._summarize_once(text, summary_type, max_tokens), 1
 
         # Document exceeds the context budget: map-reduce.
         log_info(f"Document exceeds context budget; summarizing in {len(chunks)} chunks")
@@ -1470,9 +1552,10 @@ class Summarizer:
         # the partials are not the document and must not be detected again.
         if self._count_tokens(combined) > budget_tokens:
             log_info("Combined section summaries still exceed budget; reducing again")
-            return self._summarize_prose(combined, summary_type, max_tokens, should_cancel)
+            summary, _ = self._summarize_prose(combined, summary_type, max_tokens, should_cancel)
+            return summary, len(chunks)
 
-        return self._synthesize(combined, summary_type, max_tokens)
+        return self._synthesize(combined, summary_type, max_tokens), len(chunks)
 
     def summarize_structured(
         self,
@@ -1501,8 +1584,20 @@ class Summarizer:
             # (extracted documents commonly start with whitespace). split_sentences
             # already ignores leading/trailing whitespace for grounding.
             if summary_type == SUMMARY_TYPE_BRIEF:
-                lead = self._summarize_prose(text, SUMMARY_TYPE_BRIEF, max_tokens, should_cancel)
-                brief = StructuredSummary(SUMMARY_TYPE_BRIEF, lead or None, [], None, lead)
+                lead, parts = self._summarize_prose(
+                    text, SUMMARY_TYPE_BRIEF, max_tokens, should_cancel
+                )
+                brief = StructuredSummary(
+                    SUMMARY_TYPE_BRIEF,
+                    lead or None,
+                    [],
+                    None,
+                    lead,
+                    parts_total=parts,
+                    parts_failed=0,
+                    cut_short=False,
+                    degraded_reason=None,
+                )
                 return replace(brief, run_stats=stats.finish(), language=language)
 
             if summary_type not in (SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED):
@@ -1520,9 +1615,9 @@ class Summarizer:
                 logger.warning(
                     "Structured summarization failed; falling back to prose", exc_info=True
                 )
-                result = None
-            if result is None:
-                fallback = self._fallback_structured(text, summary_type, max_tokens)
+                result = "error" if self._parts_total == 1 else "all_parts"
+            if isinstance(result, str):
+                fallback = self._fallback_structured(text, summary_type, max_tokens, result)
                 return replace(fallback, run_stats=stats.finish(), language=language)
             return replace(result, run_stats=stats.finish(), language=language)
 
@@ -1532,13 +1627,15 @@ class Summarizer:
         summary_type: str,
         max_tokens: int,
         should_cancel: Callable[[], bool] | None = None,
-    ) -> StructuredSummary | None:
-        """Run the structured path; ``None`` signals the caller to fall back."""
+    ) -> StructuredSummary | DegradedReason:
+        """Run the structured path; a degrade reason tells the caller to fall back."""
         self._cancel_check = should_cancel
+        self._parts_total = 1
         budget_tokens = max(
             self.n_ctx - max_tokens - _STRUCTURED_SCAFFOLD_TOKENS, _MIN_CHUNK_TOKENS
         )
         chunks = self.chunks_within(text, budget_tokens, _split_into_chunks_with_offsets)
+        self._parts_total = len(chunks)
         if summary_type == SUMMARY_TYPE_DETAILED:
             instruction, fields = _DETAILED_JSON_INSTRUCTION, _DETAILED_JSON_FIELDS
         else:
@@ -1549,22 +1646,31 @@ class Summarizer:
                 self._chat_json(f"{instruction}\n\nDocument:\n{text}", max_tokens, fields)
             )
             if parsed is None:
-                return None
+                return "parse"
             built = _build_structured(parsed, summary_type, text, 0)
-            return None if _is_empty_structured(built) else built
+            return "empty" if _is_empty_structured(built) else built
 
         # Map each chunk (citations already at global offsets), keeping per-chunk
         # groups. Reduce by drawing across chunks round-robin, so a long document
         # draws from its whole body rather than only the first chunk.
         partials: list[StructuredSummary] = []
+        failed = 0
         for chunk_text, base in chunks:
             _raise_if_cancelled(should_cancel)
             parsed = parse_structured_json(
                 self._chat_json(f"{instruction}\n\nDocument:\n{chunk_text}", max_tokens, fields)
             )
-            if parsed is not None:
-                partials.append(_build_structured(parsed, summary_type, chunk_text, base))
-        return _reduce_structured(summary_type, partials)
+            if parsed is None:
+                failed += 1
+                continue
+            partial = _build_structured(parsed, summary_type, chunk_text, base)
+            if _is_empty_structured(partial):
+                failed += 1
+            partials.append(partial)
+        reduced = _reduce_structured(summary_type, partials)
+        if reduced is None:
+            return "all_parts"
+        return replace(reduced, parts_total=len(chunks), parts_failed=failed)
 
     def _chat_json(self, user_content: str, max_tokens: int, fields: str) -> str:
         """One chat completion constrained to a JSON object, low-temperature.
@@ -1586,11 +1692,21 @@ class Summarizer:
         )
 
     def _fallback_structured(
-        self, text: str, summary_type: str, max_tokens: int
+        self, text: str, summary_type: str, max_tokens: int, reason: DegradedReason
     ) -> StructuredSummary:
-        """Degrade to a plain prose summary wrapped as a ``StructuredSummary``."""
-        summary = self._summarize_prose(text, summary_type, max_tokens, None)
-        return StructuredSummary(summary_type, summary or None, [], None, summary)
+        """Degrade to a plain prose summary: every one of the request's parts failed."""
+        summary, _ = self._summarize_prose(text, summary_type, max_tokens, None)
+        return StructuredSummary(
+            summary_type,
+            summary or None,
+            [],
+            None,
+            summary,
+            parts_total=self._parts_total,
+            parts_failed=self._parts_total,
+            cut_short=False,
+            degraded_reason=reason,
+        )
 
     def _summarize_once(self, text: str, summary_type: str, max_tokens: int) -> str:
         """Summarize text that fits within the context window in one call."""

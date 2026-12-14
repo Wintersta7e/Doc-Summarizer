@@ -74,6 +74,10 @@ def _sample_summary() -> StructuredSummary:
         ],
         None,
         "rendered",
+        parts_total=1,
+        parts_failed=0,
+        cut_short=False,
+        degraded_reason=None,
     )
 
 

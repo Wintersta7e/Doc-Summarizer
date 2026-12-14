@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
+import typing
 from dataclasses import FrozenInstanceError
 from typing import TYPE_CHECKING, cast
 
@@ -21,22 +23,28 @@ from docsummarizer.model_manager import (
     SUMMARY_TYPE_BRIEF,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPE_STRUCTURED,
+    CancelledRun,
     ChatModel,
     CreateChatCompletionResponse,
+    DegradedReason,
+    RunStats,
     StructuredSummary,
+    SummarizationCancelledError,
     Summarizer,
     SummaryPoint,
 )
 from docsummarizer.provenance import SourceSpan
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 _PISTON = "The spiral-vane pump is a well design that does without a piston entirely."
 _VANE = "It relies on a turning vane to lift water from depths of forty metres."
 _RECORD = "In the dry-season field trial it moved 28.4 litres a minute, a new record."
 _ASSEMBLY = "Assembly took three and a half days with eight workers."
 _SOURCE = f"{_PISTON} {_VANE} {_RECORD} {_ASSEMBLY}"
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -501,7 +509,229 @@ def test_structured_render_text_has_ordered_section_headers() -> None:
 
 
 def test_structured_summary_is_frozen() -> None:
-    summary = StructuredSummary("brief", "x", [], None, "x")
+    summary = StructuredSummary(
+        "brief",
+        "x",
+        [],
+        None,
+        "x",
+        parts_total=1,
+        parts_failed=0,
+        cut_short=False,
+        degraded_reason=None,
+    )
     for field in dataclasses.fields(summary):
         with pytest.raises(FrozenInstanceError):
             setattr(summary, field.name, "y")
+
+
+# --------------------------------------------------------------------------- #
+# Result fields: part counts and the degrade reason
+# --------------------------------------------------------------------------- #
+class _FailingJsonLLM(_JsonLLM):
+    """Raises on every JSON-mode call; prose calls answer from the queue."""
+
+    @override
+    def create_chat_completion(
+        self, *, messages: Sequence[Mapping[str, str]], **kwargs: object
+    ) -> CreateChatCompletionResponse:
+        if "response_format" in kwargs:
+            self.calls.append(_Call(messages, kwargs))
+            msg = "the backend failed"
+            raise RuntimeError(msg)
+        return super().create_chat_completion(messages=messages, **kwargs)
+
+
+@dataclasses.dataclass(frozen=True)
+class _ResultRow:
+    """One path through today's pipeline and the counts its result must carry."""
+
+    summary_type: str
+    llm: Callable[[], _JsonLLM]
+    parts_total: int
+    parts_failed: int
+    reason: DegradedReason | None
+    long: bool = False
+
+
+_MARKER = "The central claim recurs verbatim across every part of the body."
+# At n_ctx 1024 the multi-part document cuts into 6 prose parts and 5 JSON parts.
+_PROSE_PARTS = 6
+_JSON_PARTS = 5
+# Six of these overflow the prose reduce budget; two fit per part of the second pass.
+_LONG_PARTIAL = "word " * 80
+_JUNK = "not json {{{ at all"
+_EMPTY_DETAILED = json.dumps({"lead": "x", "points": []})
+
+
+def _structured_payload() -> str:
+    return json.dumps({"sections": {"PURPOSE": [{"text": "Drop the piston.", "quote": _PISTON}]}})
+
+
+_RESULT_ROWS: dict[str, _ResultRow] = {
+    "brief-1": _ResultRow(SUMMARY_TYPE_BRIEF, lambda: _JsonLLM("One paragraph."), 1, 0, None),
+    "brief-k-reduced-twice": _ResultRow(
+        SUMMARY_TYPE_BRIEF,
+        lambda: _JsonLLM(*[_LONG_PARTIAL] * _PROSE_PARTS, "short"),
+        _PROSE_PARTS,
+        0,
+        None,
+        long=True,
+    ),
+    "detailed-1": _ResultRow(
+        SUMMARY_TYPE_DETAILED, lambda: _JsonLLM(_detailed_payload()), 1, 0, None
+    ),
+    "detailed-1-parse": _ResultRow(
+        SUMMARY_TYPE_DETAILED, lambda: _JsonLLM(_JUNK, "PROSE"), 1, 1, "parse"
+    ),
+    "detailed-1-empty": _ResultRow(
+        SUMMARY_TYPE_DETAILED, lambda: _JsonLLM(_EMPTY_DETAILED, "PROSE"), 1, 1, "empty"
+    ),
+    "detailed-1-error": _ResultRow(
+        SUMMARY_TYPE_DETAILED, lambda: _FailingJsonLLM("PROSE"), 1, 1, "error"
+    ),
+    "detailed-k-one-unusable": _ResultRow(
+        SUMMARY_TYPE_DETAILED,
+        lambda: _JsonLLM(_JUNK, _detailed_payload()),
+        _JSON_PARTS,
+        1,
+        None,
+        long=True,
+    ),
+    "detailed-k-all-unusable": _ResultRow(
+        SUMMARY_TYPE_DETAILED,
+        lambda: _JsonLLM(*[_EMPTY_DETAILED] * _JSON_PARTS, "PROSE"),
+        _JSON_PARTS,
+        _JSON_PARTS,
+        "all_parts",
+        long=True,
+    ),
+    "detailed-k-error": _ResultRow(
+        SUMMARY_TYPE_DETAILED,
+        lambda: _FailingJsonLLM("PROSE"),
+        _JSON_PARTS,
+        _JSON_PARTS,
+        "all_parts",
+        long=True,
+    ),
+    "structured-1": _ResultRow(
+        SUMMARY_TYPE_STRUCTURED, lambda: _JsonLLM(_structured_payload()), 1, 0, None
+    ),
+}
+
+
+def test_result_fields_over_todays_paths() -> None:
+    """Every path reports its parts, failures and degrade reason consistently.
+
+    Catches a prose fallback that reports ``parts_failed 0``: a silent prose
+    result read as a full summary.
+    """
+    for name, row in _RESULT_ROWS.items():
+        fake = row.llm()
+        text = _multi_chunk_text(_MARKER) if row.long else _SOURCE
+        result = _shell(fake, n_ctx=1024 if row.long else 8192).summarize_structured(
+            text, row.summary_type
+        )
+        observed = (result.parts_total, result.parts_failed, result.degraded_reason)
+        assert observed == (row.parts_total, row.parts_failed, row.reason), name
+        assert result.degraded is (row.reason is not None), name
+        assert result.cut_short is False, name
+        if result.degraded:
+            assert result.points == [], name
+            assert result.sections is None, name
+        # One JSON call per part; a raising backend stops the parts at its first call.
+        expected_calls = row.parts_total if row.summary_type != SUMMARY_TYPE_BRIEF else 0
+        if isinstance(fake, _FailingJsonLLM):
+            expected_calls = 1
+        json_calls = sum("response_format" in call.kwargs for call in fake.calls)
+        assert json_calls == expected_calls, name
+    _LOG.info("result paths checked: %s", sorted(_RESULT_ROWS))
+    assert _RESULT_ROWS
+
+
+def _result(
+    summary_type: str = SUMMARY_TYPE_DETAILED,
+    *,
+    points: list[SummaryPoint] | None = None,
+    parts_total: int = 1,
+    parts_failed: int = 0,
+    degraded_reason: str | None = None,
+) -> StructuredSummary:
+    return StructuredSummary(
+        summary_type,
+        "lead",
+        points or [],
+        None,
+        "lead",
+        parts_total=parts_total,
+        parts_failed=parts_failed,
+        cut_short=False,
+        degraded_reason=cast("DegradedReason | None", degraded_reason),
+    )
+
+
+def test_invariants_rejected() -> None:
+    """A result whose counts and reason disagree cannot be built."""
+    point = SummaryPoint(text="kept", citation=None)
+    broken: dict[str, Callable[[], StructuredSummary]] = {
+        "no parts": lambda: _result(parts_total=0),
+        "negative failures": lambda: _result(parts_failed=-1),
+        "more failures than parts": lambda: _result(parts_total=2, parts_failed=3),
+        "all failed, no reason": lambda: _result(parts_failed=1),
+        "reason, not all failed": lambda: _result(parts_total=2, degraded_reason="all_parts"),
+        "degraded brief": lambda: _result(
+            SUMMARY_TYPE_BRIEF, parts_failed=1, degraded_reason="parse"
+        ),
+        "degraded with points": lambda: _result(
+            points=[point], parts_failed=1, degraded_reason="parse"
+        ),
+    }
+    for name, build in broken.items():
+        with pytest.raises(ValueError, match="StructuredSummary"):
+            _ = build()
+        _LOG.info("rejected: %s", name)
+    assert _result(parts_total=3, parts_failed=2, points=[point]).degraded is False
+
+
+def test_degraded_reason_vocabulary() -> None:
+    """The reason is a closed set, enforced at build time.
+
+    Catches a ``str``-typed reason that accepts an unknown or renamed value.
+    """
+    values = typing.get_args(DegradedReason)
+    _LOG.info("degrade reasons: %s", values)
+    assert values == ("parse", "empty", "error", "all_parts")
+    hints = typing.get_type_hints(StructuredSummary)
+    assert hints["degraded_reason"] == DegradedReason | None
+    produced = {row.reason for row in _RESULT_ROWS.values()} - {None}
+    assert produced
+    assert produced <= set(values)
+    with pytest.raises(ValueError, match="bogus"):
+        _ = _result(parts_failed=1, degraded_reason="bogus")
+
+
+def test_cancelled_error_carries_counts() -> None:
+    """A cancelled run carries only its counts and stats.
+
+    Catches a cancelled result built as a ``StructuredSummary`` shell, whose
+    every-part-failed counts make ``__post_init__`` raise ``ValueError`` instead
+    of the cancel.
+    """
+    assert SummarizationCancelledError().result is None
+    stats = RunStats(
+        calls=4,
+        truncated_calls=0,
+        prompt_tokens=None,
+        prompt_evaluated=None,
+        prompt_seconds=None,
+        generated_tokens=0,
+        generation_seconds=None,
+        wall_seconds=0.0,
+    )
+    run = CancelledRun(language="English", parts_total=4, parts_failed=4, run_stats=stats)
+    assert SummarizationCancelledError(result=run).result is run
+    names = [field.name for field in dataclasses.fields(CancelledRun)]
+    assert names == ["language", "parts_total", "parts_failed", "run_stats"]
+    for field in dataclasses.fields(run):
+        with pytest.raises(FrozenInstanceError):
+            setattr(run, field.name, 0)

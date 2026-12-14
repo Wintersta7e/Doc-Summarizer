@@ -31,7 +31,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import IO, TYPE_CHECKING, Literal, Protocol, TypedDict, cast, overload
+from typing import IO, TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast, overload
 from unittest.mock import patch
 
 from typing_extensions import override
@@ -137,13 +137,21 @@ class PointLine(TypedDict):
 
 
 class ResultRecord(TypedDict):
-    """A returned structured summary, without its run stats."""
+    """A returned structured summary, without its run stats.
+
+    The part counts and the degrade reason are absent from files written before
+    the summary carried them.
+    """
 
     summary_type: str
     lead: str | None
     points: list[PointLine]
     sections: dict[str, list[PointLine]] | None
     text: str
+    parts_total: NotRequired[int]
+    parts_failed: NotRequired[int]
+    cut_short: NotRequired[bool]
+    degraded_reason: NotRequired[str | None]
     language: str | None
 
 
@@ -284,6 +292,10 @@ def _result_record(result: StructuredSummary) -> ResultRecord:
         if sections is None
         else {name: [_point_line(point) for point in points] for name, points in sections.items()},
         "text": result.text,
+        "parts_total": result.parts_total,
+        "parts_failed": result.parts_failed,
+        "cut_short": result.cut_short,
+        "degraded_reason": result.degraded_reason,
         "language": result.language,
     }
 
