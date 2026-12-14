@@ -9,19 +9,24 @@ that needs to know whether the runtime can offload passes that fact in.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import json
 import os
 import struct
 import sys
+import tempfile
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypedDict, cast, final, get_args
 
 from docsummarizer.logger import log_info, log_warning
+from docsummarizer.paths import app_data_dir
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator, Mapping
 
     from docsummarizer.gguf import GgufFacts
 
@@ -262,17 +267,32 @@ class _CpuRam(TypedDict):
     ram_available: int
 
 
+@dataclass(frozen=True)
+class GuardState:
+    """Whether a crash inside a GPU call turned the GPU off for this app version.
+
+    Attributes:
+        suspended: Whether the GPU is off.
+        device: The device the crash happened on, when suspended.
+    """
+
+    suspended: bool
+    device: str | None
+
+
 @dataclass
 class _ProcessState:
     """What this module reads once per process, under one lock."""
 
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     report: HardwareReport | None = None
+    guard: GuardState | None = None
 
     def reset(self) -> None:
         """Forget everything read this process."""
         with self.lock:
             self.report = None
+            self.guard = None
 
 
 _STATE = _ProcessState()
@@ -827,3 +847,110 @@ def plan_compute(
         guard_suspended=guard_suspended,
         session_fallback=session_fallback,
     )
+
+
+# The GPU crash guard. A GPU call writes a per-process in-flight marker and
+# removes it when the call returns or raises; a marker whose process is gone
+# means that process died inside a GPU call.
+_MARKER_PREFIX = "gpu-inflight-"
+
+
+def process_identity() -> tuple[int, float]:
+    """This process's pid and start time, which together never repeat."""
+    import psutil
+
+    return os.getpid(), psutil.Process().create_time()
+
+
+def process_alive(pid: int, create_time: float) -> bool:
+    """Whether the process that had this pid and start time still runs.
+
+    A reused pid has another start time, so it reads as gone. A process this
+    user may not inspect is not proven gone, so it reads as alive.
+    """
+    import psutil
+
+    try:
+        return psutil.Process(pid).create_time() == create_time
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.AccessDenied:
+        return True
+
+
+def _config_dir() -> Path | None:
+    """The app's config directory; ``None`` (with a warning) when unavailable."""
+    try:
+        return app_data_dir("config")
+    except OSError as exc:
+        log_warning(f"Config directory unavailable ({type(exc).__name__}); GPU crash guard off")
+        return None
+
+
+def _marker_path(config: Path, pid: int) -> Path:
+    return config / f"{_MARKER_PREFIX}{pid}.json"
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
+    """Write JSON through a temp file and a rename, so no reader sees half a file.
+
+    Raises:
+        OSError: The file could not be written; no temp file is left behind.
+    """
+    handle, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".tmp")
+    os.close(handle)
+    temp = Path(name)
+    try:
+        _ = temp.write_text(json.dumps(payload), encoding="utf-8")
+        _ = temp.replace(path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def _write_marker(device: GpuDevice) -> Path | None:
+    """Write this process's in-flight marker; ``None`` when it cannot be written."""
+    config = _config_dir()
+    if config is None:
+        return None
+    pid, create_time = process_identity()
+    marker = _marker_path(config, pid)
+    try:
+        _write_json_atomic(marker, {"pid": pid, "create_time": create_time, "device": device.name})
+    except OSError as exc:
+        log_warning(f"GPU in-flight marker not written ({type(exc).__name__}); call unguarded")
+        return None
+    return marker
+
+
+@contextmanager
+def gpu_call_guard(plan: ComputePlan) -> Generator[None, None, None]:
+    """Mark a GPU call in flight for its duration; a CPU plan writes nothing.
+
+    A marker that cannot be written leaves the call unguarded rather than
+    blocking the GPU.
+
+    Yields:
+        Nothing; the marker exists until the block exits, by return or raise.
+    """
+    marker = None if plan.device is None else _write_marker(plan.device)
+    try:
+        yield
+    finally:
+        if marker is not None:
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError as exc:
+                log_warning(
+                    f"GPU in-flight marker not removed ({type(exc).__name__}); "
+                    "the next launch may suspend the GPU"
+                )
+
+
+def clear_inflight_marker() -> None:
+    """Remove this process's in-flight marker; never raises and never logs.
+
+    Safe in an interrupt handler: it touches no runtime object.
+    """
+    with contextlib.suppress(OSError):
+        _marker_path(app_data_dir("config"), os.getpid()).unlink(missing_ok=True)
