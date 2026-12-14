@@ -2308,6 +2308,9 @@ class Summarizer:
                     f"consolidation level {level} did not shrink; consolidation=deterministic"
                 )
                 req.consolidation = "deterministic"
+                # The pick replaces the planned CT: the count closes at the calls made.
+                req.steps -= 1
+                req.emit(_STEP_STAGES["CT"])
                 return _picked(pool, summary_type, n)
             size = shrunk
         chosen = self._consolidation(req, "CT", summary_type, pool)

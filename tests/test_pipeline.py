@@ -1430,9 +1430,15 @@ def _check_progress(
     k = result.parts_total
     found = _path_steps(path, llm, k)
     streamed = llm.calls[0].stream
+    calls = len(llm.calls)
     grouped = _per_call(emitted)
     label = (path.label, streamed)
-    assert len(grouped) == len(llm.calls), label
+    # The deterministic pick that replaces a planned CT closes the count with one more emission.
+    closing = grouped[calls:]
+    grouped = grouped[:calls]
+    no_writing: list[SummaryProgress] = []
+    wanted_closing = [(SummaryProgress(_STAGES["CT"], calls, calls), no_writing)]
+    assert closing == (wanted_closing if path.label == _NO_CT else []), label
     assert grouped[0][0].steps == (1 if k == 1 else k + 1), label
     previous = grouped[0][0].steps
     for j, ((before, writing), step) in enumerate(zip(grouped, found, strict=True)):
@@ -1455,8 +1461,8 @@ def _check_progress(
     grown = sum(found.count(step) for step in ("PP", "CG", "F1", "FR")) + extra_br
     assert previous == grouped[0][0].steps + grown, label
     assert result.run_stats is not None
-    # A hierarchy that ends on a level that did not shrink never runs its planned CT.
-    assert previous == result.run_stats.calls + (path.label == _NO_CT), label
+    assert result.run_stats.calls == calls, label
+    assert emitted[-1].steps == calls, label
 
 
 def test_progress_per_path() -> None:
@@ -1468,8 +1474,9 @@ def test_progress_per_path() -> None:
     at its first token.
 
     Mutation caught: an emission per step instead of per call, a plan that
-    never grows (or grows at a planned call), or a stage named by the path
-    instead of the step.
+    never grows (or grows at a planned call), a stage named by the path
+    instead of the step, or a deterministic pick that leaves the CT it
+    replaced counted as planned.
     """
     checked: list[str] = []
     for path in PATHS:
