@@ -1672,9 +1672,6 @@ def _run_tier(args: EvalArgs) -> int:
     if args.tier is None:
         msg = "no mode chosen"
         raise _RefusedError(msg)
-    if tuple(args.seeds) != (0,):
-        msg = "--seeds: seed 0 only until the seed API lands"
-        raise _RefusedError(msg)
     if args.eval_dir is None or args.model is None:
         msg = "a tier run needs --eval-dir and --model"
         raise _RefusedError(msg)

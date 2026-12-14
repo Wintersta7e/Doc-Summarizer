@@ -937,9 +937,6 @@ def test_cli_refuses_zero_and_bad_selectors(
         return out
 
     assert "nope" in refused([*base, "--tier", "smoke", "--case", "nope"])
-    assert "seed 0 only until the seed API lands" in refused(
-        [*base, "--tier", "smoke", "--seeds", "1"]
-    )
 
     with pytest.raises(SystemExit) as parse_error:
         _ = run.main([*base, "--tier", "full"])
@@ -1060,6 +1057,42 @@ def test_repeat_scopes_to_cold_auto_runs(
     with pytest.raises(SystemExit) as parse_error:
         _ = run.main([*argv, "--repeat", "0"])
     assert parse_error.value.code == 2
+
+
+@pytest.mark.usefixtures("eval_llm")
+def test_cli_seeds_run_each_seed_at_its_own_seed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--seeds 0,1`` runs every ``auto`` case at both seeds, each call at its run's seed.
+
+    Catches: the tier refusing any seed list other than ``0``, or a later seed's
+    run sampling at seed 0.
+    """
+    eval_dir = _corpus(tmp_path / "eval", _SMOKE_DOCS)
+    argv = ["--eval-dir", str(eval_dir), "--model", str(_gguf(tmp_path)), "--tier", "smoke"]
+    selection = ["--case", "en-lit-s/brief/auto", "--case", "de-lit-s/detailed/auto"]
+    code = run.main([*argv, *selection, "--n-ctx", "4096", "--seeds", "0,1"])
+    out = capsys.readouterr().out
+    _LOG.info("%s", out)
+    assert code == 0
+
+    lines = _results(eval_dir)
+    runs = [(line["case"], line["seed"]) for line in _case_runs(lines)]
+    sent = {
+        (line["case"], line["seed"], cast("dict[str, object]", line["kwargs"]).get("seed"))
+        for line in lines
+        if line["kind"] == "call"
+    }
+    _LOG.info("case runs: %s; (case, run seed, call seed): %s", runs, sorted(sent))
+    assert lines[0]["seeds"] == [0, 1]
+    assert runs == [
+        ("de-lit-s/detailed/auto", 0),
+        ("de-lit-s/detailed/auto", 1),
+        ("en-lit-s/brief/auto", 0),
+        ("en-lit-s/brief/auto", 1),
+    ]
+    assert {(case, seed) for case, seed, _ in sent} == set(runs)
+    assert all(run_seed == call_seed for _, run_seed, call_seed in sent)
 
 
 def test_lang_tier_runs_the_split_pass(
