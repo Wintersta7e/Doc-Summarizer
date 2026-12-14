@@ -1741,7 +1741,6 @@ _GERMAN_PROSE = (
     "Write the summary in German, even when the document is written in another language."
 )
 _QUOTE_CLAUSE_END = "never translate a quote."
-_EVEN_WHEN = ", even when the document is written in another language."
 _GERMAN_DOC = (
     "Das Dorf Lindenau liegt an einem langsamen Fluss zwischen zwei Hügeln. Jeden Samstag "
     "bringen die Bauern Äpfel, Käse und Brot auf den Marktplatz vor der alten Kirche. "
@@ -1796,11 +1795,8 @@ def test_budget_rows_cover_every_step_and_directive() -> None:
                 assert user.endswith(_QUOTE_CLAUSE_END), row
                 assert _V3_FIRST in user, row
             else:
-                assert user.endswith(_EVEN_WHEN), row
-            if row.directive == "German":
-                assert user.endswith(f"{_QUOTE_CLAUSE_END} Write {fields} in German{_EVEN_WHEN}"), (
-                    row
-                )
+                language = dict(run.BUDGET_DIRECTIVES)[row.directive]
+                assert user.endswith(f"{_QUOTE_CLAUSE_END} Write {fields} in {language}."), row
 
 
 def test_check_budgets_exit_codes(

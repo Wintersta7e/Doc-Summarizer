@@ -76,9 +76,8 @@ _CLAUSE = (
 _PROSE_GERMAN = (
     "Write the summary in German, even when the document is written in another language."
 )
-_EVEN_WHEN = ", even when the document is written in another language."
-_JSON_DETAILED_GERMAN = _CLAUSE + ' Write "lead" and every "text" in German' + _EVEN_WHEN
-_JSON_STRUCTURED_GERMAN = _CLAUSE + ' Write every "text" in German' + _EVEN_WHEN
+_JSON_DETAILED_GERMAN = _CLAUSE + ' Write "lead" and every "text" in German.'
+_JSON_STRUCTURED_GERMAN = _CLAUSE + ' Write every "text" in German.'
 _JSON_GERMAN = {
     SUMMARY_TYPE_DETAILED: _JSON_DETAILED_GERMAN,
     SUMMARY_TYPE_STRUCTURED: _JSON_STRUCTURED_GERMAN,
@@ -308,9 +307,7 @@ def test_explicit_names_reach_every_step(monkeypatch: pytest.MonkeyPatch) -> Non
     assert _directive(swahili_prose[0]).startswith(
         "Write the summary in Swahili, even when the document is written in another language."
     )
-    assert _directive(swahili_json[0]) == (
-        _CLAUSE + ' Write "lead" and every "text" in Swahili' + _EVEN_WHEN
-    )
+    assert _directive(swahili_json[0]) == (_CLAUSE + ' Write "lead" and every "text" in Swahili.')
     checked += len(swahili_prose) + len(swahili_json)
 
     _LOG.info("calls checked: %d", checked)
