@@ -129,7 +129,7 @@ def _qt(bridge: ConsoleBridge, name: str) -> object:
 
 def _bridge(*, synchronous: bool = True) -> ConsoleBridge:
     return ConsoleBridge(
-        summarizer_factory=lambda _model, _threads, _layers: _FakeSummarizer(),
+        summarizer_factory=lambda _record, _plan, _n_ctx: _FakeSummarizer(),
         synchronous=synchronous,
     )
 
@@ -241,7 +241,7 @@ def _loaded_bridge(
     monkeypatch.setattr(bridge_mod, "is_model_downloaded", _model_on_disk)
     summarizer = fake or _FakeSummarizer()
     bridge = ConsoleBridge(
-        summarizer_factory=lambda _model, _threads, _layers: summarizer, synchronous=True
+        summarizer_factory=lambda _record, _plan, _n_ctx: summarizer, synchronous=True
     )
     bridge.checkModel()
     doc = tmp_path / "d.txt"
@@ -282,9 +282,7 @@ def test_can_summarize_notifies_when_model_becomes_ready(
 ) -> None:
     monkeypatch.setattr(bridge_mod, "is_model_downloaded", _model_on_disk)
     fake = _FakeSummarizer()
-    bridge = ConsoleBridge(
-        summarizer_factory=lambda _model, _threads, _layers: fake, synchronous=True
-    )
+    bridge = ConsoleBridge(summarizer_factory=lambda _record, _plan, _n_ctx: fake, synchronous=True)
     doc = tmp_path / "d.txt"
     _ = doc.write_text("Hello world.", encoding="utf-8")
     bridge.loadDocument(str(doc))
@@ -539,9 +537,7 @@ def test_output_language_reaches_summarize(monkeypatch: pytest.MonkeyPatch, tmp_
 def test_output_language_reaches_batch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(bridge_mod, "is_model_downloaded", _model_on_disk)
     fake = _FakeSummarizer()
-    bridge = ConsoleBridge(
-        summarizer_factory=lambda _model, _threads, _layers: fake, synchronous=True
-    )
+    bridge = ConsoleBridge(summarizer_factory=lambda _record, _plan, _n_ctx: fake, synchronous=True)
     bridge.checkModel()
     bridge.setOutputLanguage("French")
     _ = (tmp_path / "a.txt").write_text("Document A content here.", encoding="utf-8")
@@ -635,9 +631,7 @@ class _CountingSummarizer(_FakeSummarizer):
 
 def _batch_bridge(monkeypatch: pytest.MonkeyPatch, fake: _FakeSummarizer) -> ConsoleBridge:
     monkeypatch.setattr(bridge_mod, "is_model_downloaded", _model_on_disk)
-    bridge = ConsoleBridge(
-        summarizer_factory=lambda _model, _threads, _layers: fake, synchronous=True
-    )
+    bridge = ConsoleBridge(summarizer_factory=lambda _record, _plan, _n_ctx: fake, synchronous=True)
     bridge.checkModel()
     return bridge
 

@@ -28,11 +28,13 @@ from docsummarizer.model_manager import (
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPES,
     Summarizer,
+    build_model_record,
     download_model,
     get_model_path,
     gpu_offload_supported,
     is_model_downloaded,
     normalize_language,
+    summarizer_factory,
 )
 from docsummarizer.settings import Settings, load_settings
 
@@ -351,10 +353,12 @@ def main() -> None:
     language = _resolve_language(args, settings)
 
     print(f"Loading model ({'GPU' if compute.n_gpu_layers else 'CPU'})...")
+    record = build_model_record(get_model_path(), DEFAULT_MODEL)
+    if record.facts is None:
+        print(f"Error loading model: {record.refusal or 'model file missing'}")
+        sys.exit(1)
     try:
-        summarizer = Summarizer(
-            get_model_path(), n_threads=compute.n_threads, n_gpu_layers=compute.n_gpu_layers
-        )
+        summarizer = summarizer_factory(record, compute, DEFAULT_MODEL.n_ctx)
     except Exception as e:  # the native loader's errors have no common base
         logger = get_logger()
         logger.exception("Loading the model failed")

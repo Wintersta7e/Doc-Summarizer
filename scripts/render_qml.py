@@ -17,7 +17,7 @@ import argparse
 import os
 import sys
 from pathlib import Path
-from typing import final
+from typing import TYPE_CHECKING, final
 
 _ = os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 _ = os.environ.setdefault("QT_QUICK_BACKEND", "software")
@@ -29,10 +29,13 @@ from PySide6.QtCore import QEventLoop, QTimer, QUrl
 from PySide6.QtGui import QGuiApplication, QImage
 from PySide6.QtQuick import QQuickView
 
-from docsummarizer.model_manager import StructuredSummary, SummaryPoint
+from docsummarizer.model_manager import ModelRecord, StructuredSummary, SummaryPoint
 from docsummarizer.provenance import SourceSpan
 from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
 from docsummarizer.ui.fonts import register_fonts
+
+if TYPE_CHECKING:
+    from docsummarizer.hardware import ComputePlan
 
 _QML_DIR = REPO / "src" / "docsummarizer" / "ui" / "qml"
 _PREVIEW = REPO / "scripts" / "_preview.qml"
@@ -94,7 +97,7 @@ class _FakeSummarizer:
         pass
 
 
-def _fake_factory(_model: Path, _threads: int | None, _gpu_layers: int) -> _FakeSummarizer:
+def _fake_factory(_record: ModelRecord, _plan: ComputePlan, _n_ctx: int) -> _FakeSummarizer:
     return _FakeSummarizer()
 
 

@@ -29,6 +29,7 @@ from typing_extensions import override
 
 from docsummarizer import language as _language_detection
 from docsummarizer.gguf import GgufFacts, IncompatibleModelError, inspect_gguf
+from docsummarizer.hardware import ComputePlan
 from docsummarizer.logger import (
     get_logger,
     get_memory_usage_mb,
@@ -1175,39 +1176,30 @@ class Summarizer:
     _parts_total: int = 1
 
     def __init__(
-        self,
-        model_path: Path,
-        n_ctx: int = 8192,
-        n_threads: int | None = None,
-        n_gpu_layers: int = 0,
+        self, model_path: Path, *, facts: GgufFacts, n_ctx: int, plan: ComputePlan
     ) -> None:
-        """Initialize the summarizer with a model.
+        """Initialize the summarizer with a model; build it through ``summarizer_factory``.
 
         Args:
             model_path: Path to the GGUF model file
-            n_ctx: Context window size (default 8192). Documents longer than
-                this are summarized via map-reduce chunking.
-            n_threads: Number of CPU threads. `None` = auto (half of available
-                cores). `0` means "let llama.cpp decide" and is passed through.
-            n_gpu_layers: Model layers to offload to the GPU. `0` (default)
-                keeps inference fully on the CPU for portability; `-1` offloads
-                all layers. Ignored by CPU-only llama-cpp builds.
+            facts: The file's header facts, read before the load.
+            n_ctx: The resolved context window. Documents longer than this
+                are summarized via map-reduce chunking.
+            plan: How the load uses the machine: CPU threads and GPU offload
+                come from the compute plan, never from the caller.
         """
         llama = _load_llama_cpp().Llama
 
+        self.facts = facts
         self.n_ctx = n_ctx
-        cpu_count = os.cpu_count() or 8
-        default_threads = max(4, cpu_count // 2)
-        self.n_threads = default_threads if n_threads is None else n_threads
-        self.n_gpu_layers = n_gpu_layers
+        self.plan = plan
+        offload = "GPU offload enabled" if plan.n_gpu_layers else "CPU only"
 
         log_info("Initializing Summarizer")
         log_info(f"Model path: {model_path}")
         log_info(f"Context window: {n_ctx} tokens")
-        log_info(f"CPU threads: {self.n_threads} of {cpu_count} available")
-        log_info(
-            f"GPU layers: {n_gpu_layers} ({'GPU offload enabled' if n_gpu_layers else 'CPU only'})"
-        )
+        log_info(f"CPU threads: {plan.n_threads} of {os.cpu_count() or 8} available")
+        log_info(f"GPU layers: {plan.n_gpu_layers} ({offload}; {plan.reason})")
         log_debug(f"Memory before loading: {get_memory_usage_mb()} MB")
 
         start_time = time.time()
@@ -1215,9 +1207,9 @@ class Summarizer:
         self.llm: ChatModel | None = llama(
             model_path=str(model_path),
             n_ctx=n_ctx,
-            n_threads=self.n_threads,
-            n_threads_batch=self.n_threads,
-            n_gpu_layers=n_gpu_layers,
+            n_threads=plan.n_threads,
+            n_threads_batch=plan.n_threads_batch,
+            n_gpu_layers=plan.n_gpu_layers,
             verbose=False,
         )
 
@@ -1768,3 +1760,26 @@ class Summarizer:
     def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
         """Close the summarizer, freeing the model."""
         self.close()
+
+
+def summarizer_factory(record: ModelRecord, plan: ComputePlan, n_ctx: int) -> Summarizer:
+    """Build the model a record describes, with the plan's threads and GPU offload.
+
+    The one place the native model is constructed: the GUI, the CLI and the dev
+    runner all come through here.
+
+    Args:
+        record: The model file and its header facts.
+        plan: How the load uses the machine.
+        n_ctx: The resolved context window.
+
+    Returns:
+        The loaded summarizer.
+
+    Raises:
+        ValueError: The record has no header facts (the file is missing or refused).
+    """
+    if record.facts is None:
+        msg = f"{record.name} cannot be loaded: {record.refusal or 'model file missing'}"
+        raise ValueError(msg)
+    return Summarizer(record.path, facts=record.facts, n_ctx=n_ctx, plan=plan)

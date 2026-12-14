@@ -30,10 +30,10 @@ from docsummarizer.model_manager import (
     SUMMARY_TYPE_BRIEF,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPE_STRUCTURED,
-    get_model_path,
     gpu_offload_supported,
 )
 from docsummarizer.ui.app import create_engine
+from tests.gguf_writer import install_model
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -216,7 +216,7 @@ def app(qapp: QGuiApplication, monkeypatch: pytest.MonkeyPatch) -> Iterator[_App
     monkeypatch.setitem(sys.modules, "llama_cpp", fake)
     # The GPU probe caches its answer; keep the fake module's out of other tests.
     gpu_offload_supported.cache_clear()
-    _ = get_model_path().write_bytes(b"")  # the app only checks that the file exists
+    _ = install_model()  # the app reads the header before it loads
     engine, bridge = create_engine(qapp)
     window = engine.rootObjects()[0]
     assert isinstance(window, QQuickWindow)

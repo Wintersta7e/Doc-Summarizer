@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, NoReturn, cast
 import pytest
 
 from docsummarizer import cli
+from docsummarizer.model_manager import get_model_path
+from tests.gguf_writer import install_model
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -55,13 +57,14 @@ def _run_cli(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str | None:
 
 @pytest.fixture
 def model_ready(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The model counts as downloaded and loads as the fake."""
+    """The model is downloaded with a valid header and loads as the fake."""
     monkeypatch.setattr(cli, "ensure_model", lambda: True)
+    _ = install_model()
 
     def load(*_args: object, **_kwargs: object) -> _FakeSummarizer:
         return _FakeSummarizer()
 
-    monkeypatch.setattr(cli, "Summarizer", load)
+    monkeypatch.setattr(cli, "summarizer_factory", load)
 
 
 def _download(error: str | None, calls: list[str]) -> Callable[..., tuple[Path | None, str | None]]:
@@ -163,10 +166,37 @@ def test_main_exits_1_when_the_model_fails_to_load(
     doc = tmp_path / "doc.txt"
     _ = doc.write_text("some text", encoding="utf-8")
     monkeypatch.setattr(cli, "ensure_model", lambda: True)
-    monkeypatch.setattr(cli, "Summarizer", broken)
+    _ = install_model()
+    monkeypatch.setattr(cli, "summarizer_factory", broken)
 
     assert _run_cli(monkeypatch, str(doc)) == 1
     assert "Error loading model: bad model file" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"), [(None, "model file missing"), (b"not a model", "not_gguf")]
+)
+def test_main_exits_1_before_building_a_model_without_header_facts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    content: bytes | None,
+    reason: str,
+) -> None:
+    """Catches a CLI that hands a missing or refused file to the native loader."""
+    doc = tmp_path / "doc.txt"
+    _ = doc.write_text("some text", encoding="utf-8")
+    if content is not None:
+        _ = get_model_path().write_bytes(content)
+    monkeypatch.setattr(cli, "ensure_model", lambda: True)
+
+    def never(*_args: object, **_kwargs: object) -> NoReturn:
+        pytest.fail("a model without header facts was built")
+
+    monkeypatch.setattr(cli, "summarizer_factory", never)
+
+    assert _run_cli(monkeypatch, str(doc)) == 1
+    assert f"Error loading model: {reason}" in capsys.readouterr().out
 
 
 @pytest.mark.usefixtures("model_ready")

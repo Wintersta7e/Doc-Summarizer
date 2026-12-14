@@ -25,6 +25,7 @@ import pytest
 from docsummarizer import cli, io_helpers
 from docsummarizer.document_parser import find_documents
 from docsummarizer.io_helpers import publish, same_file, write_summary_txt
+from tests.gguf_writer import install_model
 
 _LOG = logging.getLogger(__name__)
 
@@ -216,7 +217,8 @@ def cli_harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CliHarness]:
         raise OSError(msg)
 
     monkeypatch.setattr(cli, "ensure_model", lambda: True)
-    monkeypatch.setattr(cli, "Summarizer", FakeSummarizer)
+    _ = install_model()
+    monkeypatch.setattr(cli, "summarizer_factory", FakeSummarizer)
     monkeypatch.setattr(socket.socket, "connect", no_network)
     monkeypatch.setattr(socket, "create_connection", no_network)
     yield harness

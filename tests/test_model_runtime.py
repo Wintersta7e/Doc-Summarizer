@@ -10,7 +10,6 @@ download's success and failure reports.
 
 from __future__ import annotations
 
-import os
 import sys
 import types
 from typing import TYPE_CHECKING, NoReturn, cast
@@ -18,12 +17,16 @@ from typing import TYPE_CHECKING, NoReturn, cast
 import pytest
 
 from docsummarizer import model_manager
+from docsummarizer.hardware import plan_from_layers
 from docsummarizer.model_manager import (
     SUMMARY_TYPE_BRIEF,
     CreateChatCompletionStreamResponse,
     SummarizationCancelledError,
     Summarizer,
+    build_model_record,
+    summarizer_factory,
 )
+from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
     import ctypes
@@ -100,32 +103,37 @@ def _llm(summarizer: Summarizer) -> _FakeLlama:
     return summarizer.llm
 
 
-def test_the_model_loads_with_the_runtime_settings(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _ = _install_llama_cpp(monkeypatch)
-    model = tmp_path / "model.gguf"
+def _summarizer(tmp_path: Path) -> Summarizer:
+    """The model built the way the app builds it: a valid header and a CPU plan."""
+    record = build_model_record(write_model_gguf(tmp_path / "model.gguf"), None)
+    plan = plan_from_layers(0, 4, request="off", reason="user_off")
+    return summarizer_factory(record, plan, 8192)
 
-    summarizer = Summarizer(model, n_ctx=4096, n_threads=3, n_gpu_layers=-1)
+
+@pytest.mark.parametrize(
+    ("layers", "mode", "reason"), [(0, "off", "user_off"), (-1, "require", "gpu_full")]
+)
+def test_the_model_loads_with_the_runtime_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, layers: int, mode: str, reason: str
+) -> None:
+    """Catches a construction that drops the plan's layer count or adds an unmeasured kwarg."""
+    _ = _install_llama_cpp(monkeypatch)
+    record = build_model_record(write_model_gguf(tmp_path / "model.gguf"), None)
+    plan = plan_from_layers(layers, 3, request=mode, reason=reason)
+
+    summarizer = summarizer_factory(record, plan, 4096)
 
     assert _llm(summarizer).options == {
-        "model_path": str(model),
+        "model_path": str(record.path),
         "n_ctx": 4096,
         "n_threads": 3,
         "n_threads_batch": 3,
-        "n_gpu_layers": -1,
+        "n_gpu_layers": layers,
         "verbose": False,
     }
-
-
-@pytest.mark.parametrize(("cores", "threads"), [(12, 6), (2, 4), (None, 4)])
-def test_threads_default_to_half_the_cores_but_at_least_four(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cores: int | None, threads: int
-) -> None:
-    _ = _install_llama_cpp(monkeypatch)
-    monkeypatch.setattr(os, "cpu_count", lambda: cores)
-
-    assert Summarizer(tmp_path / "model.gguf").n_threads == threads
+    assert summarizer.facts is record.facts
+    assert summarizer.plan is plan
+    assert summarizer.n_ctx == 4096
 
 
 def test_stop_installs_the_abort_callback_for_one_completion_then_clears_it(
@@ -139,7 +147,7 @@ def test_stop_installs_the_abort_callback_for_one_completion_then_clears_it(
     def check() -> bool:
         return stop["now"]
 
-    with Summarizer(tmp_path / "model.gguf") as summarizer:
+    with _summarizer(tmp_path) as summarizer:
         llm = _llm(summarizer)
 
         def probe() -> None:
@@ -167,7 +175,7 @@ def test_a_cancel_check_that_raises_never_reaches_llama_cpp(
 ) -> None:
     setter = _AbortBinding()
     _ = _install_llama_cpp(monkeypatch, setter)
-    summarizer = Summarizer(tmp_path / "model.gguf")
+    summarizer = _summarizer(tmp_path)
     broken = {"now": False}
 
     def check() -> bool:
@@ -196,7 +204,7 @@ def test_a_build_that_cannot_set_the_callback_still_streams(
 ) -> None:
     setter = _AbortBinding(fail=True)
     _ = _install_llama_cpp(monkeypatch, setter)
-    summarizer = Summarizer(tmp_path / "model.gguf")
+    summarizer = _summarizer(tmp_path)
 
     result = summarizer.summarize(
         "a short document", SUMMARY_TYPE_BRIEF, should_cancel=lambda: False
@@ -210,7 +218,7 @@ def test_a_failure_while_stopping_is_reported_as_cancelled(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _ = _install_llama_cpp(monkeypatch, _AbortBinding())
-    summarizer = Summarizer(tmp_path / "model.gguf")
+    summarizer = _summarizer(tmp_path)
     stop = {"now": False}
     llm = _llm(summarizer)
     llm.fail_with = RuntimeError("llama_decode returned 2")
@@ -230,7 +238,7 @@ def test_a_failure_without_stop_is_raised_as_itself(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _ = _install_llama_cpp(monkeypatch)
-    summarizer = Summarizer(tmp_path / "model.gguf")
+    summarizer = _summarizer(tmp_path)
     _llm(summarizer).fail_with = RuntimeError("llama_decode returned 1")
 
     with pytest.raises(RuntimeError, match="llama_decode returned 1"):
@@ -243,7 +251,7 @@ def test_a_closed_summarizer_refuses_to_summarize(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _ = _install_llama_cpp(monkeypatch)
-    summarizer = Summarizer(tmp_path / "model.gguf")
+    summarizer = _summarizer(tmp_path)
     summarizer.close()
 
     with pytest.raises(RuntimeError):
@@ -263,7 +271,7 @@ class _BrokenProperty:
 
 def _with_llm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, llm: object) -> Summarizer:
     _ = _install_llama_cpp(monkeypatch)
-    summarizer = Summarizer(tmp_path / "model.gguf")
+    summarizer = _summarizer(tmp_path)
     summarizer.llm = cast("model_manager.ChatModel", llm)
     return summarizer
 
@@ -292,7 +300,7 @@ def test_perf_counters_are_none_without_the_binding_or_when_it_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     low = _install_llama_cpp(monkeypatch)
-    summarizer = Summarizer(tmp_path / "model.gguf")
+    summarizer = _summarizer(tmp_path)
 
     assert summarizer.perf_snapshot() is None  # this build has no llama_perf_context
 

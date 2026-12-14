@@ -608,7 +608,7 @@ def eval_llm(monkeypatch: pytest.MonkeyPatch) -> _EvalLLM:
     """Every ``build_summarizer`` returns a shell around one shared fake, at the asked context."""
     fake = _EvalLLM()
 
-    def build(_model: Path, *, n_ctx: int, **_options: int | None) -> Summarizer:
+    def build(_model: Path, *, n_ctx: int, **_options: object) -> Summarizer:
         fake.built.append(n_ctx)
         return _shell(fake, n_ctx)
 
@@ -685,9 +685,11 @@ def test_case_loop_captures_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
     assert all(case_run.parts == 1 for case_run in runs if case_run.case.startswith("single/"))
 
     sources = sorted((_REPO / "scripts" / "eval").glob("*.py"))
-    sites = sum(len(re.findall(r"\bSummarizer\(", p.read_text(encoding="utf-8"))) for p in sources)
-    _LOG.info("Summarizer construction sites in scripts/eval: %s", sites)
-    assert sites == 1
+    texts = [p.read_text(encoding="utf-8") for p in sources]
+    sites = sum(len(re.findall(r"\bsummarizer_factory\(", text)) for text in texts)
+    direct = sum(len(re.findall(r"\bSummarizer\(", text)) for text in texts)
+    _LOG.info("model load sites in scripts/eval: %s factory, %s direct", sites, direct)
+    assert (sites, direct) == (1, 0)
 
 
 _EN_UNITS = (
@@ -1567,7 +1569,7 @@ def _counted(monkeypatch: pytest.MonkeyPatch, fake: _CountedLLM) -> None:
     monkeypatch.setitem(sys.modules, "llama_cpp", pkg)
     monkeypatch.setitem(sys.modules, "llama_cpp.llama_cpp", low)
 
-    def build(_model: Path, *, n_ctx: int, **_options: int | None) -> Summarizer:
+    def build(_model: Path, *, n_ctx: int, **_options: object) -> Summarizer:
         return _shell(fake, n_ctx)
 
     monkeypatch.setattr(run, "build_summarizer", build)

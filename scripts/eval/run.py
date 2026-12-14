@@ -15,7 +15,6 @@ import csv
 import hashlib
 import importlib.metadata
 import importlib.util
-import inspect
 import io
 import json
 import os
@@ -39,6 +38,7 @@ from typing_extensions import override
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 
+    from docsummarizer.hardware import ComputePlan
     from docsummarizer.model_manager import (
         ChatCompletionResponseChoice,
         ChatCompletionResponseMessage,
@@ -930,13 +930,20 @@ def detection(detect: str | None) -> Generator[None, None, None]:
         yield
 
 
-def build_summarizer(
-    model: Path, *, n_ctx: int, n_threads: int | None, n_gpu_layers: int
-) -> Summarizer:
-    """Load the model: the runner's one construction site."""
-    from docsummarizer.model_manager import Summarizer
+def build_summarizer(model: Path, *, n_ctx: int, plan: ComputePlan) -> Summarizer:
+    """Load the model through the app's factory: the runner's one load site."""
+    from docsummarizer.model_manager import build_model_record, summarizer_factory
 
-    return Summarizer(model, n_ctx=n_ctx, n_threads=n_threads, n_gpu_layers=n_gpu_layers)
+    return summarizer_factory(build_model_record(model, None), plan, n_ctx)
+
+
+def _build_plan(n_gpu_layers: int, n_threads: int | None) -> ComputePlan:
+    """The compute plan for ``--n-gpu-layers`` and ``--threads``, as the app would make it."""
+    from docsummarizer.hardware import plan_from_layers
+
+    if n_gpu_layers == 0:
+        return plan_from_layers(0, n_threads, request="off", reason="user_off")
+    return plan_from_layers(n_gpu_layers, n_threads, request="require", reason="gpu_full")
 
 
 @dataclass(frozen=True)
@@ -1562,13 +1569,9 @@ def _peak_rss_bytes() -> int | None:
 
 
 def _default_n_ctx() -> int:
-    from docsummarizer.model_manager import Summarizer
+    from docsummarizer.model_manager import DEFAULT_MODEL
 
-    default = cast("object", inspect.signature(Summarizer.__init__).parameters["n_ctx"].default)
-    if not isinstance(default, int):
-        msg = f"Summarizer's n_ctx default is not an int: {default!r}"
-        raise TypeError(msg)
-    return default
+    return DEFAULT_MODEL.n_ctx
 
 
 def _call_lines(index: int, case_run: CaseRun) -> list[CallLine]:
@@ -1629,7 +1632,7 @@ def _run_passes(
     texts: Mapping[str, str],
     targets: Mapping[str, Target],
     sink: IO[str],
-) -> tuple[list[CaseRunLine], int | None]:
+) -> tuple[list[CaseRunLine], int]:
     """Run every pass, a split pass on its own model build; stream each case run's lines."""
     from eval import cases
 
@@ -1641,7 +1644,7 @@ def _run_passes(
         else:
             passes.append((n_ctx, [spec]))
     lines: list[CaseRunLine] = []
-    threads: int | None = None
+    plan = _build_plan(build.n_gpu_layers, build.n_threads)
 
     def stream(case_run: CaseRun) -> None:
         line = _case_run_line(len(lines), case_run)
@@ -1652,16 +1655,13 @@ def _run_passes(
         lines.append(line)
 
     for n_ctx, specs in passes:
-        summarizer = build_summarizer(
-            build.model, n_ctx=n_ctx, n_threads=build.n_threads, n_gpu_layers=build.n_gpu_layers
-        )
-        threads = getattr(summarizer, "n_threads", build.n_threads) if threads is None else threads
+        summarizer = build_summarizer(build.model, n_ctx=n_ctx, plan=plan)
         try:
             # Each case run reaches the results file through ``stream`` as it ends.
             _ = run_cases(summarizer, specs, texts, targets, on_run=stream)
         finally:
             summarizer.close()
-    return lines, threads
+    return lines, plan.n_threads
 
 
 def _run_tier(args: EvalArgs) -> int:
@@ -2391,8 +2391,7 @@ def check_runstats(args: EvalArgs) -> int:
     summarizer = build_summarizer(
         args.model,
         n_ctx=args.n_ctx or _default_n_ctx(),
-        n_threads=args.threads,
-        n_gpu_layers=args.n_gpu_layers,
+        plan=_build_plan(args.n_gpu_layers, args.threads),
     )
     try:
         capture = capture_calls(summarizer)

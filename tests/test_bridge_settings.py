@@ -41,7 +41,7 @@ def qapp() -> QGuiApplication:
 
 def _bridge() -> ConsoleBridge:
     return ConsoleBridge(
-        summarizer_factory=lambda _model, _threads, _layers: _FakeSummarizer(), synchronous=True
+        summarizer_factory=lambda _record, _plan, _n_ctx: _FakeSummarizer(), synchronous=True
     )
 
 

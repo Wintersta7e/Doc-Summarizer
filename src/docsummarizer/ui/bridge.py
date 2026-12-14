@@ -23,7 +23,7 @@ from typing import Protocol, TypeVar, cast
 from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QUrl, Signal, Slot
 
 from docsummarizer import document_parser
-from docsummarizer.hardware import plan_from_request
+from docsummarizer.hardware import ComputePlan, plan_from_request
 from docsummarizer.io_helpers import (
     SKIPPED_APPEARED,
     SKIPPED_EXISTS,
@@ -38,16 +38,18 @@ from docsummarizer.model_manager import (
     OUTPUT_LANGUAGES,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPES,
+    ModelRecord,
     StructuredSummary,
     SummarizationCancelledError,
-    Summarizer,
     SummaryPoint,
+    build_model_record,
     download_model,
     get_model_path,
     gpu_offload_supported,
     is_model_downloaded,
     normalize_language,
 )
+from docsummarizer.model_manager import summarizer_factory as _summarizer_factory
 from docsummarizer.settings import (
     GPU_MODE_AUTO,
     GPU_MODE_OFF,
@@ -56,9 +58,6 @@ from docsummarizer.settings import (
     save_settings,
 )
 from docsummarizer.ui.workers import Worker
-
-# Context window the model is loaded with (mirrors Summarizer.__init__ default).
-_DEFAULT_CONTEXT = 8192
 
 
 class SummaryEngine(Protocol):
@@ -85,7 +84,7 @@ class SummaryEngine(Protocol):
         ...
 
 
-SummarizerFactory = Callable[[Path, "int | None", int], SummaryEngine]
+SummarizerFactory = Callable[[ModelRecord, ComputePlan, int], SummaryEngine]
 
 _T = TypeVar("_T")
 
@@ -170,10 +169,6 @@ def _plan_batch(
 _QVARIANT = cast("type", cast("object", "QVariant"))
 
 
-def _default_factory(model_path: Path, n_threads: int | None, n_gpu_layers: int) -> Summarizer:
-    return Summarizer(model_path, n_threads=n_threads, n_gpu_layers=n_gpu_layers)
-
-
 class ConsoleBridge(QObject):
     """Controller object registered with the QML engine as ``bridge``."""
 
@@ -213,7 +208,7 @@ class ConsoleBridge(QObject):
         self._mutex: QMutex = QMutex()
         self._pool: QThreadPool = QThreadPool.globalInstance()
         self._synchronous: bool = synchronous
-        self._factory: SummarizerFactory = summarizer_factory or _default_factory
+        self._factory: SummarizerFactory = summarizer_factory or _summarizer_factory
 
         self._busy: bool = False
         self._status_text: str = ""
@@ -316,7 +311,7 @@ class ConsoleBridge(QObject):
     modelQuant: Property = Property(str, _get_model_quant, constant=True)
 
     def _get_context_size(self) -> int:
-        return _DEFAULT_CONTEXT
+        return DEFAULT_MODEL.n_ctx
 
     contextSize: Property = Property(int, _get_context_size, constant=True)
 
@@ -470,14 +465,12 @@ class ConsoleBridge(QObject):
             self._settings.n_threads,
             offload_supported=gpu_offload_supported(),
         )
-        n_threads = plan.n_threads
-        n_gpu = plan.n_gpu_layers
-        path = get_model_path()
         if free_old:
             self._set_summarizer(None)
 
         def work() -> SummaryEngine:
-            return self._factory(path, n_threads, n_gpu)
+            record = build_model_record(get_model_path(), DEFAULT_MODEL)
+            return self._factory(record, plan, DEFAULT_MODEL.n_ctx)
 
         def done(summarizer: SummaryEngine) -> None:
             self._set_summarizer(summarizer)
