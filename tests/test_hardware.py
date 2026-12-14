@@ -7,6 +7,7 @@ import ctypes
 import dataclasses
 import logging
 import os
+import re
 import struct
 import sys
 from pathlib import Path
@@ -546,7 +547,8 @@ def test_ggml_devices_against_fake_cdll(monkeypatch: pytest.MonkeyPatch, tmp_pat
         raise OSError(path)
 
     monkeypatch.setattr(ctypes, "CDLL", missing)
-    with pytest.raises(OSError, match="libggml"):
+    library = hardware._ggml_library_names(sys.platform)[0]
+    with pytest.raises(OSError, match=re.escape(library)):
         _ = hardware.ggml_devices(tmp_path)
 
     ggml, base = _fake_ggml(props=True)
