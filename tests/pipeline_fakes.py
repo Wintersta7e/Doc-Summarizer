@@ -1,0 +1,205 @@
+# SPDX-License-Identifier: MIT
+"""A scripted model and the summary paths the pipeline tests drive it through.
+
+Not collected (no ``test_`` prefix): the pipeline tests import it, so every
+test builds its summarizer and its model one way.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, NamedTuple, TypeAlias, cast
+
+from docsummarizer.model_manager import (
+    SUMMARY_TYPE_BRIEF,
+    SUMMARY_TYPE_DETAILED,
+    SUMMARY_TYPE_STRUCTURED,
+    ChatModel,
+    Summarizer,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from docsummarizer.model_manager import (
+        CreateChatCompletionResponse,
+        CreateChatCompletionStreamResponse,
+    )
+
+# A reply script: (call index, messages, keyword arguments) -> the reply text.
+Respond: TypeAlias = Callable[[int, Sequence[Mapping[str, str]], Mapping[str, object]], str]
+# A finish script: call index -> the finish reason that call reports.
+Finish: TypeAlias = Callable[[int], "str | None"]
+
+# The steps that answer in JSON, by the pipeline's step ids.
+JSON_STEPS = frozenset({"J1", "JM", "CG", "CT"})
+# Read from the system turn, never from the call's options: a JSON step sent
+# with prose options must still be classified JSON.
+JSON_SYSTEM_MARK = "Output ONLY valid JSON"
+
+
+@dataclass(frozen=True)
+class Call:
+    """One completion the scripted model received."""
+
+    messages: list[dict[str, str]]
+    kwargs: dict[str, object]
+    stream: bool
+    prompt_tokens: int  # system + user contents through the fake tokenizer
+
+    @property
+    def user(self) -> str:
+        """The user turn's text."""
+        return self.messages[-1]["content"]
+
+
+def tokens(text: bytes) -> list[int]:
+    """1 token per 3 UTF-8 bytes: about 3 characters of Latin text, 1 per CJK character."""
+    return [0] * (len(text) // 3)
+
+
+class ScriptLLM:
+    """A model stand-in answering every completion from a script, recording each call.
+
+    ``resets`` holds the call count at each ``reset()``, so ``[0]`` is one reset
+    before the first completion.
+    """
+
+    def __init__(self, respond: Respond, finish: Finish | None = None) -> None:
+        """Answer from ``respond``; ``finish`` gives each call's finish reason (default stop)."""
+        self.respond: Respond = respond
+        self.finish: Finish | None = finish
+        self.calls: list[Call] = []
+        self.resets: list[int] = []
+
+    def tokenize(self, text: bytes, *, add_bos: bool = True) -> list[int]:
+        """The fake token ids of ``text``."""
+        del add_bos  # the fake counts content only
+        return tokens(text)
+
+    def reset(self) -> None:
+        """Record the call count at the reset."""
+        self.resets.append(len(self.calls))
+
+    def create_chat_completion(
+        self, *, messages: Sequence[Mapping[str, str]], stream: bool = False, **kwargs: object
+    ) -> CreateChatCompletionResponse | Iterator[CreateChatCompletionStreamResponse]:
+        """Record the call and answer it from the script, streamed or not."""
+        index = len(self.calls)
+        prompt = sum(len(tokens(m["content"].encode("utf-8"))) for m in messages)
+        self.calls.append(Call([dict(m) for m in messages], dict(kwargs), stream, prompt))
+        text = self.respond(index, messages, kwargs)
+        reason = self.finish(index) if self.finish is not None else "stop"
+        if stream:
+            return _stream(text, reason)
+        return {
+            "choices": [
+                {"message": {"role": "assistant", "content": text}, "finish_reason": reason}
+            ]
+        }
+
+
+def _stream(text: str, reason: str | None) -> Iterator[CreateChatCompletionStreamResponse]:
+    """The reply in two pieces, then an empty chunk: only the last carries the finish reason."""
+    half = len(text) // 2
+    for piece in (text[:half], text[half:]):
+        yield {"choices": [{"delta": {"content": piece}, "finish_reason": None}]}
+    yield {"choices": [{"delta": {}, "finish_reason": reason}]}
+
+
+def make_summarizer(llm: object, n_ctx: int) -> Summarizer:
+    """A Summarizer around ``llm`` without running ``__init__`` (no llama-cpp needed)."""
+    s = object.__new__(Summarizer)
+    s.llm = cast("ChatModel", llm)
+    s.n_ctx = n_ctx
+    return s
+
+
+# Project-written documents: every sentence is whole and distinct.
+QUOTE = "Entry 0: the river mill on the north bank ground 0 sacks of barley."
+
+
+def document(sentences: int) -> str:
+    """``sentences`` numbered sentences about a river mill, about 24 tokens each."""
+    return " ".join(
+        f"Entry {i}: the river mill on the north bank ground {i} sacks of barley."
+        for i in range(sentences)
+    )
+
+
+def short_document() -> str:
+    """A document every step fits in one part."""
+    return document(6)
+
+
+def long_document() -> str:
+    """About 9,600 tokens: several parts at ``n_ctx`` 4096 on every path."""
+    return document(400)
+
+
+DETAILED_REPLY = json.dumps(
+    {
+        "lead": "The mill grinds barley.",
+        "points": [{"text": f"The mill reports day {i}.", "quote": QUOTE} for i in range(3)],
+    }
+)
+STRUCTURED_REPLY = json.dumps(
+    {
+        "sections": {
+            "PURPOSE": [{"text": "It records the mill's work.", "quote": QUOTE}],
+            "METHOD": [{"text": "It counts sacks daily.", "quote": QUOTE}],
+            "RESULTS": [{"text": "The mill ground barley.", "quote": QUOTE}],
+            "CONCLUSIONS": [{"text": "The mill is busy."}],
+        }
+    }
+)
+JUNK_REPLY = "not json {{{ at all"
+
+
+def answer(json_reply: str) -> Respond:
+    """JSON calls get ``json_reply``; prose calls a short numbered paragraph."""
+
+    def respond(
+        index: int, _messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]
+    ) -> str:
+        if "response_format" in kwargs:
+            return json_reply
+        return f"Prose summary {index}."
+
+    return respond
+
+
+class PipelinePath(NamedTuple):
+    """One path through the pipeline: its label, type, document and reply script."""
+
+    label: str
+    summary_type: str
+    document: Callable[[], str]
+    respond: Respond
+
+
+PATHS: list[PipelinePath] = [
+    PipelinePath("brief-1", SUMMARY_TYPE_BRIEF, short_document, answer(JUNK_REPLY)),
+    PipelinePath("brief-k", SUMMARY_TYPE_BRIEF, long_document, answer(JUNK_REPLY)),
+    PipelinePath("detailed-1", SUMMARY_TYPE_DETAILED, short_document, answer(DETAILED_REPLY)),
+    PipelinePath("detailed-k", SUMMARY_TYPE_DETAILED, long_document, answer(DETAILED_REPLY)),
+    PipelinePath("structured-1", SUMMARY_TYPE_STRUCTURED, short_document, answer(STRUCTURED_REPLY)),
+    PipelinePath("structured-k", SUMMARY_TYPE_STRUCTURED, long_document, answer(STRUCTURED_REPLY)),
+    PipelinePath("detailed-1-unusable", SUMMARY_TYPE_DETAILED, short_document, answer(JUNK_REPLY)),
+]
+
+
+def classify(call: Call, summary_type: str, k: int) -> str:
+    """The step id of ``call``, from its prompt shape and the run's type and part count."""
+    user = call.user
+    if JSON_SYSTEM_MARK in call.messages[0]["content"]:
+        if "Points:" in user:
+            return "CT"
+        return "J1" if k == 1 else "JM"
+    if "Section summaries:" in user:
+        return "BR" if summary_type == SUMMARY_TYPE_BRIEF else "FS"
+    if summary_type == SUMMARY_TYPE_BRIEF:
+        return "B1" if k == 1 else "BM"
+    return "F1" if k == 1 else "PP"

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Literal,
+    NamedTuple,
     NoReturn,
     NotRequired,
     Protocol,
@@ -36,6 +37,7 @@ from docsummarizer.logger import (
     log_debug,
     log_error,
     log_info,
+    log_warning,
 )
 from docsummarizer.paths import app_data_dir
 from docsummarizer.provenance import SourceSpan, locate_quote, split_sentences
@@ -552,15 +554,32 @@ def _paragraph_chunks(text: str, max_chars: int) -> list[tuple[str, int]]:
 
 # Reasoning/grounding is more reliable with a strict JSON contract and
 # near-deterministic sampling, so the structured path uses its own system
-# prompt, a low temperature, and a fixed seed (distinct from the prose path).
+# prompt and the low-temperature JSON sampling below.
 _STRUCTURED_SYSTEM_PROMPT = (
     "You are a precise document-summarization assistant. Output ONLY valid JSON "
     "matching the requested shape, with no preamble or commentary. Ground every "
     'point in the document: each "quote" must be a sentence copied verbatim from '
     "the document that supports the point."
 )
-_STRUCTURED_SEED = 0
-_STRUCTURED_TEMPERATURE = 0.1
+# Sampling per path. Every completion passes all five values: llama-cpp-python's
+# own defaults (temperature 0.2, top_p 0.95) differ from these, and its other
+# three match only by coincidence.
+_PROSE_SAMPLING: dict[str, float] = {
+    "temperature": 0.3,
+    "top_p": 0.9,
+    "top_k": 40,
+    "min_p": 0.05,
+    "repeat_penalty": 1.0,
+}
+_JSON_SAMPLING: dict[str, float] = {
+    "temperature": 0.1,
+    "top_p": 0.9,
+    "top_k": 40,
+    "min_p": 0.05,
+    "repeat_penalty": 1.0,
+}
+# The steps that answer in JSON: single pass, map, and consolidation.
+_JSON_STEPS = frozenset({"J1", "JM", "CG", "CT"})
 # JSON output is denser than prose, so reserve more of the context window for
 # the response than the prose path's _SCAFFOLD_TOKENS does. It also pays for
 # the JSON language directive, quote clause included, stated twice.
@@ -1164,6 +1183,39 @@ def _reduce_structured(
     return _make_structured(SUMMARY_TYPE_STRUCTURED, None, [], sections)
 
 
+class _Completion(NamedTuple):
+    """One completion's text and why it ended; ``None`` when the backend did not say."""
+
+    text: str
+    finish_reason: str | None
+
+
+@dataclass
+class _Answer:
+    """What one completion has returned so far; the stats read it even when it fails."""
+
+    content: str = ""
+    finish_reason: str | None = None
+    usage: CompletionUsage | None = None
+
+
+def _completion_options(
+    step: str, max_tokens: int, seed: int, schema: dict[str, object] | None
+) -> dict[str, object]:
+    """The keyword arguments of one step's completion: sampling, seed, budget, JSON format."""
+    if step not in _JSON_STEPS:
+        return {**_PROSE_SAMPLING, "seed": seed, "max_tokens": max_tokens}
+    response_format: dict[str, object] = {"type": "json_object"}
+    if schema is not None:
+        response_format["schema"] = schema
+    return {
+        **_JSON_SAMPLING,
+        "seed": seed,
+        "max_tokens": max_tokens,
+        "response_format": response_format,
+    }
+
+
 @final
 class Summarizer:
     """Handles text summarization using the local LLM."""
@@ -1320,10 +1372,20 @@ class Summarizer:
             if installed:
                 self._clear_llama_abort_callback()
 
-    def _complete(self, messages: list[dict[str, str]], **kwargs: object) -> str:
-        """One chat completion.
+    def _complete(
+        self,
+        step: str,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int,
+        seed: int,
+        schema: dict[str, object] | None = None,
+    ) -> _Completion:
+        """One chat completion of ``step``, the one place the model is asked anything.
 
-        When a cancel-check is active (the GUI Stop path) the response is
+        It passes the step's path sampling, ``seed`` and ``max_tokens`` explicitly,
+        and a JSON step's ``response_format``, so no value falls to a library
+        default. When a cancel-check is active (the GUI Stop path) the response is
         streamed and a llama.cpp abort callback is installed so prompt
         processing and generation can both stop soon after the flag is set.
         ``create_chat_completion`` has no stopping_criteria parameter, so these
@@ -1334,41 +1396,54 @@ class Summarizer:
         if llm is None:
             raise RuntimeError(_CLOSED_MESSAGE)
         check = self._cancel_check
-        if check is not None:
-            _raise_if_cancelled(check)
+        _raise_if_cancelled(check)
+        options = _completion_options(step, max_tokens, seed, schema)
         before = self.perf_snapshot()
-        finish_reason: str | None = None
-        usage: CompletionUsage | None = None
-        content = ""
+        answer = _Answer()
         try:
             if check is None:
-                response = llm.create_chat_completion(messages=messages, stream=False, **kwargs)
+                response = llm.create_chat_completion(messages=messages, stream=False, **options)
                 choice = response["choices"][0]
-                finish_reason = choice.get("finish_reason")
-                usage = response.get("usage")
-                content = str(choice["message"].get("content") or "")
-                return content.strip()
-            try:
-                with self._llama_abort_callback_guard(check):
-                    for chunk in llm.create_chat_completion(
-                        messages=messages, stream=True, **kwargs
-                    ):
-                        _raise_if_cancelled(check)
-                        choice = chunk["choices"][0]
-                        finish_reason = choice.get("finish_reason") or finish_reason
-                        delta = (choice.get("delta") or {}).get("content")
-                        if delta:
-                            content += delta
-                    _raise_if_cancelled(check)
-            except SummarizationCancelledError:
-                raise
-            except Exception as exc:
-                if check():
-                    raise SummarizationCancelledError from exc
-                raise
-            return content.strip()
+                answer.finish_reason = choice.get("finish_reason")
+                answer.usage = response.get("usage")
+                answer.content = str(choice["message"].get("content") or "")
+            else:
+                self._stream_completion(llm, messages, options, check, answer)
         finally:
-            self._record_call(before, finish_reason, usage, content)
+            self._record_call(before, answer.finish_reason, answer.usage, answer.content)
+        if answer.finish_reason == "length":
+            log_warning(f"completion hit max_tokens ({step}, {max_tokens} tokens)")
+        return _Completion(answer.content.strip(), answer.finish_reason)
+
+    def _stream_completion(
+        self,
+        llm: ChatModel,
+        messages: list[dict[str, str]],
+        options: dict[str, object],
+        check: Callable[[], bool],
+        answer: _Answer,
+    ) -> None:
+        """Stream one completion into ``answer``, stopping when ``check`` turns true.
+
+        The finish reason is the last non-null one: llama-cpp-python sends it on
+        the final chunk only.
+        """
+        try:
+            with self._llama_abort_callback_guard(check):
+                for chunk in llm.create_chat_completion(messages=messages, stream=True, **options):
+                    _raise_if_cancelled(check)
+                    choice = chunk["choices"][0]
+                    answer.finish_reason = choice.get("finish_reason") or answer.finish_reason
+                    delta = (choice.get("delta") or {}).get("content")
+                    if delta:
+                        answer.content += delta
+                _raise_if_cancelled(check)
+        except SummarizationCancelledError:
+            raise
+        except Exception as exc:
+            if check():
+                raise SummarizationCancelledError from exc
+            raise
 
     @contextmanager
     def _request_stats(self) -> Generator[_RunStatsAccumulator, None, None]:
@@ -1526,7 +1601,7 @@ class Summarizer:
         chunks = [chunk for chunk, _ in self.chunks_within(text, budget_tokens, _paragraph_chunks)]
 
         if len(chunks) == 1:
-            return self._summarize_once(text, summary_type, max_tokens), 1
+            return self._summarize_once("B1", text, summary_type, max_tokens), 1
 
         # Document exceeds the context budget: map-reduce.
         log_info(f"Document exceeds context budget; summarizing in {len(chunks)} chunks")
@@ -1535,7 +1610,7 @@ class Summarizer:
         for i, chunk in enumerate(chunks, 1):
             _raise_if_cancelled(should_cancel)
             log_info(f"Summarizing chunk {i}/{len(chunks)} ({len(chunk)} chars)")
-            partials.append(self._summarize_once(chunk, summary_type, max_tokens))
+            partials.append(self._summarize_once("BM", chunk, summary_type, max_tokens))
         combined = "\n\n".join(partials)
 
         # Reduce. If the combined partials still overflow (a very long
@@ -1635,7 +1710,7 @@ class Summarizer:
 
         if len(chunks) == 1:
             parsed = parse_structured_json(
-                self._chat_json(f"{instruction}\n\nDocument:\n{text}", max_tokens, fields)
+                self._chat_json("J1", f"{instruction}\n\nDocument:\n{text}", max_tokens, fields)
             )
             if parsed is None:
                 return "parse"
@@ -1650,7 +1725,9 @@ class Summarizer:
         for chunk_text, base in chunks:
             _raise_if_cancelled(should_cancel)
             parsed = parse_structured_json(
-                self._chat_json(f"{instruction}\n\nDocument:\n{chunk_text}", max_tokens, fields)
+                self._chat_json(
+                    "JM", f"{instruction}\n\nDocument:\n{chunk_text}", max_tokens, fields
+                )
             )
             if parsed is None:
                 failed += 1
@@ -1664,24 +1741,22 @@ class Summarizer:
             return "all_parts"
         return replace(reduced, parts_total=len(chunks), parts_failed=failed)
 
-    def _chat_json(self, user_content: str, max_tokens: int, fields: str) -> str:
-        """One chat completion constrained to a JSON object, low-temperature.
+    def _chat_json(self, step: str, user_content: str, max_tokens: int, fields: str) -> str:
+        """One chat completion constrained to a JSON object, with the JSON sampling.
 
         Its language directive names ``fields``, the free-text fields of the
         requested shape, and carries the quote clause in both turns.
         """
         directive = _json_language_directive(self._language, fields)
         return self._complete(
+            step,
             [
                 {"role": "system", "content": f"{_STRUCTURED_SYSTEM_PROMPT} {directive}"},
                 {"role": "user", "content": f"{user_content}\n\n{directive}"},
             ],
             max_tokens=max_tokens,
-            temperature=_STRUCTURED_TEMPERATURE,
-            top_p=0.9,
-            seed=_STRUCTURED_SEED,
-            response_format={"type": "json_object"},
-        )
+            seed=0,
+        ).text
 
     def _fallback_structured(
         self, text: str, summary_type: str, max_tokens: int, reason: DegradedReason
@@ -1700,12 +1775,12 @@ class Summarizer:
             degraded_reason=reason,
         )
 
-    def _summarize_once(self, text: str, summary_type: str, max_tokens: int) -> str:
+    def _summarize_once(self, step: str, text: str, summary_type: str, max_tokens: int) -> str:
         """Summarize text that fits within the context window in one call."""
         instruction = _SUMMARY_INSTRUCTIONS.get(
             summary_type, _SUMMARY_INSTRUCTIONS[SUMMARY_TYPE_DETAILED]
         )
-        return self._chat(f"{instruction}\n\nDocument:\n{text}", max_tokens)
+        return self._chat(step, f"{instruction}\n\nDocument:\n{text}", max_tokens)
 
     def _synthesize(self, partials_text: str, summary_type: str, max_tokens: int) -> str:
         """Combine per-chunk summaries into one coherent summary."""
@@ -1717,9 +1792,9 @@ class Summarizer:
             "Combine them into one coherent summary, removing redundancy.\n\n"
             f"{instruction}\n\nSection summaries:\n{partials_text}"
         )
-        return self._chat(prompt, max_tokens)
+        return self._chat("BR", prompt, max_tokens)
 
-    def _chat(self, user_content: str, max_tokens: int) -> str:
+    def _chat(self, step: str, user_content: str, max_tokens: int) -> str:
         """Run one chat completion, applying the model's own chat template.
 
         Using ``create_chat_completion`` (rather than a raw prompt string) lets
@@ -1732,14 +1807,14 @@ class Summarizer:
         """
         directive = _language_directive(self._language)
         return self._complete(
+            step,
             [
                 {"role": "system", "content": f"{_SYSTEM_PROMPT} {directive}"},
                 {"role": "user", "content": f"{user_content}\n\n{directive}"},
             ],
             max_tokens=max_tokens,
-            temperature=0.3,
-            top_p=0.9,
-        )
+            seed=0,
+        ).text
 
     def close(self) -> None:
         """Release the underlying llama.cpp model.

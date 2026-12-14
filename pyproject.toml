@@ -193,7 +193,7 @@ extend-ignore-names = [
     # 124 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 56 hits: white-box tests of module-private helpers and bridge state;
+    # 58 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]

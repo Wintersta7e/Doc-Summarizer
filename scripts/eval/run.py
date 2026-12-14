@@ -30,7 +30,17 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import IO, TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast, overload
+from typing import (
+    IO,
+    TYPE_CHECKING,
+    Literal,
+    NoReturn,
+    NotRequired,
+    Protocol,
+    TypedDict,
+    cast,
+    overload,
+)
 from unittest.mock import patch
 
 from typing_extensions import override
@@ -2431,7 +2441,7 @@ _BUDGET_MAX_TOKENS = 1024
 
 
 def _prose_once(summary_type: str) -> Callable[[Summarizer], object]:
-    return lambda s: s._summarize_once("", summary_type, _BUDGET_MAX_TOKENS)
+    return lambda s: s._summarize_once("B1", "", summary_type, _BUDGET_MAX_TOKENS)
 
 
 def _prose_reduce(summary_type: str) -> Callable[[Summarizer], object]:
@@ -2485,7 +2495,7 @@ def budget_rows(count_prompt: Callable[[list[dict[str, str]]], int]) -> list[Bud
     from docsummarizer import model_manager
     from docsummarizer.model_manager import Summarizer
 
-    def record(messages: list[dict[str, str]], **_kwargs: object) -> str:
+    def record(_step: str, messages: list[dict[str, str]], **_kwargs: object) -> NoReturn:
         raise _CapturedError(messages)
 
     shell = object.__new__(Summarizer)
