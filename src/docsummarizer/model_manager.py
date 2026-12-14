@@ -353,6 +353,8 @@ _SCAFFOLD_TOKENS = 560
 # The document room every step keeps: a step's output budget is capped so its
 # input never drops below this, and prompt plus output always fit the window.
 _MIN_CHUNK_TOKENS = 512
+# The fewest partials a prose reduce group holds, so every level shrinks the count.
+_MIN_GROUP_PARTIALS = 2
 # Each step's output budget before the window caps it, by step id. A prose step
 # asks the same of every type. J1 Detailed is absent: it scales with the points
 # it asks for. CG / CT ask for ids (Detailed) or whole points (Structured).
@@ -390,11 +392,6 @@ def local_n_ctx(trained_ctx: int | None) -> int:
     """A local file's context window: its trained one, capped at ``LOCAL_N_CTX``."""
     return LOCAL_N_CTX if trained_ctx is None else min(LOCAL_N_CTX, trained_ctx)
 
-
-# A prose summary's (single, map, reduce) steps: Brief, and the fallback of a
-# document whose every part failed.
-_BRIEF_STEPS = ("B1", "BM", "BR")
-_FALLBACK_STEPS = ("F1", "PP", "FS")
 
 _CLOSED_MESSAGE = "Summarizer has been closed; create a new instance."
 _BUSY_MESSAGE = "A summary request is already running on this summarizer."
@@ -1245,22 +1242,22 @@ def _usable(
 
 @dataclass(frozen=True)
 class _PoolEntry:
-    """One line of the consolidation pool, from part ``part``.
+    """One line of the consolidation pool, from unit ``part``: a map part, or a group.
 
-    ``section`` is a Structured entry's section, ``"CONCLUSIONS"`` for a map
-    conclusion; ``partial`` marks a failed part's prose. Conclusions and
-    partials are context: only points can be selected.
+    ``section`` is a Structured entry's section, ``"CONCLUSIONS"`` for a
+    conclusion; ``context`` marks a failed part's prose or a group's lead.
+    Conclusions and context are never selected: only points can be.
     """
 
     part: int
     point: SummaryPoint
     section: str | None = None
-    partial: bool = False
+    context: bool = False
 
     @property
     def is_point(self) -> bool:
         """Whether consolidation may choose this entry, given enough cited points."""
-        return not self.partial and self.section != "CONCLUSIONS"
+        return not self.context and self.section != "CONCLUSIONS"
 
 
 @dataclass(frozen=True)
@@ -1279,14 +1276,15 @@ class _Pool:
         """``n`` more of ``section``'s candidates by the deterministic pick, none of ``chosen``.
 
         The candidates are the selectable points of ``section`` (``None`` for
-        Detailed), or for ``"CONCLUSIONS"`` the map conclusions. The parts are
-        the units, failed ones included, so positions follow the document.
+        Detailed), or for ``"CONCLUSIONS"`` the conclusions. The parts (or
+        groups) are the units, failed ones included, so positions follow the
+        document.
         """
         candidates = range(len(self.entries)) if section == "CONCLUSIONS" else self.selectable
         units: list[list[int]] = [[] for _ in self.leads]
         for index in candidates:
             entry = self.entries[index]
-            if entry.section == section and not entry.partial and index not in chosen:
+            if entry.section == section and not entry.context and index not in chosen:
                 units[entry.part].append(index)
         return _deterministic_pick(units, n)
 
@@ -1314,11 +1312,14 @@ def _selectable(entries: Sequence[_PoolEntry], points: int) -> list[int]:
     return sorted(chosen)
 
 
-def _build_pool(mapped: Sequence[StructuredSummary | str], points: int) -> _Pool:
-    """The pool over each part's map answer, or its prose partial when the map failed.
+def _build_pool(
+    mapped: Sequence[StructuredSummary | str], points: int, *, leads_as_context: bool = False
+) -> _Pool:
+    """The pool over each unit's answer, or its prose partial when a part's map failed.
 
-    Entries are in document order: by part, then in the order the map returned
-    them. A Structured part's points carry their section.
+    Entries are in document order: by unit, then in the order the answer
+    returned them. A Structured unit's points carry their section. A group's
+    answer passes ``leads_as_context``, so its Detailed lead stays in view.
     """
     entries: list[_PoolEntry] = []
     leads: list[str | None] = []
@@ -1326,9 +1327,11 @@ def _build_pool(mapped: Sequence[StructuredSummary | str], points: int) -> _Pool
         if isinstance(answer, str):
             leads.append(None)
             if answer:
-                entries.append(_PoolEntry(part, SummaryPoint(answer), partial=True))
+                entries.append(_PoolEntry(part, SummaryPoint(answer), context=True))
             continue
         leads.append(answer.lead)
+        if leads_as_context and answer.lead:
+            entries.append(_PoolEntry(part, SummaryPoint(answer.lead), context=True))
         if answer.sections is None:
             entries.extend(_PoolEntry(part, point) for point in answer.points)
             continue
@@ -1451,6 +1454,28 @@ def _consolidated_structured(answer: dict[str, object], pool: _Pool) -> Structur
         return None
     sections["CONCLUSIONS"] = conclusions or pool.points(pool.pick("CONCLUSIONS", CONCLUSIONS_MAX))
     return _make_structured(SUMMARY_TYPE_STRUCTURED, None, [], sections)
+
+
+def _joined(partials: Sequence[str]) -> str:
+    """Prose partials as one text, in order, a blank line apart."""
+    return "\n\n".join(partials)
+
+
+def _degraded(
+    summary_type: str, prose: str, parts_total: int, reason: DegradedReason
+) -> StructuredSummary:
+    """The prose result of a request whose every part was unusable: F1's or FS's text."""
+    return StructuredSummary(
+        summary_type,
+        prose or None,
+        [],
+        None,
+        prose,
+        parts_total=parts_total,
+        parts_failed=parts_total,
+        cut_short=False,
+        degraded_reason=reason,
+    )
 
 
 def _picked(pool: _Pool, summary_type: str, points: int) -> StructuredSummary:
@@ -2094,7 +2119,7 @@ class Summarizer:
         """The type's steps over the request's parts."""
         if summary_type == SUMMARY_TYPE_BRIEF:
             log_info(f"Starting summarization: type={summary_type}, input_chars={len(text)}")
-            lead = self._prose(req, [chunk for chunk, _ in parts], summary_type, _BRIEF_STEPS)
+            lead = self._prose(req, [chunk for chunk, _ in parts], summary_type)
             return StructuredSummary(
                 SUMMARY_TYPE_BRIEF,
                 lead or None,
@@ -2110,7 +2135,8 @@ class Summarizer:
         result = self._summarize_points(req, summary_type, parts)
         if isinstance(result, _Unusable):
             log_warning(f"structured output unusable ({result.cause}); falling back to prose")
-            return self._fallback(req, text, summary_type, result.reason)
+            prose = self._prose_once(req, "F1", text, summary_type)
+            return _degraded(summary_type, prose, req.parts_total, result.reason)
         return result
 
     def _summarize_points(
@@ -2119,12 +2145,17 @@ class Summarizer:
         """The JSON steps: J1 on a one-part document; JM on each part, then CT, on a longer one.
 
         J1 asks for the request's N points and up to ``CONCLUSIONS_MAX``
-        conclusions. Returns why, when the caller must fall back to prose.
+        conclusions; returns why it is unusable, for the caller's F1. When every
+        part of a longer document is unusable, FS synthesizes the parts' prose
+        partials: the document is never read a second time.
         """
         if len(parts) > 1:
             mapped = self._map_parts(req, summary_type, parts)
             if req.parts_failed == req.parts_total:
-                return _Unusable("all_parts", "all_parts")
+                log_warning("structured output unusable (all_parts); falling back to prose")
+                partials = [answer for answer in mapped if isinstance(answer, str) and answer]
+                prose = self._reduce(req, partials, summary_type, ("FR", "FS"))
+                return _degraded(summary_type, prose, req.parts_total, "all_parts")
             result = self._consolidate(req, summary_type, mapped)
             return replace(result, parts_total=req.parts_total, parts_failed=req.parts_failed)
         text = parts[0][0]
@@ -2167,13 +2198,73 @@ class Summarizer:
     def _consolidate(
         self, req: _Request, summary_type: str, mapped: Sequence[StructuredSummary | str]
     ) -> StructuredSummary:
-        """CT's choice from the pool of every part's answer; the deterministic pick when unusable.
+        """CT's choice from the pool of every part's answer, after group levels while it overflows.
 
-        The pool carries no quote: consolidation chooses points by id and never
-        rewrites them, so every chosen point keeps its text and citation.
+        A pool too large for CT's prompt is consolidated in groups first (CG),
+        level by level; a level whose pool does not shrink ends the run with
+        the deterministic pick over its groups. The pool carries no quote:
+        consolidation chooses points by id and never rewrites them, so every
+        chosen point keeps its text and citation.
         """
         n = req.point_count
+        budget = self._input_budget("CT", summary_type, n)
+        units: Sequence[StructuredSummary | str] = mapped
         pool = _build_pool(mapped, n)
+        size = self._count_tokens(_render_pool(pool))
+        level = 0
+        while size > budget:
+            level += 1
+            groups = self._groups(units, n, budget, leads_as_context=level > 1)
+            units = [self._consolidate_group(req, summary_type, group, budget) for group in groups]
+            pool = _build_pool(units, n, leads_as_context=True)
+            shrunk = self._count_tokens(_render_pool(pool))
+            log_info(
+                f"consolidation level {level}: {len(groups)} groups, {size} -> {shrunk} tokens"
+            )
+            if shrunk >= size:
+                log_warning(
+                    f"consolidation level {level} did not shrink; consolidation=deterministic"
+                )
+                return _picked(pool, summary_type, n)
+            size = shrunk
+        return self._consolidation(req, "CT", summary_type, pool)
+
+    def _groups(
+        self,
+        units: Sequence[StructuredSummary | str],
+        n: int,
+        budget: int,
+        *,
+        leads_as_context: bool,
+    ) -> list[_Pool]:
+        """Consecutive whole units packed greedily into pools whose rendering fits ``budget``."""
+        groups: list[_Pool] = []
+        start = 0
+        while start < len(units):
+            end = start + 1
+            while end < len(units):
+                wider = _build_pool(units[start : end + 1], n, leads_as_context=leads_as_context)
+                if self._count_tokens(_render_pool(wider)) > budget:
+                    break
+                end += 1
+            groups.append(_build_pool(units[start:end], n, leads_as_context=leads_as_context))
+            start = end
+        return groups
+
+    def _consolidate_group(
+        self, req: _Request, summary_type: str, group: _Pool, budget: int
+    ) -> StructuredSummary:
+        """One group's CG; the deterministic pick when a lone unit is too large for one call."""
+        if self._count_tokens(_render_pool(group)) > budget:
+            log_warning("consolidation group exceeds its budget; consolidation=deterministic")
+            return _picked(group, summary_type, req.point_count)
+        return self._consolidation(req, "CG", summary_type, group)
+
+    def _consolidation(
+        self, req: _Request, step: str, summary_type: str, pool: _Pool
+    ) -> StructuredSummary:
+        """One consolidation call's choice from ``pool``; the deterministic pick when unusable."""
+        n = req.point_count
         if summary_type == SUMMARY_TYPE_DETAILED:
             template = _DETAILED_CONSOLIDATION_INSTRUCTION
             instruction = _fill_counts(template, min(n, len(pool.selectable)))
@@ -2181,7 +2272,7 @@ class Summarizer:
             instruction = _fill_counts(_STRUCTURED_CONSOLIDATION_INSTRUCTION, n)
         prompt = f"{instruction}\n\nPoints:\n{_render_pool(pool)}"
         schema = _consolidation_schema(summary_type, n)
-        answer = self._chat_json(req, "CT", prompt, summary_type, schema)
+        answer = self._chat_json(req, step, prompt, summary_type, schema)
         result: StructuredSummary | None = None
         if isinstance(answer, _Unusable):
             cause = answer.cause
@@ -2194,63 +2285,60 @@ class Summarizer:
             return _picked(pool, summary_type, n)
         return result
 
-    def _fallback(
-        self, req: _Request, text: str, summary_type: str, reason: DegradedReason
-    ) -> StructuredSummary:
-        """Degrade to a prose summary: every one of the request's parts failed.
+    def _prose(self, req: _Request, chunks: list[str], summary_type: str) -> str:
+        """Brief's prose: B1 on a one-part document; BM on each part, then BR levels.
 
-        F1 on a one-part document. A longer one keeps a prose map-reduce, as
-        private steps of the same request.
+        Every call keeps the request's language: the partials are not the
+        document and are never detected again.
         """
-        req.parts_failed = req.parts_total
-        if req.parts_total == 1:
-            summary = self._prose_once(req, "F1", text, summary_type)
-        else:
-            budget = self._input_budget("PP", summary_type, req.point_count)
-            chunks = self.chunks_within(text, budget, _paragraph_chunks)
-            summary = self._prose(
-                req, [chunk for chunk, _ in chunks], summary_type, _FALLBACK_STEPS
-            )
-        return StructuredSummary(
-            summary_type,
-            summary or None,
-            [],
-            None,
-            summary,
-            parts_total=req.parts_total,
-            parts_failed=req.parts_total,
-            cut_short=False,
-            degraded_reason=reason,
-        )
-
-    def _prose(
-        self, req: _Request, chunks: list[str], summary_type: str, steps: tuple[str, str, str]
-    ) -> str:
-        """One prose summary of ``chunks``: one step, or a map over them and a reduce.
-
-        ``steps`` names the single, map and reduce steps. When the map's partials
-        still overflow the budget they are cut and mapped again; each pass
-        strictly shrinks the text, so this terminates. Every pass keeps the
-        request's language: the partials are not the document and are never
-        detected again.
-        """
-        single, map_step, reduce_step = steps
         if len(chunks) == 1:
-            return self._prose_once(req, single, chunks[0], summary_type)
-        map_budget = self._input_budget(map_step, summary_type, req.point_count)
-        reduce_budget = self._input_budget(reduce_step, summary_type, req.point_count)
-        while True:
-            log_info(f"Document exceeds context budget; summarizing in {len(chunks)} chunks")
-            partials: list[str] = []
-            for i, chunk in enumerate(chunks, 1):
-                log_info(f"Summarizing chunk {i}/{len(chunks)} ({len(chunk)} chars)")
-                partials.append(self._prose_once(req, map_step, chunk, summary_type))
-            combined = "\n\n".join(partials)
-            if self._count_tokens(combined) <= reduce_budget:
-                return self._synthesize(req, reduce_step, combined, summary_type)
-            log_info("Combined section summaries still exceed budget; reducing again")
-            pieces = self.chunks_within(combined, map_budget, _paragraph_chunks)
-            chunks = [chunk for chunk, _ in pieces]
+            return self._prose_once(req, "B1", chunks[0], summary_type)
+        log_info(f"Document exceeds context budget; summarizing in {len(chunks)} chunks")
+        partials: list[str] = []
+        for i, chunk in enumerate(chunks, 1):
+            log_info(f"Summarizing chunk {i}/{len(chunks)} ({len(chunk)} chars)")
+            partials.append(self._prose_once(req, "BM", chunk, summary_type))
+        return self._reduce(req, partials, summary_type, ("BR", "BR"))
+
+    def _reduce(
+        self, req: _Request, partials: list[str], summary_type: str, steps: tuple[str, str]
+    ) -> str:
+        """One prose text from ``partials``: reduce levels while they overflow the last step.
+
+        ``steps`` names the level step and the last step: BR and BR for Brief,
+        FR and FS for a long document whose every part failed. A level packs
+        consecutive partials greedily into groups that fit the level step, at
+        least two to a group, so every level shrinks the count and the levels end.
+        """
+        level_step, last_step = steps
+        last_budget = self._input_budget(last_step, summary_type, req.point_count)
+        group_budget = self._input_budget(level_step, summary_type, req.point_count)
+        level = 0
+        while len(partials) > 1 and self._count_tokens(_joined(partials)) > last_budget:
+            level += 1
+            groups = self._pack(partials, group_budget)
+            log_info(f"reduce level {level}: {len(partials)} partials in {len(groups)} groups")
+            partials = [
+                self._synthesize(req, level_step, _joined(group), summary_type) for group in groups
+            ]
+        return self._synthesize(req, last_step, _joined(partials), summary_type)
+
+    def _pack(self, partials: list[str], budget: int) -> list[list[str]]:
+        """Consecutive partials packed greedily into groups that fit ``budget``.
+
+        A group takes at least ``_MIN_GROUP_PARTIALS``: within the step budgets
+        two partials always fit, and a group of one would not shrink the level.
+        """
+        groups: list[list[str]] = []
+        for partial in partials:
+            if groups and (
+                len(groups[-1]) < _MIN_GROUP_PARTIALS
+                or self._count_tokens(_joined([*groups[-1], partial])) <= budget
+            ):
+                groups[-1].append(partial)
+            else:
+                groups.append([partial])
+        return groups
 
     def _chat_json(
         self,
@@ -2293,8 +2381,13 @@ class Summarizer:
         return self._chat(req, step, f"{instruction}\n\nDocument:\n{text}", summary_type)
 
     def _synthesize(self, req: _Request, step: str, partials_text: str, summary_type: str) -> str:
-        """Combine per-chunk summaries into one coherent summary."""
-        instruction = _fill_counts(_SUMMARY_INSTRUCTIONS[summary_type], req.point_count)
+        """Combine per-chunk summaries into one coherent summary.
+
+        FR reduces a group of failed parts' partials as Brief does; FS asks for
+        the requested type's prose shape.
+        """
+        kind = SUMMARY_TYPE_BRIEF if step == "FR" else summary_type
+        instruction = _fill_counts(_SUMMARY_INSTRUCTIONS[kind], req.point_count)
         prompt = (
             "Below are summaries of consecutive sections of a single document. "
             "Combine them into one coherent summary, removing redundancy.\n\n"

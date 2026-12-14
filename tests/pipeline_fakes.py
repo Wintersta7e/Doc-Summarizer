@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple, TypeAlias, cast
 
 from docsummarizer.model_manager import (
+    _SUMMARY_INSTRUCTIONS,
     SUMMARY_TYPE_BRIEF,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPE_STRUCTURED,
@@ -211,6 +212,46 @@ def consolidate(map_reply: str, ct_reply: str, *, junk_at: int | None = None) ->
     return respond
 
 
+def padded(text: str, length: int) -> str:
+    """``text`` lengthened with filler sentences to ``length`` fake tokens."""
+    filler = " The record goes on."
+    return (text + filler * (3 * length // len(filler) + 1))[: 3 * length]
+
+
+def maximal(json_reply: str) -> Respond:
+    """JSON calls get ``json_reply``; every prose call a reply as long as its ``max_tokens``."""
+
+    def respond(
+        index: int, _messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]
+    ) -> str:
+        if "response_format" in kwargs:
+            return json_reply
+        return padded(f"Prose summary {index}.", cast("int", kwargs["max_tokens"]))
+
+    return respond
+
+
+def long_points(summary_type: str, length: int) -> str:
+    """A map answer whose three points are each ``length`` fake tokens long."""
+    texts = [padded(f"The mill reports day {i}.", length) for i in range(3)]
+    points = [{"text": text, "quote": QUOTE} for text in texts]
+    if summary_type == SUMMARY_TYPE_DETAILED:
+        return json.dumps({"lead": "The mill grinds barley.", "points": points})
+    sections = dict(
+        zip(("PURPOSE", "METHOD", "RESULTS"), ([point] for point in points), strict=True)
+    )
+    return json.dumps({"sections": {**sections, "CONCLUSIONS": [{"text": "The mill is busy."}]}})
+
+
+# A consolidation answer choosing every id it is shown: its whole input.
+WHOLE_CHOICE = json.dumps({"lead": "The mill grinds barley all year.", "select": list(range(99))})
+# At n_ctx 4096: 12 Detailed parts whose pool needs two group levels before CT.
+LEVELS_DOCUMENT_SENTENCES = 900
+LEVELS_POINT_TOKENS = 250
+# Points so long that every group holds one part, so a level cannot shrink.
+WIDE_POINT_TOKENS = 500
+
+
 class PipelinePath(NamedTuple):
     """One path through the pipeline: its label, type, document and reply script."""
 
@@ -254,18 +295,64 @@ PATHS: list[PipelinePath] = [
         long_document,
         consolidate(DETAILED_REPLY, DETAILED_CT_REPLY, junk_at=1),
     ),
+    # Every part unusable: each part's prose partial, then FS over the partials.
+    PipelinePath(
+        "detailed-all-unusable-k", SUMMARY_TYPE_DETAILED, long_document, answer(JUNK_REPLY)
+    ),
+    # Partials too long for FS together: FR levels first.
+    PipelinePath(
+        "structured-all-unusable-fr-k",
+        SUMMARY_TYPE_STRUCTURED,
+        long_document,
+        maximal(JUNK_REPLY),
+    ),
+    PipelinePath(
+        "detailed-levels-k",
+        SUMMARY_TYPE_DETAILED,
+        lambda: document(LEVELS_DOCUMENT_SENTENCES),
+        consolidate(long_points(SUMMARY_TYPE_DETAILED, LEVELS_POINT_TOKENS), DETAILED_CT_REPLY),
+    ),
+    # Every group is one part, so its consolidation cannot shrink the pool.
+    PipelinePath(
+        "detailed-no-shrink-k",
+        SUMMARY_TYPE_DETAILED,
+        long_document,
+        consolidate(long_points(SUMMARY_TYPE_DETAILED, WIDE_POINT_TOKENS), WHOLE_CHOICE),
+    ),
 ]
 
 
 def classify(call: Call, summary_type: str, k: int) -> str:
-    """The step id of ``call``, from its prompt shape and the run's type and part count."""
+    """The step id of ``call``, from its prompt shape and the run's type and part count.
+
+    A group's consolidation (CG) has CT's prompt shape, so one call alone reads
+    as CT; ``steps`` tells them apart by order.
+    """
     user = call.user
     if JSON_SYSTEM_MARK in call.messages[0]["content"]:
         if "Points:" in user:
             return "CT"
         return "J1" if k == 1 else "JM"
     if "Section summaries:" in user:
-        return "BR" if summary_type == SUMMARY_TYPE_BRIEF else "FS"
+        if summary_type == SUMMARY_TYPE_BRIEF:
+            return "BR"
+        return "FR" if _SUMMARY_INSTRUCTIONS[SUMMARY_TYPE_BRIEF] in user else "FS"
     if summary_type == SUMMARY_TYPE_BRIEF:
         return "B1" if k == 1 else "BM"
     return "F1" if k == 1 else "PP"
+
+
+def steps(
+    calls: Sequence[Call], summary_type: str, k: int, *, ends_on_ct: bool = True
+) -> list[str]:
+    """The step id of each call of one finished run: every consolidation but CT is a CG.
+
+    ``ends_on_ct`` is False for a run whose hierarchy stopped on a level that
+    did not shrink: it runs no CT, so its every consolidation is a CG.
+    """
+    found = [classify(call, summary_type, k) for call in calls]
+    last = max((i for i, step in enumerate(found) if step == "CT"), default=-1)
+    return [
+        "CG" if step == "CT" and (i != last or not ends_on_ct) else step
+        for i, step in enumerate(found)
+    ]

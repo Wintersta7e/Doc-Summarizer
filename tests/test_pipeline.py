@@ -7,15 +7,19 @@ import ast
 import json
 import logging
 import math
+import re
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from docsummarizer import language as language_module
 from docsummarizer import model_manager
 from docsummarizer.model_manager import (
+    _AUTO_LANGUAGE_DIRECTIVE,
     _DETAILED_JSON_INSTRUCTION,
+    _QUOTE_CLAUSE,
     _STRUCTURED_JSON_INSTRUCTION,
     _SUMMARY_INSTRUCTIONS,
     CONCLUSIONS_MAX,
@@ -35,15 +39,19 @@ from docsummarizer.model_manager import (
 )
 from docsummarizer.provenance import SourceSpan, split_sentences
 from tests.pipeline_fakes import (
+    DETAILED_CT_REPLY,
     DETAILED_REPLY,
     EMPTY_REPLY,
     ERROR_MARKER,
     JSON_STEPS,
     JSON_SYSTEM_MARK,
     JUNK_REPLY,
+    LEVELS_POINT_TOKENS,
     PATHS,
     POOL_MARK,
     QUOTE,
+    STRUCTURED_CT_REPLY,
+    PipelinePath,
     ScriptLLM,
     answer,
     classify,
@@ -51,8 +59,11 @@ from tests.pipeline_fakes import (
     document,
     fail_json,
     long_document,
+    long_points,
     make_summarizer,
+    maximal,
     short_document,
+    steps,
     tokens,
 )
 
@@ -60,7 +71,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from docsummarizer.model_manager import LanguageSource
-    from tests.pipeline_fakes import Call, PipelinePath
+    from tests.pipeline_fakes import Call, Respond
 
 _LOG = logging.getLogger(__name__)
 
@@ -247,10 +258,10 @@ def test_reentry_raises_runtime_error() -> None:
 
 def _failures_before(path: PipelinePath, calls: Sequence[Call], k: int, j: int) -> int:
     """Parts failed before call ``j`` (1-based): passes that a prose retry follows."""
-    steps = [classify(call, path.summary_type, k) for call in calls]
+    found = steps(calls, path.summary_type, k)
     return sum(
         1
-        for i, (step, then) in enumerate(pairwise(steps))
+        for i, (step, then) in enumerate(pairwise(found))
         if i < j - 1 and step in {"J1", "JM"} and then in {"PP", "F1"}
     )
 
@@ -645,9 +656,11 @@ def _check_map_and_consolidation_bounds(summary_type: str, ct_reply: str, n: int
     llm = ScriptLLM(consolidate(_overflow(summary_type), ct_reply))
     result = make_summarizer(llm, 4096).summarize_structured(long_document(), summary_type)
     k = result.parts_total
-    steps = [classify(call, summary_type, k) for call in llm.calls]
+    found = steps(llm.calls, summary_type, k)
+    groups = found.count("CG")
     assert k > 1
-    assert steps == ["JM"] * k + ["CT"], steps
+    # An overflowing Structured pool is consolidated in groups before CT.
+    assert found == ["JM"] * k + ["CG"] * groups + ["CT"], found
     sections = dict.fromkeys(("PURPOSE", "METHOD", "RESULTS"), SECTION_POINT_MAX)
     if summary_type == SUMMARY_TYPE_DETAILED:
         expected, expected_ct = {"points": MAP_POINT_COUNT}, {"select": n}
@@ -660,10 +673,11 @@ def _check_map_and_consolidation_bounds(summary_type: str, ct_reply: str, n: int
     _LOG.info(
         "%s: %s JM bounds %s; CT bounds %s", summary_type, k, _bounds(llm.calls[0]), _bounds(ct)
     )
-    for call in llm.calls[:-1]:
+    for call in llm.calls[:k]:
         assert _bounds(call) == expected, summary_type
         assert call.user.startswith(_filled(template, MAP_POINT_COUNT, MAP_CONCLUSIONS))
-    assert _bounds(ct) == expected_ct, summary_type
+    for call in llm.calls[k:]:
+        assert _bounds(call) == expected_ct, summary_type
     assert len(result.points) <= n
     if summary_type == SUMMARY_TYPE_DETAILED:
         assert len(result.points) == n, ct_reply
@@ -697,9 +711,9 @@ def test_single_pass_unusable_classes_fall_back_once(caplog: pytest.LogCaptureFi
             with caplog.at_level(logging.INFO):
                 result = make_summarizer(llm, 16384).summarize_structured(text, summary_type)
             label = (reason, summary_type)
-            steps = [classify(call, summary_type, result.parts_total) for call in llm.calls]
-            _LOG.info("%s: steps %s", label, steps)
-            assert steps == ["J1", "F1"], label
+            found = steps(llm.calls, summary_type, result.parts_total)
+            _LOG.info("%s: steps %s", label, found)
+            assert found == ["J1", "F1"], label
             instruction = _filled(_SUMMARY_INSTRUCTIONS[summary_type], 5, CONCLUSIONS_MAX)
             assert llm.calls[1].user.startswith(f"{instruction}\n\nDocument:\n{text}"), label
             assert result.degraded_reason == reason, label
@@ -929,3 +943,336 @@ def test_one_part_can_fill_a_section() -> None:
     got = result.sections["RESULTS"]
     assert [p.text for p in got] == [f"Result point {j}." for j in range(3)]
     assert all(p.citation is not None and p.citation.quote.startswith("Result") for p in got)
+
+
+# Failed parts, the multi-part fallback and the hierarchy (§9.7.3, §9.7.6, §9.7.8).
+_FOUR_PARTS = 280  # document(280): 4 Detailed parts at n_ctx 4096
+_FOUR_STRUCTURED_PARTS = 70  # document(70): 4 Structured parts at n_ctx 4096
+_FORTY_BRIEF_PARTS = 3650  # document(3650): 40 Brief parts at n_ctx 4096
+_FORTY_DETAILED_PARTS = 3125  # document(3125): 40 Detailed parts at n_ctx 4096
+_DOCUMENT_WORDS = "sacks of barley"  # in every sentence of the document, in no reply
+
+
+def _failing_maps(failing: Mapping[int, str]) -> Respond:
+    """Map part i answers by ``failing[i]`` (``parse``, ``error``) or usably; PP names its part."""
+    maps: list[int] = []
+
+    def respond(index: int, messages: Sequence[Mapping[str, str]], kw: Mapping[str, object]) -> str:
+        if "response_format" not in kw:
+            return f"Partial {len(maps) - 1} prose."
+        if POOL_MARK in messages[-1]["content"]:
+            return DETAILED_CT_REPLY
+        maps.append(index)
+        how = failing.get(len(maps) - 1)
+        if how == "error":
+            raise RuntimeError(ERROR_MARKER)
+        return JUNK_REPLY if how == "parse" else DETAILED_REPLY
+
+    return respond
+
+
+def test_failed_parts_are_counted_and_never_remapped() -> None:
+    """Each unusable part gets one prose partial and is counted; the document is read once.
+
+    Mutation caught: skipping failed parts silently, or re-mapping the
+    document after every part failed.
+    """
+    text = document(_FOUR_PARTS)
+    llm = ScriptLLM(_failing_maps({1: "parse", 3: "error"}))
+    result = make_summarizer(llm, 4096).summarize_structured(text, SUMMARY_TYPE_DETAILED)
+    found = steps(llm.calls, SUMMARY_TYPE_DETAILED, result.parts_total)
+    _LOG.info("parts 1 and 3 unusable: %s", found)
+    assert result.parts_total == 4
+    assert found == ["JM", "JM", "PP", "JM", "JM", "PP", "CT"]
+    maps = [_body(call.user) for call, step in zip(llm.calls, found, strict=True) if step == "JM"]
+    partials = [
+        _body(call.user) for call, step in zip(llm.calls, found, strict=True) if step == "PP"
+    ]
+    assert partials == [maps[1], maps[3]]
+    assert (result.parts_failed, result.degraded) == (2, False)
+    pool = llm.calls[-1].user.split(POOL_MARK, 1)[1]
+    assert "context: Partial 1 prose." in pool
+    assert "context: Partial 3 prose." in pool
+
+    llm = ScriptLLM(_failing_maps({0: "parse", 1: "error", 2: "parse", 3: "error"}))
+    result = make_summarizer(llm, 4096).summarize_structured(text, SUMMARY_TYPE_DETAILED)
+    found = steps(llm.calls, SUMMARY_TYPE_DETAILED, result.parts_total)
+    _LOG.info("every part unusable: %s", found)
+    assert found == ["JM", "PP"] * 4 + ["FS"]
+    assert (result.parts_failed, result.degraded_reason) == (4, "all_parts")
+    assert all(f"Partial {i} prose." in llm.calls[-1].user for i in range(4))
+    rereads = [s for call, s in zip(llm.calls, found, strict=True) if _DOCUMENT_WORDS in call.user]
+    assert rereads == ["JM", "PP"] * 4
+
+    # A raising partial is a second failure: it propagates, and nothing runs after it.
+    def fail_prose(
+        _index: int, _messages: Sequence[Mapping[str, str]], kw: Mapping[str, object]
+    ) -> str:
+        if "response_format" not in kw:
+            raise RuntimeError(ERROR_MARKER)
+        return JUNK_REPLY
+
+    llm = ScriptLLM(fail_prose)
+    with pytest.raises(RuntimeError, match="error message"):
+        _ = make_summarizer(llm, 4096).summarize_structured(text, SUMMARY_TYPE_DETAILED)
+    assert steps(llm.calls, SUMMARY_TYPE_DETAILED, 4) == ["JM", "PP"]
+
+    for reason, respond in _UNUSABLE:
+        llm = ScriptLLM(respond)
+        result = make_summarizer(llm, 4096).summarize_structured(
+            short_document(), SUMMARY_TYPE_DETAILED
+        )
+        assert steps(llm.calls, SUMMARY_TYPE_DETAILED, 1) == ["J1", "F1"], reason
+        assert result.degraded_reason == reason
+
+
+def test_cancel_after_the_last_partial_starts_no_synthesis() -> None:
+    """Stop during the fourth partial of a four-part run whose every part failed starts no FS.
+
+    Mutation caught: the synthesis over the partials skipping the cancel check.
+    """
+    flag: list[bool] = []
+    prose: list[int] = []
+
+    def respond(index: int, messages: Sequence[Mapping[str, str]], kw: Mapping[str, object]) -> str:
+        if "response_format" not in kw:
+            prose.append(index)
+            if len(prose) == 4:
+                flag.append(True)
+        return answer(JUNK_REPLY)(index, messages, kw)
+
+    llm = ScriptLLM(respond)
+    with pytest.raises(SummarizationCancelledError) as caught:
+        _ = make_summarizer(llm, 4096).summarize_structured(
+            document(_FOUR_STRUCTURED_PARTS),
+            SUMMARY_TYPE_STRUCTURED,
+            should_cancel=lambda: bool(flag),
+        )
+    stopped = caught.value.result
+    found = steps(llm.calls, SUMMARY_TYPE_STRUCTURED, 4)
+    _LOG.info("stopped after %s; result %s", found, stopped)
+    assert isinstance(stopped, CancelledRun)
+    assert found == ["JM", "PP"] * 4
+    assert (stopped.parts_total, stopped.parts_failed) == (4, 4)
+
+
+def _halvings(count: int) -> int:
+    """Calls of the levels that halve ``count`` partials (rounded up) down to one."""
+    total = 0
+    while count > 1:
+        count = math.ceil(count / 2)
+        total += count
+    return total
+
+
+_LEVEL = re.compile(
+    r"(reduce|consolidation) level (\d+): (\d+) (?:partials in (\d+) groups|groups)"
+)
+
+
+def _levels(caplog: pytest.LogCaptureFixture) -> list[tuple[int, ...]]:
+    """Each logged level as (level, inputs, groups), inputs ``-1`` where the log names none."""
+    levels: list[tuple[int, ...]] = []
+    for record in caplog.records:
+        match = _LEVEL.match(record.getMessage())
+        if match is None:
+            continue
+        if match[4] is None:
+            levels.append((int(match[2]), -1, int(match[3])))
+        else:
+            levels.append((int(match[2]), int(match[3]), int(match[4])))
+    return levels
+
+
+def _fits(llm: ScriptLLM, n_ctx: int) -> bool:
+    return all(
+        call.prompt_tokens + cast("int", call.kwargs["max_tokens"]) <= n_ctx for call in llm.calls
+    )
+
+
+def test_recursion_and_hierarchy_end(caplog: pytest.LogCaptureFixture) -> None:
+    """Reduce levels and consolidation levels end within the bound the budgets give.
+
+    Every reduce group holds at least two partials, so a level at most halves
+    its count; a consolidation level that does not shrink the pool ends the run
+    with the deterministic pick.
+
+    Mutation caught: a reduce level that keeps the count (a group of one), or
+    a hierarchy that loops when a level cannot shrink.
+    """
+    caplog.set_level(logging.INFO, logger="DocSummarizer")
+    runs = (
+        ("brief", SUMMARY_TYPE_BRIEF, _FORTY_BRIEF_PARTS, ("BR",)),
+        ("fallback", SUMMARY_TYPE_DETAILED, _FORTY_DETAILED_PARTS, ("FR", "FS")),
+    )
+    for label, summary_type, sentences, reduce_steps in runs:
+        caplog.clear()
+        llm = ScriptLLM(maximal(JUNK_REPLY))
+        result = make_summarizer(llm, 4096).summarize_structured(document(sentences), summary_type)
+        k = result.parts_total
+        reduces = [s for s in steps(llm.calls, summary_type, k) if s in reduce_steps]
+        levels = _levels(caplog)
+        _LOG.info(
+            "%s over %s maximal partials: levels %s, %s reduce calls",
+            label,
+            k,
+            levels,
+            len(reduces),
+        )
+        assert k == 40
+        assert _fits(llm, 4096), label
+        assert len(levels) >= 2, label
+        for _level, inputs, groups in levels:
+            assert groups <= math.ceil(inputs / 2), label
+        assert len(reduces) == sum(groups for _, _, groups in levels) + 1, label
+        assert len(reduces) <= _halvings(k) + 1, label
+
+    by_label = {path.label: path for path in PATHS}
+    for label in ("detailed-levels-k", "detailed-no-shrink-k"):
+        caplog.clear()
+        path = by_label[label]
+        llm = ScriptLLM(path.respond)
+        result = make_summarizer(llm, 4096).summarize_structured(path.document(), path.summary_type)
+        k = result.parts_total
+        shrank = label == "detailed-levels-k"
+        found = steps(llm.calls, path.summary_type, k, ends_on_ct=shrank)
+        levels = _levels(caplog)
+        _LOG.info("%s: %s parts, levels (level, -, groups) %s", label, k, levels)
+        assert _fits(llm, 4096), label
+        units = k
+        for _level, _inputs, groups in levels:
+            assert groups <= units, label
+            units = groups
+        assert found == ["JM"] * k + ["CG"] * sum(g for _, _, g in levels) + ["CT"] * shrank
+        if shrank:
+            assert len(levels) >= 2
+            assert [g for _, _, g in levels] == sorted((g for _, _, g in levels), reverse=True)
+            continue
+        assert len(levels) == 1
+        assert levels[0][2] == k
+        stuck = [r.getMessage() for r in caplog.records if "did not shrink" in r.getMessage()]
+        assert stuck == ["consolidation level 1 did not shrink; consolidation=deterministic"]
+        assert len(result.points) == detailed_point_count(_token_count(path.document().strip()))
+
+
+# R4's language legs over consolidation, the hierarchy, the fallbacks and a stop.
+_JSON_FIELDS = {
+    ("J1", SUMMARY_TYPE_DETAILED): '"lead" and every "text"',
+    ("JM", SUMMARY_TYPE_DETAILED): '"lead" and every "text"',
+    ("J1", SUMMARY_TYPE_STRUCTURED): 'every "text"',
+    ("JM", SUMMARY_TYPE_STRUCTURED): 'every "text"',
+    ("CG", SUMMARY_TYPE_DETAILED): '"lead"',
+    ("CT", SUMMARY_TYPE_DETAILED): '"lead"',
+    ("CG", SUMMARY_TYPE_STRUCTURED): 'every "conclusions" entry',
+    ("CT", SUMMARY_TYPE_STRUCTURED): 'every "conclusions" entry',
+}
+_LANGUAGE_PATHS = (
+    "detailed-consolidated-k",
+    "structured-consolidated-k",
+    "detailed-levels-k",
+    "detailed-1-unusable",
+    "structured-1-empty-unusable",
+    "detailed-all-unusable-k",
+    "structured-all-unusable-fr-k",
+)
+# (requested, what detection returns, the resolved language).
+_LANGUAGE_CASES: tuple[tuple[str, str | None, str], ...] = (
+    ("auto", None, "auto"),
+    ("auto", "French", "French"),
+    ("German", None, "German"),
+    ("  Swahili ", None, "Swahili"),
+)
+
+
+def _structured_levels() -> PipelinePath:
+    """A Structured run whose pool needs group levels."""
+    return PipelinePath(
+        "structured-levels-k",
+        SUMMARY_TYPE_STRUCTURED,
+        lambda: document(400),
+        consolidate(long_points(SUMMARY_TYPE_STRUCTURED, LEVELS_POINT_TOKENS), STRUCTURED_CT_REPLY),
+    )
+
+
+def _expected_directive(step: str, summary_type: str, language: str) -> str:
+    if step not in JSON_STEPS:
+        if language == "auto":
+            return _AUTO_LANGUAGE_DIRECTIVE
+        return (
+            f"Write the summary in {language}, "
+            "even when the document is written in another language."
+        )
+    if language == "auto":
+        return f"{_AUTO_LANGUAGE_DIRECTIVE} {_QUOTE_CLAUSE}"
+    return f"{_QUOTE_CLAUSE} Write {_JSON_FIELDS[step, summary_type]} in {language}."
+
+
+def _check_language(llm: ScriptLLM, path: PipelinePath, k: int, language: str) -> list[str]:
+    """Every call states ``language`` in both turns, in its step's form; returns the steps."""
+    found = steps(llm.calls, path.summary_type, k)
+    for call, step in zip(llm.calls, found, strict=True):
+        where = (path.label, language, step)
+        directive = _expected_directive(step, path.summary_type, language)
+        system, user = call.messages[0]["content"], call.user
+        assert system.endswith(f" {directive}"), where
+        assert user.endswith(f"\n\n{directive}"), where
+        quoted = _QUOTE_CLAUSE in system and _QUOTE_CLAUSE in user
+        assert quoted is (step in JSON_STEPS), where
+    return found
+
+
+def _stopped_language(path: PipelinePath, requested: str) -> str:
+    """The language a run of ``path`` reports when stopped during its first consolidation."""
+    flag: list[bool] = []
+
+    def respond(index: int, messages: Sequence[Mapping[str, str]], kw: Mapping[str, object]) -> str:
+        if POOL_MARK in messages[-1]["content"]:
+            flag.append(True)
+        return path.respond(index, messages, kw)
+
+    with pytest.raises(SummarizationCancelledError) as caught:
+        _ = make_summarizer(ScriptLLM(respond), 4096).summarize_structured(
+            path.document(),
+            path.summary_type,
+            language=requested,
+            should_cancel=lambda: bool(flag),
+        )
+    stopped = caught.value.result
+    assert isinstance(stopped, CancelledRun)
+    return stopped.language
+
+
+def test_language_on_pipeline_legs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Consolidation, group levels, both fallbacks and a stop all carry the request's language.
+
+    Mutation caught: a consolidation, group or fallback step that drops the
+    language, names the wrong fields, or detects the language again.
+    """
+    detected: list[str | None] = []
+    calls: list[str] = []
+
+    def detect(text: str) -> str | None:
+        calls.append(text)
+        return detected[0]
+
+    monkeypatch.setattr(language_module, "detect_language", detect)
+    by_label = {path.label: path for path in PATHS}
+    runs = [by_label[label] for label in _LANGUAGE_PATHS] + [_structured_levels()]
+    seen: dict[str, int] = {}
+    for requested, found_language, language in _LANGUAGE_CASES:
+        detected[:] = [found_language]
+        for path in runs:
+            calls.clear()
+            llm = ScriptLLM(path.respond)
+            result = make_summarizer(llm, 4096).summarize_structured(
+                path.document(), path.summary_type, language=requested
+            )
+            assert result.language == language, (path.label, language)
+            assert len(calls) == (1 if requested == "auto" else 0), (path.label, language)
+            for step in _check_language(llm, path, result.parts_total, language):
+                seen[step] = seen.get(step, 0) + 1
+
+        # A stop during the first group consolidation still carries the language.
+        assert _stopped_language(by_label["detailed-levels-k"], requested) == language
+    _LOG.info("completions checked per step: %s", seen)
+    assert {"CT", "CG", "F1", "PP", "FR", "FS", "JM", "J1"} <= set(seen)

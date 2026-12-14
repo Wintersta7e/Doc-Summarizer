@@ -29,14 +29,14 @@ It is built for researchers who work with sensitive or unpublished material and 
 third-party API. After a one-time model download the entire pipeline — text extraction, chunking,
 inference, and provenance grounding — runs locally and air-gapped.
 
-Long documents are handled by **map-reduce summarization** (chunk → summarize each → consolidate)
-rather than truncation, so the whole document is considered. Each summary point can be traced back to
+Long documents are handled by **map-reduce summarization** (chunk → summarize each → consolidate):
+every part of a long document is read, and parts that could not be summarized are reported. Each summary point can be traced back to
 the **source sentence** it was derived from.
 
 ## Highlights
 
 - **Fully offline & private** — no network after the model download; nothing is uploaded or logged.
-- **Faithful long-document handling** — map-reduce chunking instead of a hard truncation cap.
+- **Faithful long-document handling** — every part of a long document is read, and parts that could not be summarized are reported.
 - **Source-grounded provenance** — click a key point to highlight the sentence it came from.
 - **Three summary modes** — brief, detailed (key points), and structured (Purpose / Method / Results / Conclusions).
 - **Batch mode** — summarize an entire folder with live per-file status.
