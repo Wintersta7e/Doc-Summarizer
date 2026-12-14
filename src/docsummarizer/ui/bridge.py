@@ -23,6 +23,7 @@ from typing import Protocol, TypeVar, cast
 from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QUrl, Signal, Slot
 
 from docsummarizer import document_parser
+from docsummarizer.hardware import plan_from_request
 from docsummarizer.io_helpers import (
     SKIPPED_APPEARED,
     SKIPPED_EXISTS,
@@ -47,7 +48,13 @@ from docsummarizer.model_manager import (
     is_model_downloaded,
     normalize_language,
 )
-from docsummarizer.settings import Settings, load_settings, save_settings
+from docsummarizer.settings import (
+    GPU_MODE_AUTO,
+    GPU_MODE_OFF,
+    Settings,
+    load_settings,
+    save_settings,
+)
 from docsummarizer.ui.workers import Worker
 
 # Context window the model is loaded with (mirrors Summarizer.__init__ default).
@@ -315,7 +322,7 @@ class ConsoleBridge(QObject):
 
     def _get_compute_label(self) -> str:
         threads = self._settings.n_threads or _auto_threads()
-        gpu = self._settings.use_gpu and gpu_offload_supported()
+        gpu = self._settings.gpu_mode == GPU_MODE_AUTO and gpu_offload_supported()
         return f"{'GPU' if gpu else 'CPU'} · {threads}T"
 
     computeLabel: Property = Property(str, _get_compute_label, notify=settingsChanged)
@@ -331,7 +338,7 @@ class ConsoleBridge(QObject):
     cpuCount: Property = Property(int, _get_cpu_count, constant=True)
 
     def _get_gpu(self) -> bool:
-        return self._settings.use_gpu
+        return self._settings.gpu_mode == GPU_MODE_AUTO
 
     gpuEnabled: Property = Property(bool, _get_gpu, notify=settingsChanged)
 
@@ -458,8 +465,13 @@ class ConsoleBridge(QObject):
         """
         self._set_busy(busy=True)
         self._set_status(status, "ok")
-        n_threads = self._settings.n_threads
-        n_gpu = self._settings.n_gpu_layers
+        plan = plan_from_request(
+            self._settings.gpu_mode,
+            self._settings.n_threads,
+            offload_supported=gpu_offload_supported(),
+        )
+        n_threads = plan.n_threads
+        n_gpu = plan.n_gpu_layers
         path = get_model_path()
         if free_old:
             self._set_summarizer(None)
@@ -490,7 +502,7 @@ class ConsoleBridge(QObject):
         """Persist the settings and rebuild the model with them, once armed."""
         if not self._reload_armed or self._busy:
             return
-        save_settings(self._settings)
+        _ = save_settings(self._settings, "n_threads")
         self._reload_armed = False
         self.reloadArmedChanged.emit()
         self._build_summarizer_async("Reloading…", free_old=True, emit_complete=False)
@@ -666,11 +678,13 @@ class ConsoleBridge(QObject):
     # -- settings ----------------------------------------------------------- #
     @Slot()
     def toggleGpu(self) -> None:
-        """Switch GPU offload on or off; persists now, applies on reload."""
-        self._settings.use_gpu = not self._settings.use_gpu
-        save_settings(self._settings)  # GPU change persists immediately
+        """Switch graphics between automatic and off; persists now, applies on reload."""
+        automatic = self._settings.gpu_mode == GPU_MODE_AUTO
+        self._settings.gpu_mode = GPU_MODE_OFF if automatic else GPU_MODE_AUTO
+        saved = save_settings(self._settings, "gpu_mode")  # persists immediately
         self.settingsChanged.emit()
-        self.savedFlash.emit()
+        if saved:
+            self.savedFlash.emit()
         self._arm_reload()
 
     @Slot(int)
@@ -685,9 +699,10 @@ class ConsoleBridge(QObject):
     def setAppearance(self, mode: str) -> None:
         """Set the System / Light / Dark appearance; persists and applies now."""
         self._settings.appearance = mode
-        save_settings(self._settings)  # appearance persists + applies immediately
+        saved = save_settings(self._settings, "appearance")  # persists + applies now
         self.settingsChanged.emit()
-        self.savedFlash.emit()
+        if saved:
+            self.savedFlash.emit()
 
     @Slot(str)
     def setOutputLanguage(self, language: str) -> None:
@@ -700,9 +715,10 @@ class ConsoleBridge(QObject):
         if chosen == self._settings.output_language:
             return
         self._settings.output_language = chosen
-        save_settings(self._settings)  # language persists immediately
+        saved = save_settings(self._settings, "output_language")  # persists immediately
         self.settingsChanged.emit()
-        self.savedFlash.emit()
+        if saved:
+            self.savedFlash.emit()
 
     # -- batch -------------------------------------------------------------- #
     def _resolve_batch_inputs(self, folder: Path, out: Path) -> list[Path] | None:

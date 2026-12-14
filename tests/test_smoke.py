@@ -208,9 +208,9 @@ def test_smoke_test_works_in_a_temp_dir_and_leaves_the_app_data_alone(
     monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     written: list[Path] = []
 
-    def spy(settings: Settings) -> None:
+    def spy(settings: Settings, *fields: str) -> bool:
         written.append(settings_path())
-        save_settings(settings)
+        return save_settings(settings, *fields)
 
     monkeypatch.setattr(app_mod, "save_settings", spy)
 

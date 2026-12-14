@@ -219,8 +219,8 @@ def _smoke_steps(app: QGuiApplication) -> None:
     engine, bridge = create_engine(app)
     try:
         settings = load_settings()
-        save_settings(settings)
-        if not settings_path().is_file() or load_settings() != settings:
+        saved = save_settings(settings)
+        if not saved or not settings_path().is_file() or load_settings() != settings:
             msg = f"settings did not round-trip through {settings_path()}"
             raise SmokeTestError(msg)
         runtime = _import_model_runtime()

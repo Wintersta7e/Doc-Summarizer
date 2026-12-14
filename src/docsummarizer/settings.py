@@ -1,33 +1,49 @@
 # SPDX-License-Identifier: MIT
-"""Persisted user settings (CPU threads, GPU offload, appearance, language).
+"""Persisted user settings.
 
-A tiny JSON file under the app-data ``config`` dir. Everything is
-optional and tolerant: a missing or corrupt file yields defaults rather
-than raising, so the app always starts even if the file was hand-edited
-into nonsense. Settings act as *defaults* — the CLI's flags override
-them at call time.
+Threads, graphics mode, appearance, output language, active model, models
+folder and summary type, in a tiny JSON file under the app-data ``config``
+dir. Everything is optional and tolerant: a missing or corrupt file yields
+defaults rather than raising, so the app always starts even if the file was
+hand-edited into nonsense. Each key is validated alone, so one bad key never resets
+another. Settings act as *defaults* — the CLI's flags override them at
+call time, and the CLI never writes the file.
+
+A save re-reads the file and writes only the fields it names, keeping every
+other key as it is on disk: a key this build does not know, or one another
+window wrote, survives.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from pathlib import Path
+from typing import cast
 
 from docsummarizer.logger import log_debug, log_warning
-from docsummarizer.model_manager import LANGUAGE_AUTO, normalize_language
+from docsummarizer.model_manager import (
+    LANGUAGE_AUTO,
+    SUMMARY_TYPE_DETAILED,
+    SUMMARY_TYPES,
+    normalize_language,
+)
 from docsummarizer.paths import app_data_dir
 
-if TYPE_CHECKING:
-    from pathlib import Path
+GPU_MODE_AUTO = "auto"
+GPU_MODE_OFF = "off"
+GPU_MODES = (GPU_MODE_AUTO, GPU_MODE_OFF)
 
-# llama.cpp uses -1 to mean "offload every layer to the GPU".
-_ALL_GPU_LAYERS = -1
-
-# Appearance modes accepted by the GUI (mirrors CustomTkinter / the Config
-# screen's segmented control). Anything else falls back to "System".
+# Appearance modes accepted by the GUI (the Config screen's segmented
+# control). Anything else falls back to "System".
 _VALID_APPEARANCES = ("System", "Light", "Dark")
 _DEFAULT_APPEARANCE = "System"
+
+# Earlier releases stored the GPU choice here; it is never read and leaves the
+# file at the first save of any field.
+_RETIRED_KEYS = frozenset({"use_gpu"})
 
 
 def settings_path() -> Path:
@@ -40,83 +56,161 @@ class Settings:
     """User-tunable runtime settings.
 
     Attributes:
-        n_threads: CPU threads for inference. ``None`` means auto (half of
-            the available cores, decided in ``Summarizer``).
-        use_gpu: Offload all model layers to the GPU when ``True``. Harmless
-            on CPU-only llama-cpp builds — the flag is simply ignored there.
-        appearance: GUI theme, one of ``System``/``Light``/``Dark``. Persisted
-            so the chosen theme survives a restart.
+        n_threads: CPU threads for inference. ``None`` means automatic.
+        gpu_mode: ``"auto"`` (offload when the runtime can) or ``"off"``.
+        appearance: GUI theme, one of ``System``/``Light``/``Dark``.
         output_language: Language the summary is written in. ``"auto"`` (the
             default) matches the document; any other name pins it.
+        active_model: The model last loaded, or ``None``.
+        models_dir: An absolute folder holding the models, or ``None`` for
+            the app-data default. Never created by loading.
+        summary_type: The summary type the next run produces.
     """
 
     n_threads: int | None = None
-    use_gpu: bool = False
+    gpu_mode: str = GPU_MODE_AUTO
     appearance: str = _DEFAULT_APPEARANCE
     output_language: str = LANGUAGE_AUTO
-
-    @property
-    def n_gpu_layers(self) -> int:
-        """The llama.cpp ``n_gpu_layers`` value implied by ``use_gpu``."""
-        return _ALL_GPU_LAYERS if self.use_gpu else 0
+    active_model: str | None = None
+    models_dir: str | None = None
+    summary_type: str = SUMMARY_TYPE_DETAILED
 
 
-def load_settings() -> Settings:
-    """Load settings, falling back to defaults on any problem."""
-    path = settings_path()
-    if not path.exists():
-        return Settings()
+# The known keys, in the order a save writes them.
+_FIELDS = (
+    "n_threads",
+    "gpu_mode",
+    "appearance",
+    "output_language",
+    "active_model",
+    "models_dir",
+    "summary_type",
+)
 
-    try:
-        data = cast("object", json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError) as exc:
-        log_warning(f"Could not read settings file ({exc!s}); using defaults")
-        return Settings()
 
-    if not isinstance(data, dict):
-        log_warning("Settings file is not a JSON object; using defaults")
-        return Settings()
-    fields = cast("dict[str, object]", data)
+def _load_threads(value: object) -> int | None:
+    # bool is an int subclass, so exclude it explicitly.
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return None
 
-    threads = fields.get("n_threads")
-    # Tolerate hand-edited garbage: only a positive int is a valid thread
-    # count (bool is an int subclass, so exclude it explicitly).
-    if not (isinstance(threads, int) and not isinstance(threads, bool) and threads >= 1):
-        threads = None
 
-    appearance = fields.get("appearance")
-    if appearance not in _VALID_APPEARANCES:
-        appearance = _DEFAULT_APPEARANCE
+def _load_choice(value: object, choices: tuple[str, ...], default: str) -> str:
+    return value if isinstance(value, str) and value in choices else default
 
+
+def _load_name(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _load_models_dir(value: object) -> str | None:
+    # A relative folder would resolve against whatever the working directory
+    # happens to be, so only an absolute one is kept. No filesystem access.
+    name = _load_name(value)
+    return name if name is not None and Path(name).is_absolute() else None
+
+
+def _load_language(value: object) -> str:
     # Deliberately not restricted to the GUI's picker list: a hand-edited
     # language the picker doesn't offer is still honoured, and anything
     # unusable (empty, wrong type, a pasted paragraph) normalizes to "auto".
-    language = fields.get("output_language")
-    language = normalize_language(language) if isinstance(language, str) else LANGUAGE_AUTO
+    return normalize_language(value) if isinstance(value, str) else LANGUAGE_AUTO
 
+
+def _read_object(path: Path) -> dict[str, object] | None:
+    """The file's JSON object, ``{}`` when the file is missing, ``None`` when unusable."""
+    if not path.exists():
+        return {}
+    try:
+        data = cast("object", json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
+        log_warning(f"Could not read settings file ({exc!s})")
+        return None
+    if not isinstance(data, dict):
+        log_warning("Settings file is not a JSON object")
+        return None
+    return cast("dict[str, object]", data)
+
+
+def load_settings() -> Settings:
+    """Load settings, each key alone, falling back to its default on any problem.
+
+    Loading never writes the file and never touches the folders it names.
+
+    Returns:
+        The settings.
+    """
+    path = settings_path()
+    if not path.exists():
+        log_debug("No settings file; using defaults")
+        return Settings()
+    fields = _read_object(path)
+    if fields is None:
+        log_warning("Using default settings")
+        return Settings()
     return Settings(
-        n_threads=threads,
-        use_gpu=bool(fields.get("use_gpu", False)),
-        appearance=appearance,
-        output_language=language,
+        n_threads=_load_threads(fields.get("n_threads")),
+        gpu_mode=_load_choice(fields.get("gpu_mode"), GPU_MODES, GPU_MODE_AUTO),
+        appearance=_load_choice(fields.get("appearance"), _VALID_APPEARANCES, _DEFAULT_APPEARANCE),
+        output_language=_load_language(fields.get("output_language")),
+        active_model=_load_name(fields.get("active_model")),
+        models_dir=_load_models_dir(fields.get("models_dir")),
+        summary_type=_load_choice(fields.get("summary_type"), SUMMARY_TYPES, SUMMARY_TYPE_DETAILED),
     )
 
 
-def save_settings(settings: Settings) -> None:
-    """Persist settings atomically. I/O failures are logged, not raised."""
-    path = settings_path()
-    payload = {
-        "n_threads": settings.n_threads,
-        "use_gpu": settings.use_gpu,
-        "appearance": settings.appearance,
-        "output_language": settings.output_language,
+def _payload(settings: Settings, names: tuple[str, ...], on_disk: dict[str, object]) -> str:
+    written = {name: cast("object", getattr(settings, name)) for name in names}
+    known = {
+        name: written[name] if name in written else on_disk[name]
+        for name in _FIELDS
+        if name in written or name in on_disk
     }
+    unknown = {
+        key: value
+        for key, value in on_disk.items()
+        if key not in _FIELDS and key not in _RETIRED_KEYS
+    }
+    return json.dumps(known | unknown, indent=2)
+
+
+def save_settings(settings: Settings, *fields: str) -> bool:
+    """Write the named fields to the file, keeping every other key on disk.
+
+    Args:
+        settings: The values to write.
+        *fields: The fields to write; none means every known field.
+
+    Returns:
+        ``True`` once the file holds the values; ``False`` when it could not
+        be written (the warning is logged).
+
+    Raises:
+        ValueError: A name is not a settings field.
+    """
+    unknown = [name for name in fields if name not in _FIELDS]
+    if unknown:
+        msg = f"not a settings field: {', '.join(unknown)}"
+        raise ValueError(msg)
+    path = settings_path()
+    on_disk = _read_object(path)
+    # An unusable file has nothing to keep: every known field replaces it.
+    names = fields if fields and on_disk is not None else _FIELDS
+    text = _payload(settings, names, on_disk or {})
+    tmp: Path | None = None
     try:
-        # Write to a sibling temp file then atomically replace, so a crash
-        # mid-write can't leave a half-written (corrupt) settings file.
-        tmp = path.with_name(path.name + ".tmp")
-        _ = tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        # A unique sibling temp file, then an atomic replace: a crash mid-write
+        # never leaves a half-written file, and a stray file at a fixed temp
+        # name cannot block the save.
+        handle, name = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
+        tmp = Path(name)
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            _ = stream.write(text)
         _ = tmp.replace(path)
-        log_debug(f"Settings saved to {path}")
     except OSError as exc:
         log_warning(f"Could not save settings file ({exc!s})")
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        return False
+    log_debug(f"Settings saved to {path}")
+    return True

@@ -392,8 +392,7 @@ def test_cancel_summarize_sets_flag_when_busy() -> None:
 
 @pytest.mark.usefixtures("qapp")
 def test_compute_label_honest_about_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
-    bridge = _bridge()
-    bridge.toggleGpu()  # off by default
+    bridge = _bridge()  # automatic graphics by default
     monkeypatch.setattr(bridge_mod, "gpu_offload_supported", lambda: False)
     label = _qt(bridge, "computeLabel")
     assert isinstance(label, str)
@@ -402,6 +401,10 @@ def test_compute_label_honest_about_gpu(monkeypatch: pytest.MonkeyPatch) -> None
     label = _qt(bridge, "computeLabel")
     assert isinstance(label, str)
     assert label.startswith("GPU")
+    bridge.toggleGpu()  # automatic -> off
+    label = _qt(bridge, "computeLabel")
+    assert isinstance(label, str)
+    assert label.startswith("CPU")  # off wins over a runtime that could offload
 
 
 def _silent_excepthook(*_args: object) -> None:
@@ -473,9 +476,13 @@ def test_load_document_from_file_url(monkeypatch: pytest.MonkeyPatch, tmp_path: 
 @pytest.mark.usefixtures("qapp")
 def test_toggle_gpu_persists_immediately() -> None:
     bridge = _bridge()
-    bridge.toggleGpu()  # off by default
+    assert _qt(bridge, "gpuEnabled") is True  # automatic by default
+    bridge.toggleGpu()
+    assert _qt(bridge, "gpuEnabled") is False
+    assert load_settings().gpu_mode == "off"
+    bridge.toggleGpu()
     assert _qt(bridge, "gpuEnabled") is True
-    assert load_settings().use_gpu is True
+    assert load_settings().gpu_mode == "auto"
 
 
 @pytest.mark.usefixtures("qapp")

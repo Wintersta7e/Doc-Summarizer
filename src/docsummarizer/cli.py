@@ -11,6 +11,7 @@ from typing import Literal, NoReturn
 
 from docsummarizer import __version__
 from docsummarizer.document_parser import extract_text, find_documents, get_document_info
+from docsummarizer.hardware import plan_from_request
 from docsummarizer.io_helpers import (
     SKIPPED_APPEARED,
     SKIPPED_EXISTS,
@@ -29,6 +30,7 @@ from docsummarizer.model_manager import (
     Summarizer,
     download_model,
     get_model_path,
+    gpu_offload_supported,
     is_model_downloaded,
     normalize_language,
 )
@@ -221,11 +223,16 @@ Examples:
     return parser
 
 
-def _resolve_runtime(args: CliArgs, settings: Settings) -> tuple[int | None, int]:
-    """Resolve ``(n_threads, n_gpu_layers)`` — CLI flags override saved settings."""
-    use_gpu = settings.use_gpu if args.gpu is None else args.gpu
+def _resolve_runtime(args: CliArgs, settings: Settings) -> tuple[int | None, str]:
+    """Resolve ``(n_threads, graphics request)`` — CLI flags override saved settings.
+
+    ``--gpu`` requires offload, ``--no-gpu`` turns it off, neither defers to
+    the saved graphics mode.
+    """
     n_threads = settings.n_threads if args.threads is None else args.threads
-    return n_threads, (-1 if use_gpu else 0)
+    if args.gpu is None:
+        return n_threads, settings.gpu_mode
+    return n_threads, ("require" if args.gpu else "off")
 
 
 def _resolve_language(args: CliArgs, settings: Settings) -> str:
@@ -339,12 +346,15 @@ def main() -> None:
     plan, replace = _plan_run(args, input_path, files)
 
     settings = load_settings()
-    n_threads, n_gpu_layers = _resolve_runtime(args, settings)
+    n_threads, request = _resolve_runtime(args, settings)
+    compute = plan_from_request(request, n_threads, offload_supported=gpu_offload_supported())
     language = _resolve_language(args, settings)
 
-    print(f"Loading model ({'GPU' if n_gpu_layers else 'CPU'})...")
+    print(f"Loading model ({'GPU' if compute.n_gpu_layers else 'CPU'})...")
     try:
-        summarizer = Summarizer(get_model_path(), n_threads=n_threads, n_gpu_layers=n_gpu_layers)
+        summarizer = Summarizer(
+            get_model_path(), n_threads=compute.n_threads, n_gpu_layers=compute.n_gpu_layers
+        )
     except Exception as e:  # the native loader's errors have no common base
         logger = get_logger()
         logger.exception("Loading the model failed")
