@@ -706,6 +706,34 @@ def test_batch_output_equal_to_input_is_refused(tmp_path: Path) -> None:
     assert fake.calls == 0
 
 
+@pytest.mark.usefixtures("qapp")
+def test_batch_refusals_toast_the_planner_reason(tmp_path: Path) -> None:
+    """Catches Batch dropping a planner refusal, or creating the output folder first."""
+    fake = _CountingSummarizer()
+    bridge = _batch_bridge(fake)
+    empty = _batch_inputs(tmp_path / "empty", "notes.bin")
+    src = _batch_inputs(tmp_path / "in", "a.txt")
+    a_file = tmp_path / "file.txt"
+    _ = a_file.write_bytes(_SENTINEL)
+    cases = [
+        (empty, tmp_path / "out", f"No supported documents found in: {empty}"),
+        (src, a_file, "a folder input needs an output folder"),
+    ]
+
+    for folder, out, reason in cases:
+        spy = QSignalSpy(bridge.toast)
+        bridge.batchProcess(str(folder), str(out))
+        toast = str(_signal_args(spy)[0]) if spy.count() else ""
+        _LOG.info("toast: %r", toast)
+        assert spy.count() == 1
+        assert toast.startswith(reason)
+        assert _qt(bridge, "batchRows") == []
+
+    assert not (tmp_path / "out").exists()
+    assert a_file.read_bytes() == _SENTINEL
+    assert fake.calls == 0
+
+
 @pytest.mark.windows
 @pytest.mark.usefixtures("qapp")
 def test_batch_two_writers_appeared_during_run(tmp_path: Path) -> None:

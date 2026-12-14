@@ -15,10 +15,12 @@ import secrets
 import string
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+from docsummarizer.document_parser import SUPPORTED_EXTENSION_SET, find_documents
 from docsummarizer.model_manager import StructuredSummary, SummaryPoint
 
 # Why a folder run left an input's output alone (shared by the CLI and GUI).
@@ -76,6 +78,86 @@ def same_file(a: str | os.PathLike[str], b: str | os.PathLike[str]) -> bool:
 def summary_filename(source: Path, summary_type: str, fmt: str) -> str:
     """The output name for `source`: `<source name>.<type>.<fmt>`."""
     return f"{source.name}.{summary_type}.{fmt}"
+
+
+@dataclass(frozen=True)
+class PlannedOutput:
+    """One input of a folder run and the output it writes.
+
+    `name` is the input's path relative to the input folder, as rows and
+    progress lines show it. `exists` means the target is already there
+    (a dangling link or a folder of that name counts); whether that skips
+    the input or replaces the target is the caller's overwrite choice.
+    """
+
+    source: Path
+    name: str
+    target: Path
+    exists: bool
+
+
+FolderRunRefusal = Literal[
+    "no_documents", "same_folder", "output_is_file", "output_inside_recursive"
+]
+
+
+class FolderRunRefusedError(Exception):
+    """A folder run that must not start; `reason` is the message for the user."""
+
+    def __init__(self, reason: str, *, kind: FolderRunRefusal) -> None:
+        """Refuse with `reason`; `kind` lets a caller pick its exit or surface."""
+        super().__init__(reason)
+        self.kind: FolderRunRefusal = kind
+        self.reason: str = reason
+
+
+def _within(path: Path, folder: Path) -> bool:
+    """`path` is `folder` or lies under it, however either is spelled."""
+    resolved = Path(os.path.normcase(os.path.realpath(path)))
+    container = Path(os.path.normcase(os.path.realpath(folder)))
+    return resolved == container or container in resolved.parents
+
+
+def plan_folder_run(
+    input_dir: Path,
+    output_dir: Path,
+    *,
+    summary_type: str,
+    fmt: str,
+    recursive: bool,
+) -> list[PlannedOutput]:
+    """Scan `input_dir` and name every output, before any model step.
+
+    Raises `FolderRunRefusedError` when the output is a file or the input folder
+    itself, when the folder holds no supported document, or when an output
+    would land among the inputs and be read by the next run (reachable only
+    with `recursive` and `output_dir` an ancestor of `input_dir`). An output
+    folder inside the input folder is left out of the scan.
+    """
+    if output_dir.exists() and not output_dir.is_dir():
+        reason = "a folder input needs an output folder"
+        raise FolderRunRefusedError(reason, kind="output_is_file")
+    if same_file(output_dir, input_dir):
+        reason = f"Choose a different output folder (default: {input_dir.resolve() / 'summaries'})"
+        raise FolderRunRefusedError(reason, kind="same_folder")
+    exclude = output_dir if _within(output_dir, input_dir) else None
+    sources = find_documents(input_dir, recursive=recursive, exclude=exclude)
+    if not sources:
+        supported = ", ".join(sorted(SUPPORTED_EXTENSION_SET))
+        reason = f"No supported documents found in: {input_dir} ({supported})"
+        raise FolderRunRefusedError(reason, kind="no_documents")
+    planned: list[PlannedOutput] = []
+    for source in sources:
+        relative = source.relative_to(input_dir)
+        target = output_dir / relative.parent / summary_filename(source, summary_type, fmt)
+        if _within(target, input_dir) and not (exclude is not None and _within(target, exclude)):
+            reason = (
+                "the output would land among the inputs and be read as one by the next run; "
+                "choose another output folder"
+            )
+            raise FolderRunRefusedError(reason, kind="output_inside_recursive")
+        planned.append(PlannedOutput(source, relative.as_posix(), target, os.path.lexists(target)))
+    return planned
 
 
 def summary_txt(

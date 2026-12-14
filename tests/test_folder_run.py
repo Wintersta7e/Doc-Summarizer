@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: MIT
+"""Tests for `io_helpers.plan_folder_run`: one planner for CLI and Batch folder runs."""
+
+from __future__ import annotations
+
+import logging
+import sys
+from typing import TYPE_CHECKING
+
+import pytest
+
+from docsummarizer.io_helpers import FolderRunRefusedError, PlannedOutput, plan_folder_run
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+_LOG = logging.getLogger(__name__)
+
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32", reason="POSIX links and case-sensitive names"
+)
+
+
+def _make(root: Path, *names: str) -> Path:
+    """Create each relative `name` under `root` (parents included); return `root`."""
+    for name in names:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(f"text of {name}", encoding="utf-8")
+    return root
+
+
+def _plan(
+    input_dir: Path,
+    output_dir: Path,
+    *,
+    summary_type: str = "detailed",
+    recursive: bool = False,
+) -> list[PlannedOutput]:
+    return plan_folder_run(
+        input_dir,
+        output_dir,
+        summary_type=summary_type,
+        fmt="txt",
+        recursive=recursive,
+    )
+
+
+def _snapshot(root: Path) -> list[str]:
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+
+
+def test_targets_keep_the_source_extension_and_type(tmp_path: Path) -> None:
+    """Catches a target that drops the source extension, the type or the relative parent."""
+    src = _make(tmp_path / "in", "report.pdf", "report.txt", "sub/deep.md")
+    out = tmp_path / "out"
+
+    detailed = _plan(src, out, recursive=True)
+    brief = _plan(src, out, summary_type="brief", recursive=True)
+
+    _LOG.info("detailed: %s", [(p.name, p.target.name) for p in detailed])
+    assert [(p.source, p.name, p.target) for p in detailed] == [
+        (src / "report.pdf", "report.pdf", out / "report.pdf.detailed.txt"),
+        (src / "report.txt", "report.txt", out / "report.txt.detailed.txt"),
+        (src / "sub" / "deep.md", "sub/deep.md", out / "sub" / "deep.md.detailed.txt"),
+    ]
+    assert not {p.target for p in detailed} & {p.target for p in brief}
+    assert len({p.target for p in detailed}) == len(detailed)
+    assert not any(p.exists for p in detailed)
+
+
+@posix_only
+def test_exists_counts_dangling_links_and_folders(tmp_path: Path) -> None:
+    """Catches an existence check that follows links or counts only regular files."""
+    src = _make(tmp_path / "in", "a.txt", "b.txt", "c.txt")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a.txt.detailed.txt").symlink_to(tmp_path / "nowhere")
+    (out / "b.txt.detailed.txt").mkdir()
+
+    planned = _plan(src, out)
+
+    _LOG.info("exists: %s", [p.exists for p in planned])
+    assert [p.exists for p in planned] == [True, True, False]
+
+
+def test_exists_reports_an_existing_target(tmp_path: Path) -> None:
+    """Catches an existence check that misses a plain file a replacing run must report."""
+    src = _make(tmp_path / "in", "a.txt", "b.txt")
+    out = _make(tmp_path / "out", "a.txt.detailed.txt")
+
+    planned = _plan(src, out)
+
+    _LOG.info("exists: %s", [(p.name, p.exists) for p in planned])
+    assert [(p.name, p.exists) for p in planned] == [("a.txt", True), ("b.txt", False)]
+
+
+def test_output_inside_input_is_excluded_from_the_scan(tmp_path: Path) -> None:
+    """Catches a recursive run that reads its own earlier outputs as inputs."""
+    src = _make(tmp_path / "in", "a.txt", "sub/b.md", "summaries/a.txt.detailed.txt")
+    (src / "other").mkdir()
+
+    for out in (src / "summaries", src / "other" / ".." / "summaries"):
+        planned = _plan(src, out, recursive=True)
+        _LOG.info("output %s scanned: %s", out, [p.name for p in planned])
+        assert [p.name for p in planned] == ["a.txt", "sub/b.md"]
+
+
+def test_recursive_into_an_ancestor_is_allowed_when_no_output_lands_among_inputs(
+    tmp_path: Path,
+) -> None:
+    """Catches a refusal of every ancestor output folder, which the folder rules allow."""
+    top = tmp_path / "top"
+    src = _make(top / "in", "a.txt", "sub/b.md")
+
+    planned = _plan(src, top, recursive=True)
+
+    _LOG.info("targets: %s", [p.target.relative_to(top).as_posix() for p in planned])
+    assert [p.target for p in planned] == [
+        top / "a.txt.detailed.txt",
+        top / "sub" / "b.md.detailed.txt",
+    ]
+
+
+@pytest.mark.parametrize(
+    "case", ["same_folder", "output_is_file", "output_inside_recursive", "no_documents"]
+)
+def test_refusals_raise_before_any_model_step(tmp_path: Path, case: str) -> None:
+    """Catches a refusal that is missed, misnamed, or raised after something was written."""
+    top = tmp_path / "top"
+    src = _make(top / "in", "a.txt", "in/b.md", "skip.bin")
+    _ = (tmp_path / "file.txt").write_text("not a folder", encoding="utf-8")
+    empty = top / "empty"
+    empty.mkdir()
+    (src / "sub").mkdir()
+    input_dir, output_dir, recursive = {
+        "same_folder": (src, src / "sub" / "..", False),
+        "output_is_file": (src, tmp_path / "file.txt", False),
+        # in/b.md's target is top/in/b.md.detailed.txt: among the inputs.
+        "output_inside_recursive": (src, top, True),
+        "no_documents": (empty, tmp_path / "out", False),
+    }[case]
+    before = _snapshot(tmp_path)
+
+    with pytest.raises(FolderRunRefusedError) as refused:
+        _ = _plan(input_dir, output_dir, recursive=recursive)
+
+    _LOG.info("%s: %s", refused.value.kind, refused.value.reason)
+    assert refused.value.kind == case
+    assert refused.value.reason
+    assert str(refused.value) == refused.value.reason
+    assert _snapshot(tmp_path) == before
+
+
+def test_refusal_reasons_name_the_way_out(tmp_path: Path) -> None:
+    """Catches a refusal that tells the user no folder or extension to try instead."""
+    src = _make(tmp_path / "in", "a.txt")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    with pytest.raises(FolderRunRefusedError) as same:
+        _ = _plan(src, src)
+    with pytest.raises(FolderRunRefusedError) as nothing:
+        _ = _plan(empty, tmp_path / "out")
+
+    _LOG.info("reasons: %r, %r", same.value.reason, nothing.value.reason)
+    assert same.value.reason == (
+        f"Choose a different output folder (default: {src.resolve() / 'summaries'})"
+    )
+    assert str(empty) in nothing.value.reason
+    assert ".pdf" in nothing.value.reason
+    assert ".docx" in nothing.value.reason
+
+
+def test_scan_order_is_casefolded_posix(tmp_path: Path) -> None:
+    """Catches an order that follows the filesystem, the case, or Path's part-wise compare."""
+    src = _make(tmp_path / "in", "c.md", "B/x.txt", "b.txt", "a.txt", "A.md")
+
+    names = [p.name for p in _plan(src, tmp_path / "out", recursive=True)]
+
+    _LOG.info("order: %s", names)
+    assert names == ["A.md", "a.txt", "b.txt", "B/x.txt", "c.md"]
+
+
+@posix_only
+def test_casefold_ties_break_on_the_exact_name(tmp_path: Path) -> None:
+    """Catches an order that depends on the directory listing when names differ only in case."""
+    src = _make(tmp_path / "in", "a.txt", "A.txt", "a.TXT")
+
+    names = [p.name for p in _plan(src, tmp_path / "out")]
+
+    _LOG.info("order: %s", names)
+    assert names == ["A.txt", "a.TXT", "a.txt"]
+
+
+def test_dot_and_tilde_names_are_skipped(tmp_path: Path) -> None:
+    """Catches a scan that reads hidden files, lock files, or folders named that way."""
+    src = _make(
+        tmp_path / "in",
+        "keep.txt",
+        ".hidden.txt",
+        "~$lock.docx",
+        ".git/x.txt",
+        "~$dir/y.txt",
+        "sub/.z.md",
+        "sub/ok.md",
+    )
+
+    names = [p.name for p in _plan(src, tmp_path / "out", recursive=True)]
+
+    _LOG.info("scanned: %s", names)
+    assert names == ["keep.txt", "sub/ok.md"]
+
+
+@posix_only
+def test_symlinks_are_not_followed(tmp_path: Path) -> None:
+    """Catches a scan that reads a linked file or descends into a linked folder."""
+    outside = _make(tmp_path / "outside", "secret.txt", "deep/more.txt")
+    src = _make(tmp_path / "in", "real.txt")
+    (src / "link.txt").symlink_to(outside / "secret.txt")
+    (src / "linkdir").symlink_to(outside / "deep", target_is_directory=True)
+
+    names = [p.name for p in _plan(src, tmp_path / "out", recursive=True)]
+
+    _LOG.info("scanned: %s (entries: %s)", names, sorted(p.name for p in src.iterdir()))
+    assert names == ["real.txt"]

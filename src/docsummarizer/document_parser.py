@@ -11,6 +11,9 @@ in `extract_text`, and CLI directory scans all derive from it.
 """
 
 import codecs
+import os
+import stat
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import TypedDict
@@ -153,17 +156,56 @@ def get_document_info(file_path: str) -> DocumentInfo:
     }
 
 
-def find_documents(path: Path) -> list[Path]:
+def _is_reparse_point(entry: os.DirEntry[str]) -> bool:
+    """On Windows, a junction is a folder to `is_dir(follow_symlinks=False)`."""
+    if sys.platform == "win32":
+        attributes = entry.stat(follow_symlinks=False).st_file_attributes
+        return bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    return False
+
+
+def find_documents(
+    path: Path, *, recursive: bool = False, exclude: Path | None = None
+) -> list[Path]:
     """Find all supported documents at `path`.
 
-    If `path` is a single file, returns it (or empty if unsupported).
-    If `path` is a directory, returns its supported files (non-recursive).
+    A file yields itself when its suffix is supported, even if it is a link.
+    A folder yields its supported files, descending into subfolders only when
+    `recursive`. No link or junction inside it is followed, names starting
+    with `.` or `~$` are skipped (files and folders), and the folder `exclude`
+    is skipped with its subtree, however it is spelled. The result is sorted
+    by relative POSIX path, casefolded, ties broken by the exact string, so
+    every filesystem gives one order.
     """
-    if path.is_file():
-        return [path] if path.suffix.lower() in SUPPORTED_EXTENSION_SET else []
-    return [
-        f for f in path.iterdir() if f.is_file() and f.suffix.lower() in SUPPORTED_EXTENSION_SET
-    ]
+    if not path.is_dir():
+        supported = path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSION_SET
+        return [path] if supported else []
+    excluded = exclude.stat() if exclude is not None and exclude.exists() else None
+    found: list[Path] = []
+    pending = [path]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                # follow_symlinks=False below drops every symlink as neither.
+                if entry.name.startswith((".", "~$")) or _is_reparse_point(entry):
+                    continue
+                child = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    if recursive and not (
+                        excluded is not None and os.path.samestat(child.stat(), excluded)
+                    ):
+                        pending.append(child)
+                elif (
+                    entry.is_file(follow_symlinks=False)
+                    and child.suffix.lower() in SUPPORTED_EXTENSION_SET
+                ):
+                    found.append(child)
+
+    def order(document: Path) -> tuple[str, str]:
+        relative = document.relative_to(path).as_posix()
+        return relative.casefold(), relative
+
+    return sorted(found, key=order)
 
 
 class DocumentStats(TypedDict):

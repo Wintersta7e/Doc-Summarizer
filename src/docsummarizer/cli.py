@@ -15,6 +15,8 @@ from docsummarizer.hardware import plan_from_request
 from docsummarizer.io_helpers import (
     SKIPPED_APPEARED,
     SKIPPED_EXISTS,
+    FolderRunRefusedError,
+    plan_folder_run,
     same_file,
     summary_filename,
     summary_txt,
@@ -263,47 +265,53 @@ def _make_output_dir(out: Path) -> None:
         _refuse(f"could not create the output folder: {e.strerror or e}")
 
 
-def _resolve_targets(
-    input_path: Path, files: list[Path], output: str | None, summary_type: str
-) -> list[Path | None]:
-    """One output per input (None = console); exits 2 on an unsafe `-o`."""
-    if output is None:
-        return [None for _ in files]
+def _single_file_target(input_path: Path, output: str, summary_type: str) -> Path:
+    """A named file's output under `-o`; exits 2 when it would replace the input."""
     out = Path(output)
-    if input_path.is_dir():
-        if out.exists() and not out.is_dir():
-            _refuse("a folder input needs an output folder")
-        if same_file(out, input_path):
-            _refuse(
-                f"Choose a different output folder (default: {input_path.resolve() / 'summaries'})"
-            )
-        _make_output_dir(out)
-        return [out / summary_filename(f, summary_type, "txt") for f in files]
     to_dir = _names_a_directory(output)
     target = out / summary_filename(input_path, summary_type, "txt") if to_dir else out
     if same_file(target, input_path):
         _refuse("the output would replace the input file; choose another output")
     if to_dir:
         _make_output_dir(out)
-    return [target]
+    return target
 
 
-def _plan_run(
-    args: CliArgs, input_path: Path, files: list[Path]
-) -> tuple[list[PlannedInput], bool]:
+def _plan_folder_run(args: CliArgs, input_dir: Path, output: str) -> list[PlannedInput]:
+    """A folder run's plan; exits 1 with no document to read, 2 on an unsafe `-o`."""
+    out = Path(output)
+    try:
+        planned = plan_folder_run(
+            input_dir,
+            out,
+            summary_type=args.type,
+            fmt="txt",
+            recursive=False,
+        )
+    except FolderRunRefusedError as refused:
+        if refused.kind == "no_documents":
+            print(f"Error: {refused.reason}", file=sys.stderr)
+            sys.exit(1)
+        _refuse(refused.reason)
+    _make_output_dir(out)
+    return [(p.source, p.target, p.exists and not args.overwrite) for p in planned]
+
+
+def _plan_run(args: CliArgs, input_path: Path) -> tuple[list[PlannedInput], bool]:
     """Resolve every output before the model loads; returns the plan and `replace`.
 
     A folder run leaves an existing output alone unless `--overwrite`; a named
-    single input always writes its output.
+    single input always writes its output, and a console run writes no file.
     """
-    targets = _resolve_targets(input_path, files, args.output, args.type)
-    folder_run = input_path.is_dir() and args.output is not None
-    keep_existing = folder_run and not args.overwrite
-    plan = [
-        (f, t, keep_existing and t is not None and os.path.lexists(t))
-        for f, t in zip(files, targets, strict=True)
-    ]
-    return plan, not keep_existing
+    if input_path.is_dir() and args.output is not None:
+        return _plan_folder_run(args, input_path, args.output), args.overwrite
+    files = find_documents(input_path)
+    if not files:
+        print(f"Error: No supported documents found in: {args.input}")
+        sys.exit(1)
+    if args.output is None:
+        return [(f, None, False) for f in files], True
+    return [(input_path, _single_file_target(input_path, args.output, args.type), False)], True
 
 
 def _run_plan(
@@ -340,12 +348,7 @@ def main() -> None:
         print(f"Error: Path does not exist: {args.input}")
         sys.exit(1)
 
-    files = find_documents(input_path)
-    if not files:
-        print(f"Error: No supported documents found in: {args.input}")
-        sys.exit(1)
-
-    plan, replace = _plan_run(args, input_path, files)
+    plan, replace = _plan_run(args, input_path)
 
     settings = load_settings()
     n_threads, request = _resolve_runtime(args, settings)
@@ -365,7 +368,7 @@ def main() -> None:
         print(f"Error loading model: {e}")
         sys.exit(1)
 
-    print(f"Model loaded. Processing {len(files)} file(s)...")
+    print(f"Model loaded. Processing {len(plan)} file(s)...")
     print(
         "Summary language: "
         + ("matching each document" if language == LANGUAGE_AUTO else language)

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from typing import TYPE_CHECKING
 
 import chardet
@@ -180,6 +181,47 @@ def test_find_documents_in_directory_filters_to_supported(tmp_path: Path) -> Non
 
     found = {p.name for p in find_documents(tmp_path)}
     assert found == {"a.pdf", "b.docx"}
+
+
+def test_find_documents_recursive_and_exclude(tmp_path: Path) -> None:
+    """Catches a scan that ignores `recursive`, or enters the excluded subtree by another name."""
+    for name in ("a.txt", "sub/b.md", "out/c.txt", "out/deeper/d.txt"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        _ = (tmp_path / name).write_text(name, encoding="utf-8")
+
+    def rel(found: list[Path]) -> list[str]:
+        return [p.relative_to(tmp_path).as_posix() for p in found]
+
+    flat = rel(find_documents(tmp_path))
+    deep = rel(find_documents(tmp_path, recursive=True))
+    excluded = rel(
+        find_documents(tmp_path, recursive=True, exclude=tmp_path / "sub" / ".." / "out")
+    )
+    absent = rel(find_documents(tmp_path, recursive=True, exclude=tmp_path / "never"))
+
+    assert flat == ["a.txt"]
+    assert deep == ["a.txt", "out/c.txt", "out/deeper/d.txt", "sub/b.md"]
+    assert excluded == ["a.txt", "sub/b.md"]
+    assert absent == deep
+
+
+if sys.platform == "win32":  # junctions are a Windows reparse point
+    import _winapi
+
+    @pytest.mark.windows
+    def test_find_documents_skips_junctions(tmp_path: Path) -> None:
+        """Catches a scan that descends into a junction, which is not a symlink to Python."""
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        _ = (elsewhere / "x.txt").write_text("outside", encoding="utf-8")
+        root = tmp_path / "in"
+        root.mkdir()
+        _ = (root / "a.txt").write_text("inside", encoding="utf-8")
+        _winapi.CreateJunction(str(elsewhere), str(root / "junction"))
+
+        found = find_documents(root, recursive=True)
+
+        assert found == [root / "a.txt"]
 
 
 def _write_pdf(target: Path, *pages: str) -> None:

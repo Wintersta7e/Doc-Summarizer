@@ -30,8 +30,9 @@ from docsummarizer.hardware import ComputePlan, plan_from_request
 from docsummarizer.io_helpers import (
     SKIPPED_APPEARED,
     SKIPPED_EXISTS,
-    same_file,
-    summary_filename,
+    FolderRunRefusedError,
+    PlannedOutput,
+    plan_folder_run,
     write_summary_docx,
     write_summary_txt,
 )
@@ -236,22 +237,18 @@ def summary_to_variant(summary: StructuredSummary) -> dict[str, object]:
     }
 
 
-def _plan_batch(
-    files: list[Path], out: Path, summary_type: str
-) -> tuple[list[Path], list[dict[str, object]]]:
-    """Each input's output path and its initial batch row.
+def _batch_rows(planned: list[PlannedOutput]) -> list[dict[str, object]]:
+    """Each planned input's initial batch row.
 
-    An output that already exists is checked here, before any inference: its
-    row starts ``SKIPPED`` and the run leaves the file alone.
+    An output that already exists was found by the planner, before any
+    inference: its row starts ``SKIPPED`` and the run leaves the file alone.
     """
-    targets = [out / summary_filename(f, summary_type, "txt") for f in files]
-    rows: list[dict[str, object]] = [
-        {"name": f.name, "status": "SKIPPED", "tokens": 0, "reason": SKIPPED_EXISTS}
-        if os.path.lexists(target)
-        else {"name": f.name, "status": "QUEUED", "tokens": 0, "reason": ""}
-        for f, target in zip(files, targets, strict=True)
+    return [
+        {"name": p.name, "status": "SKIPPED", "tokens": 0, "reason": SKIPPED_EXISTS}
+        if p.exists
+        else {"name": p.name, "status": "QUEUED", "tokens": 0, "reason": ""}
+        for p in planned
     ]
-    return targets, rows
 
 
 # Qt takes a C++ type name where the stub types Signal's arguments as Python
@@ -1001,33 +998,6 @@ class ConsoleBridge(QObject):
             self.savedFlash.emit()
 
     # -- batch -------------------------------------------------------------- #
-    def _resolve_batch_inputs(self, folder: Path, out: Path) -> list[Path] | None:
-        """Validate the batch folders and ensure the output dir exists.
-
-        Returns the documents to process, or ``None`` after toasting why not —
-        so a missing/empty folder is a friendly message, not an unhandled slot
-        exception that would silently abort the whole operation.
-        """
-        if not folder.is_dir():
-            self.toast.emit("That folder does not exist")
-            return None
-        if same_file(out, folder):
-            # Outputs are supported inputs: the next run would summarize them.
-            self.toast.emit(
-                f"Choose a different output folder (default: {folder.resolve() / 'summaries'})"
-            )
-            return None
-        files = document_parser.find_documents(folder)
-        if not files:
-            self.toast.emit("No supported documents in that folder")
-            return None
-        try:
-            out.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            self.toast.emit("Could not create the output folder")
-            return None
-        return files
-
     @Slot(str, str)
     def batchProcess(self, folder_path: str, out_dir: str) -> None:
         """Summarize every supported document in a folder, writing .txt outputs.
@@ -1043,19 +1013,33 @@ class ConsoleBridge(QObject):
             return
         folder = Path(_url_to_path(folder_path))
         out = Path(_url_to_path(out_dir))
-        files = self._resolve_batch_inputs(folder, out)
-        if files is None:
+        # A refusal is a toast, never an unhandled slot exception that would
+        # silently abort the whole operation.
+        if not folder.is_dir():
+            self.toast.emit("That folder does not exist")
             return
         summary_type = self._summary_type
+        try:
+            planned = plan_folder_run(
+                folder, out, summary_type=summary_type, fmt="txt", recursive=False
+            )
+        except FolderRunRefusedError as refused:
+            self.toast.emit(refused.reason)
+            return
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            self.toast.emit("Could not create the output folder")
+            return
         language = self._settings.output_language
-        total = len(files)
-        targets, self._batch_rows = _plan_batch(files, out, summary_type)
+        total = len(planned)
+        self._batch_rows = _batch_rows(planned)
         self.batchRowsChanged.emit()
         self._set_busy(busy=True)
         self._set_status(f"Processing 0/{total}…", "ok")
 
         def work() -> tuple[int, list[dict[str, str]]]:
-            return self._run_batch(summarizer, files, targets, summary_type, language)
+            return self._run_batch(summarizer, planned, summary_type, language)
 
         def done(result: tuple[int, list[dict[str, str]]]) -> None:
             done_count, failures = result
@@ -1076,24 +1060,24 @@ class ConsoleBridge(QObject):
     def _run_batch(
         self,
         summarizer: SummaryEngine,
-        files: list[Path],
-        targets: list[Path],
+        planned: list[PlannedOutput],
         summary_type: str,
         language: str,
     ) -> tuple[int, list[dict[str, str]]]:
         """Summarize each planned input to its target; return the done count and failures."""
-        total = len(files)
+        total = len(planned)
         done_count = 0
         failures: list[dict[str, str]] = []
-        for index, (path, target) in enumerate(zip(files, targets, strict=True)):
+        for index, item in enumerate(planned):
             if self._batch_rows[index]["status"] == "SKIPPED":  # planned skip
                 continue
+            path, target = item.source, item.target
             self._set_batch_row(index, "PROCESSING")
-            self.batchProgress.emit(index, total, path.name)
+            self.batchProgress.emit(index, total, item.name)
             text, error = document_parser.extract_text(str(path))
             if error:
                 self._set_batch_row(index, "FAILED")
-                failures.append({"name": path.name, "error": error})
+                failures.append({"name": item.name, "error": error})
                 continue
             try:
                 summary = summarizer.summarize(text, summary_type, language=language)
@@ -1113,7 +1097,7 @@ class ConsoleBridge(QObject):
                 logger = get_logger()
                 logger.debug("Batch file failed", exc_info=True)
                 self._set_batch_row(index, "FAILED")
-                failures.append({"name": path.name, "error": str(exc)})
+                failures.append({"name": item.name, "error": str(exc)})
         return done_count, failures
 
     @Slot()

@@ -706,12 +706,12 @@ def test_folder_run_never_scans_its_outputs(
     scanned: list[int] = []
     real_find = find_documents
 
-    def spy(path: Path) -> list[Path]:
-        found = real_find(path)
+    def spy(path: Path, *, recursive: bool = False, exclude: Path | None = None) -> list[Path]:
+        found = real_find(path, recursive=recursive, exclude=exclude)
         scanned.append(len(found))
         return found
 
-    monkeypatch.setattr(cli, "find_documents", spy)
+    monkeypatch.setattr(io_helpers, "find_documents", spy)
 
     assert _run_cli(monkeypatch, str(src), "-o", str(out)) == 0
     first_calls = cli_harness.calls
@@ -767,6 +767,26 @@ def test_folder_input_with_existing_file_output_is_refused(
     assert "a folder input needs an output folder" in capsys.readouterr().err
     assert existing.read_bytes() == SENTINEL
     assert cli_harness.constructions == 0
+
+
+def test_folder_run_without_documents_exits_1_before_the_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cli_harness: _CliHarness,
+) -> None:
+    """Catches an empty folder run that loads the model, or exits as a usage error."""
+    src = _make_inputs(tmp_path / "in", "notes.bin")
+    out = tmp_path / "out"
+
+    code = _run_cli(monkeypatch, str(src), "-o", str(out))
+
+    err = capsys.readouterr().err
+    _LOG.info("exit %s, stderr %r", code, err)
+    assert code == 1
+    assert err.startswith(f"Error: No supported documents found in: {src}")
+    assert cli_harness.constructions == 0
+    assert not out.exists()
 
 
 @pytest.mark.windows
