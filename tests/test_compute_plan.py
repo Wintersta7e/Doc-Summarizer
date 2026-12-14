@@ -83,14 +83,35 @@ def test_plan_from_request_rejects_unknown() -> None:
         _ = plan_from_request("sometimes", None, offload_supported=True)
 
 
+def _imported_names(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    if isinstance(node, ast.ImportFrom):
+        module = node.module or ""
+        return [module] + [f"{module}.{alias.name}" for alias in node.names]
+    return []
+
+
 def test_hardware_imports_no_llama() -> None:
+    """Catches llama_cpp imported, or model_manager/settings imported at run time (a cycle)."""
     tree = ast.parse(_HARDWARE.read_text(encoding="utf-8"))
-    modules = [
-        alias.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Import)
-        for alias in node.names
-    ] + [node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
-    _LOG.info("hardware.py imports: %s %s", len(modules), modules)
+    nodes = list(ast.walk(tree))
+    modules = [name for node in nodes for name in _imported_names(node)]
+    type_only = {
+        id(inner)
+        for node in nodes
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name)
+        and node.test.id == "TYPE_CHECKING"
+        for child in node.body
+        for inner in ast.walk(child)
+    }
+    runtime = [
+        name for node in nodes if id(node) not in type_only for name in _imported_names(node)
+    ]
+    _LOG.info("hardware.py imports: %s %s; at run time: %s", len(modules), modules, len(runtime))
     assert modules
+    assert runtime
     assert not [name for name in modules if name.split(".")[0] == "llama_cpp"]
+    cyclic = ("docsummarizer.model_manager", "docsummarizer.settings")
+    assert not [name for name in runtime if name.startswith(cyclic)]
