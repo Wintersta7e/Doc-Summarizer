@@ -34,6 +34,7 @@ from docsummarizer.model_manager import (
     SummarizationCancelledError,
     Summarizer,
     SummaryPoint,
+    SummaryProgress,
     _Request,
     detailed_point_count,
 )
@@ -1276,3 +1277,336 @@ def test_language_on_pipeline_legs(monkeypatch: pytest.MonkeyPatch) -> None:
         assert _stopped_language(by_label["detailed-levels-k"], requested) == language
     _LOG.info("completions checked per step: %s", seen)
     assert {"CT", "CG", "F1", "PP", "FR", "FS", "JM", "J1"} <= set(seen)
+
+
+# §9.9.1's result fields, §4.5's cut_short, §9.11's progress and logs.
+_DEGRADED: dict[str, str] = {
+    "detailed-1-unusable": "parse",
+    "structured-1-empty-unusable": "empty",
+    "detailed-1-error-unusable": "error",
+    "detailed-all-unusable-k": "all_parts",
+    "structured-all-unusable-fr-k": "all_parts",
+}
+_PROSE_RESULT_STEPS = frozenset({"B1", "BR", "F1", "FS"})
+_NO_CT = "detailed-no-shrink-k"  # its hierarchy ends on a level that did not shrink
+
+
+def _path_steps(path: PipelinePath, llm: ScriptLLM, k: int) -> list[str]:
+    return steps(llm.calls, path.summary_type, k, ends_on_ct=path.label != _NO_CT)
+
+
+def _cut_at(path: PipelinePath, cut: int, *, streamed: bool = False) -> StructuredSummary:
+    """``path`` run with call ``cut`` (0-based) ending on ``"length"``, every other on stop."""
+    llm = ScriptLLM(path.respond, lambda index: "length" if index == cut else "stop")
+    return make_summarizer(llm, 4096).summarize_structured(
+        path.document(),
+        path.summary_type,
+        language="German",
+        should_cancel=(lambda: False) if streamed else None,
+    )
+
+
+def test_result_fields_per_path() -> None:
+    """Every path sets the result fields, and ``cut_short`` reads only the prose result's call.
+
+    ``cut_short`` is True exactly when the call whose text is the result's
+    prose (B1, the last BR, F1, FS) ended on ``"length"``; a cut map, partial,
+    JSON or consolidation call leaves it False.
+
+    Mutation caught: reading ``finish_reason`` from any completion other than
+    the one whose text is the result's prose.
+    """
+    checked: list[str] = []
+    cut_short = 0
+    for path in PATHS:
+        llm = ScriptLLM(path.respond)
+        result = make_summarizer(llm, 4096).summarize_structured(
+            path.document(), path.summary_type, language="German"
+        )
+        k = result.parts_total
+        found = _path_steps(path, llm, k)
+        reason = _DEGRADED.get(path.label)
+        maps = sum(1 for step in found if step in {"BM", "JM"})
+        assert k == (maps if path.label.endswith("-k") else 1), path.label
+        assert result.language == "German", path.label
+        failed = _failures_before(path, llm.calls, k, len(found))
+        assert result.parts_failed == failed, path.label
+        assert result.degraded_reason == reason, path.label
+        assert result.degraded is (reason is not None), path.label
+        assert result.run_stats is not None, path.label
+        assert result.run_stats.calls == len(llm.calls), path.label
+        assert 0 <= result.parts_failed <= k, path.label
+        all_failed = path.summary_type != SUMMARY_TYPE_BRIEF and result.parts_failed == k
+        assert result.degraded is all_failed, path.label
+        if result.degraded:
+            assert (result.points, result.sections) == ([], None), path.label
+        assert result.cut_short is False, path.label
+        # The first call of each step, and the last call: the one a prose result's text is.
+        firsts = {step: found.index(step) for step in found}
+        for cut in sorted({*firsts.values(), len(found) - 1}):
+            expected = cut == len(found) - 1 and found[cut] in _PROSE_RESULT_STEPS
+            assert _cut_at(path, cut).cut_short is expected, (path.label, found[cut])
+            cut_short += expected
+        checked.append(f"{path.label}: {found[-1]}")
+    _LOG.info("paths checked: %s; prose results cut: %s", checked, cut_short)
+    assert len(checked) == len(PATHS)
+    # B1, the last BR, F1 (three classes), FS (with and without FR levels).
+    assert cut_short == 7
+
+
+def test_cut_short_detected_through_entry_points(caplog: pytest.LogCaptureFixture) -> None:
+    """A Brief whose displayed call is cut says so, blocking or streamed; other cuts never do.
+
+    A cut map partial is logged once and leaves ``cut_short`` False, as does a
+    cut JSON call. (A stopped run raises with a ``CancelledRun``, which has no
+    ``cut_short``.)
+
+    Mutation caught: ``cut_short`` never set, or set from a map partial's or a
+    JSON call's finish reason.
+    """
+    caplog.set_level(logging.INFO, logger="DocSummarizer")
+    brief = PipelinePath("brief-1", SUMMARY_TYPE_BRIEF, short_document, answer(JUNK_REPLY))
+    seen: list[tuple[str | None, bool, bool]] = []
+    for finish, expected in (("length", True), ("stop", False), (None, False)):
+        for streamed in (False, True):
+            llm = ScriptLLM(brief.respond, lambda _i, reason=finish: reason)
+            result = make_summarizer(llm, 4096).summarize_structured(
+                brief.document(),
+                SUMMARY_TYPE_BRIEF,
+                should_cancel=(lambda: False) if streamed else None,
+            )
+            assert llm.calls[0].stream is streamed
+            assert result.cut_short is expected, (finish, streamed)
+            seen.append((finish, streamed, result.cut_short))
+
+    caplog.clear()
+    brief_k = PipelinePath("brief-k", SUMMARY_TYPE_BRIEF, long_document, answer(JUNK_REPLY))
+    assert _cut_at(brief_k, 0).cut_short is False
+    cut = [r.getMessage() for r in caplog.records if "completion hit max_tokens" in r.getMessage()]
+    assert cut == ["completion hit max_tokens (BM, 1024 tokens)"]
+
+    detailed = PipelinePath(
+        "detailed-1", SUMMARY_TYPE_DETAILED, short_document, answer(DETAILED_REPLY)
+    )
+    result = _cut_at(detailed, 0)
+    assert (result.cut_short, result.degraded) == (False, False)
+    _LOG.info("Brief finish reasons (finish, streamed, cut_short): %s; map cut: %s", seen, cut)
+    assert len(seen) == 6
+
+
+_STAGES = {
+    "B1": "reading",
+    "BM": "reading",
+    "J1": "reading",
+    "JM": "reading",
+    "PP": "reading",
+    "BR": "combining",
+    "CG": "combining",
+    "CT": "combining",
+    "F1": "fallback",
+    "FR": "fallback",
+    "FS": "fallback",
+}
+_GROWS = frozenset({"PP", "CG", "F1", "FR", "BR"})
+
+
+def _per_call(
+    emitted: Sequence[SummaryProgress],
+) -> list[tuple[SummaryProgress, list[SummaryProgress]]]:
+    """Each pre-call emission with the ``writing`` emissions that follow it."""
+    grouped: list[tuple[SummaryProgress, list[SummaryProgress]]] = []
+    for progress in emitted:
+        if progress.stage == "writing":
+            assert grouped, "writing before any call"
+            grouped[-1][1].append(progress)
+        else:
+            grouped.append((progress, []))
+    return grouped
+
+
+def _check_progress(
+    path: PipelinePath, llm: ScriptLLM, result: StructuredSummary, emitted: list[SummaryProgress]
+) -> None:
+    k = result.parts_total
+    found = _path_steps(path, llm, k)
+    streamed = llm.calls[0].stream
+    grouped = _per_call(emitted)
+    label = (path.label, streamed)
+    assert len(grouped) == len(llm.calls), label
+    assert grouped[0][0].steps == (1 if k == 1 else k + 1), label
+    previous = grouped[0][0].steps
+    for j, ((before, writing), step) in enumerate(zip(grouped, found, strict=True)):
+        assert before.stage == _STAGES[step], (label, j, step)
+        assert before.step == j, (label, j)
+        assert before.steps > before.step, (label, j)
+        if before.steps != previous:
+            assert before.steps > previous, (label, j)
+            assert step in _GROWS, (label, j, step)
+        previous = before.steps
+        # A JSON call of fail_json raises before its first token.
+        tokens_arrive = not (path.respond is fail_json and step in JSON_STEPS)
+        wanted = (
+            [SummaryProgress("writing", before.step, before.steps)]
+            if streamed and before.stage == "reading" and tokens_arrive
+            else []
+        )
+        assert writing == wanted, (label, j, step)
+    extra_br = max(found.count("BR") - 1, 0)
+    grown = sum(found.count(step) for step in ("PP", "CG", "F1", "FR")) + extra_br
+    assert previous == grouped[0][0].steps + grown, label
+    assert result.run_stats is not None
+    # A hierarchy that ends on a level that did not shrink never runs its planned CT.
+    assert previous == result.run_stats.calls + (path.label == _NO_CT), label
+
+
+def test_progress_per_path() -> None:
+    """One emission before each call, counting calls finished and planned, in its step's stage.
+
+    ``steps`` starts at 1 (one part) or k + 1, grows only when a PP, CG, F1,
+    FR or extra BR call is scheduled (FS takes CT's place), and ends at the
+    calls the run made. A streamed reading call adds one ``writing`` emission
+    at its first token.
+
+    Mutation caught: an emission per step instead of per call, a plan that
+    never grows (or grows at a planned call), or a stage named by the path
+    instead of the step.
+    """
+    checked: list[str] = []
+    for path in PATHS:
+        for streamed in (False, True):
+            emitted: list[SummaryProgress] = []
+            llm = ScriptLLM(path.respond)
+            result = make_summarizer(llm, 4096).summarize_structured(
+                path.document(),
+                path.summary_type,
+                should_cancel=(lambda: False) if streamed else None,
+                on_progress=emitted.append,
+            )
+            _check_progress(path, llm, result, emitted)
+            checked.append(f"{path.label} streamed={streamed}: {emitted[-1].steps}")
+    _LOG.info("paths checked (final steps): %s", checked)
+    assert len(checked) == 2 * len(PATHS)
+
+
+_PART_LINE = re.compile(r"part (\d+)/(\d+): structured output unusable \((.+)\)")
+_CONSOLIDATION: dict[str, str] = {
+    "detailed-k": "deterministic",  # consolidation answered with a map reply: nothing chosen
+    "structured-k": "deterministic",
+    "detailed-consolidated-k": "model",
+    "structured-consolidated-k": "model",
+    "detailed-part-failed-k": "model",
+    "detailed-levels-k": "model",
+    _NO_CT: "deterministic",
+    "detailed-map-error-k": "model",
+}
+_SECRETS = (_DOCUMENT_WORDS, ERROR_MARKER, QUOTE)
+
+
+def _result_points(result: StructuredSummary) -> list[SummaryPoint]:
+    return [*result.points, *(p for ps in (result.sections or {}).values() for p in ps)]
+
+
+def _pipeline_line(records: Sequence[logging.LogRecord]) -> dict[str, str]:
+    lines = [r.getMessage() for r in records if r.getMessage().startswith("pipeline ")]
+    assert len(lines) == 1, lines
+    return dict(field.split("=", 1) for field in lines[0].split()[1:])
+
+
+def _check_logs(
+    path: PipelinePath, result: StructuredSummary, caplog: pytest.LogCaptureFixture
+) -> int:
+    """The part and request lines carry ``result``'s counts; returns the records checked."""
+    records = caplog.records
+    k = result.parts_total
+    parts = [_PART_LINE.match(r.getMessage()) for r in records]
+    named = [match for match in parts if match is not None]
+    assert len(named) == result.parts_failed, path.label
+    assert all(int(match[2]) == k for match in named), path.label
+    line = _pipeline_line(records)
+    points = _result_points(result)
+    consolidation = _CONSOLIDATION.get(path.label, "none")
+    assert line == {
+        "type": path.summary_type,
+        "parts": str(k),
+        "parts_failed": str(result.parts_failed),
+        "pool": line["pool"],
+        "selectable": line["selectable"],
+        "cited": str(sum(1 for point in points if point.citation is not None)),
+        "consolidation": consolidation,
+        "levels": str(len(_levels(caplog))),
+        "degraded": result.degraded_reason or "none",
+        "points": str(len(points)),
+    }, path.label
+    pool, selectable = int(line["pool"]), int(line["selectable"])
+    assert (pool > 0) is (consolidation != "none"), path.label
+    assert 0 <= selectable <= pool, path.label
+    texts = [point.text for point in points]
+    for record in records:
+        message = record.getMessage()
+        assert record.exc_info is None, (path.label, message)
+        assert not any(text in message for text in texts), (path.label, message)
+    assert not any(secret in caplog.text for secret in _SECRETS), path.label
+    return len(records)
+
+
+def test_logs_carry_counts_only(caplog: pytest.LogCaptureFixture) -> None:
+    """Part and request lines carry counts; no record carries document text, a point or a quote.
+
+    A failing call's exception message carries the document's text too: its
+    record names the class and the exception's class, never the message or a
+    traceback. The request line is written on every exit, a raise and a stop
+    included.
+
+    Mutation caught: a log line quoting the document, a point or a quote, an
+    exception logged with its message or ``exc_info``, or a request line that
+    a raise or a stop skips.
+    """
+    caplog.set_level(logging.DEBUG, logger="DocSummarizer")
+    text = document(_FOUR_PARTS)
+    map_error = PipelinePath(
+        "detailed-map-error-k", SUMMARY_TYPE_DETAILED, lambda: text, _failing_maps({1: "error"})
+    )
+    checked = 0
+    for path in [*PATHS, map_error]:
+        caplog.clear()
+        result = make_summarizer(ScriptLLM(path.respond), 4096).summarize_structured(
+            path.document(), path.summary_type
+        )
+        checked += _check_logs(path, result, caplog)
+    errors = [r.getMessage() for r in caplog.records if "RuntimeError" in r.getMessage()]
+    assert errors == ["part 2/4: structured output unusable (error: RuntimeError)"]
+
+    def fail_prose(_i: int, _m: Sequence[Mapping[str, str]], kw: Mapping[str, object]) -> str:
+        if "response_format" not in kw:
+            raise RuntimeError(ERROR_MARKER)
+        return JUNK_REPLY
+
+    caplog.clear()
+    with pytest.raises(RuntimeError):
+        _ = make_summarizer(ScriptLLM(fail_prose), 4096).summarize_structured(
+            text, SUMMARY_TYPE_DETAILED
+        )
+    raised = _pipeline_line(caplog.records)
+    assert (raised["parts"], raised["parts_failed"], raised["points"]) == ("4", "1", "0")
+    assert not any(secret in caplog.text for secret in _SECRETS)
+    assert all(record.exc_info is None for record in caplog.records)
+    checked += len(caplog.records)
+
+    caplog.clear()
+    flag: list[bool] = []
+
+    def stop_at_second(index: int, m: Sequence[Mapping[str, str]], kw: Mapping[str, object]) -> str:
+        if index == 1:
+            flag.append(True)
+        return answer(DETAILED_REPLY)(index, m, kw)
+
+    with pytest.raises(SummarizationCancelledError):
+        _ = make_summarizer(ScriptLLM(stop_at_second), 4096).summarize_structured(
+            text, SUMMARY_TYPE_DETAILED, should_cancel=lambda: bool(flag)
+        )
+    stopped = _pipeline_line(caplog.records)
+    assert (stopped["parts"], stopped["points"], stopped["degraded"]) == ("4", "0", "none")
+    assert not any(secret in caplog.text for secret in _SECRETS)
+    checked += len(caplog.records)
+    _LOG.info("log records checked: %s", checked)
+    assert checked > 0

@@ -23,6 +23,7 @@ from docsummarizer.model_manager import (
     StructuredSummary,
     SummarizationCancelledError,
     SummaryPoint,
+    SummaryProgress,
 )
 from docsummarizer.provenance import SourceSpan
 from docsummarizer.settings import load_settings
@@ -95,6 +96,7 @@ class _FakeSummarizer(SummaryEngine):
         *,
         should_cancel: Callable[[], bool] | None,
         language: str,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> StructuredSummary:
         self.language = language
         return StructuredSummary(
@@ -223,10 +225,15 @@ class _CountingFake(_FakeSummarizer):
         *,
         should_cancel: Callable[[], bool] | None,
         language: str,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> StructuredSummary:
         self.calls += 1
         return super().summarize_structured(
-            text, summary_type, should_cancel=should_cancel, language=language
+            text,
+            summary_type,
+            should_cancel=should_cancel,
+            language=language,
+            on_progress=on_progress,
         )
 
 
@@ -359,6 +366,7 @@ class _CancelledFake(_FakeSummarizer):
         *,
         should_cancel: Callable[[], bool] | None,
         language: str,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> StructuredSummary:
         raise SummarizationCancelledError
 

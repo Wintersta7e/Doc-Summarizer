@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from docsummarizer.hardware import ComputePlan
-    from docsummarizer.model_manager import StructuredSummary
+    from docsummarizer.model_manager import StructuredSummary, SummaryProgress
 
 _LOG = logging.getLogger(__name__)
 _REPO = Path(__file__).resolve().parents[1]
@@ -62,12 +62,17 @@ class _Model(_FakeSummarizer):
         *,
         should_cancel: Callable[[], bool] | None,
         language: str,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> StructuredSummary:
         self.in_call = True
         try:
             self.during_call()
             return super().summarize_structured(
-                text, summary_type, should_cancel=should_cancel, language=language
+                text,
+                summary_type,
+                should_cancel=should_cancel,
+                language=language,
+                on_progress=on_progress,
             )
         finally:
             self.in_call = False

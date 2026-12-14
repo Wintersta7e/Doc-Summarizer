@@ -46,6 +46,7 @@ from docsummarizer.model_manager import (
     StructuredSummary,
     SummarizationCancelledError,
     SummaryPoint,
+    SummaryProgress,
     build_model_record,
     download_model,
     get_model_path,
@@ -79,6 +80,7 @@ class SummaryEngine(Protocol):
         *,
         should_cancel: Callable[[], bool] | None,
         language: str,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> StructuredSummary:
         """The summary of ``text`` with a citation per point."""
         ...

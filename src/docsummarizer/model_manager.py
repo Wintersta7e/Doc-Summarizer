@@ -629,6 +629,21 @@ _JSON_SAMPLING: dict[str, float] = {
 }
 # The steps that answer in JSON: single pass, map, and consolidation.
 _JSON_STEPS = frozenset({"J1", "JM", "CG", "CT"})
+# The progress stage each step's call reports when it starts: reading the
+# document, combining what was read, or the prose fallback.
+_STEP_STAGES: dict[str, str] = {
+    "B1": "reading",
+    "BM": "reading",
+    "J1": "reading",
+    "JM": "reading",
+    "PP": "reading",
+    "BR": "combining",
+    "CG": "combining",
+    "CT": "combining",
+    "F1": "fallback",
+    "FR": "fallback",
+    "FS": "fallback",
+}
 # JSON output is denser than prose, so reserve more of the context window for
 # the response than the prose path's _SCAFFOLD_TOKENS does. It also pays for
 # the JSON language directive, quote clause included, stated twice.
@@ -787,6 +802,22 @@ def _json_fields(step: str, summary_type: str) -> str:
     if step in _CONSOLIDATION_STEPS:
         return _DETAILED_CONSOLIDATION_FIELDS if detailed else _STRUCTURED_CONSOLIDATION_FIELDS
     return _DETAILED_JSON_FIELDS if detailed else _STRUCTURED_JSON_FIELDS
+
+
+@dataclass(frozen=True)
+class SummaryProgress:
+    """Where a summary request is, sent before each model call.
+
+    ``stage`` is ``"reading"`` when a call over the document starts,
+    ``"writing"`` at such a call's first streamed token, ``"combining"`` for a
+    reduce or consolidation call and ``"fallback"`` for a prose fallback call.
+    ``step`` counts the calls finished and ``steps`` the calls planned, which
+    grows as the run schedules more calls.
+    """
+
+    stage: str
+    step: int
+    steps: int
 
 
 @dataclass(frozen=True)
@@ -1462,19 +1493,38 @@ def _joined(partials: Sequence[str]) -> str:
 
 
 def _degraded(
-    summary_type: str, prose: str, parts_total: int, reason: DegradedReason
+    summary_type: str, prose: "_Completion", parts_total: int, reason: DegradedReason
 ) -> StructuredSummary:
-    """The prose result of a request whose every part was unusable: F1's or FS's text."""
+    """The prose result of a request whose every part was unusable: F1's or FS's completion."""
     return StructuredSummary(
         summary_type,
-        prose or None,
+        prose.text or None,
         [],
         None,
-        prose,
+        prose.text,
         parts_total=parts_total,
         parts_failed=parts_total,
-        cut_short=False,
+        cut_short=prose.finish_reason == "length",
         degraded_reason=reason,
+    )
+
+
+def _result_points(result: StructuredSummary) -> list[SummaryPoint]:
+    """Every point of ``result``: Detailed's points, or each section's in turn."""
+    sections = result.sections or {}
+    return [*result.points, *(point for points in sections.values() for point in points)]
+
+
+def _log_pipeline(req: "_Request", summary_type: str, result: StructuredSummary | None) -> None:
+    """The request's one summary line, counts only; ``result`` is None when the run raised."""
+    points = _result_points(result) if result is not None else []
+    cited = sum(1 for point in points if point.citation is not None)
+    degraded = result.degraded_reason if result is not None else None
+    log_info(
+        f"pipeline type={summary_type} parts={req.parts_total} "
+        f"parts_failed={req.parts_failed} pool={req.pool} selectable={req.selectable} "
+        f"cited={cited} consolidation={req.consolidation} levels={req.levels} "
+        f"degraded={degraded or 'none'} points={len(points)}"
     )
 
 
@@ -1626,6 +1676,8 @@ class _Answer:
     content: str = ""
     finish_reason: str | None = None
     usage: CompletionUsage | None = None
+    # Called once, when a streamed completion's first content arrives.
+    on_first_token: Callable[[], None] | None = None
 
 
 def _completion_options(
@@ -1653,7 +1705,8 @@ class _Request:
     request's cancel check or language.
     """
 
-    language: str  # resolved once, before the first completion
+    # The caller's request until the runner resolves it, once, before the first completion.
+    language: str
     seed: int = 0
     should_cancel: Callable[[], bool] | None = None
     # Characters stripped from the start of the caller's text; citations add them back.
@@ -1662,6 +1715,22 @@ class _Request:
     parts_failed: int = 0  # parts that gave no usable answer so far
     point_count: int = MAP_POINT_COUNT  # N: the points a Detailed single pass asks for
     stats: _RunStatsAccumulator = field(default_factory=_RunStatsAccumulator)
+    on_progress: Callable[[SummaryProgress], None] | None = None
+    # Calls planned: one per part, plus the reduce or consolidation call when
+    # there are several; each PP, CG, F1, FR and extra BR call adds one.
+    steps: int = 1
+    finished: int = 0  # calls finished
+    # What the request line reports: the first consolidation pool's size and
+    # selectable points, how the points were chosen, and the levels run.
+    pool: int = 0
+    selectable: int = 0
+    consolidation: str = "none"
+    levels: int = 0
+
+    def emit(self, stage: str) -> None:
+        """Send the caller where the request is, if it asked."""
+        if self.on_progress is not None:
+            self.on_progress(SummaryProgress(stage, self.finished, self.steps))
 
 
 @final
@@ -1844,9 +1913,13 @@ class Summarizer:
             raise RuntimeError(_CLOSED_MESSAGE)
         check = req.should_cancel
         _raise_if_cancelled(check)
+        stage = _STEP_STAGES[step]
+        req.emit(stage)
         options = _completion_options(step, max_tokens, req.seed, schema)
         before = self.perf_snapshot()
         answer = _Answer()
+        if stage == "reading":
+            answer.on_first_token = lambda: req.emit("writing")
         try:
             if check is None:
                 response = llm.create_chat_completion(messages=messages, stream=False, **options)
@@ -1857,6 +1930,7 @@ class Summarizer:
             else:
                 self._stream_completion(llm, messages, options, check, answer)
         finally:
+            req.finished += 1
             self._record_call(req.stats, before, answer)
         if answer.finish_reason == "length":
             log_warning(f"completion hit max_tokens ({step}, {max_tokens} tokens)")
@@ -1883,6 +1957,8 @@ class Summarizer:
                     answer.finish_reason = choice.get("finish_reason") or answer.finish_reason
                     delta = (choice.get("delta") or {}).get("content")
                     if delta:
+                        if not answer.content and answer.on_first_token is not None:
+                            answer.on_first_token()
                         answer.content += delta
                 _raise_if_cancelled(check)
         except SummarizationCancelledError:
@@ -1977,6 +2053,7 @@ class Summarizer:
         should_cancel: Callable[[], bool] | None = None,
         language: str = LANGUAGE_AUTO,
         seed: int = 0,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> StructuredSummary:
         """Summarize ``text`` in one request: the result every surface shows.
 
@@ -2003,13 +2080,14 @@ class Summarizer:
             seed: Every completion's sampling seed. 0 also resets the model's
                 cache once before the first completion, so a request repeats its
                 summary; n >= 1 keeps the warm cache.
+            on_progress: Called before every model call, and at a streamed
+                call's first token, with the calls finished and planned.
 
         Raises:
             RuntimeError: The summarizer is closed, or a request is already running on it.
         """
-        return self._run_request(
-            text, summary_type, should_cancel=should_cancel, language=language, seed=seed
-        )
+        req = _Request(language, seed, should_cancel, on_progress=on_progress)
+        return self._run_request(text, summary_type, req)
 
     def summarize(
         self,
@@ -2019,30 +2097,23 @@ class Summarizer:
         should_cancel: Callable[[], bool] | None = None,
         language: str = LANGUAGE_AUTO,
         seed: int = 0,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> str:
         """The plain-text rendering of ``summarize_structured``'s result for the same request.
 
         It runs no step of its own, so each type has one definition.
         """
-        return self._run_request(
-            text, summary_type, should_cancel=should_cancel, language=language, seed=seed
-        ).text
+        req = _Request(language, seed, should_cancel, on_progress=on_progress)
+        return self._run_request(text, summary_type, req).text
 
-    def _run_request(
-        self,
-        text: str,
-        summary_type: str,
-        *,
-        should_cancel: Callable[[], bool] | None,
-        language: str,
-        seed: int,
-    ) -> StructuredSummary:
-        """The one request both entry points run.
+    def _run_request(self, text: str, summary_type: str, req: _Request) -> StructuredSummary:
+        """The one request both entry points run; ``req`` holds the caller's options.
 
         Before the first model call, in order: the language is resolved once,
         the text is stripped and cut into parts, the seed rule is applied, and
         the request's stats are opened. The one handler below attaches a
-        stopped run's counts to the cancellation and re-raises it.
+        stopped run's counts to the cancellation and re-raises it; every exit
+        logs the request's line.
         """
         llm = self.llm
         if llm is None:
@@ -2051,16 +2122,18 @@ class Summarizer:
             raise RuntimeError(_BUSY_MESSAGE)
         if summary_type not in SUMMARY_TYPES:
             summary_type = SUMMARY_TYPE_DETAILED
-        resolved, _ = _resolve_output_language(language, text)
-        req = _Request(resolved, seed, should_cancel, len(text) - len(text.lstrip()))
+        req.language, _ = _resolve_output_language(req.language, text)
+        req.offset = len(text) - len(text.lstrip())
         self._request = req
+        result: StructuredSummary | None = None
         try:
             stripped = text.strip()
             tokens = self._count_tokens(stripped)
             req.point_count = detailed_point_count(tokens)
             parts = self._cut(stripped, summary_type, tokens, req.point_count)
             req.parts_total = len(parts)
-            if seed == 0:
+            req.steps = 1 if len(parts) == 1 else len(parts) + 1
+            if req.seed == 0:
                 llm.reset()
             # Opened after the reset: re-reading the cold cache is the request's
             # cost, the reset itself is not.
@@ -2074,10 +2147,12 @@ class Summarizer:
                 run_stats=req.stats.finish(),
             )
             raise
+        else:
+            return replace(result, run_stats=req.stats.finish(), language=req.language)
         finally:
             self._request = None
             _log_run_stats(req.stats.finish())
-        return replace(result, run_stats=req.stats.finish(), language=resolved)
+            _log_pipeline(req, summary_type, result)
 
     def _max_tokens(self, step: str, summary_type: str, n: int) -> int:
         """Step ``step``'s output budget: its own, capped so the window keeps room for input.
@@ -2119,22 +2194,25 @@ class Summarizer:
         """The type's steps over the request's parts."""
         if summary_type == SUMMARY_TYPE_BRIEF:
             log_info(f"Starting summarization: type={summary_type}, input_chars={len(text)}")
-            lead = self._prose(req, [chunk for chunk, _ in parts], summary_type)
+            prose = self._prose(req, [chunk for chunk, _ in parts], summary_type)
             return StructuredSummary(
                 SUMMARY_TYPE_BRIEF,
-                lead or None,
+                prose.text or None,
                 [],
                 None,
-                lead,
+                prose.text,
                 parts_total=req.parts_total,
                 parts_failed=0,
-                cut_short=False,
+                cut_short=prose.finish_reason == "length",
                 degraded_reason=None,
             )
         log_info(f"Starting structured summarization: type={summary_type}, input_chars={len(text)}")
         result = self._summarize_points(req, summary_type, parts)
         if isinstance(result, _Unusable):
-            log_warning(f"structured output unusable ({result.cause}); falling back to prose")
+            log_warning(
+                f"part 1/1: structured output unusable ({result.cause}); falling back to prose"
+            )
+            req.steps += 1
             prose = self._prose_once(req, "F1", text, summary_type)
             return _degraded(summary_type, prose, req.parts_total, result.reason)
         return result
@@ -2190,7 +2268,9 @@ class Summarizer:
             if isinstance(built, _Unusable):
                 log_warning(f"part {i}/{len(parts)}: structured output unusable ({built.cause})")
                 req.parts_failed += 1
-                mapped.append(self._chat(req, "PP", f"{brief}\n\nDocument:\n{text}", summary_type))
+                req.steps += 1
+                partial = self._chat(req, "PP", f"{brief}\n\nDocument:\n{text}", summary_type)
+                mapped.append(partial.text)
             else:
                 mapped.append(built)
         return mapped
@@ -2210,10 +2290,12 @@ class Summarizer:
         budget = self._input_budget("CT", summary_type, n)
         units: Sequence[StructuredSummary | str] = mapped
         pool = _build_pool(mapped, n)
+        req.pool, req.selectable = len(pool.entries), len(pool.selectable)
         size = self._count_tokens(_render_pool(pool))
         level = 0
         while size > budget:
             level += 1
+            req.levels = level
             groups = self._groups(units, n, budget, leads_as_context=level > 1)
             units = [self._consolidate_group(req, summary_type, group, budget) for group in groups]
             pool = _build_pool(units, n, leads_as_context=True)
@@ -2225,9 +2307,12 @@ class Summarizer:
                 log_warning(
                     f"consolidation level {level} did not shrink; consolidation=deterministic"
                 )
+                req.consolidation = "deterministic"
                 return _picked(pool, summary_type, n)
             size = shrunk
-        return self._consolidation(req, "CT", summary_type, pool)
+        chosen = self._consolidation(req, "CT", summary_type, pool)
+        req.consolidation = "deterministic" if chosen is None else "model"
+        return _picked(pool, summary_type, n) if chosen is None else chosen
 
     def _groups(
         self,
@@ -2258,12 +2343,14 @@ class Summarizer:
         if self._count_tokens(_render_pool(group)) > budget:
             log_warning("consolidation group exceeds its budget; consolidation=deterministic")
             return _picked(group, summary_type, req.point_count)
-        return self._consolidation(req, "CG", summary_type, group)
+        req.steps += 1
+        chosen = self._consolidation(req, "CG", summary_type, group)
+        return _picked(group, summary_type, req.point_count) if chosen is None else chosen
 
     def _consolidation(
         self, req: _Request, step: str, summary_type: str, pool: _Pool
-    ) -> StructuredSummary:
-        """One consolidation call's choice from ``pool``; the deterministic pick when unusable."""
+    ) -> StructuredSummary | None:
+        """One consolidation call's choice from ``pool``; None, logged, when it is unusable."""
         n = req.point_count
         if summary_type == SUMMARY_TYPE_DETAILED:
             template = _DETAILED_CONSOLIDATION_INSTRUCTION
@@ -2282,10 +2369,9 @@ class Summarizer:
             result, cause = _consolidated_structured(answer, pool), "empty"
         if result is None:
             log_warning(f"consolidation unusable ({cause}); consolidation=deterministic")
-            return _picked(pool, summary_type, n)
         return result
 
-    def _prose(self, req: _Request, chunks: list[str], summary_type: str) -> str:
+    def _prose(self, req: _Request, chunks: list[str], summary_type: str) -> _Completion:
         """Brief's prose: B1 on a one-part document; BM on each part, then BR levels.
 
         Every call keeps the request's language: the partials are not the
@@ -2297,12 +2383,12 @@ class Summarizer:
         partials: list[str] = []
         for i, chunk in enumerate(chunks, 1):
             log_info(f"Summarizing chunk {i}/{len(chunks)} ({len(chunk)} chars)")
-            partials.append(self._prose_once(req, "BM", chunk, summary_type))
+            partials.append(self._prose_once(req, "BM", chunk, summary_type).text)
         return self._reduce(req, partials, summary_type, ("BR", "BR"))
 
     def _reduce(
         self, req: _Request, partials: list[str], summary_type: str, steps: tuple[str, str]
-    ) -> str:
+    ) -> _Completion:
         """One prose text from ``partials``: reduce levels while they overflow the last step.
 
         ``steps`` names the level step and the last step: BR and BR for Brief,
@@ -2316,10 +2402,13 @@ class Summarizer:
         level = 0
         while len(partials) > 1 and self._count_tokens(_joined(partials)) > last_budget:
             level += 1
+            req.levels = level
             groups = self._pack(partials, group_budget)
             log_info(f"reduce level {level}: {len(partials)} partials in {len(groups)} groups")
+            req.steps += len(groups)
             partials = [
-                self._synthesize(req, level_step, _joined(group), summary_type) for group in groups
+                self._synthesize(req, level_step, _joined(group), summary_type).text
+                for group in groups
             ]
         return self._synthesize(req, last_step, _joined(partials), summary_type)
 
@@ -2375,12 +2464,14 @@ class Summarizer:
         parsed = parse_structured_json(raw)
         return _Unusable("parse", "parse") if parsed is None else parsed
 
-    def _prose_once(self, req: _Request, step: str, text: str, summary_type: str) -> str:
+    def _prose_once(self, req: _Request, step: str, text: str, summary_type: str) -> _Completion:
         """Summarize text that fits within the context window in one call."""
         instruction = _fill_counts(_SUMMARY_INSTRUCTIONS[summary_type], req.point_count)
         return self._chat(req, step, f"{instruction}\n\nDocument:\n{text}", summary_type)
 
-    def _synthesize(self, req: _Request, step: str, partials_text: str, summary_type: str) -> str:
+    def _synthesize(
+        self, req: _Request, step: str, partials_text: str, summary_type: str
+    ) -> _Completion:
         """Combine per-chunk summaries into one coherent summary.
 
         FR reduces a group of failed parts' partials as Brief does; FS asks for
@@ -2395,7 +2486,7 @@ class Summarizer:
         )
         return self._chat(req, step, prompt, summary_type)
 
-    def _chat(self, req: _Request, step: str, user_content: str, summary_type: str) -> str:
+    def _chat(self, req: _Request, step: str, user_content: str, summary_type: str) -> _Completion:
         """Run one chat completion, applying the model's own chat template.
 
         Using ``create_chat_completion`` (rather than a raw prompt string) lets
@@ -2415,7 +2506,7 @@ class Summarizer:
                 {"role": "user", "content": f"{user_content}\n\n{directive}"},
             ],
             max_tokens=self._max_tokens(step, summary_type, req.point_count),
-        ).text
+        )
 
     def close(self) -> None:
         """Release the underlying llama.cpp model.

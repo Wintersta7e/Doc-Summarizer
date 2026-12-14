@@ -228,10 +228,15 @@ extend-ignore-names = [
     # logged.
     "BLE001",
 ]
-# 1 hit: _chat_json turns any failure of a JSON step's call into the "error"
-# class, which the step falls back from; it keeps the exception's class only,
-# never its message or traceback, which can carry document text.
-"src/docsummarizer/model_manager.py" = ["BLE001"]
+"src/docsummarizer/model_manager.py" = [
+    # 1 hit: _chat_json turns any failure of a JSON step's call into the "error"
+    # class, which the step falls back from; it keeps the exception's class only,
+    # never its message or traceback, which can carry document text.
+    "BLE001",
+    # 2 hits: summarize_structured, summarize — the spec's contract signatures;
+    # later plans call them by keyword.
+    "PLR0913",
+]
 # 7 hits: sys.path must point at this checkout's src before the PySide6 and
 # first-party imports.
 "scripts/render_qml.py" = ["E402"]
