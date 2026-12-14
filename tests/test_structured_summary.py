@@ -67,9 +67,13 @@ class _JsonLLM:
     def __init__(self, *payloads: str) -> None:
         self.payloads: list[str] = list(payloads)
         self.calls: list[_Call] = []
+        self.resets: list[int] = []  # the call count at each reset
 
     def tokenize(self, text: bytes, **_options: bool) -> list[int]:
         return [0] * (len(text) // 3)  # ~3 UTF-8 bytes per token, like the real one
+
+    def reset(self) -> None:
+        self.resets.append(len(self.calls))
 
     def create_chat_completion(
         self, *, messages: Sequence[Mapping[str, str]], **kwargs: object

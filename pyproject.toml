@@ -193,7 +193,7 @@ extend-ignore-names = [
     # 124 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 58 hits: white-box tests of module-private helpers and bridge state;
+    # 62 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -216,8 +216,9 @@ extend-ignore-names = [
     # 33 hits: bootstrap() must pin sys.path and app data before any first-party
     # import (test_bootstrap_points_app_data_at_the_eval_dir).
     "PLC0415",
-    # 6 hits: the budget check drives the Summarizer's private step builders
-    # and reads its scaffold budgets, so it never re-types a prompt.
+    # 7 hits: the budget check drives the Summarizer's private step builders
+    # with a private request and reads its scaffold budgets, so it never
+    # re-types a prompt.
     "SLF001",
     # 1 hit: a seeded random.Random for reproducible sampling, never security;
     # another sampler would change the language self-test's reported rates.

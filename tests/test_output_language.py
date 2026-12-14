@@ -138,9 +138,13 @@ class _RecordingLLM:
         self.calls: list[_Call] = []
         self.json_reply: str = json_reply
         self.long_partial: str = long_partial
+        self.resets: list[int] = []  # the call count at each reset
 
     def tokenize(self, text: bytes, **_options: bool) -> list[int]:
         return [0] * (len(text) // 3)
+
+    def reset(self) -> None:
+        self.resets.append(len(self.calls))
 
     def create_chat_completion(
         self, *, messages: Sequence[Mapping[str, str]], **kwargs: object
@@ -276,6 +280,7 @@ def test_explicit_names_reach_every_step(monkeypatch: pytest.MonkeyPatch) -> Non
         for summary_type in (SUMMARY_TYPE_BRIEF, SUMMARY_TYPE_DETAILED)
         for text, n_ctx in ((_SHORT_GERMAN, 8192), (_GERMAN, 2048))
         for call in _prose_calls(summary_type, text, n_ctx, "German")
+        if not call["json"]  # Detailed's JSON steps are checked below
     ]
     for call in prose:
         assert _PROSE_GERMAN in call["system"]
@@ -465,7 +470,8 @@ def test_one_language_log_line_per_request() -> None:
 def test_task_echo_heading_is_not_stripped() -> None:
     """Guards the rule that no code strips a title and no prompt forbids one."""
     heading = "**Zusammenfassung:**\nDer Text beschreibt ein Dorf."
-    llm = _RecordingLLM(long_partial=heading)
+    # No JSON answer, so Detailed falls back to its prose step, whose text is returned.
+    llm = _RecordingLLM(json_reply="no json here", long_partial=heading)
 
     summary = _shell(llm).summarize(_SHORT_GERMAN, SUMMARY_TYPE_DETAILED)
 

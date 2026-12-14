@@ -275,9 +275,13 @@ class _FakeLLM:
     def __init__(self, content: str | None = None) -> None:
         self.calls: list[_Call] = []
         self._content: str | None = content
+        self.resets: list[int] = []  # the call count at each reset
 
     def tokenize(self, text: bytes, **_options: bool) -> list[int]:
         return _tokens(text)
+
+    def reset(self) -> None:
+        self.resets.append(len(self.calls))
 
     def create_chat_completion(
         self, *, messages: Sequence[Mapping[str, str]], **kwargs: object
@@ -357,6 +361,10 @@ class _PerfLLM:
     def tokenize(self, text: bytes, **_options: bool) -> list[int]:
         return _tokens(text)
 
+    def reset(self) -> None:
+        """Clear the cache: the next call cannot hit the previous call's prefix."""
+        self._previous = None
+
     def create_chat_completion(
         self, *, messages: Sequence[Mapping[str, str]], stream: bool = False, **kwargs: object
     ) -> CreateChatCompletionResponse | Iterator[CreateChatCompletionStreamResponse]:
@@ -432,39 +440,6 @@ def test_summarize_single_pass_uses_chat_completion() -> None:
     # sampling params threaded through to the engine
     assert fake.calls[0]["kwargs"]["temperature"] == 0.3
     assert fake.calls[0]["kwargs"]["top_p"] == 0.9
-
-
-def test_summarize_unknown_type_falls_back_to_detailed() -> None:
-    fake = _FakeLLM()
-    s = _shell(fake)
-    _ = s.summarize("doc", "nonsense-type")
-    user = fake.calls[0]["messages"][1]["content"]
-    assert "Provide a detailed summary" in user
-
-
-def test_summarize_structured_uses_structured_instruction() -> None:
-    fake = _FakeLLM()
-    s = _shell(fake)
-    _ = s.summarize("doc", SUMMARY_TYPE_STRUCTURED)
-    user = fake.calls[0]["messages"][1]["content"]
-    assert "**Key Points:**" in user
-
-
-def test_summarize_long_document_maps_and_reduces() -> None:
-    fake = _FakeLLM()
-    s = _shell(fake, n_ctx=2048)  # small ctx forces chunking on modest input
-
-    para = ("word " * 80).strip()  # ~400 chars
-    text = "\n\n".join([para] * 30)  # ~12k chars, well over the budget
-    result = s.summarize(text, SUMMARY_TYPE_DETAILED)
-
-    # Several per-chunk calls plus one synthesis call.
-    assert len(fake.calls) >= 3
-    first_user = fake.calls[0]["messages"][1]["content"]
-    assert "Document:" in first_user  # map step
-    last_user = fake.calls[-1]["messages"][1]["content"]
-    assert "Section summaries:" in last_user  # reduce step
-    assert result == f"summary-{len(fake.calls)}"
 
 
 # --------------------------------------------------------------------------- #
@@ -575,15 +550,33 @@ def test_explicit_language_pins_the_summary() -> None:
 
 
 def test_language_survives_map_reduce() -> None:
-    """Every chunk *and* the reduce step must carry the language directive."""
+    """Every part, the prose fallback and its reduce step carry their path's language directive.
+
+    The fake answers no JSON, so each JSON part fails and the request falls
+    back to a prose map-reduce: both paths run in one request.
+    """
     fake = _FakeLLM()
     s = _shell(fake, n_ctx=2048)
 
     para = ("word " * 80).strip()
     _ = s.summarize("\n\n".join([para] * 30), SUMMARY_TYPE_DETAILED, language="Japanese")
 
-    assert len(fake.calls) >= 3
-    assert all("Write the summary in Japanese" in c["messages"][1]["content"] for c in fake.calls)
+    json_directive = model_manager._json_language_directive(
+        "Japanese", model_manager._DETAILED_JSON_FIELDS
+    )
+    kinds = {"json": 0, "prose": 0}
+    for call in fake.calls:
+        system, user = call["messages"][0]["content"], call["messages"][1]["content"]
+        if "Output ONLY valid JSON" in system:
+            assert user.endswith(json_directive)
+            kinds["json"] += 1
+        else:
+            assert user.endswith(model_manager._language_directive("Japanese"))
+            kinds["prose"] += 1
+    _LOG.info("calls per path: %s", kinds)
+    assert kinds["json"] > 1
+    assert kinds["prose"] >= 3
+    assert "Section summaries:" in fake.calls[-1]["messages"][1]["content"]
 
 
 def test_unknown_language_is_passed_through_verbatim() -> None:
@@ -685,11 +678,12 @@ def test_run_stats_counts_from_perf_counters(monkeypatch: pytest.MonkeyPatch) ->
     _assert_counter_sums(_stats(r), fake.calls)
 
     # (e) A prefix hit: the repeat evaluates fewer tokens than its prompt holds.
+    # Seed 1: seed 0 resets the cache before each request, so nothing would hit.
     fake = _PerfLLM("A short paragraph.")
     _fake_llama_cpp(monkeypatch, fake)
     s = _shell(fake)
-    _ = s.summarize_structured("A short note about the bakery.", SUMMARY_TYPE_BRIEF)
-    r = s.summarize_structured("A short note about the bakery.", SUMMARY_TYPE_BRIEF)
+    _ = s.summarize_structured("A short note about the bakery.", SUMMARY_TYPE_BRIEF, seed=1)
+    r = s.summarize_structured("A short note about the bakery.", SUMMARY_TYPE_BRIEF, seed=1)
     _LOG.info("calls counted: e %s", _stats(r).calls)
     assert _stats(r).calls == 1
     evaluated, prompt = _stats(r).prompt_evaluated, _stats(r).prompt_tokens
@@ -776,7 +770,7 @@ _LOG_SHAPES: list[_LogShape] = [
     ("detailed-single", "structured", SUMMARY_TYPE_DETAILED, _short_document, 8192, "json", True),
     ("detailed-multi", "structured", SUMMARY_TYPE_DETAILED, _long_document, 2048, "json", False),
     ("fallback", "structured", SUMMARY_TYPE_DETAILED, _short_document, 8192, "not json", False),
-    ("cli-prose", "prose", SUMMARY_TYPE_DETAILED, _short_document, 8192, None, True),
+    ("cli-prose", "prose", SUMMARY_TYPE_DETAILED, _short_document, 8192, "json", True),
 ]
 
 
@@ -797,11 +791,12 @@ def test_run_stats_log_line_once_per_request(
     s = _shell(fake, n_ctx=n_ctx)
     text = document()
 
+    # Seed 1 keeps the cache warm across requests; seed 0 would reset it.
     def request() -> None:
         if entry == "prose":
-            _ = s.summarize(text, summary_type)
+            _ = s.summarize(text, summary_type, seed=1)
         else:
-            _ = s.summarize_structured(text, summary_type)
+            _ = s.summarize_structured(text, summary_type, seed=1)
 
     request()  # warm the fake so a single-part repeat is a prefix hit
     caplog.clear()

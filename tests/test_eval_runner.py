@@ -12,7 +12,6 @@ import dataclasses
 import functools
 import hashlib
 import importlib.util
-import inspect
 import json
 import logging
 import os
@@ -131,9 +130,7 @@ def test_split_documents_exceed_the_split_budget() -> None:
     Catches a split context whose budget a ~2-3k-token document fits in one
     part, so the split pass measures nothing multi-part.
     """
-    max_tokens = cast(
-        "int", inspect.signature(Summarizer.summarize).parameters["max_tokens"].default
-    )
+    max_tokens = model_manager._OUTPUT_TOKENS
     prose = cases.SPLIT_N_CTX - max_tokens - model_manager._SCAFFOLD_TOKENS
     json_budget = cases.SPLIT_N_CTX - max_tokens - model_manager._STRUCTURED_SCAFFOLD_TOKENS
     _LOG.info("split budgets at %s: prose %s, json %s", cases.SPLIT_N_CTX, prose, json_budget)
@@ -653,9 +650,11 @@ def test_case_loop_captures_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
     targets = {spec.case.id: metrics.Target("en", None) for spec in specs}
     runs = run.run_cases(summarizer, specs, texts, targets)
 
+    # A case starts at the runner's reset, the one followed by its seed; the
+    # summarizer's own seed-0 reset comes after it.
     segments: list[list[tuple[str] | tuple[str, int]]] = []
-    for event in fake.events:
-        if event == ("reset",):
+    for event, after in zip(fake.events, [*fake.events[1:], None], strict=True):
+        if event == ("reset",) and after is not None and after[0] == "set_seed":
             segments.append([])
         segments[-1].append(event)
     assert len(segments) == len(specs)
@@ -668,7 +667,8 @@ def test_case_loop_captures_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
             made,
             case_run.parts,
         )
-        assert segment[:2] == [("reset",), ("set_seed", 0)]
+        assert segment[:3] == [("reset",), ("set_seed", 0), ("reset",)]
+        assert segment.count(("reset",)) == 2
         assert len(case_run.calls) == made
         assert case_run.error is None
         assert case_run.repetition == 0
@@ -690,6 +690,26 @@ def test_case_loop_captures_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
     direct = sum(len(re.findall(r"\bSummarizer\(", text)) for text in texts)
     _LOG.info("model load sites in scripts/eval: %s factory, %s direct", sites, direct)
     assert (sites, direct) == (1, 0)
+
+
+def test_case_runs_sample_at_their_own_seed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every completion of a case run carries the run's seed; only seed 0 resets in the request.
+
+    Catches: the runner calling the summarizer without the run's seed, so every
+    ``--seeds`` run samples at seed 0.
+    """
+    monkeypatch.setattr(run, "snapshot_now", _empty_snapshot)
+    fake = _EvalLLM()
+    specs = [run.RunSpec(cases.Case("multi", "brief", "auto"), seed) for seed in (0, 2)]
+    texts = {"multi": _MULTI_TEXT}
+    targets = {spec.case.id: metrics.Target("en", None) for spec in specs}
+    runs = run.run_cases(_shell(fake, 2048), specs, texts, targets)
+    seeds = [{call.kwargs.get("seed") for call in case_run.calls} for case_run in runs]
+    _LOG.info("seeds sent per run: %s; events: %s", seeds, fake.events)
+    assert seeds == [{0}, {2}]
+    assert all(len(case_run.calls) > 1 for case_run in runs)
+    # The runner resets before each case; the request adds one more at seed 0 only.
+    assert fake.events.count(("reset",)) == 3
 
 
 _EN_UNITS = (

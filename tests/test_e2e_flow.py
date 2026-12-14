@@ -82,6 +82,9 @@ class _FakeLlama:
         del add_bos
         return [0] * (len(text) // 3)
 
+    def reset(self) -> None:
+        """Clear the context state: the fake keeps none."""
+
     def create_chat_completion(
         self, *, messages: list[dict[str, str]], stream: bool = False, **kwargs: object
     ) -> object:

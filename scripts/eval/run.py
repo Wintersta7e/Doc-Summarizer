@@ -60,16 +60,16 @@ if TYPE_CHECKING:
         StructuredSummary,
         Summarizer,
         SummaryPoint,
+        _Request,
     )
     from eval.cases import Case
     from eval.metrics import CaseScore, Target
 
-    class SeededModel(ChatModel, Protocol):
-        """A loaded ``llama_cpp.Llama``: the chat calls plus its context reset and sampler seed."""
+    # A step builder the budget check drives on its shell, with one request.
+    _BudgetStep = Callable[[Summarizer, _Request], object]
 
-        def reset(self) -> None:
-            """Clear the context state."""
-            ...
+    class SeededModel(ChatModel, Protocol):
+        """A loaded ``llama_cpp.Llama``: the chat calls, its context reset and its sampler seed."""
 
         def set_seed(self, seed: int) -> None:
             """Seed the sampler."""
@@ -1168,6 +1168,7 @@ def _run_one(
                 spec.case.summary_type,
                 should_cancel=lambda: False,
                 language=spec.case.language,
+                seed=spec.seed,
             )
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"  # recorded in the results file, never logged
@@ -1860,6 +1861,9 @@ class ReplayLlama(_ChatModel):
         # changes the next request.
         return [0] * self._tokenized.get(hashlib.sha256(text).hexdigest(), len(text) // 3)
 
+    def reset(self) -> None:
+        """Clear the context state: a replay keeps none, so a seed-0 reset changes nothing."""
+
 
 def replay_summarizer(llm: ReplayLlama, n_ctx: int) -> Summarizer:
     """A summarizer around ``llm`` with no model loaded: the replay's construction site."""
@@ -1956,7 +1960,9 @@ def _replay(
     result: StructuredSummary | None = None
     error: str | None = None
     try:
-        result = summarizer.summarize_structured(text, case.summary_type, language=case.language)
+        result = summarizer.summarize_structured(
+            text, case.summary_type, language=case.language, seed=line["seed"]
+        )
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     if llm.mismatch is not None:
@@ -2354,7 +2360,10 @@ def _runstats_leg(
     if reset:
         capture.reset()
     cancel = (lambda: False) if stream else None
-    result = summarizer.summarize_structured(CHECK_TEXT, "brief", should_cancel=cancel)
+    # Seed 0 resets the cache too; a seed n >= 1 keeps it, so a repeat hits the prefix.
+    result = summarizer.summarize_structured(
+        CHECK_TEXT, "brief", should_cancel=cancel, seed=0 if reset else 1
+    )
     if not capture.calls:
         return None
     stats, sums, last = result.run_stats, _perf_sums(capture.calls), capture.calls[-1]
@@ -2437,26 +2446,26 @@ class BudgetRow:
     limit: int
 
 
-_BUDGET_MAX_TOKENS = 1024
+def _prose_once(summary_type: str) -> _BudgetStep:
+    step = "B1" if summary_type == "brief" else "F1"
+    return lambda s, req: s._prose_once(req, step, "", summary_type)
 
 
-def _prose_once(summary_type: str) -> Callable[[Summarizer], object]:
-    return lambda s: s._summarize_once("B1", "", summary_type, _BUDGET_MAX_TOKENS)
+def _prose_reduce(summary_type: str) -> _BudgetStep:
+    step = "BR" if summary_type == "brief" else "FS"
+    return lambda s, req: s._synthesize(req, step, "", summary_type)
 
 
-def _prose_reduce(summary_type: str) -> Callable[[Summarizer], object]:
-    return lambda s: s._synthesize("", summary_type, _BUDGET_MAX_TOKENS)
-
-
-def _json_step(summary_type: str) -> Callable[[Summarizer], object]:
-    return lambda s: s._summarize_structured("", summary_type, _BUDGET_MAX_TOKENS, None)
+def _json_step(summary_type: str) -> _BudgetStep:
+    return lambda s, req: s._summarize_points(req, summary_type, [("", 0)])
 
 
 # Every step that builds a prompt, as (name, path, the call that builds it). The
 # path names the scaffold constant its prompt must fit: prose or JSON. A JSON
-# document's single pass and each map step share one prompt shape.
+# document's single pass and each map step share one prompt shape, as do a
+# prose single step and each map step.
 _BUDGET_TYPES = ("brief", "detailed", "structured")
-BUDGET_STEPS: tuple[tuple[str, str, Callable[[Summarizer], object]], ...] = (
+BUDGET_STEPS: tuple[tuple[str, str, _BudgetStep], ...] = (
     *((f"prose once {t}", "prose", _prose_once(t)) for t in _BUDGET_TYPES),
     *((f"prose reduce {t}", "prose", _prose_reduce(t)) for t in _BUDGET_TYPES),
     *((f"json single/map {t}", "json", _json_step(t)) for t in ("detailed", "structured")),
@@ -2495,7 +2504,9 @@ def budget_rows(count_prompt: Callable[[list[dict[str, str]]], int]) -> list[Bud
     from docsummarizer import model_manager
     from docsummarizer.model_manager import Summarizer
 
-    def record(_step: str, messages: list[dict[str, str]], **_kwargs: object) -> NoReturn:
+    def record(
+        _req: object, _step: str, messages: list[dict[str, str]], **_kwargs: object
+    ) -> NoReturn:
         raise _CapturedError(messages)
 
     shell = object.__new__(Summarizer)
@@ -2508,10 +2519,10 @@ def budget_rows(count_prompt: Callable[[list[dict[str, str]]], int]) -> list[Bud
     }
     rows: list[BudgetRow] = []
     for directive, language in BUDGET_DIRECTIVES:
-        shell._language = language
+        req = model_manager._Request(language)
         for step, path, build in BUDGET_STEPS:
             try:
-                _ = build(shell)
+                _ = build(shell, req)
             except _CapturedError as captured:
                 tokens = count_prompt(captured.messages)
                 rows.append(BudgetRow(step, path, directive, tokens, limits[path]))

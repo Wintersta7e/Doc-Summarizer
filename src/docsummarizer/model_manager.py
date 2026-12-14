@@ -9,7 +9,7 @@ import os
 import time
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -142,6 +142,10 @@ class ChatModel(Protocol):
 
     def tokenize(self, text: bytes, *, add_bos: bool = True) -> list[int]:
         """The token ids of ``text``."""
+        ...
+
+    def reset(self) -> None:
+        """Clear the context state, so the next completion starts from a cold cache."""
         ...
 
 
@@ -348,8 +352,15 @@ _SCAFFOLD_TOKENS = 560
 # Floor on the per-chunk token budget, so a tiny n_ctx can't yield degenerate
 # one-character chunks.
 _MIN_CHUNK_TOKENS = 512
+# Every step's output budget, until each step gets its own.
+_OUTPUT_TOKENS = 1024
+# A prose summary's (single, map, reduce) steps: Brief, and the fallback of a
+# document whose every part failed.
+_BRIEF_STEPS = ("B1", "BM", "BR")
+_FALLBACK_STEPS = ("F1", "PP", "FS")
 
 _CLOSED_MESSAGE = "Summarizer has been closed; create a new instance."
+_BUSY_MESSAGE = "A summary request is already running on this summarizer."
 
 _SYSTEM_PROMPT = (
     "You are a precise document-summarization assistant. Produce only the "
@@ -549,12 +560,14 @@ def _paragraph_chunks(text: str, max_chars: int) -> list[tuple[str, int]]:
 
 # Structured, source-grounded summaries -------------------------------------- #
 # These power the GUI's provenance feature: discrete points, each grounded in a
-# source sentence. The plain ``summarize() -> str`` path above is untouched (the
-# CLI depends on it); everything here is additive.
+# source sentence. Both entry points run one private request through these
+# steps; ``summarize`` is only the request's rendered text, and no step calls
+# an entry point again.
 
-# Reasoning/grounding is more reliable with a strict JSON contract and
-# near-deterministic sampling, so the structured path uses its own system
-# prompt and the low-temperature JSON sampling below.
+# Reasoning/grounding is more reliable with a strict JSON contract, so the JSON
+# steps use their own system prompt. Each path has one sampling constant below,
+# and every completion of a request carries the request's seed: seed 0 resets
+# the model's cache once before the first completion, a seed n >= 1 does not.
 _STRUCTURED_SYSTEM_PROMPT = (
     "You are a precise document-summarization assistant. Output ONLY valid JSON "
     "matching the requested shape, with no preamble or commentary. Ground every "
@@ -1216,16 +1229,30 @@ def _completion_options(
     }
 
 
+@dataclass
+class _Request:
+    """One summary request's state, created by the entry point and passed to every step.
+
+    Nothing of a request lives on the ``Summarizer``, so no step can read another
+    request's cancel check or language.
+    """
+
+    language: str  # resolved once, before the first completion
+    seed: int = 0
+    should_cancel: Callable[[], bool] | None = None
+    # Characters stripped from the start of the caller's text; citations add them back.
+    offset: int = 0
+    parts_total: int = 1
+    parts_failed: int = 0  # parts that gave no usable answer so far
+    stats: _RunStatsAccumulator = field(default_factory=_RunStatsAccumulator)
+
+
 @final
 class Summarizer:
     """Handles text summarization using the local LLM."""
 
-    # The open request's accumulator; a class default so every instance starts
-    # without one.
-    _run_stats: _RunStatsAccumulator | None = None
-    # How many parts the open points request cut its document into; a class
-    # default so a request that fails before cutting counts one part.
-    _parts_total: int = 1
+    # The open request; a class default so every instance starts without one.
+    _request: _Request | None = None
 
     def __init__(
         self, model_path: Path, *, facts: GgufFacts, n_ctx: int, plan: ComputePlan
@@ -1268,11 +1295,6 @@ class Summarizer:
         load_time = time.time() - start_time
         log_info(f"Model loaded successfully in {load_time:.2f}s")
         log_debug(f"Memory after loading: {get_memory_usage_mb()} MB")
-        # Set during summarize(); read per-token to interrupt generation on Stop.
-        self._cancel_check: Callable[[], bool] | None = None
-        # Set during summarize(); read by every prompt builder. Instance state
-        # rather than a threaded-through argument, mirroring _cancel_check.
-        self._language: str = LANGUAGE_AUTO
         # ctypes callback objects must stay strongly referenced while llama.cpp
         # owns the callback pointer. These are cleared after each completion.
         self._llama_abort_callback: object | None = None
@@ -1374,20 +1396,21 @@ class Summarizer:
 
     def _complete(
         self,
+        req: _Request,
         step: str,
         messages: list[dict[str, str]],
         *,
         max_tokens: int,
-        seed: int,
         schema: dict[str, object] | None = None,
     ) -> _Completion:
         """One chat completion of ``step``, the one place the model is asked anything.
 
-        It passes the step's path sampling, ``seed`` and ``max_tokens`` explicitly,
-        and a JSON step's ``response_format``, so no value falls to a library
-        default. When a cancel-check is active (the GUI Stop path) the response is
-        streamed and a llama.cpp abort callback is installed so prompt
-        processing and generation can both stop soon after the flag is set.
+        It checks the request's cancel flag first, then passes the step's path
+        sampling, the request's seed and ``max_tokens`` explicitly, and a JSON
+        step's ``response_format``, so no value falls to a library default. When
+        a cancel-check is active (the GUI Stop path) the response is streamed
+        and a llama.cpp abort callback is installed so prompt processing and
+        generation can both stop soon after the flag is set.
         ``create_chat_completion`` has no stopping_criteria parameter, so these
         hooks are layered around the chat call instead.
         Otherwise a single blocking call is used.
@@ -1395,9 +1418,9 @@ class Summarizer:
         llm = self.llm
         if llm is None:
             raise RuntimeError(_CLOSED_MESSAGE)
-        check = self._cancel_check
+        check = req.should_cancel
         _raise_if_cancelled(check)
-        options = _completion_options(step, max_tokens, seed, schema)
+        options = _completion_options(step, max_tokens, req.seed, schema)
         before = self.perf_snapshot()
         answer = _Answer()
         try:
@@ -1410,7 +1433,7 @@ class Summarizer:
             else:
                 self._stream_completion(llm, messages, options, check, answer)
         finally:
-            self._record_call(before, answer.finish_reason, answer.usage, answer.content)
+            self._record_call(req.stats, before, answer)
         if answer.finish_reason == "length":
             log_warning(f"completion hit max_tokens ({step}, {max_tokens} tokens)")
         return _Completion(answer.content.strip(), answer.finish_reason)
@@ -1445,21 +1468,6 @@ class Summarizer:
                 raise SummarizationCancelledError from exc
             raise
 
-    @contextmanager
-    def _request_stats(self) -> Generator[_RunStatsAccumulator, None, None]:
-        """The request's accumulator: the outermost entry point opens it, nested calls share it."""
-        current = self._run_stats
-        if current is not None:
-            yield current
-            return
-        stats = _RunStatsAccumulator()
-        self._run_stats = stats
-        try:
-            yield stats
-        finally:
-            self._run_stats = None
-            _log_run_stats(stats.finish())
-
     def perf_snapshot(self) -> _PerfSnapshot | None:
         """llama.cpp's perf counters now, or ``None`` when the backend has none."""
         ctx = self._llama_context()
@@ -1483,24 +1491,19 @@ class Summarizer:
             return None
 
     def _record_call(
-        self,
-        before: _PerfSnapshot | None,
-        finish_reason: str | None,
-        usage: "Mapping[str, object] | None",
-        content: str,
+        self, stats: _RunStatsAccumulator, before: _PerfSnapshot | None, answer: _Answer
     ) -> None:
-        """Add one completion to the open request's stats, if a request is open."""
-        stats = self._run_stats
-        if stats is None:
-            return
+        """Add one completion to the request's stats."""
         # Runs in _complete's finally: raising here would mask the call's own error.
         try:
             after = self.perf_snapshot() if before is not None else None
             perf = _perf_delta(before, after) if before is not None and after is not None else None
+            usage = answer.usage
             usage_prompt = usage.get("prompt_tokens") if isinstance(usage, dict) else None
             n_tokens: object = getattr(self.llm, "n_tokens", None)
+            content = answer.content
             stats.add_call(
-                finish_reason=finish_reason,
+                finish_reason=answer.finish_reason,
                 perf=perf,
                 usage_prompt_tokens=usage_prompt if isinstance(usage_prompt, int) else None,
                 n_tokens_after=n_tokens if isinstance(n_tokens, int) else None,
@@ -1542,259 +1545,289 @@ class Summarizer:
             )
         return pieces
 
-    def summarize(
+    def summarize_structured(
         self,
         text: str,
         summary_type: str = SUMMARY_TYPE_DETAILED,
-        max_tokens: int = 1024,
+        *,
         should_cancel: Callable[[], bool] | None = None,
         language: str = LANGUAGE_AUTO,
-    ) -> str:
-        """Generate a summary of the given text.
+        seed: int = 0,
+    ) -> StructuredSummary:
+        """Summarize ``text`` in one request: the result every surface shows.
 
-        Documents that fit the context window are summarized in a single pass.
-        Longer documents are handled with a map-reduce strategy: the text is
-        split into context-sized chunks, each is summarized, and the partial
-        summaries are synthesized into one — so no content is silently dropped.
+        Detailed and Structured are discrete points, each carrying a
+        ``SourceSpan`` citation when its model-emitted quote can be re-located in
+        the source (offsets into the caller's exact text), otherwise ``None``:
+        citations are never fabricated. Brief is one plain paragraph. When every
+        part's JSON is unusable the result degrades to a prose summary, so the
+        model's output never makes this hard-fail.
 
         Args:
-            text: The text to summarize
-            summary_type: one of `SUMMARY_TYPES`. Unknown values fall back to
-                "detailed" to preserve the prior tolerant behavior.
-            max_tokens: Maximum tokens in the response
-            should_cancel: Polled between and during model calls; returning
-                true stops the run with ``SummarizationCancelledError``.
+            text: The document's text.
+            summary_type: One of ``SUMMARY_TYPES``. An unknown value runs as
+                "detailed", and the result says so.
+            should_cancel: Checked before every model call and during each
+                streamed one; returning true stops the run with
+                ``SummarizationCancelledError``, whose ``result`` says what the
+                run had done.
             language: Output language. ``LANGUAGE_AUTO`` (the default) detects
                 the document's language once, before the first model call, and
                 names it to every step; if none is detected, the model is told to
                 match the document. Any other name pins the summary to that
                 language.
+            seed: Every completion's sampling seed. 0 also resets the model's
+                cache once before the first completion, so a request repeats its
+                summary; n >= 1 keeps the warm cache.
 
-        Returns:
-            The generated summary
+        Raises:
+            RuntimeError: The summarizer is closed, or a request is already running on it.
         """
-        if self.llm is None:
-            raise RuntimeError(_CLOSED_MESSAGE)
+        return self._run_request(
+            text, summary_type, should_cancel=should_cancel, language=language, seed=seed
+        )
 
-        with self._request_stats():
-            self._language, _ = _resolve_output_language(language, text)
-            summary, _ = self._summarize_prose(text, summary_type, max_tokens, should_cancel)
-            return summary
-
-    def _summarize_prose(
-        self,
-        text: str,
-        summary_type: str,
-        max_tokens: int,
-        should_cancel: Callable[[], bool] | None,
-    ) -> tuple[str, int]:
-        """The prose path of one request, in the language already resolved for it.
-
-        Returns:
-            The summary and how many parts the text was cut into at the top level.
-        """
-        self._cancel_check = should_cancel
-        text = text.strip()
-        log_info(f"Starting summarization: type={summary_type}, input_chars={len(text)}")
-
-        budget_tokens = max(self.n_ctx - max_tokens - _SCAFFOLD_TOKENS, _MIN_CHUNK_TOKENS)
-        chunks = [chunk for chunk, _ in self.chunks_within(text, budget_tokens, _paragraph_chunks)]
-
-        if len(chunks) == 1:
-            return self._summarize_once("B1", text, summary_type, max_tokens), 1
-
-        # Document exceeds the context budget: map-reduce.
-        log_info(f"Document exceeds context budget; summarizing in {len(chunks)} chunks")
-
-        partials: list[str] = []
-        for i, chunk in enumerate(chunks, 1):
-            _raise_if_cancelled(should_cancel)
-            log_info(f"Summarizing chunk {i}/{len(chunks)} ({len(chunk)} chars)")
-            partials.append(self._summarize_once("BM", chunk, summary_type, max_tokens))
-        combined = "\n\n".join(partials)
-
-        # Reduce. If the combined partials still overflow (a very long
-        # document with many chunks), recurse — each pass strictly shrinks the
-        # text, so this terminates. The recursion keeps the request's language:
-        # the partials are not the document and must not be detected again.
-        if self._count_tokens(combined) > budget_tokens:
-            log_info("Combined section summaries still exceed budget; reducing again")
-            summary, _ = self._summarize_prose(combined, summary_type, max_tokens, should_cancel)
-            return summary, len(chunks)
-
-        return self._synthesize(combined, summary_type, max_tokens), len(chunks)
-
-    def summarize_structured(
+    def summarize(
         self,
         text: str,
         summary_type: str = SUMMARY_TYPE_DETAILED,
-        max_tokens: int = 1024,
+        *,
         should_cancel: Callable[[], bool] | None = None,
         language: str = LANGUAGE_AUTO,
-    ) -> StructuredSummary:
-        """Summarize into discrete, source-grounded points for the GUI.
+        seed: int = 0,
+    ) -> str:
+        """The plain-text rendering of ``summarize_structured``'s result for the same request.
 
-        Each point carries a ``SourceSpan`` citation when its model-emitted
-        quote can be re-located in the source (offsets into the full document),
-        otherwise ``None`` — citations are never fabricated. Brief is a single
-        plain paragraph (no provenance). Any JSON-parse failure degrades to the
-        plain ``summarize`` output, so this never hard-fails. ``summarize`` (the
-        ``-> str`` API the CLI uses) is unchanged.
+        It runs no step of its own, so each type has one definition.
         """
-        if self.llm is None:
-            raise RuntimeError(_CLOSED_MESSAGE)
+        return self._run_request(
+            text, summary_type, should_cancel=should_cancel, language=language, seed=seed
+        ).text
 
-        with self._request_stats() as stats:
-            language, _ = _resolve_output_language(language, text)
-            self._language = language
-            # NB: do not strip — citation offsets must index the caller's exact text
-            # (extracted documents commonly start with whitespace). split_sentences
-            # already ignores leading/trailing whitespace for grounding.
-            if summary_type == SUMMARY_TYPE_BRIEF:
-                lead, parts = self._summarize_prose(
-                    text, SUMMARY_TYPE_BRIEF, max_tokens, should_cancel
-                )
-                brief = StructuredSummary(
-                    SUMMARY_TYPE_BRIEF,
-                    lead or None,
-                    [],
-                    None,
-                    lead,
-                    parts_total=parts,
-                    parts_failed=0,
-                    cut_short=False,
-                    degraded_reason=None,
-                )
-                return replace(brief, run_stats=stats.finish(), language=language)
-
-            if summary_type not in (SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED):
-                summary_type = SUMMARY_TYPE_DETAILED
-
-            log_info(
-                f"Starting structured summarization: type={summary_type}, input_chars={len(text)}"
-            )
-            try:
-                result = self._summarize_structured(text, summary_type, max_tokens, should_cancel)
-            except SummarizationCancelledError:
-                raise  # a clean stop must not fall back to more inference
-            except Exception:
-                logger = get_logger()
-                logger.warning(
-                    "Structured summarization failed; falling back to prose", exc_info=True
-                )
-                result = "error" if self._parts_total == 1 else "all_parts"
-            if isinstance(result, str):
-                fallback = self._fallback_structured(text, summary_type, max_tokens, result)
-                return replace(fallback, run_stats=stats.finish(), language=language)
-            return replace(result, run_stats=stats.finish(), language=language)
-
-    def _summarize_structured(
+    def _run_request(
         self,
         text: str,
         summary_type: str,
-        max_tokens: int,
-        should_cancel: Callable[[], bool] | None = None,
+        *,
+        should_cancel: Callable[[], bool] | None,
+        language: str,
+        seed: int,
+    ) -> StructuredSummary:
+        """The one request both entry points run.
+
+        Before the first model call, in order: the language is resolved once,
+        the text is stripped and cut into parts, the seed rule is applied, and
+        the request's stats are opened. The one handler below attaches a
+        stopped run's counts to the cancellation and re-raises it.
+        """
+        llm = self.llm
+        if llm is None:
+            raise RuntimeError(_CLOSED_MESSAGE)
+        if self._request is not None:
+            raise RuntimeError(_BUSY_MESSAGE)
+        if summary_type not in SUMMARY_TYPES:
+            summary_type = SUMMARY_TYPE_DETAILED
+        resolved, _ = _resolve_output_language(language, text)
+        req = _Request(resolved, seed, should_cancel, len(text) - len(text.lstrip()))
+        self._request = req
+        try:
+            stripped = text.strip()
+            parts = self._cut(stripped, summary_type)
+            req.parts_total = len(parts)
+            if seed == 0:
+                llm.reset()
+            # Opened after the reset: re-reading the cold cache is the request's
+            # cost, the reset itself is not.
+            req.stats = _RunStatsAccumulator()
+            result = self._run_steps(req, stripped, summary_type, parts)
+        except SummarizationCancelledError as exc:
+            exc.result = CancelledRun(
+                language=req.language,
+                parts_total=req.parts_total,
+                parts_failed=req.parts_failed,
+                run_stats=req.stats.finish(),
+            )
+            raise
+        finally:
+            self._request = None
+            _log_run_stats(req.stats.finish())
+        return replace(result, run_stats=req.stats.finish(), language=resolved)
+
+    def _prose_budget(self) -> int:
+        """Document tokens one prose step's prompt has room for."""
+        return max(self.n_ctx - _OUTPUT_TOKENS - _SCAFFOLD_TOKENS, _MIN_CHUNK_TOKENS)
+
+    def _cut(self, text: str, summary_type: str) -> list[tuple[str, int]]:
+        """The request's parts, ``(text, offset)``: Brief at the prose budget, else the JSON one."""
+        if summary_type == SUMMARY_TYPE_BRIEF:
+            return self.chunks_within(text, self._prose_budget(), _paragraph_chunks)
+        budget = max(self.n_ctx - _OUTPUT_TOKENS - _STRUCTURED_SCAFFOLD_TOKENS, _MIN_CHUNK_TOKENS)
+        return self.chunks_within(text, budget, _split_into_chunks_with_offsets)
+
+    def _run_steps(
+        self, req: _Request, text: str, summary_type: str, parts: list[tuple[str, int]]
+    ) -> StructuredSummary:
+        """The type's steps over the request's parts."""
+        if summary_type == SUMMARY_TYPE_BRIEF:
+            log_info(f"Starting summarization: type={summary_type}, input_chars={len(text)}")
+            lead = self._prose(req, [chunk for chunk, _ in parts], summary_type, _BRIEF_STEPS)
+            return StructuredSummary(
+                SUMMARY_TYPE_BRIEF,
+                lead or None,
+                [],
+                None,
+                lead,
+                parts_total=req.parts_total,
+                parts_failed=0,
+                cut_short=False,
+                degraded_reason=None,
+            )
+        log_info(f"Starting structured summarization: type={summary_type}, input_chars={len(text)}")
+        try:
+            result = self._summarize_points(req, summary_type, parts)
+        except SummarizationCancelledError:
+            raise  # a clean stop must not fall back to more inference
+        except Exception:
+            logger = get_logger()
+            logger.warning("Structured summarization failed; falling back to prose", exc_info=True)
+            result = "error" if req.parts_total == 1 else "all_parts"
+        if isinstance(result, str):
+            return self._fallback(req, text, summary_type, result)
+        return result
+
+    def _summarize_points(
+        self, req: _Request, summary_type: str, parts: list[tuple[str, int]]
     ) -> StructuredSummary | DegradedReason:
-        """Run the structured path; a degrade reason tells the caller to fall back."""
-        self._cancel_check = should_cancel
-        self._parts_total = 1
-        budget_tokens = max(
-            self.n_ctx - max_tokens - _STRUCTURED_SCAFFOLD_TOKENS, _MIN_CHUNK_TOKENS
-        )
-        chunks = self.chunks_within(text, budget_tokens, _split_into_chunks_with_offsets)
-        self._parts_total = len(chunks)
+        """The JSON steps: J1 on a one-part document, JM on each part of a longer one.
+
+        Returns a degrade reason when the caller must fall back to prose.
+        """
         if summary_type == SUMMARY_TYPE_DETAILED:
             instruction, fields = _DETAILED_JSON_INSTRUCTION, _DETAILED_JSON_FIELDS
         else:
             instruction, fields = _STRUCTURED_JSON_INSTRUCTION, _STRUCTURED_JSON_FIELDS
 
-        if len(chunks) == 1:
-            parsed = parse_structured_json(
-                self._chat_json("J1", f"{instruction}\n\nDocument:\n{text}", max_tokens, fields)
+        if len(parts) == 1:
+            text = parts[0][0]
+            prompt = f"{instruction}\n\nDocument:\n{text}"
+            parsed = parse_structured_json(self._chat_json(req, "J1", prompt, fields))
+            built = (
+                None
+                if parsed is None
+                else _build_structured(parsed, summary_type, text, req.offset)
             )
-            if parsed is None:
-                return "parse"
-            built = _build_structured(parsed, summary_type, text, 0)
-            return "empty" if _is_empty_structured(built) else built
+            if built is None or _is_empty_structured(built):
+                req.parts_failed = 1
+                return "parse" if built is None else "empty"
+            return built
 
-        # Map each chunk (citations already at global offsets), keeping per-chunk
-        # groups. Reduce by drawing across chunks round-robin, so a long document
-        # draws from its whole body rather than only the first chunk.
+        # Map each part (citations already at global offsets), keeping per-part
+        # groups. Reduce by drawing across parts round-robin, so a long document
+        # draws from its whole body rather than only the first part.
         partials: list[StructuredSummary] = []
-        failed = 0
-        for chunk_text, base in chunks:
-            _raise_if_cancelled(should_cancel)
-            parsed = parse_structured_json(
-                self._chat_json(
-                    "JM", f"{instruction}\n\nDocument:\n{chunk_text}", max_tokens, fields
-                )
-            )
+        for chunk_text, base in parts:
+            prompt = f"{instruction}\n\nDocument:\n{chunk_text}"
+            parsed = parse_structured_json(self._chat_json(req, "JM", prompt, fields))
             if parsed is None:
-                failed += 1
+                req.parts_failed += 1
                 continue
-            partial = _build_structured(parsed, summary_type, chunk_text, base)
+            partial = _build_structured(parsed, summary_type, chunk_text, base + req.offset)
             if _is_empty_structured(partial):
-                failed += 1
+                req.parts_failed += 1
             partials.append(partial)
         reduced = _reduce_structured(summary_type, partials)
         if reduced is None:
             return "all_parts"
-        return replace(reduced, parts_total=len(chunks), parts_failed=failed)
+        return replace(reduced, parts_total=req.parts_total, parts_failed=req.parts_failed)
 
-    def _chat_json(self, step: str, user_content: str, max_tokens: int, fields: str) -> str:
-        """One chat completion constrained to a JSON object, with the JSON sampling.
-
-        Its language directive names ``fields``, the free-text fields of the
-        requested shape, and carries the quote clause in both turns.
-        """
-        directive = _json_language_directive(self._language, fields)
-        return self._complete(
-            step,
-            [
-                {"role": "system", "content": f"{_STRUCTURED_SYSTEM_PROMPT} {directive}"},
-                {"role": "user", "content": f"{user_content}\n\n{directive}"},
-            ],
-            max_tokens=max_tokens,
-            seed=0,
-        ).text
-
-    def _fallback_structured(
-        self, text: str, summary_type: str, max_tokens: int, reason: DegradedReason
+    def _fallback(
+        self, req: _Request, text: str, summary_type: str, reason: DegradedReason
     ) -> StructuredSummary:
-        """Degrade to a plain prose summary: every one of the request's parts failed."""
-        summary, _ = self._summarize_prose(text, summary_type, max_tokens, None)
+        """Degrade to a prose summary: every one of the request's parts failed.
+
+        F1 on a one-part document. A longer one keeps a prose map-reduce, as
+        private steps of the same request.
+        """
+        req.parts_failed = req.parts_total
+        if req.parts_total == 1:
+            summary = self._prose_once(req, "F1", text, summary_type)
+        else:
+            chunks = self.chunks_within(text, self._prose_budget(), _paragraph_chunks)
+            summary = self._prose(
+                req, [chunk for chunk, _ in chunks], summary_type, _FALLBACK_STEPS
+            )
         return StructuredSummary(
             summary_type,
             summary or None,
             [],
             None,
             summary,
-            parts_total=self._parts_total,
-            parts_failed=self._parts_total,
+            parts_total=req.parts_total,
+            parts_failed=req.parts_total,
             cut_short=False,
             degraded_reason=reason,
         )
 
-    def _summarize_once(self, step: str, text: str, summary_type: str, max_tokens: int) -> str:
-        """Summarize text that fits within the context window in one call."""
-        instruction = _SUMMARY_INSTRUCTIONS.get(
-            summary_type, _SUMMARY_INSTRUCTIONS[SUMMARY_TYPE_DETAILED]
-        )
-        return self._chat(step, f"{instruction}\n\nDocument:\n{text}", max_tokens)
+    def _prose(
+        self, req: _Request, chunks: list[str], summary_type: str, steps: tuple[str, str, str]
+    ) -> str:
+        """One prose summary of ``chunks``: one step, or a map over them and a reduce.
 
-    def _synthesize(self, partials_text: str, summary_type: str, max_tokens: int) -> str:
+        ``steps`` names the single, map and reduce steps. When the map's partials
+        still overflow the budget they are cut and mapped again; each pass
+        strictly shrinks the text, so this terminates. Every pass keeps the
+        request's language: the partials are not the document and are never
+        detected again.
+        """
+        single, map_step, reduce_step = steps
+        if len(chunks) == 1:
+            return self._prose_once(req, single, chunks[0], summary_type)
+        budget = self._prose_budget()
+        while True:
+            log_info(f"Document exceeds context budget; summarizing in {len(chunks)} chunks")
+            partials: list[str] = []
+            for i, chunk in enumerate(chunks, 1):
+                log_info(f"Summarizing chunk {i}/{len(chunks)} ({len(chunk)} chars)")
+                partials.append(self._prose_once(req, map_step, chunk, summary_type))
+            combined = "\n\n".join(partials)
+            if self._count_tokens(combined) <= budget:
+                return self._synthesize(req, reduce_step, combined, summary_type)
+            log_info("Combined section summaries still exceed budget; reducing again")
+            chunks = [chunk for chunk, _ in self.chunks_within(combined, budget, _paragraph_chunks)]
+
+    def _chat_json(self, req: _Request, step: str, user_content: str, fields: str) -> str:
+        """One chat completion constrained to a JSON object, with the JSON sampling.
+
+        Its language directive names ``fields``, the free-text fields of the
+        requested shape, and carries the quote clause in both turns.
+        """
+        directive = _json_language_directive(req.language, fields)
+        return self._complete(
+            req,
+            step,
+            [
+                {"role": "system", "content": f"{_STRUCTURED_SYSTEM_PROMPT} {directive}"},
+                {"role": "user", "content": f"{user_content}\n\n{directive}"},
+            ],
+            max_tokens=_OUTPUT_TOKENS,
+        ).text
+
+    def _prose_once(self, req: _Request, step: str, text: str, summary_type: str) -> str:
+        """Summarize text that fits within the context window in one call."""
+        instruction = _SUMMARY_INSTRUCTIONS[summary_type]
+        return self._chat(req, step, f"{instruction}\n\nDocument:\n{text}")
+
+    def _synthesize(self, req: _Request, step: str, partials_text: str, summary_type: str) -> str:
         """Combine per-chunk summaries into one coherent summary."""
-        instruction = _SUMMARY_INSTRUCTIONS.get(
-            summary_type, _SUMMARY_INSTRUCTIONS[SUMMARY_TYPE_DETAILED]
-        )
+        instruction = _SUMMARY_INSTRUCTIONS[summary_type]
         prompt = (
             "Below are summaries of consecutive sections of a single document. "
             "Combine them into one coherent summary, removing redundancy.\n\n"
             f"{instruction}\n\nSection summaries:\n{partials_text}"
         )
-        return self._chat("BR", prompt, max_tokens)
+        return self._chat(req, step, prompt)
 
-    def _chat(self, step: str, user_content: str, max_tokens: int) -> str:
+    def _chat(self, req: _Request, step: str, user_content: str) -> str:
         """Run one chat completion, applying the model's own chat template.
 
         Using ``create_chat_completion`` (rather than a raw prompt string) lets
@@ -1805,15 +1838,15 @@ class Summarizer:
         last line of the user turn. Keep both: an explicit language name in this
         two-copy shape is the form verified on the real model.
         """
-        directive = _language_directive(self._language)
+        directive = _language_directive(req.language)
         return self._complete(
+            req,
             step,
             [
                 {"role": "system", "content": f"{_SYSTEM_PROMPT} {directive}"},
                 {"role": "user", "content": f"{user_content}\n\n{directive}"},
             ],
-            max_tokens=max_tokens,
-            seed=0,
+            max_tokens=_OUTPUT_TOKENS,
         ).text
 
     def close(self) -> None:
