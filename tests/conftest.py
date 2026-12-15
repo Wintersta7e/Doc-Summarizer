@@ -59,11 +59,17 @@ def _isolated_app_dirs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     Covers Linux (XDG_DATA_HOME), Windows (LOCALAPPDATA), and macOS
     (~/Library/Application Support — by remapping HOME). Yields the
     base tmp dir so tests can inspect what was written.
+
+    Also shields tests from the machine's hub settings: HF_HUB_OFFLINE and
+    HF_ENDPOINT are removed, so a developer's offline mode or mirror cannot
+    change what a download test sees.
     """
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    for name in ("HF_HUB_OFFLINE", "HF_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
     return tmp_path
 
 
