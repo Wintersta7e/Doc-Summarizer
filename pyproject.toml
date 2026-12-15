@@ -463,11 +463,14 @@ markers = ["windows: also run by the windows-latest CI job (Windows filesystem s
 source_paths = ["src/docsummarizer"]
 # What the tests read besides the package and themselves.
 also_copy = ["scripts", "run.py", "typings", "README.md", ".pre-commit-config.yaml", ".github"]
-# Left out of mutant runs: one test reads the package's source text, which in
-# the mutated copy holds every mutant; the release claims read the git index,
-# which the untracked copy is not in. Neither runs the package's code.
+# Left out of mutant runs: the deselected tests read the package's source text,
+# which in the mutated copy holds every mutant; the release claims read the git
+# index, which the untracked copy is not in. None of them runs the package's code.
 pytest_add_cli_args = [
     "--deselect=tests/test_model_manager.py::test_no_character_ratio_speed_log",
+    "--deselect=tests/test_acquisition_transfer.py::test_no_tls_bypass",
+    "--deselect=tests/test_gguf.py::test_gguf_imports_stdlib_only",
+    "--deselect=tests/test_summarizer_factory.py::test_no_summarizer_construction_outside_factory",
     "--ignore=tests/test_release_claims.py",
 ]
 
