@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Model file status and the verification sidecar.
+"""Model file status, the verification sidecar, Verify and the load gate.
 
 ``test_file_status_table`` catches presence passing for verified (a 17-byte
 file counted as the model) and a sidecar trusted after the file changed under
@@ -8,17 +8,25 @@ whole file; ``test_file_status_unreadable_is_not_missing`` catches a denied
 ``stat`` read as an absent file, which would offer a download over it;
 ``test_read_sidecar_rules`` catches an invalid sidecar (another file's, a
 malformed hash, an unknown source) accepted as a record of this file's bytes.
+``test_load_gate_backfills_v20_file_once`` catches a file from before sidecars
+re-hashed at every launch; ``test_interrupted_hash_writes_no_sidecar`` catches
+a sidecar recorded for a hash that never finished or a file that changed under
+it; ``test_symlinked_catalog_file_gets_its_sidecar_beside_the_link`` catches a
+write through a link into the folder it points at.
 """
 
 from __future__ import annotations
 
 import ast
 import hashlib
+import itertools
 import json
 import logging
 import os
+import re
+import socket
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn, cast
 
 import pytest
 
@@ -31,11 +39,13 @@ from docsummarizer.acquisition import (
     Sidecar,
     TransferProgress,
     file_status,
+    load_gate,
     partial_path,
     read_sidecar,
     sidecar_path,
+    verify,
 )
-from tests.acquisition_fakes import entry_for, payload
+from tests.acquisition_fakes import entry_for, payload, refuse_connections, snapshot
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -47,6 +57,7 @@ _LOG = logging.getLogger(__name__)
 _DATA = payload(4096)
 _ENTRY = entry_for(_DATA)
 _OTHER_SHA = "f" * 64
+_MIB = 1024 * 1024
 
 
 def _model(models: Path) -> Path:
@@ -251,3 +262,220 @@ def test_acquisition_never_reads_settings() -> None:
     _LOG.info("acquisition imports %d names: %s", len(imported), sorted(imported))
     assert imported
     assert not {"settings", "docsummarizer.settings"} & imported
+
+
+def test_write_sidecar_leaves_no_temp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _write(tmp_path)
+    written = acquisition._write_sidecar(path, sha256=_ENTRY.sha256, source="download")
+    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name, sidecar_path(path).name]
+    assert read_sidecar(path) == written
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", written.hashed_at)
+    prior = sidecar_path(path).read_bytes()
+
+    def _fail(*_args: object) -> NoReturn:
+        raise OSError(28, "no space left")
+
+    monkeypatch.setattr(os, "replace", _fail)
+    with pytest.raises(OSError, match="no space left"):
+        _ = acquisition._write_sidecar(path, sha256=_OTHER_SHA, source="existing")
+    assert sidecar_path(path).read_bytes() == prior
+    assert not list(tmp_path.glob(".sidecar-*"))
+
+
+def _spy_hashes(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Record every full hash; the real one still runs."""
+    hashed: list[Path] = []
+    real = acquisition._hash_file
+
+    def spy(
+        path: Path, *, total: int, on_progress: Callable[[TransferProgress], None] | None
+    ) -> str:
+        hashed.append(path)
+        return real(path, total=total, on_progress=on_progress)
+
+    monkeypatch.setattr(acquisition, "_hash_file", spy)
+    return hashed
+
+
+def _sidecar_keys(path: Path) -> list[str]:
+    loaded = cast("object", json.loads(sidecar_path(path).read_text(encoding="utf-8")))
+    assert isinstance(loaded, dict)
+    return sorted(str(key) for key in cast("dict[object, object]", loaded))
+
+
+def test_verify_is_network_free(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts = refuse_connections(monkeypatch)
+    with pytest.raises(OSError, match="a connection was attempted"):
+        _ = socket.getaddrinfo("example.invalid", 443)
+    attempts.clear()
+    good = tmp_path / "good"
+    good.mkdir()
+    assert verify(_ENTRY, _write(good), good) == "verified"
+    _LOG.info("verified: connections=%d", len(attempts))
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    wrong = payload(len(_DATA), seed=9)
+    path = _model(bad)
+    _ = path.write_bytes(wrong)
+    assert verify(_ENTRY, path, bad) == "damaged"
+    recorded = read_sidecar(path)
+    assert recorded is not None
+    assert recorded.sha256 == hashlib.sha256(wrong).hexdigest() != _ENTRY.sha256
+    _LOG.info("damaged: connections=%d", len(attempts))
+    assert attempts == []
+
+
+def test_verify_records_the_measured_hash_and_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for row, source in (("current-match", "download"), ("stale-mtime", "existing")):
+        models = tmp_path / row
+        models.mkdir()
+        _ = _ARRANGE[row](models)
+        path = _model(models)
+        assert verify(_ENTRY, path, models) == "verified", row
+        recorded = read_sidecar(path)
+        st = path.stat()
+        assert recorded is not None
+        _LOG.info("%s -> source %s", row, recorded.source)
+        assert (recorded.sha256, recorded.source) == (_ENTRY.sha256, source), row
+        assert (recorded.size_bytes, recorded.mtime_ns) == (st.st_size, st.st_mtime_ns), row
+    hashed = _spy_hashes(monkeypatch)
+    short = tmp_path / "short"
+    short.mkdir()
+    assert verify(_ENTRY, _model(short), short) == "missing"
+    _ = _ARRANGE["17-byte"](short)
+    assert verify(_ENTRY, _model(short), short) == "damaged"
+    assert hashed == []
+    assert not sidecar_path(_model(short)).exists()
+
+
+def test_hash_progress_is_throttled_and_never_fails_the_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    data = payload(5 * _MIB, seed=3)
+    entry = entry_for(data)
+    path = tmp_path / entry.filename
+    _ = path.write_bytes(data)
+    ticks = itertools.count()
+    # 40 ms per clock read: one read at the start, one per 1 MiB block, one at the end.
+    monkeypatch.setattr(acquisition, "_now", lambda: next(ticks) * 0.04)
+    reports: list[TransferProgress] = []
+    assert verify(entry, path, tmp_path, on_progress=reports.append) == "verified"
+    _LOG.info("progress reports at %s bytes", [r.bytes_done for r in reports])
+    assert [r.bytes_done for r in reports] == [1 * _MIB, 4 * _MIB, 5 * _MIB]
+    assert {r.bytes_total for r in reports} == {5 * _MIB}
+    assert reports[-1].eta_seconds == 0.0
+
+    def _broken(_progress: TransferProgress) -> None:
+        msg = "consumer bug"
+        raise RuntimeError(msg)
+
+    sidecar_path(path).unlink()
+    with caplog.at_level(logging.DEBUG, logger="DocSummarizer"):
+        assert verify(entry, path, tmp_path, on_progress=_broken) == "verified"
+    assert any(r.exc_info and "consumer bug" in str(r.exc_info[1]) for r in caplog.records)
+
+
+def test_load_gate_backfills_v20_file_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    models = tmp_path / "models"
+    models.mkdir()
+    path = _write(models)
+    cache = models / ".cache" / "huggingface" / "download"
+    cache.mkdir(parents=True)
+    _ = (cache / f"{_ENTRY.filename}.metadata").write_text("0" * 40 + "\netag\n1.0\n")
+    _ = (cache / f"{_ENTRY.filename}.lock").write_bytes(b"")
+    cache_before = snapshot(models / ".cache")
+    attempts = refuse_connections(monkeypatch)
+    hashed = _spy_hashes(monkeypatch)
+    status_before = file_status(models, _ENTRY, path)
+    _LOG.info("read: status %s, sidecar %s", status_before, sidecar_path(path).exists())
+    assert status_before == "unchecked"
+    verifying: list[str] = []
+    gates = [load_gate(_ENTRY, path, models, on_verifying=lambda: verifying.append("first"))]
+    first = len(hashed)
+    gates.append(load_gate(_ENTRY, path, models, on_verifying=lambda: verifying.append("second")))
+    second = len(hashed) - first
+    _LOG.info("hashes=%d then hashes=%d, connections=%d", first, second, len(attempts))
+    assert (gates, first, second, verifying) == (["verified", "verified"], 1, 0, ["first"])
+    recorded = read_sidecar(path)
+    _LOG.info("wrote %s with keys %s", sidecar_path(path).name, _sidecar_keys(path))
+    assert recorded is not None
+    assert recorded.source == "existing"
+    assert snapshot(models / ".cache") == cache_before
+    assert attempts == []
+
+
+def test_interrupted_hash_writes_no_sidecar(tmp_path: Path) -> None:
+    models = tmp_path / "models"
+    models.mkdir()
+    data = payload(3 * _MIB, seed=2)
+    entry = entry_for(data)
+    path = models / entry.filename
+    _ = path.write_bytes(data)
+    calls: list[int] = []
+
+    def _interrupt(progress: TransferProgress) -> None:
+        calls.append(progress.bytes_done)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _ = verify(entry, path, models, on_progress=_interrupt)
+    _LOG.info("interrupted after reports at %s bytes", calls)
+    assert not sidecar_path(path).exists()
+
+    def _touch(_progress: TransferProgress) -> None:
+        st = path.stat()
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+
+    assert verify(entry, path, models, on_progress=_touch) == "unchecked"
+    assert [p.name for p in models.iterdir()] == [path.name]
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ("local", "imported"),
+        ("missing", "missing"),
+        ("partial-only", "partial"),
+        ("17-byte", "damaged"),
+    ],
+)
+def test_load_gate_never_hashes_a_local_or_unbuildable_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str, expected: FileStatus
+) -> None:
+    hashed = _spy_hashes(monkeypatch)
+    _ = _ARRANGE[row](tmp_path)
+    entry = None if row in _LOCAL_ROWS else _ENTRY
+    verifying: list[str] = []
+    path = _model(tmp_path)
+    status = load_gate(entry, path, tmp_path, on_verifying=lambda: verifying.append(row))
+    _LOG.info("%s -> %s, hashes=%d", row, status, len(hashed))
+    assert (status, hashed, verifying) == (expected, [], [])
+    assert not sidecar_path(path).exists()
+
+
+def test_symlinked_catalog_file_gets_its_sidecar_beside_the_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    target = elsewhere / "stored.gguf"
+    _ = target.write_bytes(_DATA)
+    models = tmp_path / "models"
+    models.mkdir()
+    link = _model(models)
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("this platform cannot create a symlink here")
+    elsewhere_before = snapshot(elsewhere)
+    hashed = _spy_hashes(monkeypatch)
+    assert load_gate(_ENTRY, link, models) == "verified"
+    _LOG.info("models holds %s", sorted(p.name for p in models.iterdir()))
+    assert hashed == [link]
+    assert sorted(p.name for p in models.iterdir()) == [link.name, sidecar_path(link).name]
+    assert snapshot(elsewhere) == elsewhere_before
+    assert list(elsewhere_before) == [target.name]
+    assert file_status(models, _ENTRY, link) == "verified"
