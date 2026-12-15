@@ -22,8 +22,10 @@ from __future__ import annotations
 import errno
 import functools
 import hashlib
+import itertools
 import logging
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -37,6 +39,7 @@ import truststore
 from docsummarizer import acquisition
 from docsummarizer.acquisition import (
     DISK_HEADROOM_BYTES,
+    AcquisitionCancelledError,
     AcquisitionError,
     _PartLock,
     delete_partial,
@@ -610,3 +613,213 @@ def test_httpx_and_truststore_are_direct_dependencies() -> None:
     assert lines
     assert '"httpx>=0.28,<1",' in lines
     assert '"truststore>=0.10,<1",' in lines
+
+
+_RETRY_ROWS = {
+    "404-at-revision": "verified",
+    "403": "http",
+    "503x4-then-206": "verified",
+    "connect-timeout": "network",
+}
+
+
+@pytest.mark.parametrize("row", list(_RETRY_ROWS))
+def test_retries_and_revision_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str
+) -> None:
+    models = _models(tmp_path)
+    waits: list[float] = []
+
+    def record_wait(seconds: float, *_rest: object) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(acquisition, "_wait", record_wait)
+    connects: list[object] = []
+
+    def time_out(address: object, *_args: object, **_kwargs: object) -> NoReturn:
+        connects.append(address)
+        raise TimeoutError
+
+    with FakeHub(_files(_BIG)) as hub:
+        _use(monkeypatch, hub)
+        if row == "404-at-revision":
+            hub.missing_revision = _BIG_ENTRY.revision
+        elif row == "403":
+            hub.script = [403]
+        elif row == "503x4-then-206":
+            part = partial_path(_BIG_ENTRY, models)
+            part.parent.mkdir()
+            _ = part.write_bytes(_BIG[:_MIB])
+            hub.script = [503] * 4
+        else:
+            monkeypatch.setattr(socket, "create_connection", time_out)
+        outcome = _outcome(_BIG_ENTRY, models)
+    asked = [(path, headers.get("range")) for path, headers in hub.requests]
+    _LOG.info("%s -> %s; requests %s; connects %d", row, outcome, asked, len(connects))
+    _LOG.info("%s waits %s", row, waits)
+    assert outcome == _RETRY_ROWS[row]
+    if row == "404-at-revision":
+        at_main = [path for path, _ in asked if "/resolve/main/" in path]
+        assert at_main == [hub_path(_BIG_ENTRY, "main")]
+        assert len(asked) == 2
+    elif row == "403":
+        assert len(asked) == 1
+    elif row == "503x4-then-206":
+        assert asked == [(hub_path(_BIG_ENTRY), f"bytes={_MIB}-")] * 5
+    else:
+        assert len(connects) == 5
+    assert waits == ([2.0, 4.0, 8.0, 16.0] if row in {"503x4-then-206", "connect-timeout"} else [])
+
+
+def test_wait_ends_at_once_on_cancel() -> None:
+    ticks: list[float] = []
+    started = time.monotonic()
+    with pytest.raises(AcquisitionCancelledError):
+        acquisition._wait(16.0, lambda: time.monotonic() - started >= 0.2, ticks.append)
+    took = time.monotonic() - started
+    _LOG.info("cancelled after %.3f s; ticks %s", took, ticks)
+    assert took <= 0.5
+    assert ticks
+
+
+def test_backoff_reports_attempt_and_countdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [0.0]
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(acquisition, "_now", lambda: clock[0])
+    monkeypatch.setattr(acquisition, "_sleep", advance)
+    models = _models(tmp_path)
+    events: list[TransferProgress] = []
+    with FakeHub(_files(_BIG)) as hub:
+        _use(monkeypatch, hub)
+        hub.script = [503]
+        result = download(_BIG_ENTRY, models, on_progress=events.append, should_cancel=_never)
+    seen = [(event.attempt, event.retry_in_seconds) for event in events]
+    sequence = [pair for i, pair in enumerate(seen) if i == 0 or seen[i - 1] != pair]
+    _LOG.info("attempt/countdown sequence: %s", sequence)
+    assert sequence == [(1, None), (2, 2.0), (2, 1.0), (2, None)]
+    assert file_status(models, _BIG_ENTRY, result) == "verified"
+
+
+def test_progress_is_throttled_and_never_fails_the_transfer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = itertools.count()
+    monkeypatch.setattr(acquisition, "_now", lambda: next(calls) * 0.001)
+    data = payload(8 * _MIB)
+    entry = entry_for(data)
+    models = _models(tmp_path)
+    events: list[TransferProgress] = []
+
+    def consumer(progress: TransferProgress) -> None:
+        events.append(progress)
+        if len(events) % 3 == 0:
+            msg = "a consumer that fails"
+            raise RuntimeError(msg)
+
+    with FakeHub(_files(data, entry)) as hub:
+        _use(monkeypatch, hub)
+        result = download(entry, models, on_progress=consumer, should_cancel=_never)
+    elapsed = next(calls) * 0.001
+    _LOG.info("%d events over %.3f fake seconds", len(events), elapsed)
+    assert file_status(models, entry, result) == "verified"
+    assert len(events) <= 10 * elapsed + 2
+
+
+_STALL = 3 * _MIB
+_LONG = payload(8 * _MIB)
+_LONG_ENTRY = entry_for(_LONG)
+
+
+@pytest.mark.windows
+def test_resume_across_instances(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    served: dict[str, int] = {}
+    # (a) Cancel once 3 MiB are down; a new call resumes there.
+    models = tmp_path / "a"
+    models.mkdir()
+    part = partial_path(_LONG_ENTRY, models)
+    with FakeHub(_files(_LONG, _LONG_ENTRY)) as hub:
+        hub.stall_at = _STALL
+        _use(monkeypatch, hub)
+        with pytest.raises(AcquisitionCancelledError):
+            _ = download(
+                _LONG_ENTRY, models, on_progress=_ignore, should_cancel=_part_has(part, _STALL)
+            )
+        hub.release()
+        result = _fetch(_LONG_ENTRY, models)
+    served["cancelled"] = hub.bytes_served
+    assert hub.requests[-1][1]["range"] == f"bytes={_STALL}-"
+    assert hashlib.sha256(result.read_bytes()).hexdigest() == _LONG_ENTRY.sha256
+    # (b) A child killed outright at 3 MiB; its part survives and resumes.
+    models = tmp_path / "b"
+    models.mkdir()
+    part = partial_path(_LONG_ENTRY, models)
+    with FakeHub(_files(_LONG, _LONG_ENTRY)) as hub:
+        hub.stall_at = _STALL
+        _use(monkeypatch, hub)
+        child = run_child(*_child_args(hub, models, _LONG_ENTRY))
+        _ = _wait_until(_part_has(part, _STALL), 30.0)
+        child.kill()
+        _ = child.wait()
+        if child.stdout is not None:
+            child.stdout.close()
+        hub.release()
+        outcome, waited = _fetch_when_free(_LONG_ENTRY, models, 5.0)
+    served["killed"] = hub.bytes_served
+    _LOG.info("bytes served %s; lock free after %.3f s", served, waited)
+    assert outcome == "verified"
+    assert hub.requests[-1][1]["range"] == f"bytes={_STALL}-"
+    assert all(count <= 8 * _MIB + _UNIT for count in served.values())
+
+
+def _after(moment: float) -> Callable[[], bool]:
+    def flag() -> bool:
+        return time.monotonic() >= moment
+
+    return flag
+
+
+def _helpers() -> set[threading.Thread]:
+    return {t for t in threading.enumerate() if t.name == "model-download" and t.is_alive()}
+
+
+@pytest.mark.windows
+def test_cancel_is_prompt_against_a_stalled_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each stall: Cancel lands within 3 s and the part stays as it was.
+
+    Drop ``sock.shutdown`` and (b)'s helper outlives the call on Linux, still
+    blocked on its read (~29 s); drop ``response.close()`` and it does so on
+    Windows; run the attempt on the calling thread and (c) holds for the 30 s
+    read timeout.
+    """
+    latencies: dict[str, float] = {}
+    for case in ("throttled", "stalled-body", "stalled-headers"):
+        models = tmp_path / case
+        models.mkdir()
+        part = partial_path(_LONG_ENTRY, models)
+        with FakeHub(_files(_LONG, _LONG_ENTRY)) as hub:
+            hub.throttle = 0.05 if case == "throttled" else 0.0
+            hub.stall_at = _UNIT if case == "stalled-body" else None
+            hub.stall_before_headers = case == "stalled-headers"
+            _use(monkeypatch, hub)
+            before = _helpers()
+            flag_at = time.monotonic() + 0.5
+            with pytest.raises(AcquisitionCancelledError):
+                _ = download(
+                    _LONG_ENTRY, models, on_progress=_ignore, should_cancel=_after(flag_at)
+                )
+            latencies[case] = time.monotonic() - flag_at
+            left_running = _helpers() - before
+            size = part.stat().st_size if part.exists() else None
+            time.sleep(1.0)
+            assert (part.stat().st_size if part.exists() else None) == size, case
+            if case != "stalled-headers":
+                assert left_running == set(), case
+    _LOG.info("cancel latency per case: %s", latencies)
+    assert all(latency <= 3.0 for latency in latencies.values()), latencies

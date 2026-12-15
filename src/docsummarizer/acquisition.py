@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import socket
 import ssl
 import stat
 import sys
@@ -358,24 +361,31 @@ class _ProgressThrottle:
         self._base: int = base
         self._start: float = _now()
         self._last: float | None = None
+        # The attempt every report names; the transfer moves it on.
+        self.attempt: int = 1
 
-    def report(self, done: int, *, final: bool = False) -> None:
-        """Report ``done`` bytes, unless the last report is under an interval old."""
+    def report(self, done: int, *, force: bool = False) -> None:
+        """Report ``done`` bytes, unless forced or the last report is under an interval old."""
         if self._consumer is None:
             return
         now = _now()
-        if not final and self._last is not None and now - self._last < _PROGRESS_INTERVAL:
+        if not force and self._last is not None and now - self._last < _PROGRESS_INTERVAL:
             return
         self._last = now
         elapsed = now - self._start
         # A server that ignores the Range restarts the count below ``base``.
         rate = max(done - self._base, 0) / elapsed if elapsed > 0 else 0.0
         eta = (self._total - done) / rate if rate > 0 else None
-        try:
-            self._consumer(TransferProgress(done, self._total, rate, eta))
-        except Exception:
-            logger = get_logger()
-            logger.debug("A progress consumer raised; the work goes on", exc_info=True)
+        _deliver(self._consumer, TransferProgress(done, self._total, rate, eta, self.attempt))
+
+
+def _deliver(consumer: Callable[[TransferProgress], None], progress: TransferProgress) -> None:
+    """Hand ``progress`` to ``consumer``; one that raises is logged and ignored."""
+    try:
+        consumer(progress)
+    except Exception:
+        logger = get_logger()
+        logger.debug("A progress consumer raised; the work goes on", exc_info=True)
 
 
 def _hash_file(
@@ -390,7 +400,7 @@ def _hash_file(
             digest.update(block)
             done += len(block)
             throttle.report(done)
-    throttle.report(done, final=True)
+    throttle.report(done, force=True)
     return digest.hexdigest()
 
 
@@ -596,6 +606,11 @@ _POLL_SECONDS = 0.1
 _JOIN_SECONDS = 1.0
 _TIMEOUT = httpx.Timeout(30.0, connect=15.0)
 _CONTENT_RANGE = re.compile(r"bytes (\d+)-\d+/(\d+)")
+# Attempts per consented download, and the waits before attempts 2 to 5.
+MAX_ATTEMPTS = 5
+RETRY_WAITS: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0)
+# Where a file is asked for once when its pinned revision is gone.
+_FALLBACK_REVISION = "main"
 
 
 def download_url(entry: CatalogEntry, revision: str | None = None) -> str:
@@ -618,6 +633,22 @@ def _write_error(path: Path, exc: OSError) -> AcquisitionError:
     return _folder_error(path, exc)
 
 
+class _RetryableError(AcquisitionError):
+    """A failure the next attempt may get past: a dropped connection, 429, 5xx, a short body."""
+
+    def __init__(self) -> None:
+        """A ``network`` failure, until the attempts run out."""
+        super().__init__("network")
+
+
+class _MissingRevisionError(AcquisitionError):
+    """A 404 or 410: the pinned revision may be gone while its file lives on at ``main``."""
+
+    def __init__(self) -> None:
+        """An ``http`` failure, unless the fallback request finds the file."""
+        super().__init__("http")
+
+
 def _accept(response: httpx.Response, entry: CatalogEntry, part_bytes: int) -> int:
     """Return the offset ``response``'s body starts at, or raise before a byte is written.
 
@@ -626,9 +657,11 @@ def _accept(response: httpx.Response, entry: CatalogEntry, part_bytes: int) -> i
     """
     status = response.status_code
     if status == HTTPStatus.TOO_MANY_REQUESTS or status >= HTTPStatus.INTERNAL_SERVER_ERROR:
-        kind: ErrorKind = "network"
-    elif status not in {HTTPStatus.OK, HTTPStatus.PARTIAL_CONTENT}:
-        kind = "http"
+        raise _RetryableError
+    if status in {HTTPStatus.NOT_FOUND, HTTPStatus.GONE}:
+        raise _MissingRevisionError
+    if status not in {HTTPStatus.OK, HTTPStatus.PARTIAL_CONTENT}:
+        kind: ErrorKind = "http"
     elif _advertises_the_pin(response, entry, part_bytes):
         return part_bytes if status == HTTPStatus.PARTIAL_CONTENT else 0
     else:
@@ -656,6 +689,29 @@ def _advertises_the_pin(response: httpx.Response, entry: CatalogEntry, part_byte
     return length is None or length == str(entry.size_bytes)
 
 
+class _NetworkStream(Protocol):
+    """What the cancel reads of httpcore's ``network_stream`` response extension."""
+
+    def get_extra_info(self, info: str) -> object:
+        """Return the stream's ``info`` (``"socket"``: the socket), or ``None``."""
+        ...
+
+
+def _interrupt(response: httpx.Response) -> None:
+    """End a read blocked on ``response``'s socket, on either OS.
+
+    A socket shutdown wakes a blocked read at once on Linux and closing the
+    response does so on Windows; neither does it on the other OS, so both run.
+    """
+    stream = cast("_NetworkStream | None", response.extensions.get("network_stream"))
+    sock = stream.get_extra_info("socket") if stream is not None else None
+    if isinstance(sock, socket.socket):
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+    with contextlib.suppress(OSError, httpx.HTTPError):
+        response.close()
+
+
 @final
 class _Transfer:
     """One download's part, its running hash, and the gate every write passes.
@@ -679,6 +735,7 @@ class _Transfer:
         self.should_cancel: Callable[[], bool] = should_cancel
         self.cancelled: bool = False
         self.response: httpx.Response | None = None
+        self._on_progress: Callable[[TransferProgress], None] = on_progress
         self._gate: threading.Lock = threading.Lock()
         self._digest = hashlib.sha256()
         self.done: int = 0
@@ -699,8 +756,27 @@ class _Transfer:
             headers["Range"] = f"bytes={self.done}-"
         return headers
 
-    def cancel(self) -> None:
-        """Stop every later write; returns once no write is in progress."""
+    def begin(self, attempt: int) -> None:
+        """Name ``attempt`` in every report from now on, starting with one right away."""
+        self._throttle.attempt = attempt
+        self._throttle.report(self.done, force=True)
+
+    def countdown(self, attempt: int, remaining: float) -> None:
+        """Report the whole seconds left before ``attempt`` starts, unthrottled."""
+        seconds = float(math.ceil(remaining))
+        progress = TransferProgress(self.done, self.entry.size_bytes, 0.0, None, attempt, seconds)
+        _deliver(self._on_progress, progress)
+
+    def cancel(self) -> bool:
+        """Stop every later write, then cut a live response off; whether there was one."""
+        self._stop()
+        response = self.response
+        if response is None:
+            return False
+        _interrupt(response)
+        return True
+
+    def _stop(self) -> None:
         with self._gate:
             self.cancelled = True
 
@@ -723,7 +799,7 @@ class _Transfer:
                     return
                 self._throttle.report(self.done)
                 if self.should_cancel():
-                    self.cancel()
+                    self._stop()
                     return
 
     def _write(self, file: BinaryIO, chunk: bytes) -> bool:
@@ -744,7 +820,7 @@ class _Transfer:
 
     def finished(self) -> str:
         """Report the last byte and return the sha256 of the whole part."""
-        self._throttle.report(self.done, final=True)
+        self._throttle.report(self.done, force=True)
         return self._digest.hexdigest()
 
 
@@ -765,7 +841,13 @@ def _attempt(transfer: _Transfer, url: str, failures: list[Exception]) -> None:
 
 
 def _run_attempt(transfer: _Transfer, url: str) -> None:
-    """Run one attempt on a helper thread, watching ``should_cancel`` while it runs."""
+    """Run one attempt on a helper thread, watching ``should_cancel`` while it runs.
+
+    On Cancel a live response is interrupted and the helper gets a moment to
+    close the part before the lock goes; one still waiting for the headers
+    holds no part and is left behind, so a silent server cannot hold Cancel
+    for the read timeout.
+    """
     failures: list[Exception] = []
     helper = threading.Thread(
         target=_attempt, args=(transfer, url, failures), name="model-download", daemon=True
@@ -774,20 +856,81 @@ def _run_attempt(transfer: _Transfer, url: str) -> None:
     while helper.is_alive():
         helper.join(_POLL_SECONDS)
         if helper.is_alive() and transfer.should_cancel():
-            transfer.cancel()
-            if transfer.response is not None:
+            if transfer.cancel():
                 helper.join(_JOIN_SECONDS)
             raise AcquisitionCancelledError
     if transfer.cancelled:
         raise AcquisitionCancelledError
     failure = failures[0] if failures else None
-    network: ErrorKind = "network"
+    if isinstance(failure, httpx.TransportError):
+        raise _RetryableError from failure
     if isinstance(failure, (httpx.HTTPError, httpx.InvalidURL)):
+        network: ErrorKind = "network"
         raise AcquisitionError(network) from failure
     if failure is not None:
         raise failure
     if transfer.done != transfer.entry.size_bytes:
-        raise AcquisitionError(network)
+        raise _RetryableError
+
+
+# The clock a retry wait sleeps on; tests replace it.
+_sleep = time.sleep
+
+
+def _wait(
+    seconds: float, should_cancel: Callable[[], bool], on_tick: Callable[[float], None]
+) -> None:
+    """Sleep ``seconds`` in steps of at most ``_POLL_SECONDS``; Cancel ends it at once.
+
+    ``on_tick(remaining)`` runs at the start and each time the whole seconds
+    left drop.
+    """
+    end = _now() + seconds
+    shown: int | None = None
+    while (remaining := end - _now()) > 0:
+        if should_cancel():
+            raise AcquisitionCancelledError
+        if math.ceil(remaining) != shown:
+            shown = math.ceil(remaining)
+            on_tick(remaining)
+        _sleep(min(_POLL_SECONDS, remaining))
+
+
+def _fetch_part(transfer: _Transfer) -> None:
+    """Run attempts until the part is whole.
+
+    What may pass is retried up to ``MAX_ATTEMPTS`` with ``RETRY_WAITS``
+    between them, each resuming from the part. A missing pinned revision gets
+    one request at ``main``, kept for the rest of the download: the sha256
+    still decides.
+    """
+    entry = transfer.entry
+    logger = get_logger()
+    revision: str | None = None
+    attempt = 1
+    while True:
+        transfer.begin(attempt)
+        try:
+            _run_attempt(transfer, download_url(entry, revision))
+        except _MissingRevisionError:
+            if revision is not None or entry.revision == _FALLBACK_REVISION:
+                raise
+            logger.info(
+                "%s: the pinned revision is gone; trying %s", entry.filename, _FALLBACK_REVISION
+            )
+            revision = _FALLBACK_REVISION
+        except _RetryableError as exc:
+            if attempt == MAX_ATTEMPTS:
+                raise
+            wait = RETRY_WAITS[attempt - 1]
+            cause = type(exc.__cause__).__name__ if exc.__cause__ else "a server error"
+            logger.info(
+                "%s: attempt %d failed on %s; retry in %.0f s", entry.filename, attempt, cause, wait
+            )
+            attempt += 1
+            _wait(wait, transfer.should_cancel, functools.partial(transfer.countdown, attempt))
+        else:
+            return
 
 
 def _preflight(entry: CatalogEntry, models_dir: Path) -> int:
@@ -863,7 +1006,7 @@ def download(
         else:
             transfer = _Transfer(entry, part, on_progress=on_progress, should_cancel=should_cancel)
             started = _now()
-            _run_attempt(transfer, download_url(entry))
+            _fetch_part(transfer)
             digest = transfer.finished()
             logger.info(
                 "%s: %d bytes in %.1f s",

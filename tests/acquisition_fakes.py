@@ -114,7 +114,12 @@ class FakeHub:
     Range with the whole file; ``total_override`` advertises another total;
     ``etag`` answers the resolve path with a redirect carrying it as
     ``x-linked-etag``; ``stall_at`` sends that many bytes of the first body,
-    then waits for ``release()`` or ``close()``.
+    then waits for ``release()`` or ``close()`` and ends the response there;
+    ``script`` lists statuses
+    answered (with no body) one per GET before normal service;
+    ``missing_revision`` is a revision answered 404; ``throttle`` sleeps after
+    each unit; ``stall_before_headers`` holds the first GET's answer until
+    ``release()`` or ``close()``.
     """
 
     def __init__(self, files: dict[str, bytes]) -> None:
@@ -124,6 +129,10 @@ class FakeHub:
         self.total_override: int | None = None
         self.etag: str | None = None
         self.stall_at: int | None = None
+        self.script: list[int] = []
+        self.missing_revision: str | None = None
+        self.throttle: float = 0.0
+        self.stall_before_headers: bool = False
         # (path, headers with lower-case names) per GET.
         self.requests: list[tuple[str, dict[str, str]]] = []
         self.bytes_served: int = 0
@@ -164,6 +173,13 @@ class FakeHub:
         """Answer one GET: a redirect, a 404 or the file from the requested offset."""
         path = handler.path
         self.requests.append((path, {k.lower(): v for k, v in handler.headers.items()}))
+        if self.stall_before_headers and len(self.requests) == 1:
+            _ = self._released.wait()
+        if self.script:
+            handler.send_response(self.script.pop(0))
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            return
         if self.etag is not None and not path.startswith("/cdn/"):
             handler.send_response(302)
             handler.send_header("Location", f"/cdn{path}")
@@ -172,8 +188,9 @@ class FakeHub:
             handler.end_headers()
             return
         repo, _, rest = path.removeprefix("/cdn").lstrip("/").partition("/resolve/")
-        data = self.files.get(f"{repo}/{rest.partition('/')[2]}")
-        if data is None:
+        revision, _, filename = rest.partition("/")
+        data = self.files.get(f"{repo}/{filename}")
+        if data is None or revision == self.missing_revision:
             handler.send_error(404)
             return
         self._send_file(handler, data)
@@ -195,13 +212,16 @@ class FakeHub:
         sent = 0
         for offset in range(start, len(data), _UNIT):
             if stall_at is not None and sent >= stall_at:
+                # Every test that stalls a body drops its client meanwhile:
+                # the rest would only count bytes sent into a dead socket.
                 _ = self._released.wait()
-                stall_at = None
+                return
             unit = data[offset : offset + _UNIT]
             _ = handler.wfile.write(unit)
             handler.wfile.flush()
             sent += len(unit)
             self.bytes_served += len(unit)
+            time.sleep(self.throttle)
 
 
 class _HubServer(ThreadingHTTPServer):
