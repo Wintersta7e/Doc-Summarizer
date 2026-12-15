@@ -47,6 +47,7 @@ from typing_extensions import override
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+    from types import ModuleType
 
     from docsummarizer.gguf import GgufFacts
     from docsummarizer.hardware import ComputePlan
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
         SummaryPoint,
         _Request,
     )
+    from docsummarizer.native import NativeSelection
     from docsummarizer.non_thinking import ChatFormatModule
     from eval.cases import Case
     from eval.metrics import CaseScore, Target
@@ -942,6 +944,44 @@ def detection(detect: str | None) -> Generator[None, None, None]:
         yield
 
 
+@dataclass
+class _NativeRun:
+    """The library set this run selected; ``None`` until its first llama use."""
+
+    selection: NativeSelection | None = None
+
+
+_NATIVE_RUN = _NativeRun()
+
+
+def _llama(args: EvalArgs) -> ModuleType:
+    """``llama_cpp`` from the set the app's own selector picks, selecting on the first call.
+
+    ``--native-root`` makes it pick among staged sets, the way a bundle picks
+    among its own; without it the installed package loads as it is.
+    """
+    from docsummarizer import native
+
+    if _NATIVE_RUN.selection is None:
+        _NATIVE_RUN.selection = native.select_native(set_root=args.native_root)
+    return native.load_llama_cpp()
+
+
+def _native_header() -> dict[str, object] | None:
+    """The selection's facts for the results header; ``None`` when nothing selected."""
+    selection = _NATIVE_RUN.selection
+    if selection is None:
+        return None
+    return {
+        "set": selection.set,
+        "reason": selection.reason,
+        "version": selection.version,
+        "lib_dir": str(selection.lib_dir),
+        "gpu_device_count": selection.gpu_device_count,
+        "gpu_offload": selection.gpu_offload,
+    }
+
+
 def build_summarizer(model: Path, *, n_ctx: int, plan: ComputePlan) -> Summarizer:
     """Load the model through the app's factory: the runner's one load site."""
     from docsummarizer.model_manager import build_model_record, summarizer_factory
@@ -1237,6 +1277,7 @@ HEADER_FIELDS: tuple[str, ...] = (
     "llama_cpp_version",
     "lib_dir",
     "backend",
+    "native",
     "n_gpu_layers",
     "threads",
     "n_ctx",
@@ -1295,6 +1336,7 @@ class EvalArgs(argparse.Namespace):
     seeds: tuple[int, ...] = (0,)
     repeat: int = 1
     detect: str | None = None
+    native_root: Path | None = None
 
     def __init__(self) -> None:
         """Give each repeatable option its own empty list."""
@@ -1358,6 +1400,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--detect",
         choices=["none"],
         help="none: the detector names no language, so auto takes the fallback directive",
+    )
+    _ = parser.add_argument(
+        "--native-root",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="staged library root from scripts/stage_native.py",
     )
     return parser
 
@@ -1702,6 +1751,7 @@ def _run_tier(args: EvalArgs) -> int:
     final = results_path(args.eval_dir, args.tier, (git.commit or "unknown")[:12], start)
     final.parent.mkdir(parents=True, exist_ok=True)
     partial = final.with_name(final.name + ".partial")
+    _ = _llama(args)
     with partial.open("w", encoding="utf-8") as sink:
         lines, threads = _run_passes(
             ModelBuild(args.model, args.n_ctx, args.threads, args.n_gpu_layers),
@@ -1742,6 +1792,7 @@ def _run_tier(args: EvalArgs) -> int:
         "llama_cpp_version": version,
         "lib_dir": lib_dir,
         "backend": "cpu" if args.n_gpu_layers == 0 else gpu,
+        "native": _native_header(),
         "n_gpu_layers": args.n_gpu_layers,
         "threads": threads,
         "n_ctx": args.n_ctx,
@@ -2405,6 +2456,7 @@ def check_runstats(args: EvalArgs) -> int:
     if args.model is None or not args.model.is_file():
         print("runstats: needs --model <gguf>")
         return 2
+    _ = _llama(args)
     summarizer = build_summarizer(
         args.model,
         n_ctx=args.n_ctx or _default_n_ctx(),
@@ -2607,16 +2659,23 @@ class _VocabModel(Protocol):
         ...
 
 
-def _model_prompt_counter(model: Path) -> Callable[[list[dict[str, str]]], int]:
-    """Count a prompt as the model reads it: its own chat template, then its own tokenizer."""
-    from docsummarizer import model_manager
+class _LlamaModule(Protocol):
+    """The members of ``llama_cpp`` the budget and render checks read.
 
-    llama_cpp = model_manager._load_llama_cpp()
+    Importing the package binds its ``llama_chat_format`` submodule, so the
+    checks read it from the selected module instead of importing it again.
+    """
+
+    Llama: Callable[..., object]
+    llama_chat_format: object
+
+
+def _model_prompt_counter(model: Path, module: ModuleType) -> Callable[[list[dict[str, str]]], int]:
+    """Count a prompt as the model reads it: its own chat template, then its own tokenizer."""
+    llama_cpp = cast("_LlamaModule", cast("object", module))
     loaded = llama_cpp.Llama(model_path=str(model), vocab_only=True, verbose=False)
-    llm = cast("_VocabModel", cast("object", loaded))
-    chat_format = cast(
-        "_ChatFormatModule", cast("object", importlib.import_module("llama_cpp.llama_chat_format"))
-    )
+    llm = cast("_VocabModel", loaded)
+    chat_format = cast("_ChatFormatModule", llama_cpp.llama_chat_format)
     eos = llm.detokenize([llm.token_eos()], special=True).decode("utf-8")
     bos_token = llm.token_bos()
     bos = llm.detokenize([bos_token], special=True).decode("utf-8") if bos_token >= 0 else ""
@@ -2640,7 +2699,7 @@ def check_prompt_budgets(args: EvalArgs) -> int:
     if importlib.util.find_spec("llama_cpp") is None:
         print("refused: llama_cpp not installed")
         return 2
-    return check_budgets(budget_rows(_model_prompt_counter(args.model)))
+    return check_budgets(budget_rows(_model_prompt_counter(args.model, _llama(args))))
 
 
 # What each admitted architecture's header measured, keyed by the file's exact
@@ -2694,16 +2753,17 @@ def _facts_lines(facts: GgufFacts) -> list[str]:
     return [f"{name}: {value}" for name, value in values.items()]
 
 
-def _render_line(facts: GgufFacts) -> str | None:
+def _render_line(facts: GgufFacts, args: EvalArgs) -> str | None:
     """Print the template's verdict from the capped render check; ``None`` without the library."""
+    from docsummarizer.native import NativeLoadError
     from docsummarizer.non_thinking import IncompatibleModelError, check_render
 
     try:
-        module = importlib.import_module("llama_cpp.llama_chat_format")
-    except ImportError:
+        module = cast("_LlamaModule", cast("object", _llama(args)))
+    except NativeLoadError:
         print("render: not checked (llama_cpp not installed)")
         return None
-    chat_format = cast("ChatFormatModule", cast("object", module))
+    chat_format = cast("ChatFormatModule", module.llama_chat_format)
     try:
         verdict: str = check_render(facts, chat_format=chat_format)
     except IncompatibleModelError as error:
@@ -2790,7 +2850,7 @@ def check_inspect(args: EvalArgs) -> int:
         )
     )
     print(f"architecture measured: {'yes' if measured else 'no'}")
-    render = _render_line(facts)
+    render = _render_line(facts, args)
     problems = _expected_mismatches(facts, render)
     problems += _catalog_failures(facts, args.model, measured=measured)
     state = facts.recurrent_state_bytes_per_layer

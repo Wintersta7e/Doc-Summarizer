@@ -31,7 +31,7 @@ import pytest
 from typing_extensions import override
 
 import docsummarizer
-from docsummarizer import language, model_manager, paths, provenance
+from docsummarizer import hardware, language, model_manager, native, paths, provenance
 from docsummarizer.gguf import inspect_gguf
 from docsummarizer.model_manager import (
     SUMMARY_TYPE_BRIEF,
@@ -60,6 +60,32 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 
 _REPO = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _fresh_native() -> Iterator[None]:
+    """Each test starts as a fresh process would: no library set selected yet."""
+    native._reset_native_state()
+    hardware._reset_process_state()
+    run._NATIVE_RUN.selection = None
+    yield
+    native._reset_native_state()
+    hardware._reset_process_state()
+    run._NATIVE_RUN.selection = None
+
+
+def _fake_llama(
+    monkeypatch: pytest.MonkeyPatch, chat_format: object = render_fakes
+) -> types.ModuleType:
+    """A ``llama_cpp`` the app's selector loads as installed, with what the runner reads of it."""
+    pkg = types.ModuleType("llama_cpp")
+    pkg.__spec__ = importlib.util.spec_from_loader("llama_cpp", loader=None)
+    pkg.__file__ = str(Path("fake-site", "llama_cpp", "__init__.py"))
+    monkeypatch.setattr(pkg, "__version__", "0.3.35", raising=False)
+    monkeypatch.setattr(pkg, "llama_supports_gpu_offload", lambda: False, raising=False)
+    monkeypatch.setattr(pkg, "llama_chat_format", chat_format, raising=False)
+    monkeypatch.setitem(sys.modules, "llama_cpp", pkg)
+    return pkg
 
 
 def test_tier_matrices_match_the_spec() -> None:
@@ -620,6 +646,7 @@ def _shell(fake: object, n_ctx: int) -> Summarizer:
 def eval_llm(monkeypatch: pytest.MonkeyPatch) -> _EvalLLM:
     """Every ``build_summarizer`` returns a shell around one shared fake, at the asked context."""
     fake = _EvalLLM()
+    _ = _fake_llama(monkeypatch)
 
     def build(_model: Path, *, n_ctx: int, **_options: object) -> Summarizer:
         fake.built.append(n_ctx)
@@ -919,6 +946,14 @@ def test_cli_smoke_tier_writes_a_complete_results_file(
     header = lines[0]
     assert header["kind"] == "header"
     assert set(run.HEADER_FIELDS) <= set(header), set(run.HEADER_FIELDS) - set(header)
+    assert header["native"] == {
+        "set": "source",
+        "reason": "source",
+        "version": "0.3.35",
+        "lib_dir": str(Path("fake-site", "llama_cpp", "lib")),
+        "gpu_device_count": 0,
+        "gpu_offload": False,
+    }
     assert len(_case_runs(lines)) == 17
     assert sum(1 for line in lines if line["kind"] == "call") == eval_llm.completions
     assert header["n_ctx"] == 4096
@@ -1627,7 +1662,7 @@ class _CountedLLM(_EvalLLM):
 
 def _counted(monkeypatch: pytest.MonkeyPatch, fake: _CountedLLM) -> None:
     """Serve ``fake`` from ``build_summarizer``, and a ``llama_cpp`` that reads its counters."""
-    pkg = types.ModuleType("llama_cpp")
+    pkg = _fake_llama(monkeypatch)
     low = types.ModuleType("llama_cpp.llama_cpp")
 
     def llama_perf_context(_ctx: object) -> types.SimpleNamespace:
@@ -1635,7 +1670,6 @@ def _counted(monkeypatch: pytest.MonkeyPatch, fake: _CountedLLM) -> None:
 
     monkeypatch.setattr(low, "llama_perf_context", llama_perf_context, raising=False)
     monkeypatch.setattr(pkg, "llama_cpp", low, raising=False)
-    monkeypatch.setitem(sys.modules, "llama_cpp", pkg)
     monkeypatch.setitem(sys.modules, "llama_cpp.llama_cpp", low)
 
     def build(_model: Path, *, n_ctx: int, **_options: object) -> Summarizer:
@@ -2015,13 +2049,10 @@ def test_checks_budgets_counts_through_the_model_tokenizer(
         def __call__(self, *, messages: list[dict[str, str]]) -> types.SimpleNamespace:
             return types.SimpleNamespace(prompt="".join(m["content"] for m in messages))
 
-    pkg = types.ModuleType("llama_cpp")
-    pkg.__spec__ = importlib.util.spec_from_loader("llama_cpp", loader=None)
     chat_format = types.ModuleType("llama_cpp.llama_chat_format")
-    monkeypatch.setattr(pkg, "Llama", Vocab, raising=False)
     monkeypatch.setattr(chat_format, "Jinja2ChatFormatter", Formatter, raising=False)
-    monkeypatch.setitem(sys.modules, "llama_cpp", pkg)
-    monkeypatch.setitem(sys.modules, "llama_cpp.llama_chat_format", chat_format)
+    pkg = _fake_llama(monkeypatch, chat_format)
+    monkeypatch.setattr(pkg, "Llama", Vocab, raising=False)
     model = _gguf(tmp_path)
 
     code, out = _checked(tmp_path, capsys, "--checks", "budgets", "--model", str(model))
@@ -2124,19 +2155,11 @@ def test_rescore_replays_a_detect_none_run(
     assert run.read_results(_rescored(eval_dir)).header["detect"] == "none"
 
 
-def _fake_chat_format(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The fake chat-format library where the runner imports it, re-imported by the child."""
-    pkg = types.ModuleType("llama_cpp")
-    pkg.__spec__ = importlib.util.spec_from_loader("llama_cpp", loader=None)
-    monkeypatch.setitem(sys.modules, "llama_cpp", pkg)
-    monkeypatch.setitem(sys.modules, "llama_cpp.llama_chat_format", render_fakes)
-
-
 def _inspected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **changed: object
 ) -> tuple[Path, int]:
     """A catalog-named dense header and its size; its measured row is its facts and ``changed``."""
-    _fake_chat_format(monkeypatch)
+    _ = _fake_llama(monkeypatch)
     model = write_model_gguf(tmp_path / "test-model-a.gguf", chat_template="shape:ok")
     facts = inspect_gguf(model)
     entry = dataclasses.replace(
@@ -2196,7 +2219,7 @@ def test_checks_inspect_reports_mismatch(
 def test_checks_inspect_unmeasured_catalog_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _fake_chat_format(monkeypatch)
+    _ = _fake_llama(monkeypatch)
     model = write_model_gguf(
         tmp_path / "test-model-a.gguf", architecture="testarch", chat_template="shape:ok"
     )

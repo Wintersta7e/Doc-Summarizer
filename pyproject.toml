@@ -206,7 +206,7 @@ extend-ignore-names = [
     # 194 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 203 hits: white-box tests of module-private helpers and bridge state;
+    # 217 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -229,10 +229,10 @@ extend-ignore-names = [
 "tests/acquisition_fakes.py" = ["S603"]  # 1 hit: run_child starts this file's child modes with sys.executable
 "scripts/eval/run.py" = [
     "S603",  # 3 hits: fixed tool argv lists, never a shell
-    # 37 hits: bootstrap() must pin sys.path and app data before any first-party
+    # 38 hits: bootstrap() must pin sys.path and app data before any first-party
     # import (test_bootstrap_points_app_data_at_the_eval_dir).
     "PLC0415",
-    # 9 hits: the budget check drives the Summarizer's private step builders
+    # 8 hits: the budget check drives the Summarizer's private step builders
     # with a private request and reads its scaffold budgets, so it never
     # re-types a prompt; a case run counts its parts at the private part cutter.
     "SLF001",
@@ -309,7 +309,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 240 hits: white-box tests of module-private helpers and bridge state; making
+# 258 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
@@ -317,9 +317,10 @@ reportPrivateUsage = false
 [[tool.basedpyright.executionEnvironments]]
 root = "scripts/eval"
 extraPaths = ["src", "scripts"]
-# 8 hits, all in run.py: the budget check drives the Summarizer's private step
-# builders so it never re-types a prompt, reads the scaffold budgets they must
-# fit, and loads llama_cpp through the app's own loader.
+# 9 hits, all in run.py: the budget check drives the Summarizer's private step
+# builders with a private request so it never re-types a prompt and reads the
+# scaffold budgets they must fit; a case run counts its parts at the private
+# part cutter.
 reportPrivateUsage = false
 
 # --------------------------------------------------------------------------- #
