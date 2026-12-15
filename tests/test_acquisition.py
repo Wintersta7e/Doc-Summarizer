@@ -28,6 +28,9 @@ under a catalog filename, where the hash check would brand the model damaged;
 ``test_import_cancel_and_failures_delete_the_copy`` and
 ``test_import_sweeps_only_unlocked_leftovers`` catch a copy left in
 ``.partial`` or one deleted under a running import.
+
+``test_writes_stay_in_app_data_and_models_dir`` catches a write under the
+user's home (a hub cache) or into the models folder used before a change.
 """
 
 from __future__ import annotations
@@ -1029,3 +1032,49 @@ def test_import_over_a_damaged_catalog_file_leaves_a_pending_swap(tmp_path: Path
     _LOG.info("over a verified file: %s", again[0].name)
     assert again == (dest, _IMPORT_ENTRY)
     assert (dest.read_bytes(), part.exists(), _import_leftovers(models)) == (_IMPORT, False, [])
+
+
+def _changed(
+    before: dict[str, tuple[bytes, int]], after: dict[str, tuple[bytes, int]]
+) -> list[str]:
+    return sorted(name for name, state in after.items() if before.get(name) != state)
+
+
+def test_writes_stay_in_app_data_and_models_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a write under the user's home (a hub cache) or into the folder used before."""
+    roots = {name: tmp_path / name for name in ("appdata", "home", "models", "incoming")}
+    for root in roots.values():
+        root.mkdir()
+    for name in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(name, str(roots["appdata"]))
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(roots["home"]))
+    models = roots["models"]
+    source = roots["incoming"] / "my-notes-model.gguf"
+    _ = source.write_bytes(_LOCAL)
+    dest = models / _REPAIR_ENTRY.filename
+    before = snapshot(tmp_path)
+    with FakeHub(_repair_files()) as hub:
+        _serve(monkeypatch, hub)
+        assert _fetch_repair(models) == dest
+        assert _import(source, models, lambda _path: None, (_REPAIR_ENTRY,))[1] is None
+        _ = dest.write_bytes(payload(_MIB, seed=16))
+        assert not adopt_interrupted(_REPAIR_ENTRY, models, dest)
+        assert _fetch_repair(models) == partial_path(_REPAIR_ENTRY, models)
+        assert swap_in(_REPAIR_ENTRY, models) == dest
+        assert verify(_REPAIR_ENTRY, dest, models) == "verified"
+        changed = _changed(before, snapshot(tmp_path))
+        counts = {root: sum(name.split("/")[0] == root for name in changed) for root in roots}
+        _LOG.info("files written per root: %s", counts)
+        models_before = snapshot(models)
+        models_b = tmp_path / "models_b"
+        models_b.mkdir()
+        assert _fetch_repair(models_b) == models_b / _REPAIR_ENTRY.filename
+    assert {name.split("/")[0] for name in changed} <= {"appdata", "models"}
+    assert counts["home"] == 0
+    assert counts["models"] > 0
+    assert counts["appdata"] > 0
+    assert not (roots["home"] / ".cache" / "huggingface").exists()
+    assert snapshot(models) == models_before
