@@ -195,10 +195,10 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 385 hits: a test's name states the behaviour it checks; a docstring that
+    # 388 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 177 hits: an assert compares against the literal the behaviour must
+    # 178 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
     # 151 hits: white-box tests of module-private helpers and bridge state;

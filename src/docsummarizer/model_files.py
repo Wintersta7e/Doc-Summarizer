@@ -14,6 +14,9 @@ The saved model resolves against a listing: an unset choice takes the first
 catalog file on disk, a saved one that is gone or unknown is reported missing
 and never swapped for another, and a local file matches however its folder
 path is spelled, as long as it sits directly inside the listed folder.
+
+Remove deletes a row's file before its verification record, so a failed
+delete leaves both.
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from docsummarizer.io_helpers import same_file
-from docsummarizer.logger import log_warning
+from docsummarizer.logger import log_info, log_warning
 from docsummarizer.model_manager import ModelRecord, build_model_record
 from docsummarizer.non_thinking import check_renders
 from docsummarizer.paths import app_data_dir
@@ -41,6 +44,7 @@ __all__ = [
     "Resolved",
     "Unset",
     "list_models",
+    "remove_model",
     "resolve_active_model",
     "resolve_models_dir",
 ]
@@ -216,3 +220,24 @@ def resolve_active_model(active_model: str | None, records: Sequence[ModelRecord
         log_warning(f"saved model names no listed model: {active_model}")
         return Missing(active_model, None)
     return Resolved(record) if record.present else Missing(active_model, record.config)
+
+
+def remove_model(record: ModelRecord, *, sidecar: Path | None) -> None:
+    """Delete a listed model file, then a catalog file's verification record.
+
+    The row's own path is deleted, so a link row loses the link and never its
+    target. Any row is removable, a refused one included; whether the file may
+    be removed now is the caller's decision.
+
+    Args:
+        record: The row to remove.
+        sidecar: The file's verification record; ignored for a local row.
+
+    Raises:
+        OSError: The file could not be deleted, and nothing changed; or the
+            record could not be deleted after the file was.
+    """
+    record.path.unlink()
+    log_info(f"model file removed: {record.path.name}")
+    if record.config is not None and sidecar is not None:
+        sidecar.unlink(missing_ok=True)

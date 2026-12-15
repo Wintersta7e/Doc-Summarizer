@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import hashlib
 import logging
 import os
 import sys
@@ -18,6 +19,7 @@ from docsummarizer.model_files import (
     Resolved,
     Unset,
     list_models,
+    remove_model,
     resolve_active_model,
     resolve_models_dir,
 )
@@ -345,3 +347,97 @@ def test_local_active_model_survives_windows_spellings(tmp_path: Path) -> None:
     assert mine.record.key == str(mine.record.path)
     if "8.3 name" not in legs:
         pytest.skip("8.3 names are off on this volume")
+
+
+def _digests(folder: Path) -> dict[str, str]:
+    return {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in folder.iterdir()
+        if path.is_file()
+    }
+
+
+def test_remove_catalog_row_and_sidecar(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    folder = tmp_path / "models"
+    _ = _model(folder / "test-model-a.gguf")
+    sidecar = folder / "test-model-a.gguf.verified.json"
+    _ = sidecar.write_text("{}", encoding="utf-8")
+    _ = _model(folder / "other.gguf")
+    _ = _model(folder / "test-model-b.gguf")
+    _ = (folder / "notes.txt").write_text("notes", encoding="utf-8")
+    row = _by_key(list_models(folder, _TEST_CATALOG, chat_format=None))["test-model-a"]
+    before = _digests(folder)
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        remove_model(row, sidecar=sidecar)
+    after = _digests(folder)
+    assert not row.path.exists()
+    assert not sidecar.exists()
+    untouched = {name: digest for name, digest in before.items() if name in after}
+    _LOG.info("untouched files: %d", len(untouched))
+    assert len(untouched) == 3
+    assert untouched == after
+    assert len(_messages(caplog, containing="test-model-a.gguf")) == 1
+
+
+@posix_only
+def test_remove_symlink_row_keeps_target(tmp_path: Path) -> None:
+    """Catches ``.resolve().unlink()``, which deletes the target and keeps the link."""
+    folder = tmp_path / "models"
+    folder.mkdir()
+    target = _model(tmp_path / "outside" / "target.gguf")
+    digest = _digests(target.parent)
+    (folder / "linked.gguf").symlink_to(target)
+    row = next(row for row in list_models(folder, _TEST_CATALOG, chat_format=None) if row.present)
+    remove_model(row, sidecar=None)
+    assert not (folder / "linked.gguf").is_symlink()
+    assert _digests(target.parent) == digest
+
+
+def test_remove_local_row_ignores_sidecar(tmp_path: Path) -> None:
+    folder = tmp_path / "models"
+    other = _model(folder / "other.gguf")
+    sidecar = folder / "other.gguf.verified.json"
+    _ = sidecar.write_text("{}", encoding="utf-8")
+    row = _by_key(list_models(folder, _TEST_CATALOG, chat_format=None))[str(other.absolute())]
+    remove_model(row, sidecar=sidecar)
+    assert not other.exists()
+    assert sidecar.read_text(encoding="utf-8") == "{}"
+
+
+def test_remove_template_breach_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(non_thinking, "RENDER_TIMEOUT_S", 2.0)
+    folder = tmp_path / "models"
+    bomb = _model(folder / "bomb.gguf", chat_template="shape:loop")
+    rows = _by_key(list_models(folder, _TEST_CATALOG, chat_format=render_fakes))
+    breached = rows[str(bomb.absolute())]
+    assert breached.refusal == "template_error"
+    remove_model(breached, sidecar=None)
+    relisted = _by_key(list_models(folder, _TEST_CATALOG, chat_format=render_fakes))
+    assert str(bomb.absolute()) not in relisted
+    assert not bomb.exists()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="POSIX permissions; root deletes anything"
+)
+def test_remove_failure_changes_nothing(tmp_path: Path) -> None:
+    """Catches deleting the record before the model file.
+
+    The model's folder refuses the delete; the record sits in a folder that
+    allows it, so only the order of the two deletes keeps the record.
+    """
+    folder = tmp_path / "models"
+    model = _model(folder / "test-model-a.gguf")
+    records = tmp_path / "records"
+    records.mkdir()
+    sidecar = records / "test-model-a.gguf.verified.json"
+    _ = sidecar.write_text("{}", encoding="utf-8")
+    row = _by_key(list_models(folder, _TEST_CATALOG, chat_format=None))["test-model-a"]
+    folder.chmod(0o500)
+    try:
+        with pytest.raises(PermissionError):
+            remove_model(row, sidecar=sidecar)
+    finally:
+        folder.chmod(0o700)
+    assert model.exists()
+    assert sidecar.exists()
