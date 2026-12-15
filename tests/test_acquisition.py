@@ -20,6 +20,14 @@ interrupted download fetched again from zero;
 file the app did not download moved into the part and appended to;
 ``test_swap_refused_keeps_part_and_completes_without_a_connection`` catches a
 refused replace that loses the verified part.
+
+Import: ``test_import_table`` catches a copy made before the source is
+inspected and a local copy placed without inspecting the copy;
+``test_import_never_takes_a_catalog_name`` catches an unpinned file placed
+under a catalog filename, where the hash check would brand the model damaged;
+``test_import_cancel_and_failures_delete_the_copy`` and
+``test_import_sweeps_only_unlocked_leftovers`` catch a copy left in
+``.partial`` or one deleted under a running import.
 """
 
 from __future__ import annotations
@@ -33,16 +41,19 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, cast
+from typing import IO, TYPE_CHECKING, NamedTuple, NoReturn, Self, cast
 
 import pytest
 
 from docsummarizer import acquisition
 from docsummarizer.acquisition import (
+    DISK_HEADROOM_BYTES,
     ERROR_KINDS,
     LOADABLE_STATUSES,
+    AcquisitionCancelledError,
     AcquisitionError,
     FileStatus,
     Sidecar,
@@ -50,6 +61,7 @@ from docsummarizer.acquisition import (
     adopt_interrupted,
     download,
     file_status,
+    import_file,
     load_gate,
     partial_path,
     read_sidecar,
@@ -57,10 +69,18 @@ from docsummarizer.acquisition import (
     swap_in,
     verify,
 )
-from tests.acquisition_fakes import FakeHub, entry_for, payload, refuse_connections, snapshot
+from docsummarizer.gguf import IncompatibleModelError
+from tests.acquisition_fakes import (
+    FakeHub,
+    entry_for,
+    payload,
+    refuse_connections,
+    run_child,
+    snapshot,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from docsummarizer.model_manager import ModelConfig
 
@@ -659,3 +679,353 @@ def test_repair_failures_touch_nothing(
     _LOG.info("%s -> %s", row, failure.value.kind)
     assert failure.value.kind == expected
     assert _unlocked_files(models) == before
+
+
+_IMPORT = payload(3 * _MIB, seed=11)
+_IMPORT_ENTRY = entry_for(_IMPORT)
+_LOCAL = payload(4096, seed=12)
+_IMPORT_COPY = re.compile(r"import-[0-9a-f]{32}\.part")
+
+# One inspector call: the path, whether the destination existed, the import copies present.
+_Call = tuple[Path, bool, list[str]]
+
+
+class _Usage(NamedTuple):
+    total: int
+    used: int
+    free: int
+
+
+def _arrange_import(tmp_path: Path, name: str, data: bytes) -> tuple[Path, Path]:
+    """An empty models folder and the user's file ``name`` in a folder of its own."""
+    models = tmp_path / "models"
+    models.mkdir()
+    incoming = tmp_path / "incoming"
+    incoming.mkdir()
+    source = incoming / name
+    _ = source.write_bytes(data)
+    return models, source
+
+
+def _inspector(
+    models: Path, dest: Path, *, fail_on: int = 0
+) -> tuple[Callable[[Path], None], list[_Call]]:
+    """A fake inspector that records each call and refuses the ``fail_on``-th file."""
+    calls: list[_Call] = []
+
+    def inspect(path: Path) -> None:
+        copies = sorted(p.name for p in (models / ".partial").glob("import-*.part"))
+        calls.append((path, dest.exists(), copies))
+        if len(calls) == fail_on:
+            reason = "not_gguf"
+            raise IncompatibleModelError(reason)
+
+    return inspect, calls
+
+
+def _import(
+    source: Path,
+    models: Path,
+    inspect: Callable[[Path], None],
+    catalog: Sequence[ModelConfig] = (_IMPORT_ENTRY,),
+) -> tuple[Path, ModelConfig | None]:
+    return import_file(
+        source,
+        models,
+        catalog,
+        inspect=inspect,
+        on_progress=lambda _p: None,
+        should_cancel=lambda: False,
+    )
+
+
+def _import_leftovers(models: Path) -> list[str]:
+    return sorted(p.name for p in (models / ".partial").glob("import-*"))
+
+
+def _pin_match_row(tmp_path: Path) -> str:
+    models, source = _arrange_import(tmp_path, "copied-elsewhere.gguf", _IMPORT)
+    before = snapshot(source.parent)
+    dest = models / _IMPORT_ENTRY.filename
+    inspect, calls = _inspector(models, dest)
+    result = _import(source, models, inspect)
+    assert result == (dest, _IMPORT_ENTRY)
+    assert file_status(models, _IMPORT_ENTRY, dest) == "verified"
+    sidecar = read_sidecar(dest)
+    assert sidecar is not None
+    assert sidecar.source == "import"
+    assert snapshot(source.parent) == before
+    assert [path for path, _, _ in calls] == [source]
+    assert _import_leftovers(models) == []
+    return f"{result[0].name}, inspected {[path.name for path, _, _ in calls]}"
+
+
+def _non_match_row(tmp_path: Path) -> str:
+    models, source = _arrange_import(tmp_path, "my-notes-model.gguf", _LOCAL)
+    before = snapshot(source.parent)
+    dest = models / source.name
+    inspect, calls = _inspector(models, dest)
+    result = _import(source, models, inspect)
+    assert result == (dest, None)
+    assert file_status(models, None, dest) == "imported"
+    assert not sidecar_path(dest).exists()
+    assert dest.read_bytes() == _LOCAL
+    assert snapshot(source.parent) == before
+    assert len(calls) == 2
+    (first, first_dest, _), (second, second_dest, _) = calls
+    assert first == source
+    assert second.parent == models / ".partial"
+    assert _IMPORT_COPY.fullmatch(second.name)
+    assert (first_dest, second_dest) == (False, False)
+    assert _import_leftovers(models) == []
+    return f"{result[0].name}, inspected {[path.name for path, _, _ in calls]}"
+
+
+def _incompatible_row(tmp_path: Path) -> str:
+    """Catches a copy made before the source is inspected."""
+    models, source = _arrange_import(tmp_path, "broken.gguf", _LOCAL)
+    inspect, calls = _inspector(models, models / source.name, fail_on=1)
+    with pytest.raises(AcquisitionError) as refused:
+        _ = _import(source, models, inspect)
+    assert (refused.value.kind, refused.value.reason) == ("incompatible", "not_gguf")
+    assert [(path, copies) for path, _, copies in calls] == [(source, [])]
+    assert list(models.iterdir()) == []
+    return f"{refused.value}, inspected {[path.name for path, _, _ in calls]}"
+
+
+def _local_exists_row(tmp_path: Path) -> str:
+    models, source = _arrange_import(tmp_path, "my-notes-model.gguf", _LOCAL)
+    _ = (models / source.name).write_bytes(payload(100, seed=13))
+    before = snapshot(models)
+    inspect, calls = _inspector(models, models / source.name)
+    with pytest.raises(AcquisitionError) as refused:
+        _ = _import(source, models, inspect)
+    assert refused.value.kind == "exists"
+    assert snapshot(models) == before
+    return f"{refused.value}, inspected {[path.name for path, _, _ in calls]}"
+
+
+_IMPORT_ROWS: dict[str, Callable[[Path], str]] = {
+    "pin-match": _pin_match_row,
+    "non-match": _non_match_row,
+    "incompatible": _incompatible_row,
+    "local-exists": _local_exists_row,
+}
+
+
+@pytest.mark.parametrize("row", list(_IMPORT_ROWS))
+def test_import_table(tmp_path: Path, row: str) -> None:
+    _LOG.info("%s: %s", row, _IMPORT_ROWS[row](tmp_path))
+
+
+def test_import_never_takes_a_catalog_name(tmp_path: Path) -> None:
+    """Catches an unpinned file placed where the hash check brands the catalog model damaged."""
+    unpinned = payload(len(_DATA), seed=14)
+    models, source = _arrange_import(tmp_path, _ENTRY.filename, unpinned)
+    inspect, _ = _inspector(models, models / "unused")
+    first, _ = _import(source, models, inspect, (_ENTRY,))
+    catalog_file = file_status(models, _ENTRY, models / _ENTRY.filename)
+    _LOG.info("landed as %s; the catalog name reads %s", first.name, catalog_file)
+    assert catalog_file == "missing"
+    assert first == models / "test-model-local.gguf"
+    assert file_status(models, None, first) == "imported"
+    second, _ = _import(source, models, inspect, (_ENTRY,))
+    _LOG.info("again: %s", second.name)
+    assert second == models / "test-model-local-2.gguf"
+    assert second.read_bytes() == unpinned
+
+
+def test_import_disk_refusal_copies_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models, source = _arrange_import(tmp_path, "my-notes-model.gguf", _LOCAL)
+    short = len(_LOCAL) + DISK_HEADROOM_BYTES - 1
+
+    def usage(_path: object) -> _Usage:
+        return _Usage(total=10**12, used=0, free=short)
+
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+    inspect, _ = _inspector(models, models / source.name)
+    reports: list[TransferProgress] = []
+    with pytest.raises(AcquisitionError) as refused:
+        _ = import_file(
+            source,
+            models,
+            (),
+            inspect=inspect,
+            on_progress=reports.append,
+            should_cancel=lambda: False,
+        )
+    _LOG.info("%d bytes free -> %s", short, refused.value.kind)
+    assert refused.value.kind == "disk"
+    assert (list(models.iterdir()), reports) == ([], [])
+
+
+class _FailingFile:
+    """An open file whose reads and writes raise ``error``."""
+
+    def __init__(self, file: IO[bytes], error: OSError) -> None:
+        """Wrap ``file``, which is closed on exit."""
+        self._file: IO[bytes] = file
+        self._error: OSError = error
+
+    def __enter__(self) -> Self:
+        """Return the wrapper."""
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        """Close the wrapped file."""
+        self._file.close()
+
+    def read(self, _size: int = -1) -> bytes:
+        """Raise the error."""
+        raise self._error
+
+    def write(self, _data: bytes) -> int:
+        """Raise the error."""
+        raise self._error
+
+
+def _failing_opens(patched: pytest.MonkeyPatch, failing_mode: str, error: OSError) -> None:
+    """Make every ``Path.open`` in ``failing_mode`` hand out a file that raises ``error``."""
+    real_open = Path.open
+
+    def open_(path: Path, mode: str = "r") -> object:
+        file = cast("IO[bytes]", real_open(path, mode))
+        return _FailingFile(file, error) if mode == failing_mode else file
+
+    patched.setattr(Path, "open", open_)
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ("cancel", "cancelled"),
+        ("source-grows", "source"),
+        ("second-inspect", "incompatible"),
+        ("read-error", "source"),
+        ("volume-full", "disk"),
+        ("place-refused", "folder"),
+    ],
+)
+def test_import_cancel_and_failures_delete_the_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str, expected: str
+) -> None:
+    models, source = _arrange_import(tmp_path, "my-notes-model.gguf", _IMPORT)
+    before = snapshot(source.parent)
+    inspect, _ = _inspector(
+        models, models / source.name, fail_on=2 if row == "second-inspect" else 0
+    )
+    checks = itertools.count()
+    grown: list[int] = []
+
+    def on_progress(_progress: TransferProgress) -> None:
+        if row == "source-grows" and not grown:
+            with source.open("ab") as file:
+                grown.append(file.write(b"more"))
+
+    with monkeypatch.context() as patched:
+        if row == "read-error":
+            _failing_opens(patched, "rb", OSError(errno.EIO, "read failed"))
+        elif row == "volume-full":
+            _failing_opens(patched, "xb", OSError(errno.ENOSPC, "no space left"))
+        elif row == "place-refused":
+            patched.setattr(os, "replace", _refuse_replace(OSError(errno.EIO, "")))
+        try:
+            _ = import_file(
+                source,
+                models,
+                (),
+                inspect=inspect,
+                on_progress=on_progress,
+                should_cancel=lambda: row == "cancel" and next(checks) >= 1,
+            )
+        except AcquisitionCancelledError:
+            outcome = "cancelled"
+        except AcquisitionError as exc:
+            outcome = exc.kind
+        else:
+            outcome = "imported"
+    _LOG.info("%s -> %s; left %s", row, outcome, sorted(p.name for p in models.rglob("*")))
+    assert outcome == expected
+    assert snapshot(models) == {}
+    if row != "source-grows":
+        assert snapshot(source.parent) == before
+
+
+def _arrange_refusal(row: str, models: Path, source: Path) -> Path:
+    """Break the import's preconditions as ``row`` says; return the source to import."""
+    if row == "no-folder":
+        models.rmdir()
+    elif row == "not-gguf":
+        source = source.rename(source.with_suffix(".bin"))
+    elif row == "missing":
+        source.unlink()
+    elif row == "directory":
+        source.unlink()
+        source.mkdir()
+    elif row == "in-models":
+        source = source.rename(models / source.name)
+    return source
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ("no-folder", "folder"),
+        ("not-gguf", "source"),
+        ("missing", "source"),
+        ("directory", "source"),
+        ("in-models", "exists"),
+    ],
+)
+def test_import_refusals_inspect_and_copy_nothing(tmp_path: Path, row: str, expected: str) -> None:
+    models, source = _arrange_import(tmp_path, "my-notes-model.gguf", _LOCAL)
+    source = _arrange_refusal(row, models, source)
+    inspect, calls = _inspector(models, models / "unused")
+    with pytest.raises(AcquisitionError) as refused:
+        _ = _import(source, models, inspect, ())
+    _LOG.info("%s -> %s", row, refused.value.kind)
+    assert refused.value.kind == expected
+    assert calls == []
+    assert not (models / ".partial").exists()
+
+
+def test_import_sweeps_only_unlocked_leftovers(tmp_path: Path) -> None:
+    models, source = _arrange_import(tmp_path, "my-notes-model.gguf", _LOCAL)
+    partial = models / ".partial"
+    partial.mkdir()
+    for name in ("import-a.part", "import-b.part"):
+        _ = (partial / name).write_bytes(b"left by an import")
+    inspect, _ = _inspector(models, models / source.name)
+    with run_child("hold-lock", str(models), "import-b") as child:
+        try:
+            assert child.stdout is not None
+            assert child.stdout.readline() == "held\n"
+            _ = _import(source, models, inspect, ())
+            left = sorted(p.name for p in partial.iterdir())
+        finally:
+            child.kill()
+            _ = child.wait()
+    _LOG.info("after the sweep: %s", left)
+    assert left == ["import-b.lock", "import-b.part"]
+
+
+def test_import_over_a_damaged_catalog_file_leaves_a_pending_swap(tmp_path: Path) -> None:
+    models, source = _arrange_import(tmp_path, "copied-elsewhere.gguf", _IMPORT)
+    dest = models / _IMPORT_ENTRY.filename
+    damaged = payload(len(_IMPORT), seed=15)
+    _ = dest.write_bytes(damaged)
+    inspect, _ = _inspector(models, dest)
+    part = partial_path(_IMPORT_ENTRY, models)
+    assert _import(source, models, inspect) == (part, _IMPORT_ENTRY)
+    assert (dest.read_bytes(), part.read_bytes()) == (damaged, _IMPORT)
+    assert swap_in(_IMPORT_ENTRY, models, source="import") == dest
+    assert file_status(models, _IMPORT_ENTRY, dest) == "verified"
+    sidecar = read_sidecar(dest)
+    assert sidecar is not None
+    assert sidecar.source == "import"
+    again = _import(source, models, inspect)
+    _LOG.info("over a verified file: %s", again[0].name)
+    assert again == (dest, _IMPORT_ENTRY)
+    assert (dest.read_bytes(), part.exists(), _import_leftovers(models)) == (_IMPORT, False, [])

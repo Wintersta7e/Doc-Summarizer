@@ -195,10 +195,10 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 415 hits: a test's name states the behaviour it checks; a docstring that
+    # 421 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 183 hits: an assert compares against the literal the behaviour must
+    # 184 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
     # 151 hits: white-box tests of module-private helpers and bridge state;
@@ -209,6 +209,7 @@ extend-ignore-names = [
 "src/docsummarizer/cli.py" = ["T201"]
 "scripts/**" = ["T201"]
 "src/docsummarizer/hardware.py" = ["PLR0913"]  # 2 hits: plan_compute, build_summarizer — the spec's contract signatures; later plans call them by keyword
+"src/docsummarizer/acquisition.py" = ["PLR0913"]  # 1 hit: import_file — the spec's contract signature; later plans call it by keyword
 # S603 (no option to say so): these files run fixed tool argv lists, never a shell.
 "scripts/check.py" = ["S603"]  # 1 hit
 "scripts/check_binary.py" = ["S603"]  # 1 hit: runs the binary it was asked to check

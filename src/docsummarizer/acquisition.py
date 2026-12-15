@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 import typing
+import uuid
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -51,6 +52,7 @@ from urllib.parse import urlsplit
 import httpx
 import truststore
 
+from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.logger import get_logger
 
 if TYPE_CHECKING:
@@ -1135,3 +1137,228 @@ def swap_in(entry: CatalogEntry, models_dir: Path, *, source: SidecarSource = "d
         except OSError as exc:
             raise _replace_error(dest, exc) from exc
     return dest
+
+
+def _import_size(source: Path, models_dir: Path) -> int:
+    """Refuse a missing folder, a source that is no readable ``*.gguf`` file, or one already here.
+
+    Returns the source's size.
+    """
+    if not models_dir.is_dir():
+        no_folder: ErrorKind = "folder"
+        raise AcquisitionError(no_folder)
+    unusable: ErrorKind = "source"
+    if source.suffix.casefold() != ".gguf":
+        raise AcquisitionError(unusable)
+    try:
+        st = source.stat()
+        inside = source.parent.samefile(models_dir)
+    except OSError as exc:
+        raise AcquisitionError(unusable) from exc
+    # Checked before the open: opening a pipe would block.
+    if not stat.S_ISREG(st.st_mode):
+        raise AcquisitionError(unusable)
+    try:
+        with source.open("rb"):
+            pass
+    except OSError as exc:
+        raise AcquisitionError(unusable) from exc
+    if inside:
+        here: ErrorKind = "exists"
+        raise AcquisitionError(here)
+    return st.st_size
+
+
+def _inspect(inspect: Callable[[Path], object], path: Path) -> None:
+    """Run the inspector on ``path``; a file the app cannot load is ``incompatible``."""
+    try:
+        _ = inspect(path)
+    except IncompatibleModelError as exc:
+        refused: ErrorKind = "incompatible"
+        raise AcquisitionError(refused, exc.reason) from exc
+
+
+def _sweep_imports(models_dir: Path) -> None:
+    """Delete the copies earlier imports left behind; one whose lock is held is in use and stays."""
+    for part in sorted((models_dir / ".partial").glob("import-*.part")):
+        try:
+            with _PartLock(models_dir, part.stem):
+                part.unlink(missing_ok=True)
+        except AcquisitionError:
+            logger = get_logger()
+            logger.info("%s belongs to an import still running; kept", part.name)
+        else:
+            part.with_suffix(".lock").unlink(missing_ok=True)
+
+
+def _open_for_copy(
+    files: contextlib.ExitStack[bool | None], source: Path, copy: Path
+) -> tuple[BinaryIO, BinaryIO]:
+    """Open ``source`` to read (``source`` if refused) and create ``copy`` (a write failure)."""
+    try:
+        reader = files.enter_context(source.open("rb"))
+    except OSError as exc:
+        unreadable: ErrorKind = "source"
+        raise AcquisitionError(unreadable) from exc
+    try:
+        writer = files.enter_context(copy.open("xb"))
+    except OSError as exc:
+        raise _write_error(copy, exc) from exc
+    return reader, writer
+
+
+def _copy_block(reader: BinaryIO, writer: BinaryIO, copy: Path) -> bytes:
+    """Copy one block, empty at the end; a failed read is ``source``."""
+    try:
+        block = reader.read(_HASH_BLOCK)
+    except OSError as exc:
+        unreadable: ErrorKind = "source"
+        raise AcquisitionError(unreadable) from exc
+    try:
+        _ = writer.write(block)
+    except OSError as exc:
+        raise _write_error(copy, exc) from exc
+    return block
+
+
+def _copy_source(
+    source: Path,
+    copy: Path,
+    size: int,
+    on_progress: Callable[[TransferProgress], None],
+    should_cancel: Callable[[], bool],
+) -> str:
+    """Copy ``source`` into the new file ``copy``, hashing as it goes; return the sha256.
+
+    A source whose size moves during the copy is ``source``.
+    """
+    digest = hashlib.sha256()
+    throttle = _ProgressThrottle(on_progress, total=size)
+    done = 0
+    with contextlib.ExitStack() as files:
+        reader, writer = _open_for_copy(files, source, copy)
+        while True:
+            if should_cancel():
+                raise AcquisitionCancelledError
+            block = _copy_block(reader, writer, copy)
+            if not block:
+                break
+            digest.update(block)
+            done += len(block)
+            throttle.report(done)
+    throttle.report(done, force=True)
+    try:
+        moved = done != size or source.stat().st_size != size
+    except OSError:
+        moved = True
+    if moved:
+        changed: ErrorKind = "source"
+        raise AcquisitionError(changed)
+    return digest.hexdigest()
+
+
+def _place_pinned(entry: CatalogEntry, models_dir: Path, copy: Path) -> Path:
+    """Place a copy of a pinned file; over an existing unverified file, leave it as the part."""
+    dest = models_dir / entry.filename
+    try:
+        if _stat_or_none(dest, follow=False) is None:
+            _ = copy.replace(dest)
+            _ = _write_sidecar(dest, sha256=entry.sha256, source="import")
+            return dest
+        if file_status(models_dir, entry, dest) == "verified":
+            return dest
+        with _PartLock(models_dir, entry.sha256):
+            part = partial_path(entry, models_dir)
+            _ = copy.replace(part)
+    except OSError as exc:
+        raise _write_error(dest, exc) from exc
+    return part
+
+
+def _local_name(name: str, models_dir: Path, catalog: Sequence[CatalogEntry]) -> str:
+    """``name``, unless it is a catalog filename: then the first free ``<stem>-local[-n].gguf``."""
+    taken = {entry.filename.casefold() for entry in catalog}
+    if name.casefold() not in taken:
+        return name
+    stem = Path(name).stem
+    candidate, n = f"{stem}-local.gguf", 1
+    while (
+        candidate.casefold() in taken
+        or _stat_or_none(models_dir / candidate, follow=False) is not None
+    ):
+        n += 1
+        candidate = f"{stem}-local-{n}.gguf"
+    return candidate
+
+
+def _place_local(
+    name: str,
+    models_dir: Path,
+    catalog: Sequence[CatalogEntry],
+    copy: Path,
+    inspect: Callable[[Path], object],
+) -> Path:
+    """Inspect the copy, then place it under a free non-catalog name, never over a file."""
+    dest = models_dir / _local_name(name, models_dir, catalog)
+    _inspect(inspect, copy)
+    if _stat_or_none(dest, follow=False) is not None:
+        taken: ErrorKind = "exists"
+        raise AcquisitionError(taken)
+    try:
+        _ = copy.replace(dest)
+    except OSError as exc:
+        raise _write_error(dest, exc) from exc
+    return dest
+
+
+def import_file(
+    source: Path,
+    models_dir: Path,
+    catalog: Sequence[_Entry],
+    *,
+    inspect: Callable[[Path], object],
+    on_progress: Callable[[TransferProgress], None],
+    should_cancel: Callable[[], bool],
+) -> tuple[Path, _Entry | None]:
+    """Copy the user's model file ``source`` into ``models_dir`` and return where it landed.
+
+    ``inspect`` (a GGUF header check) runs on the source before a byte is
+    copied, then on the copy before a local file is placed, so nothing
+    unchecked is ever selectable. A copy whose size and sha256 match an entry
+    of ``catalog`` (retired included) becomes that entry: placed and recorded,
+    or left as the entry's part when an unverified file sits at its name (the
+    caller swaps it in with ``swap_in(..., source="import")``). Any other file
+    keeps its name, unless that is a catalog filename, and gets no sidecar.
+    The source is only read. Returns ``(path, entry)``, ``entry`` ``None`` for
+    a local file.
+
+    Raises ``AcquisitionError`` (``folder``, ``source``, ``exists``,
+    ``incompatible``, ``disk``, ``locked``) or ``AcquisitionCancelledError``;
+    a failed or cancelled copy is deleted.
+    """
+    size = _import_size(source, models_dir)
+    _inspect(inspect, source)
+    if shutil.disk_usage(models_dir).free < size + DISK_HEADROOM_BYTES:
+        short: ErrorKind = "disk"
+        raise AcquisitionError(short)
+    _sweep_imports(models_dir)
+    stem = f"import-{uuid.uuid4().hex}"
+    copy = models_dir / ".partial" / f"{stem}.part"
+    try:
+        with _PartLock(models_dir, stem):
+            try:
+                digest = _copy_source(source, copy, size, on_progress, should_cancel)
+                entry = next(
+                    (c for c in catalog if (c.size_bytes, c.sha256) == (size, digest)), None
+                )
+                if entry is None:
+                    placed = _place_local(source.name, models_dir, catalog, copy, inspect)
+                else:
+                    placed = _place_pinned(entry, models_dir, copy)
+            finally:
+                copy.unlink(missing_ok=True)
+    finally:
+        copy.with_suffix(".lock").unlink(missing_ok=True)
+    logger = get_logger()
+    logger.info("Imported %d bytes as %s", size, placed.name)
+    return placed, entry
