@@ -4,10 +4,15 @@
 from __future__ import annotations
 
 import ast
+import ctypes
 import dataclasses
 import logging
+import multiprocessing
+import sys
+import time
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, cast, final, get_args
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, final, get_args
 
 import pytest
 
@@ -21,6 +26,7 @@ from docsummarizer.non_thinking import (
     ThinkingOutputError,
     build_chat_formatter,
     check_render,
+    check_renders,
     refusal_message,
     strip_reasoning,
 )
@@ -28,10 +34,11 @@ from tests import render_fakes
 from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
+    from multiprocessing.process import BaseProcess
 
     from docsummarizer.gguf import GgufFacts
-    from docsummarizer.non_thinking import Formatter, FormatterFactory
+    from docsummarizer.non_thinking import ChatFormatModule, Formatter, FormatterFactory
 
 _LOG = logging.getLogger(__name__)
 _SRC = Path(__file__).resolve().parents[1] / "src" / "docsummarizer"
@@ -329,3 +336,281 @@ def test_every_raised_reason_has_copy() -> None:
     assert reasons
     assert refusals
     assert sorted({*reasons, *refusals} - set(REFUSAL_REASONS)) == []
+
+
+def _bound_facts(tmp_path: Path, *templates: str) -> list[GgufFacts]:
+    return [
+        _facts(tmp_path / f"b{index}.gguf", chat_template=template)
+        for index, template in enumerate(templates)
+    ]
+
+
+def _logged(caplog: pytest.LogCaptureFixture, prefix: str) -> list[str]:
+    messages = [record.getMessage() for record in caplog.records]
+    return [message for message in messages if message.startswith(prefix)]
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize(
+    ("shape", "stopped"),
+    [("alloc", []), ("loop", ["timeout"]), ("exit", ["process-exited"])],
+)
+def test_render_child_bounds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    shape: str,
+    stopped: list[str],
+) -> None:
+    """Catches the cap a no-op (the 1 GiB ``alloc`` reads ``ok``), no reply timeout.
+
+    Without the timeout ``loop`` hangs (run that mutation under ``timeout 120``);
+    without a fresh render process the trailing ``ok`` row is lost.
+    """
+    import psutil
+
+    monkeypatch.setattr(non_thinking, "RENDER_TIMEOUT_S", 2.0)
+    facts = _bound_facts(tmp_path, f"shape:{shape}", "shape:ok")
+    before = cast("int", psutil.Process().memory_info().rss)
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        outcomes = check_renders(facts, chat_format=render_fakes)
+    elapsed = time.monotonic() - started
+    grown = cast("int", psutil.Process().memory_info().rss) - before
+    _LOG.info("bounded rows: %d in %.2f s, parent grew %d B", len(outcomes) - 1, elapsed, grown)
+    assert outcomes == ["template_error", "ok"]
+    assert [m.rsplit(": ", 1)[1] for m in _logged(caplog, "render check stopped")] == stopped
+    assert elapsed < non_thinking.RENDER_START_TIMEOUT_S
+    assert grown < 64 * 2**20
+
+
+@pytest.mark.windows
+def test_render_check_control_passes_under_cap(tmp_path: Path) -> None:
+    facts = _facts(tmp_path / "m.gguf", chat_template="shape:alloc-small")
+    assert check_render(facts, chat_format=render_fakes) == "ok"
+
+
+@pytest.mark.windows
+def test_render_check_respawns_after_breach(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A breach under the cap leaves the process serving; a hang gets a fresh one."""
+    monkeypatch.setattr(non_thinking, "RENDER_TIMEOUT_S", 2.0)
+    facts = _bound_facts(tmp_path, "shape:alloc", "shape:closed", "shape:loop", "shape:kwarg-gated")
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        outcomes = check_renders(facts, chat_format=render_fakes)
+    assert outcomes == ["template_error", "ok", "template_error", "ok"]
+    assert len(_logged(caplog, "render check process ready")) == 2
+    assert _logged(caplog, "render check stopped") == ["render check stopped for row 2: timeout"]
+
+
+def test_render_check_never_renders_in_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a render done in this process: only this process's stand-in raises."""
+    monkeypatch.setitem(render_fakes.SHAPES, "shape:ok", render_fakes.SHAPES["shape:raises-always"])
+    facts = _facts(tmp_path / "m.gguf", chat_template="shape:ok")
+    assert check_render(facts, chat_format=render_fakes) == "ok"
+
+
+def test_render_check_rejects_unimportable_module(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    unnamed = SimpleNamespace(Jinja2ChatFormatter=render_fakes.Jinja2ChatFormatter)
+    facts = [_facts(tmp_path / "m.gguf")]
+    with (
+        caplog.at_level(logging.INFO, logger="DocSummarizer"),
+        pytest.raises(ValueError, match="importable by its name"),
+    ):
+        _ = check_renders(facts, chat_format=cast("ChatFormatModule", cast("object", unnamed)))
+    assert _logged(caplog, "render check process ready") == []
+
+
+def test_render_check_starts_no_process_without_templates(tmp_path: Path) -> None:
+    """Rows without a template need no library, so an unusable one is never touched."""
+    facts = [_facts(tmp_path / "m.gguf", chat_template=None)]
+    unusable = cast("ChatFormatModule", cast("object", SimpleNamespace()))
+    assert check_renders(facts, chat_format=unusable) == ["no_chat_template"]
+    assert check_renders([], chat_format=unusable) == []
+
+
+def _no_cap(budget: int) -> int:
+    return budget + 1
+
+
+def test_render_child_judges_rows_until_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches the process skipping ``ready``, a row's verdict, or the ``None`` stop."""
+    monkeypatch.setattr(non_thinking, "_cap_memory", _no_cap)
+    parent, child = multiprocessing.Pipe()
+    parent.send(_facts(tmp_path / "m.gguf", chat_template="shape:kwarg-gated"))
+    parent.send(None)
+    non_thinking._render_child(child, render_fakes.__name__, 7)
+    assert cast("object", parent.recv()) == ("ready", 8)
+    assert cast("object", parent.recv()) == "ok"
+    assert not parent.poll()
+
+
+@final
+class _StubbornProcess:
+    """A process that outlives ``terminate``."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def is_alive(self) -> bool:
+        return "kill" not in self.calls
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+
+    def join(self, timeout: float | None = None) -> None:
+        self.calls.append(f"join {timeout}")
+
+    def kill(self) -> None:
+        self.calls.append("kill")
+
+
+def test_stop_kills_a_process_that_ignores_terminate() -> None:
+    process = _StubbornProcess()
+    non_thinking._stop(cast("BaseProcess", cast("object", process)))
+    assert process.calls == ["terminate", "join 1", "kill", "join None"]
+
+
+def test_cap_memory_limits_the_address_space(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a cap that ignores what the process has already mapped."""
+    import psutil
+
+    calls: list[tuple[int, tuple[int, int]]] = []
+
+    def setrlimit(kind: int, limits: tuple[int, int]) -> None:
+        calls.append((kind, limits))
+
+    monkeypatch.setitem(sys.modules, "resource", SimpleNamespace(RLIMIT_AS=9, setrlimit=setrlimit))
+    mapped = cast("int", psutil.Process().memory_info().vms)
+    limit = non_thinking._cap_memory(2**20, platform="linux")
+    assert calls == [(9, (limit, limit))]
+    assert mapped + 2**20 <= limit < mapped + 2**20 + 64 * 2**20
+
+
+class _CArg(Protocol):
+    _obj: ctypes.Structure
+
+
+def _fake_kernel32(
+    calls: list[tuple[str, object]], *, job: int | None = 41, assigned: int = 1
+) -> Callable[..., SimpleNamespace]:
+    """A ``WinDLL`` stand-in: records each job call and answers as told."""
+
+    def create(attributes: None, name: None) -> int | None:
+        calls.append(("create", (attributes, name)))
+        return job
+
+    def set_information(handle: int, kind: int, info: object, size: int) -> int:
+        limits = cast("non_thinking._JobExtendedLimits", cast("_CArg", info)._obj)
+        basic = cast("non_thinking._JobBasicLimits", limits.BasicLimitInformation)
+        flags = cast("int", basic.LimitFlags)
+        memory = cast("int", limits.ProcessMemoryLimit)
+        calls.append(("set", (handle, kind, flags, memory, size == ctypes.sizeof(limits))))
+        return 1
+
+    def assign(handle: int, process: int) -> int:
+        calls.append(("assign", (handle, process)))
+        return assigned
+
+    def current() -> int:
+        return -1
+
+    def win_dll(name: str, *, use_last_error: bool) -> SimpleNamespace:
+        assert (name, use_last_error) == ("kernel32", True)
+        return SimpleNamespace(
+            CreateJobObjectW=create,
+            SetInformationJobObject=set_information,
+            AssignProcessToJobObject=assign,
+            GetCurrentProcess=current,
+        )
+
+    return win_dll
+
+
+def _win_error(code: int) -> OSError:
+    return OSError(code, "job call failed")
+
+
+def test_cap_memory_puts_the_process_in_a_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a wrong limit flag or class, a limit not set, or the process not assigned."""
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(ctypes, "WinDLL", _fake_kernel32(calls), raising=False)
+    limit = non_thinking._cap_memory(2**20, platform="win32")
+    assert calls == [
+        ("create", (None, None)),
+        ("set", (41, 9, 0x100, limit, True)),
+        ("assign", (41, -1)),
+    ]
+
+
+@pytest.mark.parametrize(("job", "assigned"), [(None, 1), (41, 0)])
+def test_cap_memory_raises_when_a_job_call_fails(
+    monkeypatch: pytest.MonkeyPatch, job: int | None, assigned: int
+) -> None:
+    calls: list[tuple[str, object]] = []
+    fake = _fake_kernel32(calls, job=job, assigned=assigned)
+    monkeypatch.setattr(ctypes, "WinDLL", fake, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+    monkeypatch.setattr(ctypes, "WinError", _win_error, raising=False)
+    with pytest.raises(OSError, match="job call failed"):
+        _ = non_thinking._cap_memory(2**20, platform="win32")
+
+
+# Project-written templates: each lays out every turn, then grows by ``N``.
+_TURNS_TEMPLATE = "{% for m in messages %}[{{ m['role'] }}]{{ m['content'] }}\n{% endfor %}"
+_GROWTH: dict[str, tuple[str, int]] = {
+    "repeat": ("{{ 'A' * N }}", 2_000_000_000),
+    "double": (
+        (
+            "{% set ns = namespace(s='A') %}{% for _ in range(N) %}{% set ns.s = ns.s ~ ns.s %}"
+            "{% endfor %}{{ ns.s }}"
+        ),
+        64,
+    ),
+    "center": ("{{ 'A' | center(N) }}", 2_000_000_000),
+    "join": ("{{ (['A' * 100000] * N) | join }}", 100_000),
+    "nested": (
+        (
+            "{% for a in range(N) %}{% for b in range(N) %}{% for c in range(N) %}x"
+            "{% endfor %}{% endfor %}{% endfor %}"
+        ),
+        100_000,
+    ),
+}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="reads POSIX child peak memory")
+def test_real_template_bounds(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """The installed template sandbox under the cap: every growth refused, every control ``ok``."""
+    pytest.importorskip("llama_cpp.llama_chat_format")
+    import resource
+
+    installed = sys.modules["llama_cpp.llama_chat_format"]
+    chat_format = cast("ChatFormatModule", cast("object", installed))
+    verdicts: dict[str, RenderOutcome] = {}
+    for name, (growth, big) in _GROWTH.items():
+        for size, label in ((big, name), (3, f"{name}-small")):
+            template = _TURNS_TEMPLATE + growth.replace("N", str(size))
+            facts = _facts(tmp_path / f"{label}.gguf", chat_template=template)
+            started = time.monotonic()
+            with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+                verdicts[label] = check_renders([facts], chat_format=chat_format)[0]
+            elapsed = time.monotonic() - started
+            _LOG.info("%s: %s in %.2f s", label, verdicts[label], elapsed)
+            assert elapsed < non_thinking.RENDER_START_TIMEOUT_S + non_thinking.RENDER_TIMEOUT_S
+    caps = [int(m.split("(")[1].split()[0]) for m in _logged(caplog, "render check process ready")]
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024
+    _LOG.info("caps: %s, children's peak: %d B", caps, peak)
+    assert verdicts == {
+        label: "template_error" if "-" not in label else "ok"
+        for name in _GROWTH
+        for label in (name, f"{name}-small")
+    }
+    assert peak <= max(caps)

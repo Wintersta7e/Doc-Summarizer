@@ -5,6 +5,7 @@
 Main entry point.
 """
 
+import multiprocessing
 import sys
 from pathlib import Path
 
@@ -26,6 +27,11 @@ if sys.stdout is None:
     sys.stdout = _NullWriter()
 if sys.stderr is None:
     sys.stderr = _NullWriter()
+
+# A frozen build starts helper processes through this executable; hand
+# them off before the app and its UI toolkit are imported.
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
 
 
 try:

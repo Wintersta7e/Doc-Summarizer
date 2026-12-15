@@ -13,25 +13,39 @@ plain-language message per reason code, naming the file and the next action.
 The model-file error and the context floor are the header reader's own objects,
 re-exported here and never defined a second time.
 
+The check renders its sentinel turns in a separate process capped in memory and
+time; the serve-time render runs in this process on the real conversation and
+is not bounded by it.
+
 The chat-format library is passed in by the caller, never imported here: the
 protocols below are the part of it this module uses.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal, Protocol, final
+import contextlib
+import ctypes
+import importlib
+import multiprocessing
+import sys
+from typing import TYPE_CHECKING, Literal, Protocol, cast, final
 
 from docsummarizer.gguf import N_CTX_FLOOR, IncompatibleModelError
-from docsummarizer.logger import log_info
+from docsummarizer.logger import log_info, log_warning
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from multiprocessing.connection import Connection, PipeConnection
+    from multiprocessing.process import BaseProcess
 
     from docsummarizer.gguf import GgufFacts
 
 __all__ = [
     "N_CTX_FLOOR",
     "REFUSAL_REASONS",
+    "RENDER_MEMORY_BUDGET_BYTES",
+    "RENDER_START_TIMEOUT_S",
+    "RENDER_TIMEOUT_S",
     "ChatFormatModule",
     "ChatPrompt",
     "Formatter",
@@ -42,6 +56,7 @@ __all__ = [
     "ThinkingOutputError",
     "build_chat_formatter",
     "check_render",
+    "check_renders",
     "refusal_message",
     "strip_reasoning",
 ]
@@ -323,6 +338,215 @@ def _render_verdict(facts: GgufFacts, chat_format: ChatFormatModule) -> RenderOu
     return "opens_reasoning" if _opens_reasoning(merged) else "merge_system"
 
 
+# A real template renders a few KB in milliseconds: the budget is far above
+# that and far below what a growing string reaches.
+RENDER_MEMORY_BUDGET_BYTES = 256 * 2**20
+# Per row, once the render process is ready.
+RENDER_TIMEOUT_S = 5.0
+# Starting the render process: the spawn, the main-module re-import and the
+# chat-format library's import.
+RENDER_START_TIMEOUT_S = 60.0
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x100
+
+
+@final
+class _JobBasicLimits(ctypes.Structure):
+    """Windows' ``JOBOBJECT_BASIC_LIMIT_INFORMATION``."""
+
+    _fields_ = (
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    )
+
+
+@final
+class _JobExtendedLimits(ctypes.Structure):
+    """Windows' ``JOBOBJECT_EXTENDED_LIMIT_INFORMATION``."""
+
+    _fields_ = (
+        ("BasicLimitInformation", _JobBasicLimits),
+        ("IoInfo", ctypes.c_uint64 * 6),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    )
+
+
+def _limit_job_memory(limit: int) -> None:
+    """Put this process in a Windows job that caps its committed memory at ``limit``.
+
+    Raises:
+        OSError: A job call failed.
+    """
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p)
+    kernel32.SetInformationJobObject.restype = ctypes.c_int
+    kernel32.SetInformationJobObject.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    )
+    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+    kernel32.AssignProcessToJobObject.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.GetCurrentProcess.argtypes = ()
+    info = _JobExtendedLimits(
+        BasicLimitInformation=_JobBasicLimits(LimitFlags=_JOB_OBJECT_LIMIT_PROCESS_MEMORY),
+        ProcessMemoryLimit=limit,
+    )
+    job = cast("int | None", kernel32.CreateJobObjectW(None, None))
+    if not job or not cast(
+        "int",
+        kernel32.SetInformationJobObject(
+            job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)
+        ),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    process = cast("int", kernel32.GetCurrentProcess())
+    if not cast("int", kernel32.AssignProcessToJobObject(job, process)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _cap_memory(budget: int, *, platform: str = sys.platform) -> int:
+    """Cap this process's memory at what it has mapped plus ``budget``; return the cap.
+
+    The trusted imports are mapped before the cap, so the budget bounds the
+    render alone.
+    """
+    import psutil
+
+    limit = cast("int", psutil.Process().memory_info().vms) + budget
+    if platform == "win32":
+        _limit_job_memory(limit)
+    else:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    return limit
+
+
+def _render_child(conn: Connection | PipeConnection, module_name: str, budget: int) -> None:
+    """The render process: import the library, cap memory, then judge each row sent.
+
+    A ``None`` row ends it. It logs nothing; a failure before ``ready`` ends
+    the process, which the parent reads as a dead render process.
+    """
+    module = cast("ChatFormatModule", cast("object", importlib.import_module(module_name)))
+    conn.send(("ready", _cap_memory(budget)))
+    while (facts := cast("GgufFacts | None", conn.recv())) is not None:
+        conn.send(_render_verdict(facts, module))
+
+
+_TIMED_OUT = "timeout"
+_EXITED = "process-exited"
+
+
+class _RenderProcessLostError(Exception):
+    """The render process timed out or exited; ``kind`` says which."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self.kind: str = kind
+
+
+def _exchange(conn: Connection | PipeConnection, message: object, timeout: float) -> object:
+    """Send ``message`` unless ``None``, then wait ``timeout`` for the reply.
+
+    Raises:
+        _RenderProcessLostError: No reply in time, or the process is gone.
+    """
+    try:
+        if message is not None:
+            conn.send(message)
+        if not conn.poll(timeout):
+            raise _RenderProcessLostError(_TIMED_OUT)
+        return cast("object", conn.recv())
+    except (EOFError, OSError) as exc:
+        raise _RenderProcessLostError(_EXITED) from exc
+
+
+def _stop(process: BaseProcess) -> None:
+    """End ``process``, by force when asking is not enough."""
+    if process.is_alive():
+        process.terminate()
+        process.join(1)
+    if process.is_alive():
+        process.kill()
+        process.join()
+
+
+def check_renders(
+    facts: Sequence[GgufFacts], *, chat_format: ChatFormatModule
+) -> list[RenderOutcome]:
+    """Judge each model file's template in a separate, memory- and time-capped process.
+
+    One call starts one render process for all its rows. A row that breaches
+    the cap, runs out of time or ends the process gets ``template_error``,
+    and a fresh process takes the remaining rows. Rows without a template get
+    ``no_chat_template`` and start no process.
+
+    Args:
+        facts: The model files' header facts.
+        chat_format: The loaded chat-format library, a module the render
+            process imports again by its name.
+
+    Returns:
+        One verdict per row, in order.
+
+    Raises:
+        ValueError: ``chat_format`` is not the module its name imports.
+    """
+    outcomes: list[RenderOutcome] = ["no_chat_template"] * len(facts)
+    pending = [row for row, item in enumerate(facts) if item.chat_template is not None]
+    if not pending:
+        return outcomes
+    name = cast("str | None", getattr(chat_format, "__name__", None))
+    if name is None or cast("object", sys.modules.get(name)) is not chat_format:
+        msg = "the chat-format library must be a module importable by its name"
+        raise ValueError(msg)
+    context = multiprocessing.get_context("spawn")
+    position = 0
+    while position < len(pending):
+        conn, child_conn = context.Pipe()
+        process = context.Process(
+            target=_render_child,
+            args=(child_conn, name, RENDER_MEMORY_BUDGET_BYTES),
+            daemon=True,
+        )
+        process.start()
+        child_conn.close()
+        try:
+            _, limit = cast("tuple[str, int]", _exchange(conn, None, RENDER_START_TIMEOUT_S))
+            log_info(f"render check process ready ({limit} B cap)")
+            while position < len(pending):
+                row = pending[position]
+                outcomes[row] = cast("RenderOutcome", _exchange(conn, facts[row], RENDER_TIMEOUT_S))
+                position += 1
+            with contextlib.suppress(OSError):
+                conn.send(None)
+            process.join(RENDER_TIMEOUT_S)
+        except _RenderProcessLostError as lost:
+            row = pending[position]
+            log_warning(f"render check stopped for row {row}: {lost.kind}")
+            outcomes[row] = "template_error"
+            position += 1
+        finally:
+            conn.close()
+            _stop(process)
+    return outcomes
+
+
 def check_render(
     facts: GgufFacts, *, chat_format: ChatFormatModule
 ) -> Literal["ok", "merge_system"]:
@@ -343,7 +567,7 @@ def check_render(
         IncompatibleModelError: ``no_chat_template``, ``template_error`` or
             ``opens_reasoning``.
     """
-    outcome = _render_verdict(facts, chat_format)
+    outcome = check_renders([facts], chat_format=chat_format)[0]
     if outcome in ("ok", "merge_system"):
         return outcome
     raise IncompatibleModelError(outcome)

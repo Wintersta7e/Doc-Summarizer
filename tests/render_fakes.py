@@ -10,10 +10,11 @@ it wherever the real library would go.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, NamedTuple
+import os
+from typing import TYPE_CHECKING, NamedTuple, NoReturn
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 _EVERY_ROLE = frozenset({"system", "user", "assistant"})
 _NO_SYSTEM = frozenset({"user", "assistant"})
@@ -32,6 +33,30 @@ _OPEN = _open("<think>")
 _CLOSED = _closed("<think>", "</think>")
 
 
+def _nothing() -> None:
+    """No work after the render."""
+
+
+def _allocate(size: int) -> Callable[[], None]:
+    """Work that allocates ``size`` bytes after the render."""
+
+    def allocate() -> None:
+        _ = bytearray(size)
+
+    return allocate
+
+
+def _spin() -> NoReturn:
+    """Work that never ends."""
+    while True:
+        pass
+
+
+def _exit_process() -> NoReturn:
+    """Work that ends the rendering process."""
+    os._exit(3)
+
+
 class Prompt(NamedTuple):
     """The rendered conversation."""
 
@@ -45,6 +70,7 @@ class Shape(NamedTuple):
     thinking_on: str  # The tail otherwise.
     shown: frozenset[str] = _EVERY_ROLE  # The roles the template renders.
     rejected: frozenset[str] = frozenset()  # The roles it raises on.
+    then: Callable[[], None] = _nothing  # What the template does once laid out.
 
     def render(self, messages: Sequence[Mapping[str, object]], *, thinking: bool) -> str:
         """Each shown turn as ``[role]content`` on its own line, then the tail.
@@ -60,6 +86,7 @@ class Shape(NamedTuple):
             for message in messages
             if message.get("role") in self.shown
         )
+        self.then()
         return turns + (self.thinking_on if thinking else self.thinking_off)
 
 
@@ -73,6 +100,11 @@ SHAPES: dict[str, Shape] = {
     "shape:drops-user": Shape(_CLOSED, _CLOSED, shown=_NO_USER),
     "shape:raises-always": Shape(_CLOSED, _CLOSED, rejected=_EVERY_ROLE),
     "shape:drops-system-open": Shape(_OPEN, _OPEN, shown=_NO_SYSTEM),
+    # Templates that turn hostile once the turns are laid out, and a control.
+    "shape:alloc": Shape(_CLOSED, _CLOSED, then=_allocate(1 << 30)),
+    "shape:alloc-small": Shape(_CLOSED, _CLOSED, then=_allocate(1 << 20)),
+    "shape:loop": Shape(_CLOSED, _CLOSED, then=_spin),
+    "shape:exit": Shape(_CLOSED, _CLOSED, then=_exit_process),
 }
 # The other reasoning markers, one open and one closed shape each.
 for _name, (_opener, _closer) in {
