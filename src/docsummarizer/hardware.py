@@ -77,11 +77,17 @@ _KIND_BY_GGML_TYPE = {_GGML_TYPE_GPU: KIND_DISCRETE, _GGML_TYPE_IGPU: KIND_INTEG
 
 
 def _ggml_library_names(platform: str) -> tuple[str, str]:
-    """The ggml libraries llama_cpp maps: the device registry, then the device calls."""
+    """The ggml libraries llama_cpp maps: the device registry, then the device calls.
+
+    On Linux these are the SONAME files ``libllama.so`` links against, so binding
+    them reuses the loaded copies: a staged set holds no unversioned name, and an
+    installed wheel's unversioned files are separate copies of the same library.
+    """
     if platform == "win32":
         return "ggml.dll", "ggml-base.dll"
-    suffix = "dylib" if platform == "darwin" else "so"
-    return f"libggml.{suffix}", f"libggml-base.{suffix}"
+    if platform == "darwin":
+        return "libggml.dylib", "libggml-base.dylib"
+    return "libggml.so.0", "libggml-base.so.0"
 
 
 @dataclass(frozen=True)
@@ -903,7 +909,7 @@ def _marker_path(config: Path, pid: int) -> Path:
     return config / f"{_MARKER_PREFIX}{pid}.json"
 
 
-def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
+def write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
     """Write JSON through a temp file and a rename, so no reader sees half a file.
 
     Raises:
@@ -928,7 +934,7 @@ def _write_marker(device: GpuDevice) -> Path | None:
     pid, create_time = process_identity()
     marker = _marker_path(config, pid)
     try:
-        _write_json_atomic(marker, {"pid": pid, "create_time": create_time, "device": device.name})
+        write_json_atomic(marker, {"pid": pid, "create_time": create_time, "device": device.name})
     except OSError as exc:
         log_warning(f"GPU in-flight marker not written ({type(exc).__name__}); call unguarded")
         return None
@@ -972,7 +978,7 @@ _GUARD_FILE = "gpu-guard.json"
 _NOT_SUSPENDED = GuardState(suspended=False, device=None)
 
 
-def _read_json_object(path: Path) -> dict[str, object] | None:
+def read_json_object(path: Path) -> dict[str, object] | None:
     """A JSON object file's contents; ``None`` (with a warning) for anything else."""
     try:
         data = cast("object", json.loads(path.read_bytes()))
@@ -993,7 +999,7 @@ def _dead_marker_devices(config: Path) -> tuple[list[Path], list[str | None]]:
     markers: list[Path] = []
     devices: list[str | None] = []
     for marker in sorted(config.glob(f"{_MARKER_PREFIX}*.json")):
-        data = _read_json_object(marker)
+        data = read_json_object(marker)
         if data is None:
             continue
         pid, create_time, device = data.get("pid"), data.get("create_time"), data.get("device")
@@ -1011,7 +1017,7 @@ def _check_guard(app_version: str) -> GuardState:
     if config is None:
         return _NOT_SUSPENDED
     guard_file = config / _GUARD_FILE
-    data = (_read_json_object(guard_file) if guard_file.exists() else None) or {}
+    data = (read_json_object(guard_file) if guard_file.exists() else None) or {}
     stored = data.get("device")
     state = _NOT_SUSPENDED
     if data.get("suspended_for") == app_version:
@@ -1021,7 +1027,7 @@ def _check_guard(app_version: str) -> GuardState:
         return state
     tripped = GuardState(suspended=True, device=devices[0])
     try:
-        _write_json_atomic(guard_file, {"suspended_for": app_version, "device": tripped.device})
+        write_json_atomic(guard_file, {"suspended_for": app_version, "device": tripped.device})
     except OSError as exc:
         log_warning(f"GPU guard trip not recorded ({type(exc).__name__}); markers kept")
         return tripped
@@ -1069,7 +1075,7 @@ def resume_gpu(report: HardwareReport, *, rearm: Callable[[], None]) -> bool:
     config = _config_dir()
     if config is not None:
         try:
-            _write_json_atomic(config / _GUARD_FILE, {"suspended_for": None, "device": None})
+            write_json_atomic(config / _GUARD_FILE, {"suspended_for": None, "device": None})
         except OSError as exc:
             log_warning(f"GPU guard reset not recorded ({type(exc).__name__})")
     rearm()

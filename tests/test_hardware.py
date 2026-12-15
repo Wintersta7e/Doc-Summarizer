@@ -569,12 +569,39 @@ def test_ggml_devices_against_fake_cdll(monkeypatch: pytest.MonkeyPatch, tmp_pat
     [
         ("win32", ("ggml.dll", "ggml-base.dll")),
         ("darwin", ("libggml.dylib", "libggml-base.dylib")),
-        ("linux", ("libggml.so", "libggml-base.so")),
+        ("linux", ("libggml.so.0", "libggml-base.so.0")),
     ],
 )
 def test_ggml_library_names_per_platform(platform: str, names: tuple[str, str]) -> None:
     """Catches macOS given the Linux names: the binding fails and its GPU is never seen."""
     assert hardware._ggml_library_names(platform) == names
+
+
+def test_ggml_devices_binds_linux_soname_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Catches the unversioned Linux names: a staged set holds only the SONAME files.
+
+    In an installed wheel the unversioned names are separate files, so binding them
+    maps a second ggml beside the one ``libllama.so`` loaded.
+    """
+    for name in ("libggml.so.0", "libggml-base.so.0", "libllama.so"):
+        _ = (tmp_path / name).write_bytes(b"")
+    ggml, base = _fake_ggml(props=True)
+    opened: list[str] = []
+
+    def cdll(path: str) -> SimpleNamespace:
+        if not Path(path).is_file():
+            raise OSError(path)
+        opened.append(Path(path).name)
+        return base if "base" in Path(path).name else ggml
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ctypes, "CDLL", cdll)
+    api = hardware.ggml_devices(tmp_path)
+    _LOG.info("opened: %s", opened)
+    assert opened == ["libggml.so.0", "libggml-base.so.0"]
+    assert api.count() == 2
 
 
 def test_ggml_devices_binds_installed_library() -> None:

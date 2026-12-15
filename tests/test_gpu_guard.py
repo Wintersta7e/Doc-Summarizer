@@ -166,7 +166,7 @@ def test_atomic_write_leaves_no_temp(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     target = tmp_path / "out" / "gpu-guard.json"
     target.parent.mkdir()
     payload: dict[str, object] = {"suspended_for": "9.9.9", "device": None}
-    hardware._write_json_atomic(target, payload)
+    hardware.write_json_atomic(target, payload)
     assert [p.name for p in target.parent.iterdir()] == [target.name]
     assert _read(target) == payload
 
@@ -175,7 +175,7 @@ def test_atomic_write_leaves_no_temp(monkeypatch: pytest.MonkeyPatch, tmp_path: 
 
     monkeypatch.setattr(Path, "replace", refuse)
     with pytest.raises(PermissionError):
-        hardware._write_json_atomic(target, {"suspended_for": None, "device": None})
+        hardware.write_json_atomic(target, {"suspended_for": None, "device": None})
     assert [p.name for p in target.parent.iterdir()] == [target.name]
     assert _read(target) == payload
 
