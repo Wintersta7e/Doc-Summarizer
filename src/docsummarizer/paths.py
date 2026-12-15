@@ -2,10 +2,10 @@
 """Platform-specific application data paths.
 
 Resolves the per-user app-data directory for DocSummarizer on each
-supported platform, then appends a caller-supplied subdirectory. Both
-`logger` and `model_manager` need this — keeping the platform logic
-here means a future tweak (e.g. honoring a `DOCSUMMARIZER_HOME` env
-var) only has to land in one place.
+supported platform, then appends a caller-supplied subdirectory. Every
+module that stores app data resolves it here, so the platform logic lives
+in one place. `model_files.resolve_models_dir` uses `app_data_dir("models")`
+as the default models folder.
 """
 
 import contextlib

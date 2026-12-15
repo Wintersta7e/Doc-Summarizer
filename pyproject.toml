@@ -195,7 +195,7 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 381 hits: a test's name states the behaviour it checks; a docstring that
+    # 385 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
     # 177 hits: an assert compares against the literal the behaviour must
@@ -331,10 +331,13 @@ containers = ["docsummarizer"]
 exhaustive = true
 # settings validates the saved output language through the summarizer's
 # normalize_language, and io_helpers writes the summarizer's result objects
-# into files, so both sit above model_manager. hardware reads model headers
+# into files, so both sit above model_manager. model_files lists the models
+# folder from the summarizer's records, in a layer of its own above them.
+# hardware reads model headers
 # through gguf, so gguf sits a layer below hardware.
 layers = [
     "ui | cli",
+    "model_files",
     "settings | io_helpers",
     "model_manager",
     "document_parser | provenance | language | hardware | acquisition | non_thinking",
@@ -354,6 +357,7 @@ source_modules = [
     "docsummarizer.io_helpers",
     "docsummarizer.language",
     "docsummarizer.logger",
+    "docsummarizer.model_files",
     "docsummarizer.model_manager",
     "docsummarizer.non_thinking",
     "docsummarizer.paths",
