@@ -39,6 +39,9 @@ dependencies = [
     "huggingface-hub>=1.21,<2",
     "tqdm>=4.68,<5",
     "psutil>=7.2,<8",
+    # Model download: the HTTP client and the OS certificate store.
+    "httpx>=0.28,<1",
+    "truststore>=0.10,<1",
     # The language classifier: scores the evaluation metrics now and detects a
     # document's language later.
     "py3langid>=0.4,<0.5",
@@ -77,6 +80,8 @@ dev = [
     # A CommonMark renderer: the export tests read a Markdown summary the way a
     # viewer would, to prove document text displays literally.
     "markdown-it-py==4.3.0",
+    # A throwaway certificate authority: the TLS failure tests' loopback certificates.
+    "trustme==1.2.1",
     # Mutation testing (scripts/mutation.py); runs on Linux and macOS only.
     "mutmut==3.8.1",
     # In the dev environment, so the git hooks' local steps see its tools.
@@ -195,13 +200,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 394 hits: a test's name states the behaviour it checks; a docstring that
+    # 444 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 180 hits: an assert compares against the literal the behaviour must
+    # 190 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 152 hits: white-box tests of module-private helpers and bridge state;
+    # 162 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -209,6 +214,7 @@ extend-ignore-names = [
 "src/docsummarizer/cli.py" = ["T201"]
 "scripts/**" = ["T201"]
 "src/docsummarizer/hardware.py" = ["PLR0913"]  # 2 hits: plan_compute, build_summarizer — the spec's contract signatures; later plans call them by keyword
+"src/docsummarizer/acquisition.py" = ["PLR0913"]  # 1 hit: import_file — the spec's contract signature; later plans call it by keyword
 # S603 (no option to say so): these files run fixed tool argv lists, never a shell.
 "scripts/check.py" = ["S603"]  # 1 hit
 "scripts/check_binary.py" = ["S603"]  # 1 hit: runs the binary it was asked to check
@@ -219,6 +225,7 @@ extend-ignore-names = [
 "tests/test_mutation_script.py" = ["S603"]  # 1 hit: git in a throwaway repository
 "tests/test_release_claims.py" = ["S603"]  # 2 hits: git ls-files in _tracked_files and in test_shebang_files_are_executable_in_git
 "tests/test_smoke.py" = ["S603"]  # 1 hit
+"tests/acquisition_fakes.py" = ["S603"]  # 1 hit: run_child starts this file's child modes with sys.executable
 "scripts/eval/run.py" = [
     "S603",  # 3 hits: fixed tool argv lists, never a shell
     # 37 hits: bootstrap() must pin sys.path and app data before any first-party
@@ -301,7 +308,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 186 hits: white-box tests of module-private helpers and bridge state; making
+# 198 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
