@@ -301,7 +301,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 183 hits: white-box tests of module-private helpers and bridge state; making
+# 184 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
@@ -332,7 +332,8 @@ exhaustive = true
 # settings validates the saved output language through the summarizer's
 # normalize_language, and io_helpers writes the summarizer's result objects
 # into files, so both sit above model_manager. model_files lists the models
-# folder from the summarizer's records, in a layer of its own above them.
+# folder from the summarizer's records and matches a saved file through
+# io_helpers, so it sits above both.
 # hardware reads model headers
 # through gguf, so gguf sits a layer below hardware.
 layers = [

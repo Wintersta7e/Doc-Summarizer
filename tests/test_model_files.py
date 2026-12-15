@@ -3,19 +3,28 @@
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import logging
 import os
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import pytest
 
 from docsummarizer import non_thinking
-from docsummarizer.model_files import list_models, resolve_models_dir
+from docsummarizer.model_files import (
+    Missing,
+    Resolved,
+    Unset,
+    list_models,
+    resolve_active_model,
+    resolve_models_dir,
+)
 from docsummarizer.model_manager import CATALOG, ModelConfig, ModelRecord
 from tests import render_fakes
 from tests.gguf_writer import write_model_gguf
+from tests.test_gguf import _dense
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -187,3 +196,152 @@ def test_resolve_models_dir(tmp_path: Path) -> None:
     chosen = tmp_path / "chosen"
     assert resolve_models_dir(str(chosen)) == chosen
     assert not chosen.exists()
+
+
+class _Case(NamedTuple):
+    """One resolution case.
+
+    ``@folder/`` and ``@outside/`` in ``saved`` stand for those folders;
+    ``row:<file>`` expects that file's listed row and ``missing-entry`` a
+    ``Missing`` carrying the saved id's catalog entry. A ``:cut`` file is truncated.
+    """
+
+    files: tuple[str, ...]
+    saved: str | None
+    expected: str
+    refusal: str | None = None
+    warnings: int = 0
+
+
+_RESOLUTION_CASES = [
+    pytest.param(
+        _Case(("test-model-old.gguf",), None, "row:test-model-old.gguf"), id="unset-retired-only"
+    ),
+    pytest.param(
+        _Case(("test-model-b.gguf", "test-model-old.gguf"), None, "row:test-model-old.gguf"),
+        id="unset-catalog-order",
+    ),
+    pytest.param(_Case(("other.gguf",), None, "unset"), id="unset-no-catalog-file"),
+    pytest.param(_Case((), "test-model-a", "missing-entry"), id="catalog-id-absent"),
+    pytest.param(_Case(("other.gguf",), "@folder/other.gguf", "row:other.gguf"), id="local-inside"),
+    pytest.param(_Case(("other.gguf",), "@outside/other.gguf", "missing"), id="local-outside"),
+    pytest.param(_Case((), "no-such-model", "missing", warnings=1), id="unknown-id"),
+    pytest.param(_Case((), "test-model-old", "missing", warnings=1), id="retired-id-absent"),
+    pytest.param(
+        _Case(("test-model-a.gguf:cut",), "test-model-a", "row:test-model-a.gguf", "incomplete"),
+        id="catalog-id-refused",
+    ),
+    pytest.param(
+        _Case(("test-model-b.gguf",), None, "row:test-model-b.gguf"), id="fallback-candidate"
+    ),
+]
+
+
+def _saved_value(saved: str | None, folder: Path, outside: Path) -> str | None:
+    for marker, base in (("@folder/", folder), ("@outside/", outside)):
+        if saved is not None and saved.startswith(marker):
+            return str(base / saved.removeprefix(marker))
+    return saved
+
+
+@pytest.mark.parametrize("case", _RESOLUTION_CASES)
+def test_resolve_active_model(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, case: _Case
+) -> None:
+    """Catches the three wrong resolutions, each failing its own case.
+
+    An unknown id returning ``Unset`` fails the id cases, non-retired-first
+    ordering the catalog-order case, a match by file name only the outside case.
+    """
+    folder = tmp_path / "models"
+    folder.mkdir()
+    outside = _model(tmp_path / "outside" / "other.gguf").parent
+    for name in case.files:
+        if name.endswith(":cut"):
+            _ = _dense(folder / name.removesuffix(":cut"), cut=1)
+        else:
+            _ = _model(folder / name)
+    rows = list_models(folder, _TEST_CATALOG, chat_format=None)
+    saved = _saved_value(case.saved, folder, outside)
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        result = resolve_active_model(saved, rows)
+    _LOG.info("resolution cases: %d", len(_RESOLUTION_CASES))
+    assert _RESOLUTION_CASES
+    match case.expected.partition(":"):
+        case ("row", _, file_name):
+            want = Resolved(next(row for row in rows if row.path.name == file_name))
+            assert want.record.refusal == case.refusal
+        case ("unset", _, _):
+            want = Unset()
+        case ("missing-entry", _, _):
+            want = Missing(cast("str", saved), next(e for e in _TEST_CATALOG if e.id == saved))
+        case _:
+            want = Missing(cast("str", saved), None)
+    assert result == want
+    assert len(_messages(caplog, containing="names no listed model")) == case.warnings
+
+
+@posix_only
+def test_local_active_model_survives_respelled_folder(tmp_path: Path) -> None:
+    """Catches a saved local path compared by spelling, not by file.
+
+    Plain string equality fails the ``..`` leg, ``normcase(abspath)`` the alias
+    leg, and a resolved saved value the link row (its target is outside).
+    """
+    folder = tmp_path / "Models"
+    _ = _model(folder / "MyModel.gguf")
+    target = _model(tmp_path / "outside" / "target.gguf")
+    (folder / "linked.gguf").symlink_to(target)
+    (tmp_path / "x").mkdir()
+    (tmp_path / "alias").symlink_to(folder, target_is_directory=True)
+    rows = list_models(folder, _TEST_CATALOG, chat_format=None)
+    local = {row.path.name: row for row in rows if row.config is None}
+    mine, linked = Resolved(local["MyModel.gguf"]), Resolved(local["linked.gguf"])
+    legs = {
+        "dot-dot, doubled separator": (f"{tmp_path}/x/../Models//MyModel.gguf", mine),
+        "folder alias": (str(tmp_path / "alias" / "MyModel.gguf"), mine),
+        "link row": (str(linked.record.path), linked),
+        "link target": (str(target), Missing(str(target), None)),
+    }
+    for label, (saved, expected) in legs.items():
+        assert resolve_active_model(saved, rows) == expected, label
+    _LOG.info("respelled legs: %d", len(legs))
+    assert legs
+    assert all(row.key == str(row.path) for row in local.values())
+
+
+def _short_name(path: Path) -> str:
+    """The path's 8.3 spelling; the path itself where the volume has none."""
+    if sys.platform == "win32":
+        buffer = ctypes.create_unicode_buffer(32768)
+        if cast("int", ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, len(buffer))):
+            return cast("str", buffer.value)
+    return str(path)
+
+
+@pytest.mark.windows
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows path spellings")
+def test_local_active_model_survives_windows_spellings(tmp_path: Path) -> None:
+    """Catches a comparison without ``normcase`` or without ``samefile``.
+
+    The upper-case leg needs ``normcase``, the 8.3 leg ``samefile``.
+    """
+    folder = tmp_path / "Models"
+    _ = _model(folder / "MyModel.gguf")
+    (tmp_path / "x").mkdir()
+    rows = list_models(folder, _TEST_CATALOG, chat_format=None)
+    mine = Resolved(next(row for row in rows if row.config is None))
+    legs = {
+        "dot-dot, doubled separator": f"{tmp_path}/x/../Models//MyModel.gguf",
+        "upper case, forward slashes": str(folder).upper().replace("\\", "/") + "/MyModel.gguf",
+    }
+    short = _short_name(folder)
+    if short != str(folder):
+        legs["8.3 name"] = short + "\\MyModel.gguf"
+    for label, saved in legs.items():
+        assert resolve_active_model(saved, rows) == mine, label
+    _LOG.info("respelled legs: %d", len(legs))
+    assert legs
+    assert mine.record.key == str(mine.record.path)
+    if "8.3 name" not in legs:
+        pytest.skip("8.3 names are off on this volume")
