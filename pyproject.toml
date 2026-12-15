@@ -193,13 +193,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 376 hits: a test's name states the behaviour it checks; a docstring that
+    # 377 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 175 hits: an assert compares against the literal the behaviour must
+    # 176 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 141 hits: white-box tests of module-private helpers and bridge state;
+    # 143 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -242,6 +242,12 @@ extend-ignore-names = [
     # 1 hit: summarize_structured — the spec's contract signature; later plans
     # call it by keyword (summarize takes the same options through it).
     "PLR0913",
+]
+"src/docsummarizer/non_thinking.py" = [
+    # 1 hit: the render check turns any failure of a model file's own chat
+    # template, out of memory included, into the template_error verdict; it
+    # keeps no message or traceback and logs nothing.
+    "BLE001",
 ]
 "src/docsummarizer/io_helpers.py" = [
     # 1 hit: summarize_item turns any failure of one input's summary or write
@@ -293,7 +299,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 74 hits: white-box tests of module-private helpers and bridge state; making
+# 175 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false

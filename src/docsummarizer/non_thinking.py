@@ -6,7 +6,9 @@ file's header and always called with thinking switched off; a template that
 rejects a system turn gets it folded into the first user turn. A completion
 that opens with a reasoning block loses that block before the text is used, and
 a completion that is nothing but reasoning, or leaves a block open, fails
-loudly instead of reaching a summary. A model file the app refuses gets one
+loudly instead of reaching a summary. Before a model loads, its template is
+rendered once with sentinel turns: one that still opens a reasoning block, or
+cannot lay out the user turn, is refused. A model file the app refuses gets one
 plain-language message per reason code, naming the file and the next action.
 The model-file error and the context floor are the header reader's own objects,
 re-exported here and never defined a second time.
@@ -17,7 +19,7 @@ protocols below are the part of it this module uses.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol, final
+from typing import TYPE_CHECKING, Literal, Protocol, final
 
 from docsummarizer.gguf import N_CTX_FLOOR, IncompatibleModelError
 from docsummarizer.logger import log_info
@@ -36,14 +38,30 @@ __all__ = [
     "FormatterFactory",
     "IncompatibleModelError",
     "NonThinkingFormatter",
+    "RenderOutcome",
     "ThinkingOutputError",
     "build_chat_formatter",
+    "check_render",
     "refusal_message",
     "strip_reasoning",
 ]
 
 _OPEN = "<think>"
 _CLOSE = "</think>"
+# Every reasoning block a template may open: (opener, closer).
+_REASONING_PAIRS = (
+    (_OPEN, _CLOSE),
+    ("<thinking>", "</thinking>"),
+    ("<|begin_of_thought|>", "<|end_of_thought|>"),
+    ("<|channel|>analysis", "<|end|>"),
+)
+# The render check's turns: fixed text, never a document's.
+_SYSTEM_SENTINEL = "DS-RENDER-CHECK-SYSTEM-1"
+_USER_SENTINEL = "DS-RENDER-CHECK-USER-2"
+_CHECK_TURNS = (
+    {"role": "system", "content": _SYSTEM_SENTINEL},
+    {"role": "user", "content": _USER_SENTINEL},
+)
 _CONTEXT_TOO_SHORT = "context_too_short"
 _NO_CHAT_TEMPLATE = "no_chat_template"
 _NEXT_ACTION = "Pick another model or use a catalog model."
@@ -104,10 +122,10 @@ def refusal_message(reason: str, file_name: str, *, trained_ctx: int | None = No
     return template.format(name=file_name, trained_ctx=trained_ctx, floor=N_CTX_FLOOR)
 
 
-def _left_open(text: str) -> bool:
-    """Whether ``text`` holds a ``<think>`` with no ``</think>`` after it."""
-    start = text.rfind(_OPEN)
-    return start >= 0 and _CLOSE not in text[start:]
+def _left_open(text: str, opener: str = _OPEN, closer: str = _CLOSE) -> bool:
+    """Whether the last ``opener`` in ``text`` has no ``closer`` after it."""
+    start = text.rfind(opener)
+    return start >= 0 and closer not in text[start + len(opener) :]
 
 
 def strip_reasoning(text: str) -> str:
@@ -261,3 +279,71 @@ def build_chat_formatter(
         stop_token_ids=[eos_id] if eos_id is not None else None,
     )
     return NonThinkingFormatter(base, merge_system=merge_system)
+
+
+RenderOutcome = Literal[
+    "ok", "merge_system", "no_chat_template", "template_error", "opens_reasoning"
+]
+
+
+def _render_sentinels(
+    facts: GgufFacts, chat_format: ChatFormatModule, *, merge_system: bool
+) -> str | None:
+    """The sentinel conversation as the template lays it out; ``None`` when that raises.
+
+    A third-party template can fail in any way, out of memory included, and
+    every failure is the same verdict, so nothing is logged or re-raised.
+    """
+    try:
+        formatter = build_chat_formatter(facts, merge_system=merge_system, chat_format=chat_format)
+        return formatter(messages=_CHECK_TURNS).prompt
+    except Exception:
+        return None
+
+
+def _opens_reasoning(prompt: str) -> bool:
+    """Whether the text after the first user sentinel ends inside a reasoning block."""
+    tail = prompt[prompt.find(_USER_SENTINEL) + len(_USER_SENTINEL) :]
+    return any(_left_open(tail, opener, closer) for opener, closer in _REASONING_PAIRS)
+
+
+def _render_verdict(facts: GgufFacts, chat_format: ChatFormatModule) -> RenderOutcome:
+    """Render the sentinel turns as served and judge the result; never raises."""
+    if facts.chat_template is None:
+        return "no_chat_template"
+    prompt = _render_sentinels(facts, chat_format, merge_system=False)
+    if prompt is not None:
+        if _USER_SENTINEL not in prompt:
+            return "template_error"
+        if _SYSTEM_SENTINEL in prompt:
+            return "opens_reasoning" if _opens_reasoning(prompt) else "ok"
+    merged = _render_sentinels(facts, chat_format, merge_system=True)
+    if merged is None or _SYSTEM_SENTINEL not in merged or _USER_SENTINEL not in merged:
+        return "template_error"
+    return "opens_reasoning" if _opens_reasoning(merged) else "merge_system"
+
+
+def check_render(
+    facts: GgufFacts, *, chat_format: ChatFormatModule
+) -> Literal["ok", "merge_system"]:
+    """Check that a model file's template serves non-thinking summaries.
+
+    The check renders through the same formatter the model is served with: a
+    system and a user turn, thinking forced off. A template that drops or
+    rejects the system turn passes when the folded turn renders cleanly.
+
+    Args:
+        facts: The model file's header facts.
+        chat_format: The loaded chat-format library.
+
+    Returns:
+        ``ok``, or ``merge_system`` when the system turn must be folded in.
+
+    Raises:
+        IncompatibleModelError: ``no_chat_template``, ``template_error`` or
+            ``opens_reasoning``.
+    """
+    outcome = _render_verdict(facts, chat_format)
+    if outcome in ("ok", "merge_system"):
+        return outcome
+    raise IncompatibleModelError(outcome)

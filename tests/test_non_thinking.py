@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The non-thinking module: the formatter, the reasoning-block guard and the refusal copy."""
+"""The non-thinking module: the formatter, the render check, the guard and the refusal copy."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import ast
 import dataclasses
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, final
+from typing import TYPE_CHECKING, NamedTuple, cast, final, get_args
 
 import pytest
 
@@ -17,11 +17,14 @@ from docsummarizer.non_thinking import (
     N_CTX_FLOOR,
     REFUSAL_REASONS,
     IncompatibleModelError,
+    RenderOutcome,
     ThinkingOutputError,
     build_chat_formatter,
+    check_render,
     refusal_message,
     strip_reasoning,
 )
+from tests import render_fakes
 from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
@@ -226,3 +229,103 @@ def test_reexports_are_the_gguf_objects() -> None:
         if isinstance(node, ast.ClassDef) and node.name == "IncompatibleModelError"
     ]
     assert defined == ["gguf.py"]
+
+
+# Each stand-in template shape and the verdict the render check gives it.
+_SHAPE_VERDICTS: list[tuple[str | None, RenderOutcome]] = [
+    ("shape:open-after-kwarg", "opens_reasoning"),
+    ("shape:closed", "ok"),
+    ("shape:kwarg-gated", "ok"),
+    ("shape:raises-on-system", "merge_system"),
+    ("shape:drops-system", "merge_system"),
+    (None, "no_chat_template"),
+]
+
+
+def test_render_check_shapes(tmp_path: Path) -> None:
+    """Catches the open-block test answering no, a missing merge retry, an unforced kwarg.
+
+    Each turns one verdict: ``open-after-kwarg`` reads ``ok``; ``raises-on-system``
+    and ``drops-system`` stop at ``template_error`` or ``ok``; ``kwarg-gated``
+    reads ``opens_reasoning``.
+    """
+    for index, (template, expected) in enumerate(_SHAPE_VERDICTS):
+        facts = _facts(tmp_path / f"m{index}.gguf", chat_template=template)
+        assert non_thinking._render_verdict(facts, render_fakes) == expected, template
+        if expected in {"ok", "merge_system"}:
+            assert check_render(facts, chat_format=render_fakes) == expected
+        else:
+            with pytest.raises(IncompatibleModelError) as caught:
+                _ = check_render(facts, chat_format=render_fakes)
+            assert caught.value.reason == expected
+
+    _LOG.info("render shapes: %d", len(_SHAPE_VERDICTS))
+    assert len(_SHAPE_VERDICTS) == 6
+
+
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        ("shape:drops-user", "template_error"),
+        ("shape:raises-always", "template_error"),
+        ("shape:no-such-shape", "template_error"),
+        ("shape:drops-system-open", "opens_reasoning"),
+        ("shape:open-thinking", "opens_reasoning"),
+        ("shape:closed-thinking", "ok"),
+        ("shape:open-thought", "opens_reasoning"),
+        ("shape:closed-thought", "ok"),
+        ("shape:open-analysis", "opens_reasoning"),
+        ("shape:closed-analysis", "ok"),
+    ],
+)
+def test_render_check_edges(tmp_path: Path, template: str, expected: RenderOutcome) -> None:
+    facts = _facts(tmp_path / "m.gguf", chat_template=template)
+    assert non_thinking._render_verdict(facts, render_fakes) == expected
+
+
+def _raised_reasons(tree: ast.Module) -> list[str]:
+    """Each ``IncompatibleModelError`` argument that is a string or a module string constant."""
+    constants: dict[str, str] = {}
+    for statement in tree.body:
+        if not isinstance(statement, ast.Assign | ast.AnnAssign):
+            continue
+        value = statement.value
+        if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
+            continue
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        constants |= {target.id: value.value for target in targets if isinstance(target, ast.Name)}
+    reasons: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        func = node.func
+        named = (isinstance(func, ast.Name) and func.id == "IncompatibleModelError") or (
+            isinstance(func, ast.Attribute) and func.attr == "IncompatibleModelError"
+        )
+        argument = node.args[0]
+        if named and isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+            reasons.append(argument.value)
+        elif named and isinstance(argument, ast.Name) and argument.id in constants:
+            reasons.append(constants[argument.id])
+    return reasons
+
+
+def test_every_raised_reason_has_copy() -> None:
+    """Catches a new refusal code raised or returned without copy."""
+    raised = {
+        path.name: _raised_reasons(ast.parse(path.read_text(encoding="utf-8")))
+        for path in sorted(_SRC.rglob("*.py"))
+    }
+    reasons = [reason for found in raised.values() for reason in found]
+    files = [name for name, found in raised.items() if found]
+    outcomes = cast("tuple[str, ...]", get_args(RenderOutcome))
+    refusals = [outcome for outcome in outcomes if outcome not in {"ok", "merge_system"}]
+    _LOG.info(
+        "raised reason literals: %d in %d files, render refusals: %d",
+        len(reasons),
+        len(files),
+        len(refusals),
+    )
+    assert reasons
+    assert refusals
+    assert sorted({*reasons, *refusals} - set(REFUSAL_REASONS)) == []
