@@ -2222,8 +2222,8 @@ def test_checks_inspect_unmeasured_catalog_file(
 def test_checks_inspect_hybrid_prints_state_total(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.delitem(sys.modules, "llama_cpp", raising=False)
-    monkeypatch.delitem(sys.modules, "llama_cpp.llama_chat_format", raising=False)
+    monkeypatch.setitem(sys.modules, "llama_cpp", None)
+    monkeypatch.setitem(sys.modules, "llama_cpp.llama_chat_format", None)
     model = _qwen35_hybrid(tmp_path / "hybrid.gguf")
     facts = inspect_gguf(model)
     assert facts.recurrent_state_bytes_per_layer is not None
