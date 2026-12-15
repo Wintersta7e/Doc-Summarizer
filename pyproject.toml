@@ -200,13 +200,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 445 hits: a test's name states the behaviour it checks; a docstring that
+    # 453 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
     # 191 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 160 hits: white-box tests of module-private helpers and bridge state;
+    # 191 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -308,7 +308,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 196 hits: white-box tests of module-private helpers and bridge state; making
+# 228 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
@@ -341,13 +341,16 @@ exhaustive = true
 # into files, so both sit above model_manager. model_files lists the models
 # folder from the summarizer's records and matches a saved file through
 # io_helpers, so it sits above both.
-# hardware reads model headers
-# through gguf, so gguf sits a layer below hardware.
+# native chooses the llama.cpp library set the
+# summarizer loads, reading the GPU crash guard in hardware, so it sits between
+# them. hardware reads model headers through gguf, so gguf sits a layer below
+# hardware.
 layers = [
     "ui | cli",
     "model_files",
     "settings | io_helpers",
     "model_manager",
+    "native",
     "document_parser | provenance | language | hardware | acquisition | non_thinking",
     "gguf",
     "logger",
@@ -367,6 +370,7 @@ source_modules = [
     "docsummarizer.logger",
     "docsummarizer.model_files",
     "docsummarizer.model_manager",
+    "docsummarizer.native",
     "docsummarizer.non_thinking",
     "docsummarizer.paths",
     "docsummarizer.provenance",
