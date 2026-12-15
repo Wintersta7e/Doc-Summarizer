@@ -397,7 +397,7 @@ def test_source_span_is_frozen() -> None:
 # --------------------------------------------------------------------------- #
 # Sentence boundaries without whitespace, and the span cap
 # --------------------------------------------------------------------------- #
-# Fullwidth punctuation and the Urdu full stop are escaped: they read as ASCII look-alikes.
+# Fullwidth punctuation and the Urdu full stop are escaped: they read as their ASCII twins.
 _BOUNDARY_CASES: list[tuple[str, list[str]]] = [
     # Full stops without a following space.
     (
