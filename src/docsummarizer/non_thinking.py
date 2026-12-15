@@ -1,24 +1,43 @@
 # SPDX-License-Identifier: MIT
 """Keep a model's step-by-step reasoning out of the summaries it writes.
 
-A completion that opens with a reasoning block loses that block before the
-text is used, and a completion that is nothing but reasoning, or leaves a block
-open, fails loudly instead of reaching a summary. A model file the app refuses
-gets one plain-language message per reason code, naming the file and the next
-action. The model-file error and the context floor are the header reader's own
-objects, re-exported here and never defined a second time.
+A model file's own chat template lays out every conversation, built from the
+file's header and always called with thinking switched off; a template that
+rejects a system turn gets it folded into the first user turn. A completion
+that opens with a reasoning block loses that block before the text is used, and
+a completion that is nothing but reasoning, or leaves a block open, fails
+loudly instead of reaching a summary. A model file the app refuses gets one
+plain-language message per reason code, naming the file and the next action.
+The model-file error and the context floor are the header reader's own objects,
+re-exported here and never defined a second time.
+
+The chat-format library is passed in by the caller, never imported here: the
+protocols below are the part of it this module uses.
 """
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Protocol, final
+
 from docsummarizer.gguf import N_CTX_FLOOR, IncompatibleModelError
 from docsummarizer.logger import log_info
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from docsummarizer.gguf import GgufFacts
 
 __all__ = [
     "N_CTX_FLOOR",
     "REFUSAL_REASONS",
+    "ChatFormatModule",
+    "ChatPrompt",
+    "Formatter",
+    "FormatterFactory",
     "IncompatibleModelError",
+    "NonThinkingFormatter",
     "ThinkingOutputError",
+    "build_chat_formatter",
     "refusal_message",
     "strip_reasoning",
 ]
@@ -26,6 +45,7 @@ __all__ = [
 _OPEN = "<think>"
 _CLOSE = "</think>"
 _CONTEXT_TOO_SHORT = "context_too_short"
+_NO_CHAT_TEMPLATE = "no_chat_template"
 _NEXT_ACTION = "Pick another model or use a catalog model."
 
 # One message per refusal code, in the order the codes are documented.
@@ -38,7 +58,7 @@ _REFUSAL_TEXT: dict[str, str] = {
     "not_a_language_model": (
         "{name} is not a text model, so it cannot write summaries. " + _NEXT_ACTION
     ),
-    "no_chat_template": (
+    _NO_CHAT_TEMPLATE: (
         "{name} has no chat template, so it cannot be given instructions. " + _NEXT_ACTION
     ),
     "template_error": "{name}'s chat template cannot lay out a conversation. " + _NEXT_ACTION,
@@ -132,3 +152,112 @@ def strip_reasoning(text: str) -> str:
         raise ThinkingOutputError(msg)
     log_info(f"stripped a leading reasoning block ({len(text) - len(result)} chars)")
     return result
+
+
+class ChatPrompt(Protocol):
+    """A rendered conversation."""
+
+    @property
+    def prompt(self) -> str:
+        """The text the model reads."""
+        ...
+
+
+class Formatter(Protocol):
+    """A chat template bound to its special tokens."""
+
+    def __call__(self, *, messages: Sequence[Mapping[str, object]], **kwargs: object) -> ChatPrompt:
+        """Lay out ``messages``; every other keyword is a template variable."""
+        ...
+
+
+class FormatterFactory(Protocol):
+    """Builds a formatter from a template and the tokens the header declares."""
+
+    def __call__(
+        self,
+        *,
+        template: str,
+        eos_token: str,
+        bos_token: str,
+        stop_token_ids: list[int] | None = None,
+    ) -> Formatter:
+        """A formatter for ``template``."""
+        ...
+
+
+class ChatFormatModule(Protocol):
+    """The loaded chat-format library: its template-driven formatter."""
+
+    @property
+    def Jinja2ChatFormatter(self) -> FormatterFactory:
+        """The formatter class, named as the library names it."""
+        ...
+
+
+def _fold_system_turn(messages: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    """``[system S, user U, …]`` as ``[user S + blank line + U, …]``; any other shape as is."""
+    match messages:
+        case [
+            {"role": "system", "content": str() as system_text},
+            {"role": "user", "content": str() as user_text} as user,
+            *rest,
+        ]:
+            return [{**user, "content": f"{system_text}\n\n{user_text}"}, *rest]
+        case _:
+            return messages
+
+
+@final
+class NonThinkingFormatter:
+    """A chat formatter that always renders with thinking switched off.
+
+    Attributes:
+        merge_system: Whether a leading system turn is folded into the first
+            user turn, for templates that reject or drop a system turn.
+    """
+
+    def __init__(self, base: Formatter, *, merge_system: bool) -> None:
+        """Wrap ``base``."""
+        self._base: Formatter = base
+        self.merge_system: bool = merge_system
+
+    def __call__(self, *, messages: Sequence[Mapping[str, object]], **kwargs: object) -> ChatPrompt:
+        """Render through the base formatter; ``enable_thinking`` is always ``False``.
+
+        The caller's list and turns are never changed; a fold builds a new list.
+        """
+        if self.merge_system:
+            messages = _fold_system_turn(messages)
+        return self._base(messages=messages, **{**kwargs, "enable_thinking": False})
+
+
+def build_chat_formatter(
+    facts: GgufFacts, *, merge_system: bool, chat_format: ChatFormatModule
+) -> NonThinkingFormatter:
+    """Build the formatter a model file is checked and served with.
+
+    The template and the special tokens are the ones the file's header
+    declares; ``bos_token`` is empty when it declares none.
+
+    Args:
+        facts: The model file's header facts.
+        merge_system: Whether to fold a system turn into the first user turn.
+        chat_format: The loaded chat-format library.
+
+    Returns:
+        The non-thinking formatter.
+
+    Raises:
+        IncompatibleModelError: ``no_chat_template`` — the header has no template.
+    """
+    if facts.chat_template is None:
+        raise IncompatibleModelError(_NO_CHAT_TEMPLATE)
+    eos_id = facts.eos_token_id
+    base = chat_format.Jinja2ChatFormatter(
+        template=facts.chat_template,
+        eos_token=facts.eos_token,
+        bos_token=facts.bos_token,
+        stop_token_ids=[eos_id] if eos_id is not None else None,
+    )
+    return NonThinkingFormatter(base, merge_system=merge_system)

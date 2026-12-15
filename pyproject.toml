@@ -184,13 +184,16 @@ extend-ignore-names = [
     "saveSummary", "savedFlash", "setAppearance", "setOutputLanguage", "setSummaryType", "setThreads",
     "settingsChanged", "statusChanged", "statusColor", "statusText", "summaryError", "summaryReady",
     "summaryType", "summaryTypeChanged", "summaryTypes", "toggleGpu", "unloadDocument", "urlToPath",
+    # 2 hits: the chat-format protocol's read-only member and its test stand-in
+    # carry the library's own attribute name.
+    "Jinja2ChatFormatter",
 ]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 374 hits: a test's name states the behaviour it checks; a docstring that
+    # 376 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
     # 175 hits: an assert compares against the literal the behaviour must
