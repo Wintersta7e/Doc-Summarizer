@@ -13,11 +13,20 @@ re-hashed at every launch; ``test_interrupted_hash_writes_no_sidecar`` catches
 a sidecar recorded for a hash that never finished or a file that changed under
 it; ``test_symlinked_catalog_file_gets_its_sidecar_beside_the_link`` catches a
 write through a link into the folder it points at.
+
+Repair: ``test_repair_resumes_a_smaller_download`` catches the app's own
+interrupted download fetched again from zero;
+``test_repair_never_adopts_a_symlink_or_a_foreign_file`` catches a link or a
+file the app did not download moved into the part and appended to;
+``test_swap_refused_keeps_part_and_completes_without_a_connection`` catches a
+refused replace that loses the verified part.
 """
 
 from __future__ import annotations
 
 import ast
+import errno
+import functools
 import hashlib
 import itertools
 import json
@@ -38,14 +47,17 @@ from docsummarizer.acquisition import (
     FileStatus,
     Sidecar,
     TransferProgress,
+    adopt_interrupted,
+    download,
     file_status,
     load_gate,
     partial_path,
     read_sidecar,
     sidecar_path,
+    swap_in,
     verify,
 )
-from tests.acquisition_fakes import entry_for, payload, refuse_connections, snapshot
+from tests.acquisition_fakes import FakeHub, entry_for, payload, refuse_connections, snapshot
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -479,3 +491,171 @@ def test_symlinked_catalog_file_gets_its_sidecar_beside_the_link(
     assert snapshot(elsewhere) == elsewhere_before
     assert list(elsewhere_before) == [target.name]
     assert file_status(models, _ENTRY, link) == "verified"
+
+
+_REPAIR = payload(_MIB, seed=7)
+_REPAIR_ENTRY = entry_for(_REPAIR)
+_PREFIX = 17
+
+
+def _serve(monkeypatch: pytest.MonkeyPatch, hub: FakeHub) -> None:
+    """Point downloads at ``hub``, past any proxy the host environment names."""
+    monkeypatch.setenv("HF_ENDPOINT", hub.url)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("all_proxy", raising=False)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+
+
+def _repair_files() -> dict[str, bytes]:
+    return {f"{_REPAIR_ENTRY.repo_id}/{_REPAIR_ENTRY.filename}": _REPAIR}
+
+
+def _with_sidecar(path: Path, source: str) -> None:
+    """A stale sidecar beside ``path`` naming ``source``: what an interrupted copy leaves."""
+    _ = sidecar_path(path).write_text(json.dumps(_valid_sidecar(source=source)), encoding="utf-8")
+
+
+def _unlocked_files(root: Path) -> dict[str, tuple[bytes, int]]:
+    """``snapshot`` without the part lock files, which any locked step leaves behind."""
+    return {name: data for name, data in snapshot(root).items() if not name.endswith(".lock")}
+
+
+def _fetch_repair(models: Path) -> Path:
+    return download(_REPAIR_ENTRY, models, on_progress=lambda _p: None, should_cancel=lambda: False)
+
+
+def test_repair_resumes_a_smaller_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    models = tmp_path / "models"
+    models.mkdir()
+    dest = models / _REPAIR_ENTRY.filename
+    _ = dest.write_bytes(_REPAIR[:_PREFIX])
+    _with_sidecar(dest, "download")
+    assert adopt_interrupted(_REPAIR_ENTRY, models, dest)
+    part = partial_path(_REPAIR_ENTRY, models)
+    assert not dest.exists()
+    assert not sidecar_path(dest).exists()
+    assert part.stat().st_size == _PREFIX
+    with FakeHub(_repair_files()) as hub:
+        _serve(monkeypatch, hub)
+        result = _fetch_repair(models)
+    ranges = [headers.get("range") for _, headers in hub.requests]
+    _LOG.info("Range headers: %s", ranges)
+    assert ranges == [f"bytes={_PREFIX}-"]
+    assert result == dest
+    assert file_status(models, _REPAIR_ENTRY, dest) == "verified"
+
+
+def _arrange_unadoptable(case: str, models: Path, elsewhere: Path) -> Path:
+    """A 17-byte prefix at the model's name that Repair must not adopt."""
+    dest = models / _REPAIR_ENTRY.filename
+    if case == "symlink":
+        target = elsewhere / "stored.gguf"
+        _ = target.write_bytes(_REPAIR[:_PREFIX])
+        try:
+            dest.symlink_to(target)
+        except OSError:
+            pytest.skip("this platform cannot create a symlink here")
+        _with_sidecar(dest, "download")
+        return dest
+    _ = dest.write_bytes(_REPAIR[:_PREFIX])
+    if case == "existing-sidecar":
+        _with_sidecar(dest, "existing")
+    return dest
+
+
+@pytest.mark.parametrize("case", ["symlink", "no-sidecar", "existing-sidecar"])
+def test_repair_never_adopts_a_symlink_or_a_foreign_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Catches a link renamed into the part, which the resume then appends through."""
+    models = tmp_path / "models"
+    models.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    dest = _arrange_unadoptable(case, models, elsewhere)
+    before, elsewhere_before = _unlocked_files(models), snapshot(elsewhere)
+    assert not adopt_interrupted(_REPAIR_ENTRY, models, dest)
+    assert (_unlocked_files(models), snapshot(elsewhere)) == (before, elsewhere_before)
+    with FakeHub(_repair_files()) as hub:
+        _serve(monkeypatch, hub)
+        result = _fetch_repair(models)
+    ranges = [headers.get("range") for _, headers in hub.requests]
+    _LOG.info("%s: Range headers %s", case, ranges)
+    assert ranges == [None]
+    assert result == partial_path(_REPAIR_ENTRY, models)
+    assert dest.read_bytes() == _REPAIR[:_PREFIX]
+    assert swap_in(_REPAIR_ENTRY, models) == dest
+    assert file_status(models, _REPAIR_ENTRY, dest) == "verified"
+    assert not dest.is_symlink()
+    assert snapshot(elsewhere) == elsewhere_before
+
+
+def _refuse_replace(error: OSError) -> Callable[..., NoReturn]:
+    def refuse(*_args: object, **_kwargs: object) -> NoReturn:
+        raise error
+
+    return refuse
+
+
+def test_swap_refused_keeps_part_and_completes_without_a_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models = tmp_path / "models"
+    models.mkdir()
+    dest = models / _REPAIR_ENTRY.filename
+    old = payload(_MIB, seed=8)
+    _ = dest.write_bytes(old)
+    part = partial_path(_REPAIR_ENTRY, models)
+    part.parent.mkdir()
+    _ = part.write_bytes(_REPAIR)
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "replace", _refuse_replace(PermissionError(errno.EACCES, "in use")))
+        with pytest.raises(AcquisitionError) as refused:
+            _ = swap_in(_REPAIR_ENTRY, models)
+    _LOG.info("refused swap -> %s", refused.value.kind)
+    assert refused.value.kind == "in_use"
+    assert (part.read_bytes(), dest.read_bytes()) == (_REPAIR, old)
+    attempts = refuse_connections(monkeypatch)
+    assert _fetch_repair(models) == part
+    _LOG.info("connections on the second click: %s", attempts)
+    assert attempts == []
+    assert swap_in(_REPAIR_ENTRY, models) == dest
+    assert file_status(models, _REPAIR_ENTRY, dest) == "verified"
+    assert not part.exists()
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ("no-part", "hash"),
+        ("short-part", "hash"),
+        ("swap-io", "folder"),
+        ("adopt-in-use", "in_use"),
+    ],
+)
+def test_repair_failures_touch_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str, expected: str
+) -> None:
+    models = tmp_path / "models"
+    models.mkdir()
+    dest = models / _REPAIR_ENTRY.filename
+    _ = dest.write_bytes(_REPAIR[:_PREFIX])
+    _with_sidecar(dest, "download")
+    part = partial_path(_REPAIR_ENTRY, models)
+    part.parent.mkdir()
+    if row in {"short-part", "swap-io"}:
+        _ = part.write_bytes(_REPAIR if row == "swap-io" else _REPAIR[:-1])
+    before = _unlocked_files(models)
+    if row == "swap-io":
+        monkeypatch.setattr(os, "replace", _refuse_replace(OSError(errno.EIO, "")))
+    elif row == "adopt-in-use":
+        monkeypatch.setattr(os, "replace", _refuse_replace(PermissionError(errno.EACCES, "")))
+    step: Callable[[], object] = functools.partial(swap_in, _REPAIR_ENTRY, models)
+    if row == "adopt-in-use":
+        step = functools.partial(adopt_interrupted, _REPAIR_ENTRY, models, dest)
+    with pytest.raises(AcquisitionError) as failure:
+        _ = step()
+    _LOG.info("%s -> %s", row, failure.value.kind)
+    assert failure.value.kind == expected
+    assert _unlocked_files(models) == before

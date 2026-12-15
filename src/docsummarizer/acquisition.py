@@ -1071,3 +1071,67 @@ def download(
                 _now() - started,
             )
         return _finish(entry, models_dir, part, digest)
+
+
+def _replace_error(path: Path, exc: OSError) -> AcquisitionError:
+    """``in_use`` when the OS refuses to replace a file someone holds open, else ``folder``."""
+    if isinstance(exc, PermissionError):
+        logger = get_logger()
+        logger.info("%s is in use; it was not replaced", path.name)
+        in_use: ErrorKind = "in_use"
+        return AcquisitionError(in_use)
+    return _folder_error(path, exc)
+
+
+def adopt_interrupted(entry: CatalogEntry, models_dir: Path, path: Path) -> bool:
+    """Move the app's own interrupted download at ``path`` into the part, so Repair resumes it.
+
+    Only a real file (never a link) smaller than the pin, whose sidecar says
+    the app downloaded it, with no part already there, is moved; its stale
+    sidecar goes with it. Anything else is left untouched and ``False``
+    returned. Raises ``AcquisitionError`` (``locked``, ``in_use``, ``folder``).
+    """
+    with _PartLock(models_dir, entry.sha256):
+        part = partial_path(entry, models_dir)
+        st = _stat_or_none(path, follow=False)
+        sidecar = read_sidecar(path)
+        if (
+            st is None
+            or stat.S_ISLNK(st.st_mode)
+            or st.st_size >= entry.size_bytes
+            or _stat_or_none(part, follow=False) is not None
+            or sidecar is None
+            or sidecar.source != "download"
+        ):
+            return False
+        try:
+            _ = path.replace(part)
+        except OSError as exc:
+            raise _replace_error(path, exc) from exc
+        sidecar_path(path).unlink(missing_ok=True)
+    logger = get_logger()
+    logger.info("%s: resuming the interrupted download at %d bytes", entry.filename, st.st_size)
+    return True
+
+
+def swap_in(entry: CatalogEntry, models_dir: Path, *, source: SidecarSource = "download") -> Path:
+    """Replace ``entry``'s file with the verified part that ``download`` left, and record it.
+
+    A link at the destination is replaced itself, never its target. A refused
+    replace keeps the part for the next attempt: ``in_use`` when the file is
+    held open, ``folder`` for any other refusal; ``hash`` when no complete
+    part is there. No ``OSError`` escapes.
+    """
+    dest = models_dir / entry.filename
+    with _PartLock(models_dir, entry.sha256):
+        part = partial_path(entry, models_dir)
+        try:
+            st = _stat_or_none(part, follow=True)
+            if st is None or st.st_size != entry.size_bytes:
+                missing: ErrorKind = "hash"
+                raise AcquisitionError(missing)
+            _ = part.replace(dest)
+            _ = _write_sidecar(dest, sha256=entry.sha256, source=source)
+        except OSError as exc:
+            raise _replace_error(dest, exc) from exc
+    return dest
