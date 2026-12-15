@@ -4,8 +4,10 @@
 The screens read one ``DownloadInfo`` map for the model being fetched or
 imported. A model file's status comes from one ``stat`` and its sidecar, the
 small JSON record a full hash leaves beside the file; status never hashes.
-Only ``verify`` (and the load gate, through it) reads a whole file. Every
-function takes the resolved ``models_dir``: this module reads no settings.
+Only ``verify`` (and the load gate, through it) reads a whole file. A
+resumable part is guarded by a sibling lock file, so a second window is
+refused at once instead of waiting. Every function takes the resolved
+``models_dir``: this module reads no settings.
 Catalog entries arrive as arguments, typed by ``CatalogEntry``.
 """
 
@@ -15,19 +17,22 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
+import sys
 import tempfile
 import time
 import typing
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, Self, TypedDict, TypeVar, cast
+from urllib.parse import urlsplit
 
 from docsummarizer.logger import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
 DownloadState = Literal[
     "missing",
@@ -425,3 +430,137 @@ def load_gate(
     if on_verifying is not None:
         on_verifying()
     return verify(entry, path, models_dir, on_progress=on_progress)
+
+
+# A lock on one byte of the lock file, refused at once when another handle
+# holds it, in this process or another. The OS drops it when its holder dies.
+if sys.platform == "win32":
+    import msvcrt
+
+    def _lock(fd: int) -> None:
+        _ = os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+    def _unlock(fd: int) -> None:
+        _ = os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _lock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _folder_error(path: Path, exc: OSError) -> AcquisitionError:
+    logger = get_logger()
+    logger.warning("The models folder refused %s: errno %s", path.name, exc.errno)
+    return AcquisitionError("folder")
+
+
+class _PartLock:
+    """Hold ``.partial/<stem>.lock``; a second holder is refused with ``locked`` at once.
+
+    The lock sits beside the part, never on it, so the part itself can be
+    renamed or deleted while the lock is held (Windows refuses both on a
+    locked file). The lock file is kept after release. Any other failure
+    (a share without locks, an unwritable folder) is ``folder``.
+    """
+
+    def __init__(self, models_dir: Path, stem: str) -> None:
+        """Name the lock for ``stem`` inside ``models_dir``, which must exist."""
+        self._path: Path = models_dir / ".partial" / f"{stem}.lock"
+        self._fd: int = -1
+
+    def __enter__(self) -> Self:
+        """Take the lock, or raise ``AcquisitionError`` (``locked`` or ``folder``)."""
+        try:
+            self._path.parent.mkdir(exist_ok=True)
+            fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError as exc:
+            raise _folder_error(self._path, exc) from exc
+        try:
+            _lock(fd)
+        except (BlockingIOError, PermissionError) as exc:
+            os.close(fd)
+            held: ErrorKind = "locked"
+            raise AcquisitionError(held) from exc
+        except OSError as exc:
+            os.close(fd)
+            raise _folder_error(self._path, exc) from exc
+        self._fd = fd
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        """Release the lock and close its handle."""
+        try:
+            _unlock(self._fd)
+        finally:
+            os.close(self._fd)
+
+
+_TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
+_DEFAULT_ENDPOINT = "https://huggingface.co"
+
+
+def is_offline() -> bool:
+    """Whether ``HF_HUB_OFFLINE`` forbids the network: 1, true, yes or on, in any case."""
+    return os.environ.get("HF_HUB_OFFLINE", "").strip().casefold() in _TRUE_WORDS
+
+
+def _endpoint() -> str:
+    """The download server: ``HF_ENDPOINT`` without a trailing slash, else the default."""
+    return os.environ.get("HF_ENDPOINT", "").rstrip("/") or _DEFAULT_ENDPOINT
+
+
+def download_host() -> str:
+    """The host name a download connects to, for the copy that names it."""
+    return urlsplit(_endpoint()).hostname or ""
+
+
+_Entry = TypeVar("_Entry", bound=CatalogEntry)
+
+
+def downloadable_entry(model_id: str, catalog: Sequence[_Entry]) -> _Entry | None:
+    """Return the catalog entry a download of ``model_id`` may fetch.
+
+    ``None`` for an id outside ``catalog`` or a retired entry: the refusal is
+    logged and nothing is opened, so a download's source is always a pinned
+    entry, never a name the caller made up.
+    """
+    entry = next((candidate for candidate in catalog if candidate.id == model_id), None)
+    if entry is not None and not entry.retired:
+        return entry
+    logger = get_logger()
+    logger.info(
+        "Download refused: %r is %s", model_id, "not in the catalog" if entry is None else "retired"
+    )
+    return None
+
+
+# Free space a download must leave behind, beyond the bytes it still needs.
+DISK_HEADROOM_BYTES = 256 * 1024 * 1024
+
+
+def disk_need(entry: CatalogEntry, models_dir: Path) -> tuple[int, int]:
+    """Return (bytes ``entry``'s download still needs plus headroom, bytes free in ``models_dir``).
+
+    A part no larger than the file counts as done; a larger one is discarded
+    by the transfer, so it counts as nothing.
+    """
+    part = _stat_or_none(partial_path(entry, models_dir), follow=True)
+    part_bytes = part.st_size if part is not None and part.st_size <= entry.size_bytes else 0
+    needed = entry.size_bytes - part_bytes + DISK_HEADROOM_BYTES
+    return needed, shutil.disk_usage(models_dir).free
+
+
+def delete_partial(entry: CatalogEntry, models_dir: Path) -> None:
+    """Delete ``entry``'s resumable part under its lock; ``locked`` if a transfer holds it.
+
+    The lock file stays.
+    """
+    with _PartLock(models_dir, entry.sha256):
+        partial_path(entry, models_dir).unlink(missing_ok=True)

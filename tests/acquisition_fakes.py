@@ -1,22 +1,28 @@
 # SPDX-License-Identifier: MIT
-"""Synthetic model bytes and catalog entries for the acquisition tests.
+"""Synthetic model bytes, catalog entries, guards and child processes for the acquisition tests.
 
 Every entry is a copy of the real catalog's first entry with a project-written
 name and the pin of the bytes the test wrote, so no real model is ever read.
+Run as a script, this file is a child process in one of ``main``'s modes.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import hashlib
+import os
 import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
+from docsummarizer.acquisition import _PartLock
 from docsummarizer.model_manager import CATALOG, ModelConfig
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-    from pathlib import Path
+    from collections.abc import Callable, Sequence
 
     import pytest
 
@@ -70,3 +76,35 @@ def entry_for(data: bytes, **changes: object) -> ModelConfig:
     }
     fields.update(changes)
     return dataclasses.replace(CATALOG[0], **fields)
+
+
+_SRC = Path(__file__).resolve().parents[1] / "src"
+
+
+def run_child(*args: str) -> subprocess.Popen[str]:
+    """Start this file as a child process in mode ``args[0]``; its stdout is a text pipe."""
+    env = {**os.environ, "PYTHONPATH": str(_SRC)}
+    return subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), *args],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+
+
+def main(argv: Sequence[str]) -> int:
+    """Run a child mode. ``hold-lock <models_dir> <stem>``: hold the part lock, say ``held``."""
+    mode, *rest = argv
+    if mode == "hold-lock":
+        models_dir, stem = rest
+        with _PartLock(Path(models_dir), stem):
+            _ = sys.stdout.write("held\n")
+            _ = sys.stdout.flush()
+            time.sleep(60)
+        return 0
+    msg = f"unknown child mode: {mode}"
+    raise SystemExit(msg)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
