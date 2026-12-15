@@ -32,6 +32,7 @@ from typing_extensions import override
 
 import docsummarizer
 from docsummarizer import language, model_manager, paths, provenance
+from docsummarizer.gguf import inspect_gguf
 from docsummarizer.model_manager import (
     SUMMARY_TYPE_BRIEF,
     SUMMARY_TYPE_DETAILED,
@@ -39,6 +40,9 @@ from docsummarizer.model_manager import (
     Summarizer,
 )
 from eval import cases, metrics, run
+from tests import render_fakes
+from tests.gguf_writer import write_model_gguf
+from tests.test_gguf import _qwen35_hybrid
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -2118,3 +2122,140 @@ def test_rescore_replays_a_detect_none_run(
     assert "replay mismatch" not in out
     assert code == 0
     assert run.read_results(_rescored(eval_dir)).header["detect"] == "none"
+
+
+def _fake_chat_format(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fake chat-format library where the runner imports it, re-imported by the child."""
+    pkg = types.ModuleType("llama_cpp")
+    pkg.__spec__ = importlib.util.spec_from_loader("llama_cpp", loader=None)
+    monkeypatch.setitem(sys.modules, "llama_cpp", pkg)
+    monkeypatch.setitem(sys.modules, "llama_cpp.llama_chat_format", render_fakes)
+
+
+def _inspected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **changed: object
+) -> tuple[Path, int]:
+    """A catalog-named dense header and its size; its measured row is its facts and ``changed``."""
+    _fake_chat_format(monkeypatch)
+    model = write_model_gguf(tmp_path / "test-model-a.gguf", chat_template="shape:ok")
+    facts = inspect_gguf(model)
+    entry = dataclasses.replace(
+        model_manager.CATALOG[0],
+        id="test-model-a",
+        filename=model.name,
+        size_bytes=facts.file_bytes,
+    )
+    monkeypatch.setattr(model_manager, "CATALOG", (entry,))
+    fields = (
+        "architecture",
+        "n_layer",
+        "attention_layers",
+        "kv_bytes_per_token_per_layer",
+        "recurrent_state_bytes_per_layer",
+        "output_tensor_bytes",
+        "n_vocab",
+        "trained_ctx",
+    )
+    values: dict[str, object] = dataclasses.asdict(facts)
+    row = {field: values[field] for field in fields}
+    monkeypatch.setitem(run._INSPECT_EXPECTED, facts.file_bytes, {**row, "render": "ok", **changed})
+    return model, facts.file_bytes
+
+
+def test_checks_inspect_matches_expected_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model, file_bytes = _inspected(tmp_path, monkeypatch)
+    code, out = _checked(tmp_path, capsys, "--checks", "inspect", "--model", str(model))
+    assert code == 0
+    assert f"file_bytes: {file_bytes}" in out
+    assert "architecture measured: yes" in out
+    assert "render: ok" in out
+    assert "expected row: match (9 fields)" in out
+    assert "catalog: test-model-a matches" in out
+    assert "inspected files: 1" in out
+    assert "shape:ok" not in out
+    assert "chat_template: 8 chars, sha256 " in out
+
+
+def test_checks_inspect_reports_mismatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Catches a comparison that never fails: one mismatch line per changed field."""
+    model, _ = _inspected(tmp_path, monkeypatch, n_layer=3, render="merge_system")
+    code, out = _checked(tmp_path, capsys, "--checks", "inspect", "--model", str(model))
+    assert code == 1
+    mismatches = [line for line in out.splitlines() if line.startswith("mismatch")]
+    assert mismatches == [
+        "mismatch n_layer: got 2, expected 3",
+        "mismatch render: got ok, expected merge_system",
+    ]
+    assert "expected row: match" not in out
+
+
+def test_checks_inspect_unmeasured_catalog_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _fake_chat_format(monkeypatch)
+    model = write_model_gguf(
+        tmp_path / "test-model-a.gguf", architecture="testarch", chat_template="shape:ok"
+    )
+    entry = dataclasses.replace(
+        model_manager.CATALOG[0],
+        id="test-model-a",
+        filename=model.name,
+        size_bytes=model.stat().st_size + 1,
+    )
+    monkeypatch.setattr(model_manager, "CATALOG", (entry,))
+    code, out = _checked(tmp_path, capsys, "--checks", "inspect", "--model", str(model))
+    assert code == 1
+    assert "architecture measured: no" in out
+    assert "expected row: none" in out
+    failures = [line for line in out.splitlines() if line.startswith("failure: catalog")]
+    size = model.stat().st_size
+    assert failures == [
+        "failure: catalog test-model-a: testarch is not measured",
+        f"failure: catalog test-model-a: {size} B, catalog says {size + 1} B",
+    ]
+
+
+def test_checks_inspect_hybrid_prints_state_total(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delitem(sys.modules, "llama_cpp", raising=False)
+    monkeypatch.delitem(sys.modules, "llama_cpp.llama_chat_format", raising=False)
+    model = _qwen35_hybrid(tmp_path / "hybrid.gguf")
+    facts = inspect_gguf(model)
+    assert facts.recurrent_state_bytes_per_layer is not None
+    assert facts.attention_layers is not None
+    total = facts.recurrent_state_bytes_per_layer * (facts.n_layer - facts.attention_layers)
+    code, out = _checked(tmp_path, capsys, "--checks", "inspect", "--model", str(model))
+    assert code == 0
+    assert total == 3840
+    assert f"recurrent state total: {total} B = 0.00 MiB" in out
+    assert "render: not checked (llama_cpp not installed)" in out
+    assert "catalog: not a catalog file" in out
+
+
+def test_checks_inspect_zero_files(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    for argv in (("--checks", "inspect"), ("--checks", "inspect", "--model", str(tmp_path / "x"))):
+        code, out = _checked(tmp_path, capsys, *argv)
+        assert code == 2, argv
+        assert "inspected files: 0" in out, argv
+
+
+def test_checks_inspect_refused_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, out = _checked(tmp_path, capsys, "--checks", "inspect", "--model", str(_gguf(tmp_path)))
+    assert code == 1
+    assert out.splitlines()[0].startswith("refused: ")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="POSIX permissions; root reads anything"
+)
+def test_checks_inspect_unreadable_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    model = write_model_gguf(tmp_path / "locked.gguf")
+    model.chmod(0)
+    code, out = _checked(tmp_path, capsys, "--checks", "inspect", "--model", str(model))
+    assert code == 1
+    assert out.startswith("failure: cannot read locked.gguf: ")

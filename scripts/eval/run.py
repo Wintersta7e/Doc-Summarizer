@@ -48,6 +48,7 @@ from typing_extensions import override
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 
+    from docsummarizer.gguf import GgufFacts
     from docsummarizer.hardware import ComputePlan
     from docsummarizer.model_manager import (
         ChatCompletionResponseChoice,
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
         SummaryPoint,
         _Request,
     )
+    from docsummarizer.non_thinking import ChatFormatModule
     from eval.cases import Case
     from eval.metrics import CaseScore, Target
 
@@ -1316,7 +1318,15 @@ def build_parser() -> argparse.ArgumentParser:
     _ = mode.add_argument(
         "--compare", type=Path, nargs=2, metavar=("B", "C"), help="candidate C against baseline B"
     )
-    _ = mode.add_argument("--checks", metavar="LIST", help="comma-separated checks to run")
+    _ = mode.add_argument(
+        "--checks",
+        metavar="LIST",
+        help=(
+            "comma-separated checks to run: runstats, budgets, inspect; re-run inspect"
+            " on each model file when an architecture is added and after every"
+            " llama-cpp-python version change"
+        ),
+    )
     _ = mode.add_argument(
         "--self-test",
         nargs="+",
@@ -2633,9 +2643,172 @@ def check_prompt_budgets(args: EvalArgs) -> int:
     return check_budgets(budget_rows(_model_prompt_counter(args.model)))
 
 
+# What each admitted architecture's header measured, keyed by the file's exact
+# size and labelled by the architecture alone.
+_INSPECT_EXPECTED: dict[int, dict[str, object]] = {
+    2_497_281_120: {
+        "architecture": "qwen3",
+        "n_layer": 36,
+        "attention_layers": 36,
+        "kv_bytes_per_token_per_layer": 4_096,
+        "recurrent_state_bytes_per_layer": 0,
+        "output_tensor_bytes": 319_065_600,
+        "n_vocab": 151_936,
+        "trained_ctx": 262_144,
+        "render": "ok",
+    },
+    2_740_937_888: {
+        "architecture": "qwen35",
+        "n_layer": 32,
+        "attention_layers": 8,
+        "kv_bytes_per_token_per_layer": 4_096,
+        "recurrent_state_bytes_per_layer": 2_195_456,
+        "output_tensor_bytes": 521_472_000,
+        "n_vocab": 248_320,
+        "trained_ctx": 262_144,
+        "render": "ok",
+    },
+    4_368_439_584: {
+        "architecture": "llama",
+        "n_layer": 32,
+        "attention_layers": 32,
+        "kv_bytes_per_token_per_layer": 4_096,
+        "recurrent_state_bytes_per_layer": 0,
+        "output_tensor_bytes": 107_520_000,
+        "n_vocab": 32_000,
+        "trained_ctx": 32_768,
+        "render": "merge_system",
+    },
+}
+_INSPECT_DIGEST_CHARS = 12
+_MIB = 1024 * 1024
+
+
+def _facts_lines(facts: GgufFacts) -> list[str]:
+    """One line per header fact; the chat template as its length and digest, never its text."""
+    values: dict[str, object] = asdict(facts)
+    template = facts.chat_template
+    if template is not None:
+        digest = hashlib.sha256(template.encode("utf-8")).hexdigest()[:_INSPECT_DIGEST_CHARS]
+        values["chat_template"] = f"{len(template)} chars, sha256 {digest}"
+    return [f"{name}: {value}" for name, value in values.items()]
+
+
+def _render_line(facts: GgufFacts) -> str | None:
+    """Print the template's verdict from the capped render check; ``None`` without the library."""
+    from docsummarizer.non_thinking import IncompatibleModelError, check_render
+
+    try:
+        module = importlib.import_module("llama_cpp.llama_chat_format")
+    except ImportError:
+        print("render: not checked (llama_cpp not installed)")
+        return None
+    chat_format = cast("ChatFormatModule", cast("object", module))
+    try:
+        verdict: str = check_render(facts, chat_format=chat_format)
+    except IncompatibleModelError as error:
+        verdict = f"refused {error.reason}"
+    print(f"render: {verdict}")
+    return verdict
+
+
+def _expected_mismatches(facts: GgufFacts, render: str | None) -> int:
+    """Print the file against the row measured for its size; the number of mismatches."""
+    expected = _INSPECT_EXPECTED.get(facts.file_bytes)
+    if expected is None:
+        print("expected row: none")
+        return 0
+    got: dict[str, object] = {**asdict(facts), "render": render}
+    compared = {
+        field: value for field, value in expected.items() if field != "render" or render is not None
+    }
+    mismatches = [
+        f"mismatch {field}: got {got[field]}, expected {value}"
+        for field, value in compared.items()
+        if got[field] != value
+    ]
+    for line in mismatches:
+        print(line)
+    if not mismatches:
+        print(f"expected row: match ({len(compared)} fields)")
+    return len(mismatches)
+
+
+def _catalog_failures(facts: GgufFacts, path: Path, *, measured: bool) -> int:
+    """Print a catalog file's checks: a measured architecture and the entry's size."""
+    from docsummarizer.model_manager import CATALOG
+
+    entry = next((entry for entry in CATALOG if entry.filename == path.name), None)
+    if entry is None:
+        print("catalog: not a catalog file")
+        return 0
+    failures: list[str] = []
+    if not measured:
+        failures.append(f"failure: catalog {entry.id}: {facts.architecture} is not measured")
+    if facts.file_bytes != entry.size_bytes:
+        failures.append(
+            f"failure: catalog {entry.id}: {facts.file_bytes} B, catalog says {entry.size_bytes} B"
+        )
+    for line in failures:
+        print(line)
+    if not failures:
+        print(f"catalog: {entry.id} matches")
+    return len(failures)
+
+
+def check_inspect(args: EvalArgs) -> int:
+    """One model file's header and template against what its architecture measured when admitted.
+
+    It reads the header only: no weights, no context. Re-run it on each model
+    file when an architecture is added and after every llama-cpp-python
+    version change, since either can change what the reader or the template
+    library reports.
+    """
+    from docsummarizer.gguf import IncompatibleModelError, inspect_gguf
+
+    if args.model is None or not args.model.is_file():
+        print("inspect: needs --model <gguf>")
+        print("inspected files: 0")
+        return 2
+    try:
+        facts = inspect_gguf(args.model)
+    except IncompatibleModelError as error:
+        print(f"refused: {error.reason}")
+        print("inspected files: 1")
+        return 1
+    except OSError as error:
+        print(f"failure: cannot read {args.model.name}: {error.strerror}")
+        return 1
+    for line in _facts_lines(facts):
+        print(line)
+    measured = all(
+        value is not None
+        for value in (
+            facts.attention_layers,
+            facts.kv_bytes_per_token_per_layer,
+            facts.recurrent_state_bytes_per_layer,
+        )
+    )
+    print(f"architecture measured: {'yes' if measured else 'no'}")
+    render = _render_line(facts)
+    problems = _expected_mismatches(facts, render)
+    problems += _catalog_failures(facts, args.model, measured=measured)
+    state = facts.recurrent_state_bytes_per_layer
+    if state and facts.attention_layers is not None:
+        total = state * (facts.n_layer - facts.attention_layers)
+        print(
+            f"recurrent state total: {total} B = {total / _MIB:.2f} MiB"
+            ' (compare llama.cpp\'s "RS buffer size" at n_seq_max 1)'
+        )
+    print("inspected files: 1")
+    refused = render is not None and render.startswith("refused")
+    return 1 if problems or refused else 0
+
+
 CHECKS: dict[str, Callable[[EvalArgs], int]] = {
     "runstats": check_runstats,
     "budgets": check_prompt_budgets,
+    "inspect": check_inspect,
 }
 
 
