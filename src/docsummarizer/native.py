@@ -12,16 +12,19 @@ from __future__ import annotations
 
 import ctypes
 import importlib
+import importlib.metadata
+import json
 import os
 import sys
 import threading
 import typing
+from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal, cast
+from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
 
 from docsummarizer import __version__, hardware
-from docsummarizer.logger import log_info
+from docsummarizer.logger import log_error, log_info, log_warning
 from docsummarizer.paths import app_data_dir
 
 if TYPE_CHECKING:
@@ -329,25 +332,363 @@ def _decide() -> _Decision:
     return _Decision(SET_CPU, reason, ignored, None)
 
 
+# The environment variables that steer llama.cpp's loading; the native line
+# names the ones that are set, never their values.
+_LIB_PATH_ENV: Final = "LLAMA_CPP_LIB_PATH"
+_NATIVE_ENV: Final = (
+    _LIB_PATH_ENV,
+    "MTMD_CPP_LIB",
+    "CUDA_PATH",
+    "HIP_PATH",
+    "GGML_VK_VISIBLE_DEVICES",
+    "VK_DRIVER_FILES",
+    "VK_ICD_FILENAMES",
+    NATIVE_SET_ENV,
+)
+# ggml's device types that are GPUs (discrete, integrated), as hardware counts them.
+_GPU_DEVICE_TYPES: Final = (1, 2)
+_AUDITED_PREFIXES: Final = ("ggml", "llama", "libggml", "libllama", "vulkan", "libvulkan")
+_OWNED_PREFIXES: Final = ("ggml", "llama", "libggml", "libllama")
+_MAPS_FIELDS: Final = 6
+_FIRST_MODULE_GUESS: Final = 1024
+
+
+class _LlamaModule(Protocol):
+    """The parts of ``llama_cpp`` the selector reads."""
+
+    __version__: str
+    __file__: str | None
+
+    def llama_supports_gpu_offload(self) -> bool:
+        """Whether the loaded library can offload to a GPU."""
+        ...
+
+
+def _load_library(path: Path) -> object:
+    return ctypes.CDLL(str(path))
+
+
+def _import_llama_cpp() -> ModuleType:
+    return importlib.import_module("llama_cpp")
+
+
+def _count_gpu_devices(lib_dir: Path) -> int:
+    api = hardware.ggml_devices(lib_dir)
+    return sum(1 for index in range(api.count()) if api.kind(index) in _GPU_DEVICE_TYPES)
+
+
+def _parse_proc_maps(text: str) -> list[Path]:
+    """The files mapped into a process, once each, from ``/proc/<pid>/maps``."""
+    seen: dict[str, None] = {}
+    for line in text.splitlines():
+        fields = line.split(maxsplit=_MAPS_FIELDS - 1)
+        if len(fields) == _MAPS_FIELDS and fields[-1].startswith("/"):
+            seen[fields[-1]] = None
+    return [Path(name) for name in seen]
+
+
+def _windows_module_paths() -> list[Path]:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    enum_modules = kernel32.K32EnumProcessModules
+    enum_modules.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.HMODULE),
+        wintypes.DWORD,
+        wintypes.LPDWORD,
+    ]
+    enum_modules.restype = wintypes.BOOL
+    file_name = kernel32.GetModuleFileNameW
+    file_name.argtypes = [wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
+    file_name.restype = wintypes.DWORD
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    process = cast("int", kernel32.GetCurrentProcess())
+    needed = wintypes.DWORD(0)
+    count = _FIRST_MODULE_GUESS
+    while True:
+        handles = (wintypes.HMODULE * count)()
+        listed = cast(
+            "int", enum_modules(process, handles, ctypes.sizeof(handles), ctypes.byref(needed))
+        )
+        if not listed:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if needed.value <= ctypes.sizeof(handles):
+            break
+        count = needed.value // ctypes.sizeof(wintypes.HMODULE)
+    buffer = ctypes.create_unicode_buffer(32768)
+    # The condition fills the buffer before the path is read from it.
+    return [
+        Path(cast("str", buffer.value))
+        for index in range(needed.value // ctypes.sizeof(wintypes.HMODULE))
+        if cast("int", file_name(cast("int | None", handles[index]), buffer, len(buffer)))
+    ]
+
+
+def _loaded_module_paths() -> list[Path]:
+    if sys.platform == "win32":
+        return _windows_module_paths()
+    if sys.platform != "linux":
+        return []
+    return _parse_proc_maps(Path("/proc/self/maps").read_text(encoding="utf-8", errors="replace"))
+
+
+def _installed_version() -> str | None:
+    try:
+        return importlib.metadata.version("llama-cpp-python")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
 @dataclass
 class _NativeState:
-    """The process's one selection, or its one failure, under one lock."""
+    """The process's one selection and its module, or its one failure, under one lock."""
 
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
-    selection: NativeSelection | None = None
+    loaded: tuple[NativeSelection, ModuleType] | None = None
     error: NativeLoadError | None = None
     root: Path | None = None
-    module: ModuleType | None = None
 
     def reset(self) -> None:
         """Forget the selection, as a fresh process would."""
         with self.lock:
-            self.selection = None
+            self.loaded = None
             self.error = None
             self.root = None
-            self.module = None
 
 
 _STATE = _NativeState()
 # Test support: every test that selects starts from a fresh process.
 _reset_native_state = _STATE.reset
+
+
+@dataclass(frozen=True)
+class _Chosen:
+    """What a mode decided, before the audit and the native line."""
+
+    set: LibSet
+    reason: LibReason
+    lib_dir: Path
+    module: ModuleType
+    gpu_device_count: int
+    lib_path_overwritten: bool = False
+    override_ignored: bool = False
+
+
+def _import_or_fail(reason: NativeLoadReason) -> ModuleType:
+    """Import ``llama_cpp``; whatever the import raises becomes ``reason``."""
+    try:
+        return _import_llama_cpp()
+    except Exception as exc:
+        raise NativeLoadError(reason) from exc
+
+
+def _point_lib_path(lib_dir: Path, inherited: str | None) -> bool:
+    """Point llama_cpp at ``lib_dir``; whether a different inherited value was replaced."""
+    os.environ[_LIB_PATH_ENV] = str(lib_dir)
+    return inherited is not None and inherited != str(lib_dir)
+
+
+def _check_staged_version(root: Path) -> None:
+    """Refuse a staged root built for another llama-cpp-python than the installed one."""
+    try:
+        staged: str | None = (root / VERSION_RECORD).read_text(encoding="utf-8").strip()
+        problem = "is empty" if not staged else None
+    except FileNotFoundError:
+        staged, problem = None, "is missing"
+    except OSError as exc:
+        staged, problem = None, f"is unreadable ({type(exc).__name__})"
+    installed = _installed_version()
+    if problem is None and staged != installed:
+        problem = f"says {staged}, installed is {installed}"
+    if problem is not None:
+        log_warning(f"Staged {VERSION_RECORD} {problem}")
+        raise NativeLoadError(ERROR_STAGED_VERSION_MISMATCH)
+
+
+def _load_cpu_set(lib_dir: Path) -> ModuleType:
+    """Preload and import a CPU set; either failing is ``import-failed``."""
+    try:
+        _ = _load_library(lib_dir / LLAMA_LIB_NAME)
+    except OSError as exc:
+        raise NativeLoadError(ERROR_IMPORT_FAILED) from exc
+    return _import_or_fail(ERROR_IMPORT_FAILED)
+
+
+def _load_vulkan(lib_dir: Path, sentinel: Path) -> tuple[ModuleType, int] | None:
+    """Preload, import and enumerate the V set; ``None`` when the preload fails (row 7).
+
+    Raises:
+        NativeLoadError: The import or the enumeration failed after the preload
+            (``vulkan-import-failed``); the sentinel stays, so the next launch
+            takes C.
+    """
+    try:
+        _ = _load_library(lib_dir / LLAMA_LIB_NAME)
+    except OSError:
+        sentinel.unlink(missing_ok=True)
+        return None
+    module = _import_or_fail(ERROR_VULKAN_IMPORT_FAILED)
+    try:
+        count = _count_gpu_devices(lib_dir)
+    except (OSError, AttributeError) as exc:
+        raise NativeLoadError(ERROR_VULKAN_IMPORT_FAILED) from exc
+    sentinel.unlink(missing_ok=True)
+    return module, count
+
+
+def _choose_set(root: Path) -> _Chosen:
+    """Frozen and staged mode: decide, then load only the chosen set (rows 1-8)."""
+    decision = _decide()
+    inherited = os.environ.get(_LIB_PATH_ENV)
+    chosen_set, reason = decision.set, decision.reason
+    if chosen_set == SET_VULKAN and decision.sentinel is not None:
+        lib_dir = root / SET_DIRS[SET_VULKAN]
+        overwritten = _point_lib_path(lib_dir, inherited)
+        loaded = _load_vulkan(lib_dir, decision.sentinel)
+        if loaded is not None:
+            module, count = loaded
+            return _Chosen(
+                chosen_set,
+                reason,
+                lib_dir,
+                module,
+                count,
+                lib_path_overwritten=overwritten,
+                override_ignored=decision.override_ignored,
+            )
+        chosen_set, reason = SET_CPU, REASON_VULKAN_LOAD_FAILED
+    lib_dir = root / SET_DIRS[chosen_set]
+    overwritten = _point_lib_path(lib_dir, inherited)
+    return _Chosen(
+        chosen_set,
+        reason,
+        lib_dir,
+        _load_cpu_set(lib_dir),
+        0,
+        lib_path_overwritten=overwritten,
+        override_ignored=decision.override_ignored,
+    )
+
+
+def _choose_source() -> _Chosen:
+    """Source mode: the installed package as it loads itself, after the guard."""
+    suspended = hardware.gpu_guard_check(_app_version()).suspended
+    module = _import_or_fail(ERROR_IMPORT_FAILED)
+    inherited = os.environ.get(_LIB_PATH_ENV)
+    if inherited is not None:
+        lib_dir = Path(inherited)
+    else:
+        lib_dir = Path(cast("_LlamaModule", cast("object", module)).__file__ or ".").parent / "lib"
+    try:
+        count = _count_gpu_devices(lib_dir)
+    except (OSError, AttributeError) as exc:
+        log_warning(f"GPU devices not counted ({type(exc).__name__}); reporting 0")
+        count = 0
+    reason = REASON_GPU_GUARD if suspended else REASON_SOURCE
+    return _Chosen(SET_SOURCE, reason, lib_dir, module, count)
+
+
+def _normalized(path: Path) -> Path:
+    return Path(os.path.normcase(path.resolve()))
+
+
+def _audit(lib_dir: Path) -> tuple[Path, ...]:
+    """The ggml, llama and Vulkan modules mapped; a ggml or llama one elsewhere refuses."""
+    home = _normalized(lib_dir)
+    modules = tuple(
+        path for path in _loaded_module_paths() if path.name.lower().startswith(_AUDITED_PREFIXES)
+    )
+    for path in modules:
+        owned = path.name.lower().startswith(_OWNED_PREFIXES)
+        if owned and not _normalized(path).is_relative_to(home):
+            raise NativeLoadError(ERROR_AUDIT_FOREIGN_MODULE)
+    return modules
+
+
+def _select(set_root: Path | None) -> tuple[NativeSelection, ModuleType]:
+    if set_root is not None:
+        _check_staged_version(set_root)
+        chosen = _choose_set(set_root)
+    elif getattr(sys, "frozen", False):
+        chosen = _choose_set(Path(cast("str", getattr(sys, "_MEIPASS", ""))) / "llama_cpp")
+    else:
+        chosen = _choose_source()
+    api = cast("_LlamaModule", cast("object", chosen.module))
+    selection = NativeSelection(
+        set=chosen.set,
+        reason=chosen.reason,
+        lib_dir=chosen.lib_dir,
+        version=api.__version__,
+        modules=_audit(chosen.lib_dir),
+        gpu_device_count=chosen.gpu_device_count,
+        env_set=tuple(name for name in _NATIVE_ENV if name in os.environ),
+        gpu_offload=bool(api.llama_supports_gpu_offload()),
+    )
+    record = {
+        "set": selection.set,
+        "reason": selection.reason,
+        "version": selection.version,
+        "lib_dir": str(selection.lib_dir),
+        "module_count": len(selection.modules),
+        "modules": [str(path) for path in selection.modules],
+        "gpu_device_count": selection.gpu_device_count,
+        "gpu_offload": selection.gpu_offload,
+        "env_set": list(selection.env_set),
+        "lib_path_overwritten": chosen.lib_path_overwritten,
+        "override_ignored": chosen.override_ignored,
+    }
+    log_info(NATIVE_LOG_PREFIX + json.dumps(record, sort_keys=True))
+    return selection, chosen.module
+
+
+def _selected(set_root: Path | None) -> tuple[NativeSelection, ModuleType]:
+    with _STATE.lock:
+        cached = _STATE.loaded is not None or _STATE.error is not None
+        if cached and set_root is not None and set_root != _STATE.root:
+            message = f"library set already selected from {_STATE.root}, not {set_root}"
+            raise ValueError(message)
+        if _STATE.error is not None:
+            raise _STATE.error
+        if _STATE.loaded is not None:
+            return _STATE.loaded
+        _STATE.root = set_root
+        try:
+            _STATE.loaded = _select(set_root)
+        except NativeLoadError as exc:
+            log_error(f"native-selection failed: {exc.reason}")
+            _STATE.error = exc
+            raise
+        return _STATE.loaded
+
+
+def select_native(set_root: Path | None = None) -> NativeSelection:
+    """Choose, load and audit this process's llama.cpp library set, once.
+
+    A bundled app picks among its own sets; ``set_root`` picks among staged
+    sets there; otherwise the installed package loads as it is. The first
+    call's result, or its failure, is the answer for the rest of the process:
+    a set that started loading is never swapped for another.
+
+    Args:
+        set_root: A staged root holding the set directories and the version
+            record; ``None`` for the bundle or the installed package.
+
+    Returns:
+        The selection, logged once as the native line.
+
+    Raises:
+        NativeLoadError: No set could be loaded; raised again on every call.
+        ValueError: ``set_root`` differs from the root already selected from.
+    """
+    return _selected(set_root)[0]
+
+
+def load_llama_cpp() -> ModuleType:
+    """The ``llama_cpp`` module of this process's library set.
+
+    Returns:
+        The module ``select_native`` imported.
+
+    Raises:
+        NativeLoadError: No set could be loaded.
+    """
+    return _selected(None)[1]
