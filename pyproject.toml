@@ -206,7 +206,7 @@ extend-ignore-names = [
     # 194 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 201 hits: white-box tests of module-private helpers and bridge state;
+    # 203 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -225,6 +225,7 @@ extend-ignore-names = [
 "tests/test_mutation_script.py" = ["S603"]  # 1 hit: git in a throwaway repository
 "tests/test_release_claims.py" = ["S603"]  # 2 hits: git ls-files in _tracked_files and in test_shebang_files_are_executable_in_git
 "tests/test_smoke.py" = ["S603"]  # 1 hit
+"tests/test_native_crash.py" = ["S603"]  # 1 hit: _launch starts a child script it wrote with sys.executable
 "tests/acquisition_fakes.py" = ["S603"]  # 1 hit: run_child starts this file's child modes with sys.executable
 "scripts/eval/run.py" = [
     "S603",  # 3 hits: fixed tool argv lists, never a shell
@@ -308,7 +309,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 238 hits: white-box tests of module-private helpers and bridge state; making
+# 240 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
