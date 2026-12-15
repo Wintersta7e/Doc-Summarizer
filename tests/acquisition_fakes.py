@@ -13,6 +13,7 @@ import hashlib
 import os
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -23,6 +24,7 @@ from typing import TYPE_CHECKING, NoReturn, Self, cast
 
 from typing_extensions import override
 
+from docsummarizer import acquisition
 from docsummarizer.acquisition import CatalogEntry, _PartLock, download
 from docsummarizer.model_manager import CATALOG, ModelConfig
 
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     import pytest
+    import trustme
 
 
 def refuse_connections(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -101,6 +104,18 @@ def hub_path(entry: CatalogEntry, revision: str | None = None) -> str:
     return f"/{entry.repo_id}/resolve/{revision or entry.revision}/{entry.filename}"
 
 
+def trust_ca(monkeypatch: pytest.MonkeyPatch, ca: trustme.CA) -> None:
+    """Make the transfer's own OS-store context trust ``ca`` too; the client stays the real one."""
+    real = acquisition._ssl_context
+
+    def context() -> ssl.SSLContext:
+        ctx = real()
+        ca.configure_trust(ctx)
+        return ctx
+
+    monkeypatch.setattr(acquisition, "_ssl_context", context)
+
+
 _UNIT = 64 * 1024
 _RANGE = re.compile(r"bytes=(\d+)-")
 
@@ -120,10 +135,17 @@ class FakeHub:
     ``missing_revision`` is a revision answered 404; ``throttle`` sleeps after
     each unit; ``stall_before_headers`` holds the first GET's answer until
     ``release()`` or ``close()``.
+
+    With ``tls`` the hub speaks HTTPS with that certificate; a client that
+    refuses it costs the hub only that connection.
     """
 
-    def __init__(self, files: dict[str, bytes]) -> None:
+    def __init__(self, files: dict[str, bytes], tls: trustme.LeafCert | None = None) -> None:
         """Serve ``files`` on a free loopback port once entered; every switch off."""
+        context: ssl.SSLContext | None = None
+        if tls is not None:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.configure_cert(context)
         self.files: dict[str, bytes] = files
         self.ignore_range: bool = False
         self.total_override: int | None = None
@@ -138,7 +160,7 @@ class FakeHub:
         self.bytes_served: int = 0
         self._released: threading.Event = threading.Event()
         self._bodies: int = 0
-        self._server: _HubServer = _HubServer(self)
+        self._server: _HubServer = _HubServer(self, context)
         self._thread: threading.Thread = threading.Thread(
             target=self._server.serve_forever, daemon=True
         )
@@ -146,7 +168,8 @@ class FakeHub:
     @property
     def url(self) -> str:
         """The endpoint tests put in ``HF_ENDPOINT``."""
-        return f"http://127.0.0.1:{self._server.server_address[1]}"
+        scheme = "http" if self._server.context is None else "https"
+        return f"{scheme}://127.0.0.1:{self._server.server_address[1]}"
 
     def __enter__(self) -> Self:
         """Start serving."""
@@ -227,13 +250,40 @@ class FakeHub:
 class _HubServer(ThreadingHTTPServer):
     daemon_threads: bool = True
 
-    def __init__(self, hub: FakeHub) -> None:
+    def __init__(self, hub: FakeHub, context: ssl.SSLContext | None) -> None:
         super().__init__(("127.0.0.1", 0), _HubHandler)
         self.hub: FakeHub = hub
+        self.context: ssl.SSLContext | None = context
+
+    @override
+    def get_request(self) -> tuple[socket.socket, object]:
+        """Accept a connection; with TLS, leave its handshake to the connection's own thread.
+
+        A handshake here would run on the serving thread, where one client
+        that never completes it would hold up every other.
+        """
+        sock, address = cast("tuple[socket.socket, object]", super().get_request())
+        if self.context is None:
+            return sock, address
+        return self.context.wrap_socket(
+            sock, server_side=True, do_handshake_on_connect=False
+        ), address
+
+    @override
+    def finish_request(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
+    ) -> None:
+        """On the connection's thread: finish a TLS handshake, then answer.
+
+        A refused handshake raises here and ends in ``handle_error``.
+        """
+        if isinstance(request, ssl.SSLSocket):
+            request.do_handshake()
+        super().finish_request(request, client_address)
 
     @override
     def handle_error(self, request: object, client_address: object) -> None:
-        """Stay quiet: a client that hangs up mid-body is what several tests do."""
+        """Stay quiet: a client that hangs up mid-body or refuses the certificate is a test case."""
         _ = (request, client_address)
 
 

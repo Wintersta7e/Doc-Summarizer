@@ -15,10 +15,17 @@ catches a token or netrc reaching the request; ``test_server_behaviour``'s
 ``test_disk_precheck_refuses_before_connecting`` catches a disk check moved after
 the request; ``test_transfer_client_trusts_the_os_store`` catches a client built
 without the OS certificate store.
+
+Connect failures are told apart by exception type over loopback HTTPS with
+generated certificates: ``test_connect_failures_are_classified`` catches a
+refused certificate or host retried as a dropped connection, and
+``test_no_tls_bypass`` catches a second client or one that skips verification.
 """
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import errno
 import functools
 import hashlib
@@ -26,14 +33,18 @@ import itertools
 import logging
 import shutil
 import socket
+import ssl
 import sys
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, NoReturn
 
+import httpcore
 import httpx
 import pytest
+import trustme
 import truststore
 
 from docsummarizer import acquisition
@@ -61,10 +72,10 @@ from tests.acquisition_fakes import (
     payload,
     refuse_connections,
     run_child,
+    trust_ca,
 )
 
 if TYPE_CHECKING:
-    import ssl
     from collections.abc import Callable
 
     from docsummarizer.acquisition import TransferProgress
@@ -218,7 +229,12 @@ def _files(data: bytes, entry: ModelConfig = _BIG_ENTRY) -> dict[str, bytes]:
 
 def _use(monkeypatch: pytest.MonkeyPatch, hub: FakeHub) -> None:
     """Point downloads at ``hub``, past any proxy the host environment names."""
-    monkeypatch.setenv("HF_ENDPOINT", hub.url)
+    _point_at(monkeypatch, hub.url)
+
+
+def _point_at(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    """Point downloads at ``url``, past any proxy the host environment names."""
+    monkeypatch.setenv("HF_ENDPOINT", url)
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("all_proxy", raising=False)
@@ -669,6 +685,171 @@ def test_retries_and_revision_fallback(
     else:
         assert len(connects) == 5
     assert waits == ([2.0, 4.0, 8.0, 16.0] if row in {"503x4-then-206", "connect-timeout"} else [])
+
+
+# Per row: the kind and reason raised, the connections made, the retry waits.
+_CONNECT_ROWS: dict[str, tuple[str, str, int, list[float]]] = {
+    "tls-expired": ("tls", "clock", 1, []),
+    "tls-not-yet-valid": ("tls", "clock", 1, []),
+    "tls-untrusted": ("tls", "unverified", 1, []),
+    "closed-port": ("unreachable", "", 2, [2.0]),
+    "patched-resolver": ("unreachable", "", 2, [2.0]),
+}
+_CLOCK_ROWS = frozenset({"tls-expired", "tls-not-yet-valid"})
+
+
+def _leaf(row: str, ca: trustme.CA) -> trustme.LeafCert:
+    """A loopback certificate from ``ca``: expired, not yet valid, or valid now."""
+    now = datetime.now(UTC)
+    if row == "tls-expired":
+        return ca.issue_cert(
+            "127.0.0.1", not_before=now - timedelta(days=10), not_after=now - timedelta(days=1)
+        )
+    if row == "tls-not-yet-valid":
+        return ca.issue_cert(
+            "127.0.0.1", not_before=now + timedelta(days=1), not_after=now + timedelta(days=10)
+        )
+    return ca.issue_cert("127.0.0.1")
+
+
+def _lookup_fails(*_args: object, **_kwargs: object) -> NoReturn:
+    raise socket.gaierror(socket.EAI_NONAME, "name lookup refused by the test")
+
+
+def _endpoint_for(row: str, stack: contextlib.ExitStack, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Set ``row``'s failure up and return the endpoint that meets it."""
+    if row.startswith("tls-"):
+        ca = trustme.CA()
+        hub = stack.enter_context(FakeHub(_files(_BIG), tls=_leaf(row, ca)))
+        if row in _CLOCK_ROWS:
+            trust_ca(monkeypatch, ca)
+        return hub.url
+    if row == "closed-port":
+        # Bound and never listening: refused, and no other process can take the port meanwhile.
+        sock = stack.enter_context(socket.socket())
+        sock.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{sock.getsockname()[1]}"
+    monkeypatch.setattr(socket, "getaddrinfo", _lookup_fails)
+    return "http://test-host.invalid"
+
+
+@pytest.mark.parametrize("row", list(_CONNECT_ROWS))
+def test_connect_failures_are_classified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str
+) -> None:
+    """A refused certificate fails at once; a refused port or a failed lookup gets one retry.
+
+    Catches the chain walked through ``__cause__`` alone (every row ends
+    ``network`` after 5 attempts) and a reason read from the message instead of
+    the certificate error's code (``tls-expired`` and ``tls-untrusted`` give the
+    same reason).
+    """
+    if row in _CLOCK_ROWS and sys.platform == "win32":
+        pytest.skip("Windows reports its own store's untrusted root for a test CA")
+    models = _models(tmp_path)
+    waits: list[float] = []
+
+    def record_wait(seconds: float, *_rest: object) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(acquisition, "_wait", record_wait)
+    attempts: list[tuple[str, int]] = []
+    real_connect = socket.create_connection
+
+    def spy(
+        address: tuple[str, int],
+        timeout: float | None = None,
+        source_address: tuple[str, int] | None = None,
+    ) -> socket.socket:
+        attempts.append(address)
+        return real_connect(address, timeout, source_address)
+
+    with contextlib.ExitStack() as stack:
+        _point_at(monkeypatch, _endpoint_for(row, stack, monkeypatch))
+        monkeypatch.setattr(socket, "create_connection", spy)
+        with pytest.raises(AcquisitionError) as failure:
+            _ = _fetch(_BIG_ENTRY, models)
+    kind, reason = failure.value.kind, failure.value.reason
+    _LOG.info("%s: %d attempts, waits %s -> %s/%s", row, len(attempts), waits, kind, reason)
+    expected_kind, expected_reason, expected_attempts, expected_waits = _CONNECT_ROWS[row]
+    assert (kind, reason) == (expected_kind, expected_reason)
+    assert len(attempts) == expected_attempts
+    assert waits == expected_waits
+    assert not partial_path(_BIG_ENTRY, models).exists()
+
+
+def _cert_error(code: int) -> ssl.SSLCertVerificationError:
+    error = ssl.SSLCertVerificationError(1, "certificate verify failed")
+    error.verify_code = code
+    return error
+
+
+def _chained(error: BaseException) -> httpx.ConnectError:
+    """Wrap ``error`` as a refused connect arrives: httpcore keeps it as context, not cause."""
+    inner = httpcore.ConnectError("connect failed")
+    inner.__context__ = error
+    inner.__suppress_context__ = True
+    outer = httpx.ConnectError("connect failed")
+    outer.__cause__ = inner
+    return outer
+
+
+def _cyclic() -> OSError:
+    """An error whose context chain loops back to itself."""
+    first = OSError(errno.ECONNRESET, "")
+    second = OSError(errno.ECONNABORTED, "")
+    first.__context__ = second
+    second.__context__ = first
+    return first
+
+
+_PLATFORM_CASES: list[tuple[str, BaseException, tuple[str, str] | None]] = [
+    ("openssl 9 not yet valid", _cert_error(9), ("tls", "clock")),
+    ("openssl 10 expired", _cert_error(10), ("tls", "clock")),
+    ("windows 0x800B0101 expired", _cert_error(0x800B0101), ("tls", "clock")),
+    ("openssl 18 self-signed", _cert_error(18), ("tls", "unverified")),
+    ("openssl 20 unknown issuer", _cert_error(20), ("tls", "unverified")),
+    ("openssl 64 wrong address", _cert_error(64), ("tls", "unverified")),
+    ("windows 0x800B0109 untrusted root", _cert_error(0x800B0109), ("tls", "unverified")),
+    ("windows 0x800B010F wrong name", _cert_error(0x800B010F), ("tls", "unverified")),
+    ("refused", ConnectionRefusedError(errno.ECONNREFUSED, ""), ("unreachable", "")),
+    ("lookup", socket.gaierror(socket.EAI_NONAME, ""), ("unreachable", "")),
+    ("network unreachable", OSError(errno.ENETUNREACH, ""), None),
+    ("looping chain", _cyclic(), None),
+]
+
+
+def test_tls_branch_reads_the_platform_code() -> None:
+    """Each certificate code maps to its reason; refusals and failed lookups to ``unreachable``.
+
+    The Windows codes are what Windows reports through the OS certificate store,
+    and this is their only check: a test CA cannot be made trusted there.
+    """
+    results: dict[str, tuple[str, str] | None] = {}
+    for label, error, _ in _PLATFORM_CASES:
+        classified = acquisition._classify(_chained(error))
+        results[label] = None if classified is None else (classified.kind, classified.reason)
+        _LOG.info("%s -> %s", label, results[label])
+    assert results
+    assert results == {label: expected for label, _, expected in _PLATFORM_CASES}
+
+
+def test_no_tls_bypass() -> None:
+    source = Path(acquisition.__file__).read_text(encoding="utf-8")
+    calls = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)]
+    clients = [call for call in calls if ast.unparse(call.func) == "httpx.Client"]
+    bypasses = [
+        ast.unparse(call)
+        for call in calls
+        for keyword in call.keywords
+        if keyword.arg == "verify"
+        and isinstance(keyword.value, ast.Constant)
+        and keyword.value.value is False
+    ]
+    _LOG.info("%d calls; %d httpx.Client; verify=False: %s", len(calls), len(clients), bypasses)
+    assert calls
+    assert len(clients) == 1
+    assert bypasses == []
 
 
 def test_wait_ends_at_once_on_cancel() -> None:

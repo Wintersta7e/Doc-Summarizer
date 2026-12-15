@@ -649,6 +649,44 @@ class _MissingRevisionError(AcquisitionError):
         super().__init__("http")
 
 
+# Certificate codes that mean the clock is off: OpenSSL's not-yet-valid (9) and
+# expired (10), and Windows' CERT_E_EXPIRED, which truststore reports there.
+_TLS_CLOCK_CODES = frozenset({9, 10, 0x800B0101})
+_CONNECT_CAUSES = (ssl.SSLCertVerificationError, socket.gaierror, ConnectionRefusedError)
+
+
+def _connect_cause(exc: httpx.ConnectError) -> BaseException | None:
+    """Return the certificate, lookup or refusal error behind ``exc``, else ``None``.
+
+    Each link is followed through ``__cause__``, or ``__context__`` when there
+    is no cause: httpcore keeps the OS error as context. Only types are read.
+    """
+    seen: set[int] = set()
+    link: BaseException | None = exc
+    while link is not None and id(link) not in seen:
+        if isinstance(link, _CONNECT_CAUSES):
+            return link
+        seen.add(id(link))
+        link = link.__cause__ if link.__cause__ is not None else link.__context__
+    return None
+
+
+def _classify(exc: httpx.ConnectError) -> AcquisitionError | None:
+    """``tls`` for a refused certificate, ``unreachable`` for a refused port or failed lookup.
+
+    ``None`` leaves every other connect failure to the ``network`` retries.
+    """
+    cause = _connect_cause(exc)
+    if isinstance(cause, ssl.SSLCertVerificationError):
+        reason: TlsReason = "clock" if cause.verify_code in _TLS_CLOCK_CODES else "unverified"
+        logger = get_logger()
+        logger.warning("Certificate refused: tls/%s, verify_code %d", reason, cause.verify_code)
+        return AcquisitionError("tls", reason)
+    if cause is None:
+        return None
+    return AcquisitionError("unreachable")
+
+
 def _accept(response: httpx.Response, entry: CatalogEntry, part_bytes: int) -> int:
     """Return the offset ``response``'s body starts at, or raise before a byte is written.
 
@@ -862,6 +900,8 @@ def _run_attempt(transfer: _Transfer, url: str) -> None:
     if transfer.cancelled:
         raise AcquisitionCancelledError
     failure = failures[0] if failures else None
+    if isinstance(failure, httpx.ConnectError) and (classified := _classify(failure)) is not None:
+        raise classified from failure
     if isinstance(failure, httpx.TransportError):
         raise _RetryableError from failure
     if isinstance(failure, (httpx.HTTPError, httpx.InvalidURL)):
@@ -896,11 +936,22 @@ def _wait(
         _sleep(min(_POLL_SECONDS, remaining))
 
 
+def _may_retry(exc: AcquisitionError, attempt: int) -> bool:
+    """Whether ``exc`` on ``attempt`` earns another: a network failure up to ``MAX_ATTEMPTS``.
+
+    An unreachable host gets one retry; any other failure none.
+    """
+    if isinstance(exc, _RetryableError):
+        return attempt < MAX_ATTEMPTS
+    return exc.kind == "unreachable" and attempt == 1
+
+
 def _fetch_part(transfer: _Transfer) -> None:
     """Run attempts until the part is whole.
 
     What may pass is retried up to ``MAX_ATTEMPTS`` with ``RETRY_WAITS``
-    between them, each resuming from the part. A missing pinned revision gets
+    between them, each resuming from the part; an unreachable host is retried
+    once, a refused certificate never. A missing pinned revision gets
     one request at ``main``, kept for the rest of the download: the sha256
     still decides.
     """
@@ -919,13 +970,18 @@ def _fetch_part(transfer: _Transfer) -> None:
                 "%s: the pinned revision is gone; trying %s", entry.filename, _FALLBACK_REVISION
             )
             revision = _FALLBACK_REVISION
-        except _RetryableError as exc:
-            if attempt == MAX_ATTEMPTS:
+        except AcquisitionError as exc:
+            if not _may_retry(exc, attempt):
                 raise
             wait = RETRY_WAITS[attempt - 1]
             cause = type(exc.__cause__).__name__ if exc.__cause__ else "a server error"
             logger.info(
-                "%s: attempt %d failed on %s; retry in %.0f s", entry.filename, attempt, cause, wait
+                "%s: attempt %d failed (%s) on %s; retry in %.0f s",
+                entry.filename,
+                attempt,
+                exc.kind,
+                cause,
+                wait,
             )
             attempt += 1
             _wait(wait, transfer.should_cancel, functools.partial(transfer.countdown, attempt))
