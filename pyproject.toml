@@ -190,10 +190,10 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 370 hits: a test's name states the behaviour it checks; a docstring that
+    # 374 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 174 hits: an assert compares against the literal the behaviour must
+    # 175 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
     # 141 hits: white-box tests of module-private helpers and bridge state;
@@ -326,7 +326,7 @@ layers = [
     "ui | cli",
     "settings | io_helpers",
     "model_manager",
-    "document_parser | provenance | language | hardware | acquisition",
+    "document_parser | provenance | language | hardware | acquisition | non_thinking",
     "gguf",
     "logger",
     "paths",
@@ -344,6 +344,7 @@ source_modules = [
     "docsummarizer.language",
     "docsummarizer.logger",
     "docsummarizer.model_manager",
+    "docsummarizer.non_thinking",
     "docsummarizer.paths",
     "docsummarizer.provenance",
     "docsummarizer.settings",
