@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The part lock and the checks a download runs before it connects.
+"""The part lock, the checks a download runs before it connects, and the transfer.
 
 ``test_part_lock_refuses_a_second_holder`` catches a second window that blocks
 on (or shares) another transfer's part instead of being refused at once, and a
@@ -8,18 +8,31 @@ catches a share without locks reported as another transfer holding the part;
 ``test_disk_need_counts_the_part`` catches a resumed download asking for the
 whole file again; ``test_delete_partial_needs_the_lock`` catches Delete
 pulling a part out from under a running transfer.
+
+The transfer runs against ``FakeHub`` on loopback. ``test_request_carries_no_credentials``
+catches a token or netrc reaching the request; ``test_server_behaviour``'s
+``etag-mismatch`` catches a skipped etag comparison;
+``test_disk_precheck_refuses_before_connecting`` catches a disk check moved after
+the request; ``test_transfer_client_trusts_the_os_store`` catches a client built
+without the OS certificate store.
 """
 
 from __future__ import annotations
 
 import errno
+import functools
+import hashlib
 import logging
 import shutil
+import sys
 import threading
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, NoReturn
 
+import httpx
 import pytest
+import truststore
 
 from docsummarizer import acquisition
 from docsummarizer.acquisition import (
@@ -28,15 +41,31 @@ from docsummarizer.acquisition import (
     _PartLock,
     delete_partial,
     disk_need,
+    download,
     download_host,
+    download_url,
     downloadable_entry,
+    file_status,
     is_offline,
     partial_path,
+    read_sidecar,
 )
-from tests.acquisition_fakes import entry_for, payload, run_child
+from tests.acquisition_fakes import (
+    FakeHub,
+    count_connections,
+    entry_for,
+    hub_path,
+    payload,
+    refuse_connections,
+    run_child,
+)
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    import ssl
+    from collections.abc import Callable
+
+    from docsummarizer.acquisition import TransferProgress
+    from docsummarizer.model_manager import ModelConfig
 
 _LOG = logging.getLogger(__name__)
 
@@ -173,3 +202,411 @@ def test_delete_partial_needs_the_lock(tmp_path: Path) -> None:
     remaining = sorted(p.name for p in part.parent.iterdir())
     _LOG.info(".partial after delete: %s", remaining)
     assert remaining == [f"{_ENTRY.sha256}.lock"]
+
+
+_BIG = payload(2 * _MIB)
+_BIG_ENTRY = entry_for(_BIG)
+_UNIT = 64 * 1024
+
+
+def _files(data: bytes, entry: ModelConfig = _BIG_ENTRY) -> dict[str, bytes]:
+    return {f"{entry.repo_id}/{entry.filename}": data}
+
+
+def _use(monkeypatch: pytest.MonkeyPatch, hub: FakeHub) -> None:
+    """Point downloads at ``hub``, past any proxy the host environment names."""
+    monkeypatch.setenv("HF_ENDPOINT", hub.url)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("all_proxy", raising=False)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+
+
+def _models(tmp_path: Path) -> Path:
+    models = tmp_path / "models"
+    models.mkdir()
+    return models
+
+
+def _never() -> bool:
+    return False
+
+
+def _ignore(_progress: TransferProgress) -> None:
+    pass
+
+
+def _fetch(entry: ModelConfig, models: Path) -> Path:
+    return download(entry, models, on_progress=_ignore, should_cancel=_never)
+
+
+def _outcome(entry: ModelConfig, models: Path) -> str:
+    """The status a download leaves, or the kind of its failure."""
+    try:
+        path = _fetch(entry, models)
+    except AcquisitionError as exc:
+        return exc.kind
+    return file_status(models, entry, path)
+
+
+def test_download_places_file_and_writes_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models = _models(tmp_path)
+    events: list[TransferProgress] = []
+    with FakeHub(_files(_BIG)) as hub:
+        _use(monkeypatch, hub)
+        result = download(_BIG_ENTRY, models, on_progress=events.append, should_cancel=_never)
+    dest = models / _BIG_ENTRY.filename
+    _LOG.info("requests %s; %d progress events", [p for p, _ in hub.requests], len(events))
+    assert result == dest
+    assert file_status(models, _BIG_ENTRY, dest) == "verified"
+    sidecar = read_sidecar(dest)
+    assert sidecar is not None
+    assert sidecar.source == "download"
+    assert [path for path, _ in hub.requests] == [hub_path(_BIG_ENTRY)]
+    headers = hub.requests[0][1]
+    assert headers["accept-encoding"] == "identity"
+    assert "range" not in headers
+    assert "authorization" not in headers
+    assert download_url(_BIG_ENTRY) == hub.url + hub_path(_BIG_ENTRY)
+    assert events[-1].bytes_done == _BIG_ENTRY.size_bytes
+    assert not partial_path(_BIG_ENTRY, models).exists()
+
+
+def test_transfer_client_trusts_the_os_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    verify_seen: list[object] = []
+
+    class Recording(httpx.Client):
+        def __init__(
+            self,
+            *,
+            verify: ssl.SSLContext | None = None,
+            timeout: httpx.Timeout,
+            follow_redirects: bool,
+            trust_env: bool,
+        ) -> None:
+            verify_seen.append(verify)
+            super().__init__(
+                verify=True if verify is None else verify,
+                timeout=timeout,
+                follow_redirects=follow_redirects,
+                trust_env=trust_env,
+            )
+
+    monkeypatch.setattr(httpx, "Client", Recording)
+    models = _models(tmp_path)
+    with FakeHub(_files(_BIG)) as hub:
+        _use(monkeypatch, hub)
+        _ = _fetch(_BIG_ENTRY, models)
+    _LOG.info("%d clients; verify: %s", len(verify_seen), [type(v).__name__ for v in verify_seen])
+    assert verify_seen
+    assert all(isinstance(v, truststore.SSLContext) for v in verify_seen)
+
+
+def test_download_source_comes_from_the_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models = _models(tmp_path)
+    retired = entry_for(_BIG, id="old-model", retired=True)
+    catalog = [_BIG_ENTRY, retired]
+    with pytest.MonkeyPatch.context() as guarded:
+        attempts = refuse_connections(guarded)
+        assert downloadable_entry("no-such-id", catalog) is None
+        assert downloadable_entry("old-model", catalog) is None
+        with pytest.raises(ValueError, match="retired"):
+            _ = _fetch(retired, models)
+    assert attempts == []
+    with FakeHub(_files(_BIG)) as hub:
+        _use(monkeypatch, hub)
+        _ = _fetch(_BIG_ENTRY, models)
+    paths = [path for path, _ in hub.requests]
+    _LOG.info("paths requested: %s", paths)
+    assert paths
+    assert all(path == hub_path(_BIG_ENTRY) for path in paths)
+
+
+def test_offline_mode_refuses_without_connecting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models = _models(tmp_path)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    attempts = refuse_connections(monkeypatch)
+    with pytest.raises(AcquisitionError) as refused:
+        _ = _fetch(_BIG_ENTRY, models)
+    _LOG.info("offline: %s, connections %d", refused.value.kind, len(attempts))
+    assert refused.value.kind == "offline"
+    assert attempts == []
+    assert list(models.iterdir()) == []
+
+
+# Paths opened while a test records, one list per recording test.
+_OPEN_LOGS: list[list[str]] = []
+
+
+def _record_open(event: str, args: tuple[object, ...]) -> None:
+    if event == "open" and _OPEN_LOGS:
+        _OPEN_LOGS[-1].append(str(args[0]))
+
+
+@functools.cache
+def _install_open_recorder() -> None:
+    """Audit every ``open``: ``builtins.open``, ``io.open`` and ``os.open``, on any thread."""
+    sys.addaudithook(_record_open)
+
+
+def test_request_carries_no_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HF_TOKEN", "hf_test_token")
+    hf_home = tmp_path / "hf"
+    hf_home.mkdir()
+    token = hf_home / "token"
+    _ = token.write_text("hf_test_token")
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    netrc = tmp_path / ".netrc"
+    _ = netrc.write_text("machine 127.0.0.1 login someone password secret\n")
+    models = _models(tmp_path)
+    _install_open_recorder()
+    opened: list[str] = []
+    with FakeHub(_files(_BIG)) as hub:
+        _use(monkeypatch, hub)
+        _OPEN_LOGS.append(opened)
+        try:
+            _ = _fetch(_BIG_ENTRY, models)
+        finally:
+            _ = _OPEN_LOGS.pop()
+    secrets = [path for path in opened if path in {str(token), str(netrc)}]
+    _LOG.info("%d opens recorded; of the token or netrc: %s", len(opened), secrets)
+    assert opened
+    assert secrets == []
+    assert all("authorization" not in headers for _, headers in hub.requests)
+    assert all("cookie" not in headers for _, headers in hub.requests)
+
+
+def _usage_with_free(free: int) -> Callable[[object], _Usage]:
+    def usage(_path: object) -> _Usage:
+        return _Usage(total=10**12, used=0, free=free)
+
+    return usage
+
+
+def test_disk_precheck_refuses_before_connecting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models = _models(tmp_path)
+    monkeypatch.setattr(shutil, "disk_usage", _usage_with_free(0))
+    attempts = refuse_connections(monkeypatch)
+    with pytest.raises(AcquisitionError) as refused:
+        _ = _fetch(_BIG_ENTRY, models)
+    _LOG.info("%s with connections=%d", refused.value.kind, len(attempts))
+    assert attempts == []
+    assert refused.value.kind == "disk"
+    assert not partial_path(_BIG_ENTRY, models).exists()
+
+
+_SERVER_ROWS = {
+    "200-on-range": "verified",
+    "wrong-total": "size",
+    "etag-mismatch": "size",
+    "etag-match": "verified",
+    "body-past-size": "size",
+    "final-hash-mismatch": "hash",
+}
+
+
+def _set_up_row(row: str, hub: FakeHub, part: Path) -> None:
+    if row in {"200-on-range", "body-past-size"}:
+        part.parent.mkdir()
+        _ = part.write_bytes(_BIG[:_MIB])
+    if row == "200-on-range":
+        hub.ignore_range = True
+    elif row == "wrong-total":
+        hub.total_override = len(_BIG) + 1
+    elif row == "etag-mismatch":
+        hub.etag = "0" * 64
+    elif row == "etag-match":
+        hub.etag = _BIG_ENTRY.sha256
+    elif row == "body-past-size":
+        hub.files = _files(_BIG + payload(_UNIT, seed=3))
+        hub.total_override = len(_BIG)
+    else:
+        hub.files = _files(payload(len(_BIG), seed=1))
+
+
+@pytest.mark.parametrize("row", list(_SERVER_ROWS))
+def test_server_behaviour(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str) -> None:
+    models = _models(tmp_path)
+    part = partial_path(_BIG_ENTRY, models)
+    with FakeHub(_files(_BIG)) as hub:
+        _use(monkeypatch, hub)
+        _set_up_row(row, hub, part)
+        outcome = _outcome(_BIG_ENTRY, models)
+        first = list(hub.requests)
+        again = _outcome(_BIG_ENTRY, models) if row == "final-hash-mismatch" else None
+    asked = [(path, headers.get("range")) for path, headers in first]
+    _LOG.info("%s -> %s; requests %s; %d bytes served", row, outcome, asked, hub.bytes_served)
+    assert outcome == _SERVER_ROWS[row]
+    if row in {"wrong-total", "etag-mismatch", "final-hash-mismatch"}:
+        assert not part.exists()
+    if row == "final-hash-mismatch":
+        assert again == "hash"
+        assert "range" not in hub.requests[-1][1]
+
+
+def test_oversized_part_restarts_from_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    models = _models(tmp_path)
+    part = partial_path(_BIG_ENTRY, models)
+    part.parent.mkdir()
+    oversized = _BIG + b"x" * 10
+    _ = part.write_bytes(oversized)
+    # Exactly one byte short of the whole file plus headroom: the part counts for nothing.
+    short = len(_BIG) + DISK_HEADROOM_BYTES - 1
+    with pytest.MonkeyPatch.context() as tight:
+        tight.setattr(shutil, "disk_usage", _usage_with_free(short))
+        assert _outcome(_BIG_ENTRY, models) == "disk"
+    _ = part.write_bytes(oversized)
+    with FakeHub(_files(_BIG)) as hub:
+        _use(monkeypatch, hub)
+        outcome = _outcome(_BIG_ENTRY, models)
+    _LOG.info("oversized part -> %s; ranges %s", outcome, [h.get("range") for _, h in hub.requests])
+    assert outcome == "verified"
+    assert len(hub.requests) == 1
+    assert "range" not in hub.requests[0][1]
+
+
+def test_full_part_finishes_without_a_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models = _models(tmp_path)
+    part = partial_path(_BIG_ENTRY, models)
+    part.parent.mkdir()
+    _ = part.write_bytes(_BIG)
+    with FakeHub(_files(_BIG)) as hub:
+        _use(monkeypatch, hub)
+        outcome = _outcome(_BIG_ENTRY, models)
+    _LOG.info("full part -> %s with %d requests", outcome, len(hub.requests))
+    assert outcome == "verified"
+    assert hub.requests == []
+
+
+def test_existing_destination_keeps_the_verified_part(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models = _models(tmp_path)
+    dest = models / _BIG_ENTRY.filename
+    wrong = payload(len(_BIG), seed=2)
+    _ = dest.write_bytes(wrong)
+    with FakeHub(_files(_BIG)) as hub:
+        _use(monkeypatch, hub)
+        result = _fetch(_BIG_ENTRY, models)
+    part = partial_path(_BIG_ENTRY, models)
+    _LOG.info("returned %s", result.relative_to(models))
+    assert result == part
+    assert dest.read_bytes() == wrong
+    assert hashlib.sha256(part.read_bytes()).hexdigest() == _BIG_ENTRY.sha256
+
+
+def _point_part_at(part: Path, target: Path) -> None:
+    part.parent.mkdir(exist_ok=True)
+    part.unlink(missing_ok=True)
+    try:
+        part.symlink_to(target)
+    except OSError:
+        pytest.skip("this platform cannot create a symlink here")
+
+
+def test_write_failures_name_disk_or_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    full = acquisition._write_error(tmp_path, OSError(errno.ENOSPC, "no space left"))
+    denied = acquisition._write_error(tmp_path, OSError(errno.EACCES, "denied"))
+    assert (full.kind, denied.kind) == ("disk", "folder")
+    models = _models(tmp_path)
+    part = partial_path(_BIG_ENTRY, models)
+    outcomes: dict[str, str] = {}
+    with FakeHub(_files(_BIG)) as hub:
+        _use(monkeypatch, hub)
+        _point_part_at(part, tmp_path / "gone" / "part")
+        outcomes["unopenable"] = _outcome(_BIG_ENTRY, models)
+        # A device that refuses every write with ENOSPC, where the OS has one.
+        device_full = Path("/dev/full")
+        if device_full.exists():
+            _point_part_at(part, device_full)
+            outcomes["volume-full"] = _outcome(_BIG_ENTRY, models)
+    _LOG.info("unwritable parts: %s", outcomes)
+    assert outcomes.pop("unopenable") == "folder"
+    assert outcomes.pop("volume-full", "disk") == "disk"
+
+
+def _wait_until(condition: Callable[[], bool], seconds: float) -> float:
+    """Poll ``condition`` every 0.05 s; return the seconds it took (``seconds`` at most)."""
+    started = time.monotonic()
+    while not condition() and time.monotonic() - started < seconds:
+        time.sleep(0.05)
+    return time.monotonic() - started
+
+
+def _part_has(part: Path, size: int) -> Callable[[], bool]:
+    def check() -> bool:
+        try:
+            return part.stat().st_size >= size
+        except FileNotFoundError:
+            return False
+
+    return check
+
+
+def _fetch_when_free(entry: ModelConfig, models: Path, seconds: float) -> tuple[str, float]:
+    """Retry every 0.1 s while the part is ``locked``; return the outcome and the wait."""
+    started = time.monotonic()
+    outcome = _outcome(entry, models)
+    while outcome == "locked" and time.monotonic() - started < seconds:
+        time.sleep(0.1)
+        outcome = _outcome(entry, models)
+    return outcome, time.monotonic() - started
+
+
+def _child_args(hub: FakeHub, models: Path, entry: ModelConfig) -> list[str]:
+    fields = (entry.sha256, str(entry.size_bytes), entry.filename, entry.repo_id, entry.revision)
+    return ["download", hub.url, str(models), *fields]
+
+
+@pytest.mark.windows
+def test_second_instance_is_locked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    models = _models(tmp_path)
+    part = partial_path(_BIG_ENTRY, models)
+    with FakeHub(_files(_BIG)) as hub:
+        hub.stall_at = _UNIT
+        _use(monkeypatch, hub)
+        with run_child(*_child_args(hub, models, _BIG_ENTRY)) as child:
+            try:
+                _ = _wait_until(_part_has(part, _UNIT), 30.0)
+                assert part.stat().st_size == _UNIT
+                connections = count_connections(monkeypatch)
+                started = time.monotonic()
+                refused = _outcome(_BIG_ENTRY, models)
+                refused_in = time.monotonic() - started
+                assert (refused, connections) == ("locked", [])
+                child.kill()
+                _ = child.wait()
+                hub.release()
+                outcome, waited = _fetch_when_free(_BIG_ENTRY, models, 5.0)
+            finally:
+                child.kill()
+                _ = child.wait()
+    ranges = [headers.get("range") for _, headers in hub.requests]
+    _LOG.info("refused in %.3f s; resumed after %.3f s; ranges %s", refused_in, waited, ranges)
+    assert refused_in <= 1.0
+    assert outcome == "verified"
+    assert hub.requests[-1][1]["range"] == f"bytes={_UNIT}-"
+
+
+def test_httpx_and_truststore_are_direct_dependencies() -> None:
+    text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    block = text.split("\ndependencies = [\n", 1)[1].split("\n]\n", 1)[0]
+    lines = [line.strip() for line in block.splitlines()]
+    _LOG.info("dependencies scanned: %d lines: %s", len(lines), lines)
+    assert lines
+    assert '"httpx>=0.28,<1",' in lines
+    assert '"truststore>=0.10,<1",' in lines

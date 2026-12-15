@@ -13,21 +13,40 @@ Catalog entries arrive as arguments, typed by ``CatalogEntry``.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
+import ssl
 import stat
 import sys
 import tempfile
+import threading
 import time
 import typing
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, Self, TypedDict, TypeVar, cast
+from typing import (
+    TYPE_CHECKING,
+    BinaryIO,
+    Literal,
+    NamedTuple,
+    Protocol,
+    Self,
+    TypedDict,
+    TypeVar,
+    cast,
+    final,
+)
 from urllib.parse import urlsplit
+
+import httpx
+import truststore
 
 from docsummarizer.logger import get_logger
 
@@ -330,10 +349,13 @@ class _ProgressThrottle:
     A consumer that raises is logged and ignored: progress never fails the work.
     """
 
-    def __init__(self, consumer: Callable[[TransferProgress], None] | None, *, total: int) -> None:
-        """Start the clock for ``total`` bytes."""
+    def __init__(
+        self, consumer: Callable[[TransferProgress], None] | None, *, total: int, base: int = 0
+    ) -> None:
+        """Start the clock for ``total`` bytes, ``base`` of them already done before it."""
         self._consumer: Callable[[TransferProgress], None] | None = consumer
         self._total: int = total
+        self._base: int = base
         self._start: float = _now()
         self._last: float | None = None
 
@@ -346,7 +368,8 @@ class _ProgressThrottle:
             return
         self._last = now
         elapsed = now - self._start
-        rate = done / elapsed if elapsed > 0 else 0.0
+        # A server that ignores the Range restarts the count below ``base``.
+        rate = max(done - self._base, 0) / elapsed if elapsed > 0 else 0.0
         eta = (self._total - done) / rate if rate > 0 else None
         try:
             self._consumer(TransferProgress(done, self._total, rate, eta))
@@ -564,3 +587,288 @@ def delete_partial(entry: CatalogEntry, models_dir: Path) -> None:
     """
     with _PartLock(models_dir, entry.sha256):
         partial_path(entry, models_dir).unlink(missing_ok=True)
+
+
+_CHUNK_BYTES = 64 * 1024
+# How often the calling thread looks at ``should_cancel`` while an attempt runs.
+_POLL_SECONDS = 0.1
+# How long Cancel waits for an attempt to close the part before the lock goes.
+_JOIN_SECONDS = 1.0
+_TIMEOUT = httpx.Timeout(30.0, connect=15.0)
+_CONTENT_RANGE = re.compile(r"bytes (\d+)-\d+/(\d+)")
+
+
+def download_url(entry: CatalogEntry, revision: str | None = None) -> str:
+    """Return the URL ``entry``'s file is fetched from, at ``revision`` (default: its pin)."""
+    return f"{_endpoint()}/{entry.repo_id}/resolve/{revision or entry.revision}/{entry.filename}"
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """Trust the OS certificate store, so a proxy the system trusts does not break TLS.
+
+    Integrity rests on the pinned sha256, never on the certificate.
+    """
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
+def _write_error(path: Path, exc: OSError) -> AcquisitionError:
+    """``disk`` for a full volume, ``folder`` for any other refused write."""
+    if exc.errno == errno.ENOSPC:
+        return AcquisitionError("disk")
+    return _folder_error(path, exc)
+
+
+def _accept(response: httpx.Response, entry: CatalogEntry, part_bytes: int) -> int:
+    """Return the offset ``response``'s body starts at, or raise before a byte is written.
+
+    A redirect's ``x-linked-etag`` must be the pinned hash; a 206 must start
+    where the part ends; either status must advertise the pinned size.
+    """
+    status = response.status_code
+    if status == HTTPStatus.TOO_MANY_REQUESTS or status >= HTTPStatus.INTERNAL_SERVER_ERROR:
+        kind: ErrorKind = "network"
+    elif status not in {HTTPStatus.OK, HTTPStatus.PARTIAL_CONTENT}:
+        kind = "http"
+    elif _advertises_the_pin(response, entry, part_bytes):
+        return part_bytes if status == HTTPStatus.PARTIAL_CONTENT else 0
+    else:
+        kind = "size"
+    raise AcquisitionError(kind)
+
+
+def _header(response: httpx.Response, name: str) -> str | None:
+    return cast("str | None", response.headers.get(name))
+
+
+def _advertises_the_pin(response: httpx.Response, entry: CatalogEntry, part_bytes: int) -> bool:
+    """Whether a 200 or 206 names the pinned hash (when it names one) and the pinned size."""
+    first = response.history[0] if response.history else response
+    etag = _header(first, "x-linked-etag")
+    if etag is not None and etag.strip('"') != entry.sha256:
+        return False
+    if response.status_code == HTTPStatus.PARTIAL_CONTENT:
+        match = _CONTENT_RANGE.fullmatch(_header(response, "content-range") or "")
+        return match is not None and (int(match[1]), int(match[2])) == (
+            part_bytes,
+            entry.size_bytes,
+        )
+    length = _header(response, "content-length")
+    return length is None or length == str(entry.size_bytes)
+
+
+@final
+class _Transfer:
+    """One download's part, its running hash, and the gate every write passes.
+
+    The attempt's helper thread writes; the calling thread may cancel. A write
+    happens under the gate only while ``cancelled`` is false, so once
+    ``cancel`` returns no byte reaches the part.
+    """
+
+    def __init__(
+        self,
+        entry: CatalogEntry,
+        part: Path,
+        *,
+        on_progress: Callable[[TransferProgress], None],
+        should_cancel: Callable[[], bool],
+    ) -> None:
+        """Pick up ``part`` where it ends, hashing the bytes already there."""
+        self.entry: CatalogEntry = entry
+        self.part: Path = part
+        self.should_cancel: Callable[[], bool] = should_cancel
+        self.cancelled: bool = False
+        self.response: httpx.Response | None = None
+        self._gate: threading.Lock = threading.Lock()
+        self._digest = hashlib.sha256()
+        self.done: int = 0
+        st = _stat_or_none(part, follow=True)
+        if st is not None and st.st_size > 0:
+            with part.open("rb") as file:
+                while block := file.read(_HASH_BLOCK):
+                    self._digest.update(block)
+                    self.done += len(block)
+        self._throttle: _ProgressThrottle = _ProgressThrottle(
+            on_progress, total=entry.size_bytes, base=self.done
+        )
+
+    def headers(self) -> dict[str, str]:
+        """The request's headers: the body as stored, from where the part ends."""
+        headers = {"Accept-Encoding": "identity"}
+        if self.done:
+            headers["Range"] = f"bytes={self.done}-"
+        return headers
+
+    def cancel(self) -> None:
+        """Stop every later write; returns once no write is in progress."""
+        with self._gate:
+            self.cancelled = True
+
+    def receive(self, response: httpx.Response) -> None:
+        """Check ``response`` and write its body to the part, chunk by chunk."""
+        with contextlib.ExitStack() as stack:
+            with self._gate:
+                if self.cancelled:
+                    return
+                self.response = response
+                if _accept(response, self.entry, self.done) == 0:
+                    self._digest = hashlib.sha256()
+                    self.done = 0
+                try:
+                    file = stack.enter_context(self.part.open("ab" if self.done else "wb"))
+                except OSError as exc:
+                    raise _write_error(self.part, exc) from exc
+            for chunk in response.iter_bytes(chunk_size=_CHUNK_BYTES):
+                if not self._write(file, chunk):
+                    return
+                self._throttle.report(self.done)
+                if self.should_cancel():
+                    self.cancel()
+                    return
+
+    def _write(self, file: BinaryIO, chunk: bytes) -> bool:
+        with self._gate:
+            if self.cancelled:
+                return False
+            if self.done + len(chunk) > self.entry.size_bytes:
+                past_the_end: ErrorKind = "size"
+                raise AcquisitionError(past_the_end)
+            try:
+                _ = file.write(chunk)
+                file.flush()
+            except OSError as exc:
+                raise _write_error(self.part, exc) from exc
+            self._digest.update(chunk)
+            self.done += len(chunk)
+        return True
+
+    def finished(self) -> str:
+        """Report the last byte and return the sha256 of the whole part."""
+        self._throttle.report(self.done, final=True)
+        return self._digest.hexdigest()
+
+
+def _attempt(transfer: _Transfer, url: str, failures: list[Exception]) -> None:
+    """The helper thread's body: one GET into the part; a failure lands in ``failures``."""
+    try:
+        with (
+            httpx.Client(
+                verify=_ssl_context(), timeout=_TIMEOUT, follow_redirects=True, trust_env=True
+            ) as client,
+            client.stream("GET", url, headers=transfer.headers()) as response,
+        ):
+            transfer.receive(response)
+    except Exception as exc:
+        logger = get_logger()
+        logger.debug("A download attempt ended on %s", type(exc).__name__, exc_info=True)
+        failures.append(exc)
+
+
+def _run_attempt(transfer: _Transfer, url: str) -> None:
+    """Run one attempt on a helper thread, watching ``should_cancel`` while it runs."""
+    failures: list[Exception] = []
+    helper = threading.Thread(
+        target=_attempt, args=(transfer, url, failures), name="model-download", daemon=True
+    )
+    helper.start()
+    while helper.is_alive():
+        helper.join(_POLL_SECONDS)
+        if helper.is_alive() and transfer.should_cancel():
+            transfer.cancel()
+            if transfer.response is not None:
+                helper.join(_JOIN_SECONDS)
+            raise AcquisitionCancelledError
+    if transfer.cancelled:
+        raise AcquisitionCancelledError
+    failure = failures[0] if failures else None
+    network: ErrorKind = "network"
+    if isinstance(failure, (httpx.HTTPError, httpx.InvalidURL)):
+        raise AcquisitionError(network) from failure
+    if failure is not None:
+        raise failure
+    if transfer.done != transfer.entry.size_bytes:
+        raise AcquisitionError(network)
+
+
+def _preflight(entry: CatalogEntry, models_dir: Path) -> int:
+    """Under the part lock: drop an oversized part, check the disk, return the part's size."""
+    part = partial_path(entry, models_dir)
+    st = _stat_or_none(part, follow=True)
+    if st is not None and st.st_size > entry.size_bytes:
+        logger = get_logger()
+        logger.info("%s: discarding a part larger than the file", entry.filename)
+        part.unlink()
+        st = None
+    needed, free = disk_need(entry, models_dir)
+    if free < needed:
+        logger = get_logger()
+        logger.info("%s: %d bytes needed, %d free", entry.filename, needed, free)
+        short: ErrorKind = "disk"
+        raise AcquisitionError(short)
+    return 0 if st is None else st.st_size
+
+
+def _finish(entry: CatalogEntry, models_dir: Path, part: Path, digest: str) -> Path:
+    """Place verified bytes, or keep them as the part when a file already sits there."""
+    if digest != entry.sha256:
+        part.unlink(missing_ok=True)
+        logger = get_logger()
+        logger.warning("%s: the bytes do not match the pinned hash; part deleted", entry.filename)
+        mismatch: ErrorKind = "hash"
+        raise AcquisitionError(mismatch)
+    dest = models_dir / entry.filename
+    if _stat_or_none(dest, follow=False) is not None:
+        return part
+    _ = part.replace(dest)
+    _ = _write_sidecar(dest, sha256=digest, source="download")
+    return dest
+
+
+def download(
+    entry: CatalogEntry,
+    models_dir: Path,
+    *,
+    on_progress: Callable[[TransferProgress], None],
+    should_cancel: Callable[[], bool],
+) -> Path:
+    """Fetch ``entry``'s pinned file into ``models_dir`` and return where its bytes are.
+
+    Checks, in order and before any connection: the offline flag, the folder,
+    the part lock, the free space; a part already complete is hashed with no
+    request at all. The bytes are kept only when their size and sha256 match
+    the pin. Returns the placed file, or the verified part when a file already
+    sits at the destination (Repair swaps it in). No token, netrc or hub cache
+    is read. ``on_progress`` and ``should_cancel`` may run on a helper thread,
+    so ``should_cancel`` must be thread-safe; a consumer that raises is logged
+    and ignored.
+
+    Raises ``ValueError`` for a retired entry, ``AcquisitionError`` for a
+    failure and ``AcquisitionCancelledError`` when ``should_cancel`` turns true.
+    """
+    if entry.retired:
+        msg = f"{entry.id} is retired: it is never downloaded"
+        raise ValueError(msg)
+    refusal: ErrorKind | None = (
+        "offline" if is_offline() else None if models_dir.is_dir() else "folder"
+    )
+    if refusal is not None:
+        raise AcquisitionError(refusal)
+    logger = get_logger()
+    with _PartLock(models_dir, entry.sha256):
+        part_bytes = _preflight(entry, models_dir)
+        part = partial_path(entry, models_dir)
+        logger.info("%s: %d of %d bytes present", entry.filename, part_bytes, entry.size_bytes)
+        if part_bytes == entry.size_bytes:
+            digest = _hash_file(part, total=part_bytes, on_progress=on_progress)
+        else:
+            transfer = _Transfer(entry, part, on_progress=on_progress, should_cancel=should_cancel)
+            started = _now()
+            _run_attempt(transfer, download_url(entry))
+            digest = transfer.finished()
+            logger.info(
+                "%s: %d bytes in %.1f s",
+                entry.filename,
+                transfer.done - part_bytes,
+                _now() - started,
+            )
+        return _finish(entry, models_dir, part, digest)
