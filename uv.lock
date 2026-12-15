@@ -491,6 +491,7 @@ gui = [
     { name = "pyside6" },
 ]
 runtime = [
+    { name = "jinja2" },
     { name = "llama-cpp-python" },
 ]
 
@@ -505,6 +506,7 @@ requires-dist = [
     { name = "huggingface-hub", specifier = ">=1.21,<2" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = "==6.170.17" },
     { name = "import-linter", marker = "extra == 'dev'", specifier = "==2.17" },
+    { name = "jinja2", marker = "extra == 'runtime'", specifier = ">=3.1.6" },
     { name = "llama-cpp-python", marker = "extra == 'runtime'", specifier = ">=0.3.31,<0.4", index = "https://abetlen.github.io/llama-cpp-python/whl/cpu" },
     { name = "markdown-it-py", marker = "extra == 'dev'", specifier = "==4.3.0" },
     { name = "mutmut", marker = "extra == 'dev'", specifier = "==3.8.1" },

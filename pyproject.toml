@@ -51,6 +51,8 @@ dependencies = [
 # without it (tests stub the Llama import).
 runtime = [
     "llama-cpp-python>=0.3.31,<0.4",
+    # Renders model chat templates in its sandbox; 3.1.5 and 3.1.6 fix sandbox escapes.
+    "jinja2>=3.1.6",
 ]
 # Exact pins, so every place the gate runs uses the same tool versions; uv.lock
 # pins everything else. Each is the newest release that still installs on
@@ -384,10 +386,11 @@ optional_dependencies_dev_groups = ["dev"]
 llama-cpp-python = "llama_cpp"
 
 [tool.deptry.per_rule_ignores]
-# 1 hit: model_manager loads llama_cpp through importlib.import_module, so the
+# 2 hits: model_manager loads llama_cpp through importlib.import_module, so the
 # type checker reads its protocol instead of the uninstalled package; deptry
-# cannot see a by-name import.
-DEP002 = ["llama-cpp-python"]
+# cannot see a by-name import. jinja2 is pinned as the floor of the sandbox that
+# renders model chat templates; only llama-cpp-python imports it.
+DEP002 = ["llama-cpp-python", "jinja2"]
 
 # --------------------------------------------------------------------------- #
 # vulture: dead code. At 80 it reports unused imports, variables and
