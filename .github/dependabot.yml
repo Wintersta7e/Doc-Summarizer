@@ -1,13 +1,28 @@
 version: 2
+
+# Dependabot's proxy refuses every host not declared here, credentials or not,
+# so the uv job could not resolve the lock while this index stayed undeclared.
+# It adds to PyPI and serves only llama-cpp-python (pyproject.toml [tool.uv]).
+registries:
+  llama-cpp-cpu:
+    type: python-index
+    url: https://abetlen.github.io/llama-cpp-python/whl/cpu
+    replaces-base: false
+
 updates:
   # One grouped pull request per ecosystem per week, taking only releases at
   # least a week old: a hijacked or broken release is usually pulled by then.
   - package-ecosystem: uv
     directory: /
+    registries:
+      - llama-cpp-cpu
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
+    # Its pin moves only with a re-measured set of native libraries, by hand.
+    ignore:
+      - dependency-name: llama-cpp-python
     groups:
       python:
         patterns: ["*"]
