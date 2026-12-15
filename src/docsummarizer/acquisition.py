@@ -831,9 +831,10 @@ class _Transfer:
                     self._digest = hashlib.sha256()
                     self.done = 0
                 try:
-                    file = stack.enter_context(self.part.open("ab" if self.done else "wb"))
+                    file = self.part.open("ab" if self.done else "wb")
                 except OSError as exc:
                     raise _write_error(self.part, exc) from exc
+                _ = stack.callback(self._close, file)
             for chunk in response.iter_bytes(chunk_size=_CHUNK_BYTES):
                 if not self._write(file, chunk):
                     return
@@ -857,6 +858,13 @@ class _Transfer:
             self._digest.update(chunk)
             self.done += len(chunk)
         return True
+
+    def _close(self, file: BinaryIO) -> None:
+        """Close the part; its last flush can fail like any write, so it is named like one."""
+        try:
+            file.close()
+        except OSError as exc:
+            raise _write_error(self.part, exc) from exc
 
     def finished(self) -> str:
         """Report the last byte and return the sha256 of the whole part."""

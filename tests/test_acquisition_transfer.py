@@ -39,7 +39,7 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, NoReturn
+from typing import IO, TYPE_CHECKING, NamedTuple, NoReturn, Self, cast
 
 import httpcore
 import httpx
@@ -556,6 +556,58 @@ def test_write_failures_name_disk_or_folder(
     _LOG.info("unwritable parts: %s", outcomes)
     assert outcomes.pop("unopenable") == "folder"
     assert outcomes.pop("volume-full", "disk") == "disk"
+
+
+class _FullAtClose:
+    """A part file on a full volume whose close-time flush raises ENOSPC."""
+
+    def __init__(self, file: IO[bytes], *, write_fails: bool) -> None:
+        """Wrap ``file``; with ``write_fails`` its writes raise ENOSPC too."""
+        self._file: IO[bytes] = file
+        self._write_fails: bool = write_fails
+
+    def __enter__(self) -> Self:
+        """Return the wrapper."""
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        """Close as a ``with`` block does."""
+        self.close()
+
+    def write(self, data: bytes) -> int:
+        """Write ``data``, or raise ENOSPC."""
+        if self._write_fails:
+            raise OSError(errno.ENOSPC, "no space left")
+        return self._file.write(data)
+
+    def flush(self) -> None:
+        """Flush the wrapped file."""
+        self._file.flush()
+
+    def close(self) -> None:
+        """Close the wrapped file, then fail as a flush onto a full disk does."""
+        self._file.close()
+        raise OSError(errno.ENOSPC, "no space left")
+
+
+@pytest.mark.parametrize("write_fails", [False, True], ids=["close", "write-and-close"])
+def test_full_disk_at_close_names_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, write_fails: bool
+) -> None:
+    models = _models(tmp_path)
+    part = partial_path(_BIG_ENTRY, models)
+    real_open = Path.open
+
+    def open_(path: Path, mode: str = "r") -> object:
+        file = cast("IO[bytes]", real_open(path, mode))
+        return _FullAtClose(file, write_fails=write_fails) if path == part else file
+
+    with FakeHub(_files(_BIG)) as hub:
+        _use(monkeypatch, hub)
+        monkeypatch.setattr(Path, "open", open_)
+        outcome = _outcome(_BIG_ENTRY, models)
+    _LOG.info("full at close (write fails: %s): %s", write_fails, outcome)
+    assert outcome == "disk"
 
 
 def _wait_until(condition: Callable[[], bool], seconds: float) -> float:
