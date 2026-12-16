@@ -166,8 +166,8 @@ Settings persist in the app-data `config/` directory and survive restarts.
 - **CPU threads** — defaults to the processor's performance cores (at least four, or all of them on a
   smaller processor). A change applies to the next summary, without reloading the model. Raising it
   further can *reduce* throughput.
-- **GPU offload** — disabled in the prebuilt (CPU-only) build; the toggle reflects this. Available only
-  in a CUDA build from source.
+- **Graphics card** — *Automatic* runs the model on a supported graphics card when it fits, and on the
+  processor otherwise; *Off* always uses the processor. Config shows which one is in use and why.
 - **Appearance** — System / Light / Dark, restored on launch.
 - **Summary language** — `Auto` (the default) writes the summary in the document's own language;
   pick a language to pin it instead. The CLI's `-l/--language` overrides the setting for one run and

@@ -34,11 +34,12 @@ import pytest
 import shiboken6
 from PySide6.QtCore import SIGNAL, QEvent, QEventLoop, QObject, QPointF, Qt, QTimer
 from PySide6.QtGui import QAccessible, QColor, QGuiApplication, QKeyEvent
-from PySide6.QtQml import QJSValue
+from PySide6.QtQml import QJSValue, QQmlEngine, QQmlExpression
 from PySide6.QtQuick import QQuickWindow
 
-from docsummarizer.model_manager import get_model_path
+from docsummarizer.model_manager import StructuredSummary, SummaryPoint, get_model_path
 from docsummarizer.ui.app import create_engine
+from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
 from render_qml import SCREENS, THEMES, load_preview
 
 if TYPE_CHECKING:
@@ -257,21 +258,44 @@ def test_a_focused_click_target_runs_its_action_from_the_keyboard(key: Qt.Key) -
         assert _name(toggle) == "Switch to the dark theme"
 
 
+def _section_without_a_quote() -> StructuredSummary:
+    return StructuredSummary(
+        "structured",
+        None,
+        [],
+        {"METHOD": [SummaryPoint("A point with no quote behind it")]},
+        "t",
+        parts_total=1,
+        parts_failed=0,
+        cut_short=False,
+        degraded_reason=None,
+    )
+
+
 @pytest.mark.usefixtures("qapp")
 def test_a_disabled_click_target_takes_no_tab_stop_and_ignores_keys() -> None:
-    with _loaded("config", "dark") as view:
-        bridge = cast("QObject", view.rootObject().property("bridge"))
-        # The test machine runs a CPU-only build, so the GPU switch is disabled.
-        gpu = _named(view, "GPU offload")
-        was_on = cast("bool", bridge.property("gpuEnabled"))
+    """A section with nothing to trace is shown but cannot be activated.
+
+    Catches a disabled click target that still takes a Tab stop, or that runs
+    its action from Space.
+    """
+    with _loaded("summary", "dark") as view:
+        bridge = cast("object", view.rootObject().property("bridge"))
+        assert isinstance(bridge, ConsoleBridge)
+        bridge.summaryReady.emit(summary_to_variant(_section_without_a_quote()))
+        _spin(_SETTLE_MS)
+        section = _named(view, "Method")
+        active = QQmlExpression(
+            QQmlEngine.contextForObject(section), section, "screen.activeSection"
+        )
         order = tab_order(view)
-        gpu.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+        section.forceActiveFocus(Qt.FocusReason.TabFocusReason)
 
         press(view, Qt.Key.Key_Space)
 
-        assert gpu.property("enabled") is False
-        assert gpu not in order
-        assert bridge.property("gpuEnabled") is was_on
+        assert section.property("enabled") is False
+        assert section not in order
+        assert cast("tuple[object, bool]", active.evaluate()) == ("", False)
 
 
 def focus_indicator(view: QQuickWindow, control: QQuickItem) -> int:

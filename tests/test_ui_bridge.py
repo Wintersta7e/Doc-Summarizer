@@ -458,29 +458,16 @@ def test_load_document_from_file_url(tmp_path: Path) -> None:
 # Settings: every setter persists immediately; threads apply without reload
 # --------------------------------------------------------------------------- #
 @pytest.mark.usefixtures("qapp")
-def test_toggle_gpu_persists_immediately() -> None:
-    bridge = _bridge()
-    assert _qt(bridge, "gpuEnabled") is True  # automatic by default
-    bridge.toggleGpu()
-    assert _qt(bridge, "gpuEnabled") is False
-    assert load_settings().gpu_mode == "off"
-    bridge.toggleGpu()
-    assert _qt(bridge, "gpuEnabled") is True
-    assert load_settings().gpu_mode == "auto"
-
-
-@pytest.mark.usefixtures("qapp")
 def test_threads_reach_the_loaded_model_without_reload(tmp_path: Path) -> None:
     """A thread change is saved at once and handed to the loaded model; nothing reloads.
 
-    Catches a change kept in memory until a reload, and one that arms the reload.
+    Catches a change kept in memory until a reload.
     """
     bridge, fake = _loaded_bridge(tmp_path)
     before = len(fake.threads)
 
     bridge.setThreads(3)
     assert _qt(bridge, "threads") == 3
-    assert _qt(bridge, "reloadArmed") is False
     assert load_settings().n_threads == 3
     assert fake.threads[before:] == [3]
 
@@ -504,7 +491,6 @@ def test_set_output_language_persists_without_arming_reload() -> None:
     bridge.setOutputLanguage("Chinese")
     assert load_settings().output_language == "Chinese"
     assert _qt(bridge, "outputLanguage") == "Chinese"
-    assert _qt(bridge, "reloadArmed") is False
 
 
 @pytest.mark.usefixtures("qapp")

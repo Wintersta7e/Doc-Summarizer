@@ -10,9 +10,9 @@ are written to the test's temporary directory and named in the message: a
 render that is the new intended look is copied over its baseline.
 
 The baselines were rendered with PySide6 6.12.0 on Linux; another Qt version or
-platform rasterises text differently, so only Linux compares pixels. The two
-facts a render reads from the machine, the CPU count and GPU support, are
-pinned so the top bar and the Config screen read the same everywhere.
+platform rasterises text differently, so only Linux compares pixels. The
+preview bridge pins the machine it reports (CPUs, library set, no GPU), so the
+top bar and the Config screen read the same everywhere.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ import PySide6
 import pytest
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter
 
-import docsummarizer.ui.bridge as bridge_module
 from render_qml import SCREENS, THEMES, render
 
 _LOG = logging.getLogger(__name__)
@@ -54,12 +53,6 @@ def qapp() -> QGuiApplication:
     app = QGuiApplication.instance() or QGuiApplication([])
     assert isinstance(app, QGuiApplication)
     return app
-
-
-@pytest.fixture
-def same_machine(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pin the GPU support the screens show; the preview bridge pins the CPU."""
-    monkeypatch.setattr(bridge_module, "gpu_offload_supported", lambda: False)
 
 
 def _pixel_differs(first: int, second: int) -> bool:
@@ -117,7 +110,7 @@ def test_differing_pixels_counts_only_changes_past_the_tolerance() -> None:
     assert len(differing_pixels(actual.scaled(2, 2), expected)) == 2 * 2
 
 
-@pytest.mark.usefixtures("qapp", "same_machine")
+@pytest.mark.usefixtures("qapp")
 @pytest.mark.parametrize(("screen", "theme"), list(itertools.product(SCREENS, THEMES)))
 def test_screen_matches_its_baseline(screen: str, theme: str, tmp_path: Path) -> None:
     name = f"{screen}-{theme}.png"

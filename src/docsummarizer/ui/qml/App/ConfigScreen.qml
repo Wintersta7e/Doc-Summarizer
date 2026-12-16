@@ -4,12 +4,14 @@ import QtQuick.Layouts
 import QtQuick.Controls.Basic
 import App
 
-// Config view: model core status, compute (GPU + thread count), appearance, and
-// runtime/reload controls. Mirrors SummaryScreen's import set and Theme/bridge
+// Config view, one column: model core status, summary language, performance
+// (what the model runs on and why, with the graphics and thread settings under
+// Advanced) and appearance. Mirrors SummaryScreen's import set and Theme/bridge
 // idioms. The "SAVED TO DISK" badge briefly fades in whenever the bridge emits
 // savedFlash, confirming settings were persisted.
 Item {
     id: screen
+    objectName: "configScreen"
 
     // The ConsoleBridge, passed down from Main.qml.
     required property var bridge
@@ -19,6 +21,12 @@ Item {
     function flashSaved() {
         savedBadge.opacity = 1;
         savedTimer.restart();
+    }
+
+    // Advanced opens fresh on every visit; it is never saved.
+    onVisibleChanged: {
+        if (!screen.visible)
+            performanceAdvanced.expanded = false;
     }
 
     Connections {
@@ -99,296 +107,391 @@ Item {
             }
 
             // -- Cards ----------------------------------------------------- //
-            GridLayout {
+            // (1) MODEL CORE ------------------------------------------------- //
+            Rectangle {
+                objectName: "configModel"
                 Layout.fillWidth: true
-                columns: 2
-                columnSpacing: 16
-                rowSpacing: 16
+                Layout.preferredHeight: modelCol.implicitHeight + 36
+                radius: 4
+                color: Theme.block
+                border.width: 1
+                border.color: Theme.line
+                ColumnLayout {
+                    id: modelCol
+                    x: 18
+                    y: 18
+                    width: parent.width - 36
+                    spacing: 8
+                    Text {
+                        text: "MODEL CORE"
+                        color: Theme.label
+                        font.family: Theme.ui
+                        font.pixelSize: 10
+                        font.letterSpacing: 2.2
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: screen.bridge.modelName !== "" ? screen.bridge.modelName : "No model selected"
+                        color: Theme.ink
+                        font.family: Theme.serif
+                        font.pixelSize: 22
+                        wrapMode: Text.WordWrap
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: screen.bridge.modelQuant + " · " + screen.bridge.modelSizeGb.toFixed(1) + " GB · CTX " + screen.bridge.contextSize
+                        color: Theme.text
+                        font.family: Theme.mono
+                        font.pixelSize: 11
+                        font.letterSpacing: 0.6
+                        wrapMode: Text.WordWrap
+                    }
+                    Text {
+                        text: screen.bridge.modelDownloaded ? "● DOWNLOADED · VERIFIED" : "● NOT DOWNLOADED"
+                        color: screen.bridge.modelDownloaded ? Theme.accent : Theme.brass
+                        font.family: Theme.mono
+                        font.pixelSize: 10
+                        font.letterSpacing: 1
+                    }
+                    Button {
+                        text: "Re-initialize"
+                        onClicked: screen.reinitialize()
+                    }
+                }
+            }
 
-                // (1) MODEL CORE --------------------------------------------- //
-                Rectangle {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: modelCol.implicitHeight + 36
-                    radius: 4
-                    color: Theme.block
-                    border.width: 1
-                    border.color: Theme.line
-                    ColumnLayout {
-                        id: modelCol
-                        x: 18
-                        y: 18
-                        width: parent.width - 36
-                        spacing: 8
-                        Text {
-                            text: "MODEL CORE"
-                            color: Theme.label
-                            font.family: Theme.ui
-                            font.pixelSize: 10
-                            font.letterSpacing: 2.2
+            // (2) SUMMARY LANGUAGE ------------------------------------------- //
+            Rectangle {
+                objectName: "configLanguage"
+                Layout.fillWidth: true
+                Layout.preferredHeight: languageCol.implicitHeight + 36
+                radius: 4
+                color: Theme.block
+                border.width: 1
+                border.color: Theme.line
+                ColumnLayout {
+                    id: languageCol
+                    x: 18
+                    y: 18
+                    width: parent.width - 36
+                    spacing: 10
+                    Text {
+                        text: "SUMMARY LANGUAGE"
+                        color: Theme.label
+                        font.family: Theme.ui
+                        font.pixelSize: 10
+                        font.letterSpacing: 2.2
+                    }
+                    ComboBox {
+                        id: languageBox
+                        objectName: "languageBox"
+                        Layout.preferredWidth: 280
+                        Accessible.name: "Summary language"
+                        // Stored values stay plain names; only labels are dressed up.
+                        readonly property var labels: screen.bridge.outputLanguages.map(name => languageBox.labelFor(name))
+                        model: labels
+                        currentIndex: screen.bridge.outputLanguages.indexOf(screen.bridge.outputLanguage)
+                        // A language hand-edited into settings.json need not be
+                        // on the list; show it rather than a blank box.
+                        displayText: currentIndex >= 0 ? labels[currentIndex] : screen.bridge.outputLanguage
+                        onActivated: index => screen.bridge.setOutputLanguage(screen.bridge.outputLanguages[index])
+
+                        function labelFor(name) {
+                            if (name === "auto")
+                                return "Auto — match the document";
+                            return name === "Chinese" ? "Chinese (Simplified)" : name;
                         }
-                        Text {
-                            Layout.fillWidth: true
-                            text: screen.bridge.modelName !== "" ? screen.bridge.modelName : "No model selected"
-                            color: Theme.ink
-                            font.family: Theme.serif
-                            font.pixelSize: 22
-                            wrapMode: Text.WordWrap
-                        }
-                        Text {
-                            Layout.fillWidth: true
-                            text: screen.bridge.modelQuant + " · " + screen.bridge.modelSizeGb.toFixed(1) + " GB · CTX " + screen.bridge.contextSize
-                            color: Theme.text
-                            font.family: Theme.mono
-                            font.pixelSize: 11
-                            font.letterSpacing: 0.6
-                            wrapMode: Text.WordWrap
-                        }
-                        Text {
-                            text: screen.bridge.modelDownloaded ? "● DOWNLOADED · VERIFIED" : "● NOT DOWNLOADED"
-                            color: screen.bridge.modelDownloaded ? Theme.accent : Theme.brass
-                            font.family: Theme.mono
-                            font.pixelSize: 10
-                            font.letterSpacing: 1
-                        }
-                        Button {
-                            text: "Re-initialize"
-                            onClicked: screen.reinitialize()
-                        }
+                    }
+                    Text {
+                        objectName: "languageHint"
+                        Layout.fillWidth: true
+                        text: screen.bridge.outputLanguage === "auto" ? "Summaries follow the document's own language. Applies to the next summary." : "Summaries are written in " + languageBox.labelFor(screen.bridge.outputLanguage) + " whatever the document's language. Applies to the next summary."
+                        color: Theme.faint
+                        font.family: Theme.body
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                }
+            }
+
+            // (3) PERFORMANCE ------------------------------------------------ //
+            Rectangle {
+                id: performance
+                objectName: "configPerformance"
+                Layout.fillWidth: true
+                Layout.preferredHeight: performanceCol.implicitHeight + 36
+                radius: 4
+                color: Theme.block
+                border.width: 1
+                border.color: Theme.line
+
+                // What the model runs on, from the bridge: loaded, else what the next load would use.
+                readonly property var compute: screen.bridge.compute
+                // Set once the graphics card has been preparing for 3 s.
+                property bool preparingLong: false
+                readonly property string guardHint: "The app stopped unexpectedly while using the graphics card, so it is using the processor."
+
+                // Why the processor or the graphics card is used; "" when nothing is known yet.
+                function reasonHint(reason: string, libReason: string): string {
+                    switch (reason) {
+                    case "":
+                        return "";
+                    case "gpu_full":
+                        return "Chosen automatically: the model runs on the graphics card.";
+                    case "gpu_partial":
+                        return "Part of the model fits on the graphics card; the rest runs on the processor.";
+                    case "no_discrete_gpu":
+                        return "No supported graphics card was found, so the processor is used.";
+                    case "gpu_too_small":
+                        return "The graphics card has too little free memory for this model.";
+                    case "gpu_runtime_unavailable":
+                        return performance.runtimeHint(libReason);
+                    case "model_unrated":
+                        return "This model's memory need on the graphics card is unknown, so the processor is used.";
+                    case "user_off":
+                        return "Turned off in Advanced: slower, and leaves the graphics card free.";
+                    case "guard_suspended":
+                        return performance.guardHint;
+                    case "fallback_load":
+                    case "fallback_inference":
+                        return "The graphics card could not run the model, so the processor is used until the app restarts or the graphics setting changes.";
+                    }
+                    return "";
+                }
+
+                // Why the graphics runtime is not in use, by the library set's reason.
+                function runtimeHint(libReason: string): string {
+                    switch (libReason) {
+                    case "cpu-lacks-avx2":
+                    case "cpu-features-unknown":
+                        return "Running in a slower compatibility mode, without the graphics card.";
+                    case "vulkan-load-failed":
+                        return "The graphics runtime could not start, so the processor is used.";
+                    case "vulkan-probe-crashed":
+                    case "gpu-guard":
+                        return performance.guardHint;
+                    }
+                    return "The processor is used.";
+                }
+
+                function runningOn(c: var): string {
+                    if (c.loaded && c.onGpu)
+                        return "Running on " + c.device + " · " + c.layersOnGpu + " of " + c.layersTotal + " layers";
+                    if (c.loaded)
+                        return "Running on the processor · " + c.threads + " threads";
+                    if (c.device !== "")
+                        return "The next model load uses " + c.device;
+                    return "The next model load uses the processor · " + c.threads + " threads";
+                }
+
+                Timer {
+                    interval: 3000
+                    running: screen.bridge.modelState === "preparing"
+                    onTriggered: performance.preparingLong = true
+                    onRunningChanged: {
+                        if (screen.bridge.modelState !== "preparing")
+                            performance.preparingLong = false;
                     }
                 }
 
-                // (2) COMPUTE ------------------------------------------------ //
-                Rectangle {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: computeCol.implicitHeight + 36
-                    radius: 4
-                    color: Theme.block
-                    border.width: 1
-                    border.color: Theme.line
+                ColumnLayout {
+                    id: performanceCol
+                    x: 18
+                    y: 18
+                    width: parent.width - 36
+                    spacing: 10
+                    Text {
+                        text: "PERFORMANCE"
+                        color: Theme.label
+                        font.family: Theme.ui
+                        font.pixelSize: 10
+                        font.letterSpacing: 2.2
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: performance.runningOn(performance.compute)
+                        color: Theme.ink
+                        font.family: Theme.body
+                        font.pixelSize: 14
+                        wrapMode: Text.WordWrap
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        visible: text !== ""
+                        text: performance.reasonHint(performance.compute.reason, performance.compute.libReason)
+                        color: Theme.faint
+                        font.family: Theme.body
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                    ConsoleButton {
+                        id: gpuRearm
+                        objectName: "gpuRearm"
+                        visible: performance.compute.suspended === true
+                        text: "Use graphics card again"
+                        Accessible.name: "Use graphics card again"
+                        onClicked: screen.bridge.resumeGpu()
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        visible: performance.compute.restartNeeded === true
+                        text: "The graphics card will be used again from the next start."
+                        color: Theme.text
+                        font.family: Theme.body
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                    Text {
+                        objectName: "gpuPending"
+                        Layout.fillWidth: true
+                        visible: performance.compute.pendingSwitch === true
+                        text: "Will switch when this finishes"
+                        color: Theme.brass
+                        font.family: Theme.body
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        visible: performance.preparingLong
+                        text: "Preparing the graphics card — the first time can take up to about a minute."
+                        color: Theme.text
+                        font.family: Theme.body
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                    ConsoleButton {
+                        id: performanceAdvanced
+                        objectName: "performanceAdvanced"
+                        property bool expanded: false
+                        text: performanceAdvanced.expanded ? "Advanced ▾" : "Advanced ▸"
+                        Accessible.name: "Advanced performance settings"
+                        onClicked: performanceAdvanced.expanded = !performanceAdvanced.expanded
+                    }
                     ColumnLayout {
-                        id: computeCol
-                        x: 18
-                        y: 18
-                        width: parent.width - 36
+                        Layout.fillWidth: true
+                        visible: performanceAdvanced.expanded
                         spacing: 10
                         Text {
-                            text: "COMPUTE"
-                            color: Theme.label
+                            text: "GRAPHICS CARD"
+                            color: Theme.inkSoft
                             font.family: Theme.ui
-                            font.pixelSize: 10
-                            font.letterSpacing: 2.2
+                            font.pixelSize: 12
+                            font.letterSpacing: 0.6
                         }
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 12
-                            Text {
-                                text: "GPU OFFLOAD"
-                                color: Theme.inkSoft
-                                font.family: Theme.ui
-                                font.pixelSize: 12
-                                font.letterSpacing: 0.6
-                            }
-                            Item {
-                                Layout.fillWidth: true
-                            }
-                            // GPU toggle pill
-                            Rectangle {
-                                id: gpuPill
-                                width: 52
-                                height: 26
-                                radius: 13
-                                opacity: screen.bridge.gpuSupported ? 1.0 : 0.4
-                                color: screen.bridge.gpuEnabled ? Theme.accent : Theme.srcPane
-                                border.width: 1
-                                border.color: screen.bridge.gpuEnabled ? Theme.accentDeep : Theme.line2
-                                Rectangle {
-                                    width: 20
-                                    height: 20
-                                    radius: 10
-                                    y: 3
-                                    x: screen.bridge.gpuEnabled ? gpuPill.width - width - 3 : 3
-                                    color: screen.bridge.gpuEnabled ? Theme.inkOnAccent : Theme.navOff
-                                    Behavior on x {
-                                        NumberAnimation {
-                                            duration: 140
-                                        }
-                                    }
-                                }
-                                ClickArea {
-                                    anchors.fill: parent
-                                    enabled: screen.bridge.gpuSupported
-                                    name: "GPU offload"
-                                    onAccent: screen.bridge.gpuEnabled
-                                    Accessible.role: Accessible.CheckBox
-                                    Accessible.checkable: true
-                                    Accessible.checked: screen.bridge.gpuEnabled
-                                    onActivated: screen.bridge.toggleGpu()
-                                }
-                            }
+                        SegmentedControl {
+                            objectName: "graphicsMode"
+                            Accessible.name: "Graphics card"
+                            options: ["automatic", "off"]
+                            current: screen.bridge.gpuMode === "off" ? "off" : "automatic"
+                            onSelected: value => screen.bridge.setGpuMode(value === "automatic" ? "auto" : "off")
                         }
                         Text {
                             Layout.fillWidth: true
-                            text: !screen.bridge.gpuSupported ? "GPU not available in this build (CPU-only). Inference runs on the CPU." : (screen.bridge.gpuEnabled ? "Layers offloaded to the GPU on reload." : "Running on CPU. Enable to offload layers to the GPU.")
+                            text: "Automatic uses a supported graphics card when the model fits. Changing it reloads the model after any running job finishes."
                             color: Theme.faint
                             font.family: Theme.body
                             font.pixelSize: 12
                             wrapMode: Text.WordWrap
                         }
+                        Text {
+                            text: "PROCESSOR THREADS"
+                            color: Theme.inkSoft
+                            font.family: Theme.ui
+                            font.pixelSize: 12
+                            font.letterSpacing: 0.6
+                        }
+                        SegmentedControl {
+                            objectName: "threadsMode"
+                            Accessible.name: "Thread count mode"
+                            options: ["automatic", "custom"]
+                            current: screen.bridge.threadsAuto ? "automatic" : "custom"
+                            onSelected: value => screen.bridge.setThreads(value === "automatic" ? 0 : Math.round(threadSlider.value))
+                        }
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 12
-                            Text {
-                                text: "THREADS"
-                                color: Theme.inkSoft
-                                font.family: Theme.ui
-                                font.pixelSize: 12
-                                font.letterSpacing: 0.6
-                            }
                             Slider {
                                 id: threadSlider
+                                objectName: "threadSlider"
                                 Layout.fillWidth: true
-                                Accessible.name: "CPU threads"
-                                from: 2
+                                Accessible.name: "Processor threads"
+                                from: 1
                                 to: screen.bridge.cpuCount
                                 stepSize: 1
-                                value: screen.bridge.threads
-                                onMoved: screen.bridge.setThreads(Math.round(value))
+                                enabled: !screen.bridge.threadsAuto
+                                value: screen.bridge.threadsAuto ? screen.bridge.autoThreads : screen.bridge.threads
+                                // Saved on release and on each key step, never per drag tick.
+                                onPressedChanged: {
+                                    if (!threadSlider.pressed)
+                                        screen.bridge.setThreads(Math.round(threadSlider.value));
+                                }
+                                onMoved: {
+                                    if (!threadSlider.pressed)
+                                        screen.bridge.setThreads(Math.round(threadSlider.value));
+                                }
 
                                 FocusRing {
                                     visible: threadSlider.visualFocus
                                 }
                             }
                             Text {
-                                text: Math.round(threadSlider.value) + " / " + screen.bridge.cpuCount
+                                text: Math.round(threadSlider.value) + " of " + screen.bridge.cpuCount
                                 color: Theme.accent
                                 font.family: Theme.mono
                                 font.pixelSize: 11
                                 font.letterSpacing: 0.6
                             }
                         }
-                    }
-                }
-
-                // (3) APPEARANCE --------------------------------------------- //
-                Rectangle {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: appearanceCol.implicitHeight + 36
-                    radius: 4
-                    color: Theme.block
-                    border.width: 1
-                    border.color: Theme.line
-                    ColumnLayout {
-                        id: appearanceCol
-                        x: 18
-                        y: 18
-                        width: parent.width - 36
-                        spacing: 10
-                        Text {
-                            text: "APPEARANCE"
-                            color: Theme.label
-                            font.family: Theme.ui
-                            font.pixelSize: 10
-                            font.letterSpacing: 2.2
-                        }
-                        SegmentedControl {
-                            options: ["System", "Light", "Dark"]
-                            current: screen.bridge.appearance
-                            onSelected: value => {
-                                screen.bridge.setAppearance(value);
-                                Theme.applyMode(value);
-                            }
-                        }
-                    }
-                }
-
-                // (4) RUNTIME ------------------------------------------------ //
-                Rectangle {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: runtimeCol.implicitHeight + 36
-                    radius: 4
-                    color: Theme.block
-                    border.width: 1
-                    border.color: Theme.line
-                    ColumnLayout {
-                        id: runtimeCol
-                        x: 18
-                        y: 18
-                        width: parent.width - 36
-                        spacing: 10
-                        Text {
-                            text: "RUNTIME"
-                            color: Theme.label
-                            font.family: Theme.ui
-                            font.pixelSize: 10
-                            font.letterSpacing: 2.2
-                        }
                         Text {
                             Layout.fillWidth: true
-                            text: "Active: " + screen.bridge.computeLabel + ". Changes take effect after a reload."
-                            color: Theme.text
-                            font.family: Theme.mono
-                            font.pixelSize: 11
-                            font.letterSpacing: 0.4
-                            wrapMode: Text.WordWrap
-                        }
-                        Button {
-                            text: "Reload Model"
-                            enabled: screen.bridge.reloadArmed && !screen.bridge.busy
-                            onClicked: screen.bridge.reloadModel()
-                        }
-                    }
-                }
-
-                // (5) SUMMARY LANGUAGE --------------------------------------- //
-                Rectangle {
-                    Layout.fillWidth: true
-                    Layout.columnSpan: 2
-                    Layout.preferredHeight: languageCol.implicitHeight + 36
-                    radius: 4
-                    color: Theme.block
-                    border.width: 1
-                    border.color: Theme.line
-                    ColumnLayout {
-                        id: languageCol
-                        x: 18
-                        y: 18
-                        width: parent.width - 36
-                        spacing: 10
-                        Text {
-                            text: "SUMMARY LANGUAGE"
-                            color: Theme.label
-                            font.family: Theme.ui
-                            font.pixelSize: 10
-                            font.letterSpacing: 2.2
-                        }
-                        ComboBox {
-                            id: languageBox
-                            objectName: "languageBox"
-                            Layout.preferredWidth: 280
-                            Accessible.name: "Summary language"
-                            // Stored values stay plain names; only labels are dressed up.
-                            readonly property var labels: screen.bridge.outputLanguages.map(name => languageBox.labelFor(name))
-                            model: labels
-                            currentIndex: screen.bridge.outputLanguages.indexOf(screen.bridge.outputLanguage)
-                            // A language hand-edited into settings.json need not be
-                            // on the list; show it rather than a blank box.
-                            displayText: currentIndex >= 0 ? labels[currentIndex] : screen.bridge.outputLanguage
-                            onActivated: index => screen.bridge.setOutputLanguage(screen.bridge.outputLanguages[index])
-
-                            function labelFor(name) {
-                                if (name === "auto")
-                                    return "Auto — match the document";
-                                return name === "Chinese" ? "Chinese (Simplified)" : name;
-                            }
-                        }
-                        Text {
-                            objectName: "languageHint"
-                            Layout.fillWidth: true
-                            text: screen.bridge.outputLanguage === "auto" ? "Summaries follow the document's own language. Applies to the next summary." : "Summaries are written in " + languageBox.labelFor(screen.bridge.outputLanguage) + " whatever the document's language. Applies to the next summary."
+                            text: "Automatic uses the performance cores. More is not always faster. Applies to the next summary."
                             color: Theme.faint
                             font.family: Theme.body
                             font.pixelSize: 12
                             wrapMode: Text.WordWrap
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            text: screen.bridge.modelQuant + " · CTX " + screen.bridge.contextSize + " · GPU LAYERS " + performance.compute.layersOnGpu + "/" + performance.compute.layersTotal + " · " + performance.compute.threads + " THREADS"
+                            color: Theme.text
+                            font.family: Theme.mono
+                            font.pixelSize: 11
+                            font.letterSpacing: 0.6
+                            wrapMode: Text.WordWrap
+                        }
+                    }
+                }
+            }
+
+            // (4) APPEARANCE ------------------------------------------------- //
+            Rectangle {
+                objectName: "configAppearance"
+                Layout.fillWidth: true
+                Layout.preferredHeight: appearanceCol.implicitHeight + 36
+                radius: 4
+                color: Theme.block
+                border.width: 1
+                border.color: Theme.line
+                ColumnLayout {
+                    id: appearanceCol
+                    x: 18
+                    y: 18
+                    width: parent.width - 36
+                    spacing: 10
+                    Text {
+                        text: "APPEARANCE"
+                        color: Theme.label
+                        font.family: Theme.ui
+                        font.pixelSize: 10
+                        font.letterSpacing: 2.2
+                    }
+                    SegmentedControl {
+                        options: ["System", "Light", "Dark"]
+                        current: screen.bridge.appearance
+                        onSelected: value => {
+                            screen.bridge.setAppearance(value);
+                            Theme.applyMode(value);
                         }
                     }
                 }

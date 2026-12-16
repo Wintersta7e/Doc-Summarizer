@@ -14,12 +14,6 @@ _SELECTOR = "src/docsummarizer/native.py"
 _TYPE_CHECKING = frozenset({"TYPE_CHECKING", "typing.TYPE_CHECKING"})
 _IMPORT_CALLS = frozenset({"importlib.import_module", "import_module", "__import__"})
 
-# Files whose runtime ``llama_cpp`` imports have not moved to ``load_llama_cpp()``
-# yet. The last one moves when ``gpu_offload_supported()`` asks the selector;
-# that change empties this set, and a cleaned file left in it fails the scan as
-# surely as a new offender does.
-_AWAITING_ROUTING = frozenset({"src/docsummarizer/model_manager.py"})
-
 
 def _is_llama_module(name: str | None) -> bool:
     return name is not None and (name == "llama_cpp" or name.startswith("llama_cpp."))
@@ -66,8 +60,7 @@ def test_only_native_imports_llama_cpp() -> None:
 
     Catches a new ``import llama_cpp`` / ``from llama_cpp…`` /
     ``import_module("llama_cpp…")`` anywhere under ``src`` or ``scripts/eval``
-    outside ``if TYPE_CHECKING:``, and a file in ``_AWAITING_ROUTING`` that no
-    longer imports it (the set must then shrink).
+    outside ``if TYPE_CHECKING:``.
     """
     scanned, offenders = _scan(_REPO, _ROOTS)
     _LOG.info("files scanned: %d", len(scanned))
@@ -77,4 +70,4 @@ def test_only_native_imports_llama_cpp() -> None:
     assert scanned
     assert "src/docsummarizer/non_thinking.py" in scanned
     assert "src/docsummarizer/non_thinking.py" not in offenders
-    assert set(offenders) == _AWAITING_ROUTING
+    assert offenders == {}

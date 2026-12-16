@@ -30,6 +30,7 @@ from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlEngine, QQml
 from PySide6.QtQuick import QQuickItem, QQuickWindow
 from typing_extensions import override
 
+from docsummarizer import hardware, native
 from docsummarizer.model_manager import StructuredSummary, SummaryPoint
 from docsummarizer.ui.app import LocalOnlyNetworkAccessManagerFactory, create_engine
 from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
@@ -395,3 +396,35 @@ def test_summary_text_loads_no_local_file_image(
     assert all(shown.values()), f"a payload reached no Markdown renderer: {shown}"
     hidden = [tag for tag, texts in shown.items() for t in texts if t.count("![") != 2]
     assert hidden == [], f"image syntax rendered as an image for {hidden}"
+
+
+def _reason_hint(item: QQuickItem, reason: str, lib_reason: str) -> str:
+    expr = QQmlExpression(
+        QQmlEngine.contextForObject(item), item, f'reasonHint("{reason}", "{lib_reason}")'
+    )
+    value, undefined = cast("tuple[object, bool]", expr.evaluate())
+    assert not undefined
+    assert isinstance(value, str)
+    return value
+
+
+def test_reason_hint_total(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+) -> None:
+    """Every plan reason, and every library reason behind an unavailable runtime, has a hint.
+
+    Catches a plan or library reason added in Python with no hint in Config
+    (the UI would show a blank line).
+    """
+    _, _, window = console
+    (performance,) = [item for item in _items(window) if item.objectName() == "configPerformance"]
+    assert hardware.PLAN_REASONS
+    assert native.LIB_REASONS
+    checks = [(reason, "") for reason in hardware.PLAN_REASONS] + [
+        (hardware.REASON_GPU_RUNTIME_UNAVAILABLE, lib) for lib in native.LIB_REASONS
+    ]
+    blank = [pair for pair in checks if _reason_hint(performance, *pair) == ""]
+    _LOG.info("reason hints checked: %d", len(checks))
+    assert checks
+    assert blank == []
+    assert _reason_hint(performance, "", "") == ""

@@ -53,7 +53,6 @@ from docsummarizer.model_manager import (
     build_model_record,
     download_model,
     get_model_path,
-    gpu_offload_supported,
     is_model_downloaded,
     local_n_ctx,
     normalize_language,
@@ -64,7 +63,6 @@ from docsummarizer.native import NativeLoadError
 from docsummarizer.non_thinking import refusal_message
 from docsummarizer.settings import (
     GPU_MODE_AUTO,
-    GPU_MODE_OFF,
     GPU_MODES,
     Settings,
     load_settings,
@@ -214,9 +212,9 @@ def _context_size(record: ModelRecord, ram_total: int) -> tuple[int, int, int | 
 def _load_key(record: ModelRecord, snapshot: _LoadSnapshot) -> tuple[Path, int, ComputePlan]:
     """The file, its context size and the plan's identity: what makes a repeat load a no-op."""
     n_ctx, _, _ = _context_size(record, snapshot.ram_total)
-    plan = plan_from_request(
-        snapshot.request, snapshot.threads, offload_supported=gpu_offload_supported()
-    )
+    # Whether the runtime can offload is fixed for the process, so it adds nothing
+    # to a load's identity; the device itself is planned on the worker.
+    plan = plan_from_request(snapshot.request, snapshot.threads, offload_supported=True)
     identity = replace(
         plan,
         guard_suspended=snapshot.guard_suspended,
@@ -341,7 +339,6 @@ class ConsoleBridge(QObject):
     docChanged: Signal = Signal()
     settingsChanged: Signal = Signal()
     summaryTypeChanged: Signal = Signal()
-    reloadArmedChanged: Signal = Signal()
     downloadChanged: Signal = Signal()
     computeChanged: Signal = Signal()
 
@@ -398,7 +395,6 @@ class ConsoleBridge(QObject):
         self._current_file: str = ""
         self._extracted_text: str = ""
         self._summary_type: str = SUMMARY_TYPE_DETAILED
-        self._reload_armed: bool = False
         self._download_pct: float = 0.0
         self._downloading: bool = False
         self._download_info: DownloadInfo = idle_download_info(
@@ -600,16 +596,6 @@ class ConsoleBridge(QObject):
 
     cpuCount: Property = Property(int, _get_cpu_count, constant=True)
 
-    def _get_gpu(self) -> bool:
-        return self._settings.gpu_mode == GPU_MODE_AUTO
-
-    gpuEnabled: Property = Property(bool, _get_gpu, notify=settingsChanged)
-
-    def _get_gpu_supported(self) -> bool:
-        return gpu_offload_supported()
-
-    gpuSupported: Property = Property(bool, _get_gpu_supported, constant=True)
-
     def _get_appearance(self) -> str:
         return self._settings.appearance
 
@@ -624,11 +610,6 @@ class ConsoleBridge(QObject):
         return list(OUTPUT_LANGUAGES)
 
     outputLanguages: Property = Property(list, _get_output_languages, constant=True)
-
-    def _get_reload_armed(self) -> bool:
-        return self._reload_armed
-
-    reloadArmed: Property = Property(bool, _get_reload_armed, notify=reloadArmedChanged)
 
     def _get_has_doc(self) -> bool:
         return bool(self._extracted_text)
@@ -740,11 +721,6 @@ class ConsoleBridge(QObject):
         if old is not None and old is not summarizer:
             old.close()
         self.modelReadyChanged.emit()
-
-    def _arm_reload(self) -> None:
-        if self._get_summarizer() is not None and not self._reload_armed:
-            self._reload_armed = True
-            self.reloadArmedChanged.emit()
 
     # -- model lifecycle ---------------------------------------------------- #
     def start_up(self) -> None:
@@ -1062,18 +1038,6 @@ class ConsoleBridge(QObject):
             self.modelReadyChanged.emit()
 
     @Slot()
-    def reloadModel(self) -> None:
-        """Persist the settings and rebuild the model with them, once armed."""
-        if not self._reload_armed or self._busy:
-            return
-        _ = save_settings(self._settings, "n_threads")
-        self._reload_armed = False
-        self.reloadArmedChanged.emit()
-        previous = self._loaded.request.record if self._loaded is not None else None
-        self.release_model()
-        self.request_load(previous, "graphics")
-
-    @Slot()
     def beginDownload(self) -> None:
         """Download the model off-thread, reporting progress, then request its load."""
         if self._downloading:
@@ -1246,18 +1210,6 @@ class ConsoleBridge(QObject):
         self._run(work, done)
 
     # -- settings ----------------------------------------------------------- #
-    @Slot()
-    def toggleGpu(self) -> None:
-        """Switch graphics between automatic and off; persists now, applies on reload."""
-        automatic = self._settings.gpu_mode == GPU_MODE_AUTO
-        self._settings.gpu_mode = GPU_MODE_OFF if automatic else GPU_MODE_AUTO
-        saved = save_settings(self._settings, "gpu_mode")  # persists immediately
-        self.settingsChanged.emit()
-        self.computeChanged.emit()
-        if saved:
-            self.savedFlash.emit()
-        self._arm_reload()
-
     @Slot(str)
     def setGpuMode(self, mode: str) -> None:
         """Set the graphics mode; saved now, the model rebuilt once the slot is free.
@@ -1331,8 +1283,8 @@ class ConsoleBridge(QObject):
     def setOutputLanguage(self, language: str) -> None:
         """Set the summary's language. Applies to the next summary, not the model.
 
-        No reload is armed: the language lives in the prompt, so the loaded
-        model is unaffected and only the next run changes.
+        The language lives in the prompt, so the loaded model is unaffected
+        and only the next run changes.
         """
         chosen = normalize_language(language)
         if chosen == self._settings.output_language:

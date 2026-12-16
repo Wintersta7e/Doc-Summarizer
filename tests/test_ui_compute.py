@@ -145,8 +145,7 @@ def test_threads_changed_during_load_apply_on_publish() -> None:
     bridge.checkModel()
     assert fake.threads == [plans[0].n_threads - 1]
 
-    bridge.toggleGpu()
-    bridge.reloadModel()  # built with the saved count: nothing left to apply
+    bridge.setGpuMode("off")  # built with the saved count: nothing left to apply
     assert plans[1].n_threads == plans[0].n_threads - 1
     assert fake.threads == [plans[0].n_threads - 1]
 

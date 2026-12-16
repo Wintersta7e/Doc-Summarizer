@@ -187,12 +187,12 @@ extend-ignore-names = [
     "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRows", "batchRowsChanged", "beginDownload",
     "busyChanged", "canSummarize", "cancelSummarize", "checkModel", "computeChanged", "computeLabel", "contextSize",
     "cpuCount", "createRequest", "currentFileName", "docChanged", "downloadChanged", "downloadPercent",
-    "extractedText", "gpuEnabled", "gpuMode", "gpuSupported", "hasDoc", "loadComplete", "loadDocument",
+    "extractedText", "gpuMode", "hasDoc", "loadComplete", "loadDocument",
     "downloadInfo", "modelDownloaded", "modelName", "modelQuant", "modelReady", "modelReadyChanged",
-    "modelSizeGb", "modelState", "outgoingData", "outputLanguage", "outputLanguages", "reloadArmed", "reloadArmedChanged", "reloadModel", "resumeGpu",
+    "modelSizeGb", "modelState", "outgoingData", "outputLanguage", "outputLanguages", "resumeGpu",
     "saveSummary", "savedFlash", "setAppearance", "setGpuMode", "setOutputLanguage", "setSummaryType", "setThreads",
     "settingsChanged", "statusChanged", "statusColor", "statusText", "summaryError", "summaryReady",
-    "summaryType", "summaryTypeChanged", "summaryTypes", "threadsAuto", "toggleGpu", "unloadDocument", "urlToPath",
+    "summaryType", "summaryTypeChanged", "summaryTypes", "threadsAuto", "unloadDocument", "urlToPath",
     # 2 hits: the chat-format protocol's read-only member and its test stand-in
     # carry the library's own attribute name.
     "Jinja2ChatFormatter",
@@ -202,13 +202,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 454 hits: a test's name states the behaviour it checks; a docstring that
+    # 453 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
     # 216 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 235 hits: white-box tests of module-private helpers and bridge state;
+    # 237 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -324,7 +324,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 285 hits: white-box tests of module-private helpers and bridge state; making
+# 288 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false

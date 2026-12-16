@@ -26,7 +26,6 @@ from typing_extensions import override
 from docsummarizer import hardware, non_thinking
 from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.model_manager import DEFAULT_MODEL, ModelRecord, build_model_record
-from docsummarizer.settings import load_settings
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.bridge import ConsoleBridge, LoadError
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
@@ -295,15 +294,12 @@ def test_reload_frees_before_building() -> None:
     _ = install_model()
     bridge.checkModel()
 
-    bridge.toggleGpu()
-    bridge.setThreads(3)
-    bridge.reloadModel()
+    bridge.setGpuMode("off")
 
     _LOG.info("log=%s live at each build=%s", factory.log, factory.live_at_build)
     assert factory.builds == 2
     assert factory.live_at_build == [0, 0]
     assert factory.log == ["build", "close", "build"]
-    assert load_settings().n_threads == 3
     assert bridge.property("modelReady") is True
 
 

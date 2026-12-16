@@ -2,8 +2,6 @@
 """Download, load and run the local LLM."""
 
 import ctypes
-import functools
-import importlib
 import json
 import time
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -69,19 +67,17 @@ SUMMARY_TYPE_STRUCTURED = "structured"
 SUMMARY_TYPES = (SUMMARY_TYPE_BRIEF, SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED)
 
 
-@functools.lru_cache(maxsize=1)
 def gpu_offload_supported() -> bool:
-    """Whether the installed llama-cpp build can actually offload to a GPU.
+    """Whether the selected native library set can offload to a GPU.
 
-    A CPU-only wheel silently ignores ``n_gpu_layers``, so the UI surfaces this
-    rather than letting the GPU toggle pretend to work. Cached: the answer is
-    fixed for a given build, and importing llama-cpp is expensive.
+    Only the command line still asks, to map ``--gpu`` onto all layers or
+    none; this goes once it plans the device from the hardware report as the
+    app does. The selector caches its answer for the process.
     """
     try:
-        return bool(_load_llama_cpp().llama_supports_gpu_offload())
-    except Exception:  # no runtime extra, or a library that fails to load
-        logger = get_logger()
-        logger.debug("GPU offload probe failed", exc_info=True)
+        return native.select_native().gpu_offload
+    except native.NativeLoadError:  # no runtime, or no set that loads
+        get_logger().debug("GPU offload probe failed", exc_info=True)
         return False
 
 
@@ -189,10 +185,6 @@ class _LlamaCpp(Protocol):
     # probes each one by name.
     llama_cpp: object
 
-    def llama_supports_gpu_offload(self) -> bool:
-        """Whether this build can offload layers to a GPU."""
-        ...
-
 
 class _WarmUpModel(Protocol):
     """``llama_cpp.Llama``'s raw completion, which only the warm-up calls."""
@@ -200,17 +192,6 @@ class _WarmUpModel(Protocol):
     def create_completion(self, *, prompt: list[int], max_tokens: int) -> object:
         """Complete a prompt given as token ids."""
         ...
-
-
-def _load_llama_cpp() -> _LlamaCpp:
-    """The optional ``llama_cpp`` runtime extra; ``ImportError`` when it is not installed.
-
-    Loaded by name so that the type checker reads the protocol above, not the
-    package, which the gate environment does not install.
-    """
-    # Through ``object``: a module and a protocol share no declared members.
-    module = cast("object", importlib.import_module("llama_cpp"))
-    return cast("_LlamaCpp", module)
 
 
 class _PerfCounters(Protocol):

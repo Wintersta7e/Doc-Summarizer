@@ -30,7 +30,6 @@ from docsummarizer.model_manager import (
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPE_STRUCTURED,
     get_model_path,
-    gpu_offload_supported,
 )
 from docsummarizer.ui.app import create_engine
 from tests.fake_llama import LOAD_WAIT_MS
@@ -217,8 +216,6 @@ def app(qapp: QGuiApplication, fake_llama: FakeLlamaPackage) -> Iterator[_App]:
     """
     prompts: list[str] = []
     fake_llama.Llama = functools.partial(_FakeLlama, prompts)
-    # The GPU probe caches its answer; keep the fake module's out of other tests.
-    gpu_offload_supported.cache_clear()
     # The app reads the header before it loads; the stand-in library renders its template.
     _ = write_model_gguf(get_model_path(), chat_template="shape:closed")
     engine, bridge = create_engine(qapp)
@@ -234,7 +231,6 @@ def app(qapp: QGuiApplication, fake_llama: FakeLlamaPackage) -> Iterator[_App]:
     yield _App(window, bridge, prompts)
     # Delete the engine (and its window) while the bridge its bindings read is alive.
     shiboken6.delete(engine)
-    gpu_offload_supported.cache_clear()
 
 
 def _bridge_state(bridge: ConsoleBridge) -> dict[str, object]:
