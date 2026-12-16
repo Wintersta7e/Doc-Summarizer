@@ -427,6 +427,352 @@ def test_refresh_rereads_only_free_memory(monkeypatch: pytest.MonkeyPatch) -> No
     assert hardware.refresh(cpu_only).gpus == ()
 
 
+_CARD = "Discrete Card card"
+# A 12 GiB card ggml calls 11 GiB free whatever else runs: the driver's budget.
+_CROWDED: list[tuple[int, str, int, int, str | None]] = [
+    (0, "CPU", 30 * _GIB, 32 * _GIB, None),
+    (1, "Discrete Card", 11 * _GIB, 12 * _GIB, "0000:01:00.0"),
+    (2, "Integrated Graphics", 2 * _GIB, 4 * _GIB, None),
+]
+
+
+class _FakeAdapters:
+    """An `AdapterUsageApi` over `(description, instance)` pairs and each readable instance."""
+
+    def __init__(self, listed: list[tuple[str, str]], usage: dict[str, int]) -> None:
+        self.listed: list[tuple[str, str]] = listed
+        self.usage: dict[str, int] = usage
+        self.error: Exception | None = None
+
+    def adapters(self) -> list[tuple[str, str]]:
+        if self.error is not None:
+            raise self.error
+        return self.listed
+
+    def dedicated_usage(self, instance: str) -> int | None:
+        return self.usage.get(instance)
+
+
+def _detect_crowded(
+    monkeypatch: pytest.MonkeyPatch, source: hardware.AdapterUsageApi | None
+) -> tuple[HardwareReport, _FakeDevices]:
+    monkeypatch.setattr(hardware, "windows_adapter_usage", lambda: source)
+    api = _FakeDevices(list(_CROWDED))
+    return _detect(gpu_device_count=2, device_api=_Factory(api)), api
+
+
+def _auto_plan(report: HardwareReport) -> hardware.ComputePlan:
+    return hardware.plan_compute(
+        report,
+        _QWEN3,
+        n_ctx=_N_CTX,
+        request=hardware.REQUEST_AUTO,
+        threads=None,
+        guard_suspended=False,
+        session_fallback=None,
+    )
+
+
+def test_adapter_counter_caps_free_vram_so_the_plan_shrinks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches ggml's unmoving budget used alone while another process holds 9 GiB of 12.
+
+    The card is listed twice, only one entry with a counter; the integrated GPU's
+    counter must not touch its figure.
+    """
+    source = _FakeAdapters(
+        [(_CARD, "luid_a"), (_CARD, "luid_b"), ("Integrated Graphics card", "luid_c")],
+        {"luid_a": 9 * _GIB, "luid_c": 3 * _GIB},
+    )
+    report, _ = _detect_crowded(monkeypatch, source)
+    assert [g.vram_free for g in report.gpus] == [3 * _GIB, 2 * _GIB]
+    assert report.adapter_usage is source
+    plan = _auto_plan(report)
+    assert plan.reason == hardware.REASON_GPU_PARTIAL
+    assert 0 < plan.layers_on_gpu < plan.layers_total
+
+
+def test_without_the_counter_ggml_free_stands(monkeypatch: pytest.MonkeyPatch) -> None:
+    report, _ = _detect_crowded(monkeypatch, None)
+    assert [g.vram_free for g in report.gpus] == [11 * _GIB, 2 * _GIB]
+    assert report.adapter_usage is None
+    assert _auto_plan(report).reason == hardware.REASON_GPU_FULL
+
+
+def test_refresh_rereads_the_adapter_counter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches the counter read once at startup, or ggml's lower figure ignored."""
+    source = _FakeAdapters([(_CARD, "luid_a")], {"luid_a": 9 * _GIB})
+    report, api = _detect_crowded(monkeypatch, source)
+    assert report.gpus[0].vram_free == 3 * _GIB
+    source.usage["luid_a"] = 512 * _MIB
+    assert hardware.refresh(report).gpus[0].vram_free == 11 * _GIB
+    source.usage["luid_a"] = 10 * _GIB
+    assert hardware.refresh(report).gpus[0].vram_free == 2 * _GIB
+    api.devices[1] = (1, "Discrete Card", _GIB, 12 * _GIB, "0000:01:00.0")
+    assert hardware.refresh(report).gpus[0].vram_free == _GIB
+
+
+@pytest.mark.parametrize(
+    ("usage", "error", "problem"),
+    [
+        ({"luid_a": _GIB, "luid_b": _GIB}, None, "found on 2 adapters"),
+        ({}, None, "found on 0 adapters"),
+        ({"luid_a": _GIB}, OSError("counter"), "unreadable (OSError)"),
+    ],
+    ids=["two", "none", "failed"],
+)
+def test_counter_not_exactly_one_falls_back_logged_once(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    usage: dict[str, int],
+    error: Exception | None,
+    problem: str,
+) -> None:
+    """Catches a guess between two adapters, a failed read raising, or a log line per plan."""
+    source = _FakeAdapters(
+        [(_CARD, "luid_a"), (_CARD, "luid_b"), ("Other card", "luid_c")],
+        {**usage, "luid_c": _GIB},
+    )
+    source.error = error
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        report, _ = _detect_crowded(monkeypatch, source)
+        fresh = hardware.refresh(hardware.refresh(report))
+        hardware._reset_process_state()
+        _ = _detect_crowded(monkeypatch, source)
+    assert [g.vram_free for g in fresh.gpus] == [11 * _GIB, 2 * _GIB]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings == [f"GPU adapter memory counter {problem}; using the driver's free memory"] * 2
+
+
+def test_binding_error_drops_the_counter(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hardware, "windows_adapter_usage", lambda: _FakeAdapters([], {}))
+    report = _detect(gpu_device_count=1, device_api=_Factory(OSError("no device library")))
+    assert report.adapter_usage is None
+
+
+def test_adapter_counter_is_read_on_windows_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert hardware.windows_adapter_usage() is None
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert isinstance(hardware.windows_adapter_usage(), hardware._WindowsAdapters)
+
+
+class _VoidRef(Protocol):
+    _obj: ctypes.c_void_p
+
+
+class _ValueRef(Protocol):
+    _obj: hardware._CounterValue
+
+
+class _GuidRef(Protocol):
+    _obj: hardware._Guid
+
+
+class _FakePdh:
+    """A PDH library stand-in: each call answers its status; the query's closes are counted."""
+
+    def __init__(self, statuses: tuple[int, int, int, int], counter_status: int) -> None:
+        self.statuses: tuple[int, int, int, int] = statuses
+        self.counter_status: int = counter_status
+        self.paths: list[str] = []
+        self.closed: list[int | None] = []
+
+    def library(self) -> SimpleNamespace:
+        def open_query(source: None, user: None, query: object) -> int:
+            assert (source, user) == (None, None)
+            cast("_VoidRef", query)._obj.value = 7
+            return self.statuses[0]
+
+        def add_counter(query: ctypes.c_void_p, path: str, user: None, counter: object) -> int:
+            assert (query.value, user) == (7, None)
+            self.paths.append(path)
+            cast("_VoidRef", counter)._obj.value = 9
+            return self.statuses[1]
+
+        def collect(query: ctypes.c_void_p) -> int:
+            assert query.value == 7
+            return self.statuses[2]
+
+        def formatted(counter: ctypes.c_void_p, fmt: int, kind: None, value: object) -> int:
+            assert (counter.value, fmt, kind) == (9, 0x400, None)
+            cast("_ValueRef", value)._obj.status = self.counter_status
+            cast("_ValueRef", value)._obj.large = 9_158_062_080
+            return self.statuses[3]
+
+        def close(query: ctypes.c_void_p) -> int:
+            self.closed.append(query.value)
+            return 0
+
+        return SimpleNamespace(
+            PdhOpenQueryW=open_query,
+            PdhAddEnglishCounterW=add_counter,
+            PdhCollectQueryData=collect,
+            PdhGetFormattedCounterValue=formatted,
+            PdhCloseQuery=close,
+        )
+
+
+@pytest.mark.parametrize(
+    ("statuses", "counter_status", "expected"),
+    [
+        ((0, 0, 0, 0), 0, 9_158_062_080),
+        ((0, 1, 0, 0), 0, None),
+        ((0, 0, 1, 0), 0, None),
+        ((0, 0, 0, 1), 0, None),
+        ((0, 0, 0, 0), 1, None),
+    ],
+    ids=["read", "no-instance", "collect", "format", "counter-status"],
+)
+def test_pdh_reads_dedicated_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    statuses: tuple[int, int, int, int],
+    counter_status: int,
+    expected: int | None,
+) -> None:
+    """Catches the wrong counter path, a failed step read as a figure, or the query left open."""
+    pdh = _FakePdh(statuses, counter_status)
+    names: list[str] = []
+
+    def win_dll(name: str) -> SimpleNamespace:
+        names.append(name)
+        return pdh.library()
+
+    monkeypatch.setattr(ctypes, "WinDLL", win_dll, raising=False)
+    usage = hardware._WindowsAdapters().dedicated_usage("luid_0x00000000_0x00012d06_phys_0")
+    assert usage == expected
+    assert names == ["pdh"]
+    assert pdh.paths == ["\\GPU Adapter Memory(luid_0x00000000_0x00012d06_phys_0)\\Dedicated Usage"]
+    assert pdh.closed == [7]
+
+
+def test_pdh_open_failure_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    pdh = _FakePdh((5, 0, 0, 0), 0)
+
+    def win_dll(name: str) -> SimpleNamespace:
+        assert name == "pdh"
+        return pdh.library()
+
+    monkeypatch.setattr(ctypes, "WinDLL", win_dll, raising=False)
+    with pytest.raises(OSError, match=r"PdhOpenQueryW failed \(0x5\)"):
+        _ = hardware._WindowsAdapters().dedicated_usage("luid_x")
+    assert pdh.closed == []
+
+
+_RELEASE = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p)
+_ENUM = ctypes.CFUNCTYPE(
+    ctypes.c_long, ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)
+)
+_DESC = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(hardware._AdapterDesc1))
+_DXGI_ERROR_NOT_FOUND = 0x887A0002 - 2**32
+
+
+class _FakeCom:
+    """A COM object in memory: a pointer to a vtable of C function addresses."""
+
+    def __init__(self, methods: Mapping[int, int]) -> None:
+        self.vtable: ctypes.Array[ctypes.c_void_p] = (ctypes.c_void_p * 13)()
+        for slot, address in methods.items():
+            self.vtable[slot] = address
+        self.head: ctypes.c_void_p = ctypes.c_void_p(ctypes.addressof(self.vtable))
+
+    @property
+    def address(self) -> int:
+        return ctypes.addressof(self.head)
+
+
+class _FakeDxgi:
+    """A DXGI stand-in: a factory listing `(description, luid low, luid high)` adapters."""
+
+    def __init__(
+        self, cards: list[tuple[str, int, int]], *, create: int = 0, desc: int = 0
+    ) -> None:
+        self.released: list[str] = []
+        self.iids: list[bytes] = []
+        self.create: int = create
+        # The C callbacks, alive as long as the fake.
+        self.callbacks: list[object] = []
+        self.adapters: list[_FakeCom] = [
+            _FakeCom({2: self._release(name), 10: self._desc(name, low, high, desc)})
+            for name, low, high in cards
+        ]
+        self.factory: _FakeCom = _FakeCom({2: self._release("factory"), 12: self._enum()})
+
+    def _release(self, name: str) -> int:
+        def release(_this: int) -> int:
+            self.released.append(name)
+            return 0
+
+        callback = _RELEASE(release)
+        self.callbacks.append(callback)
+        return ctypes.cast(callback, ctypes.c_void_p).value or 0
+
+    def _desc(self, name: str, low: int, high: int, status: int) -> int:
+        def get_desc1(_this: int, out: ctypes._Pointer[hardware._AdapterDesc1]) -> int:
+            out.contents.description = name
+            luid = cast("hardware._Luid", out.contents.luid)
+            luid.low = low
+            luid.high = high
+            return status
+
+        callback = _DESC(get_desc1)
+        self.callbacks.append(callback)
+        return ctypes.cast(callback, ctypes.c_void_p).value or 0
+
+    def _enum(self) -> int:
+        def enum_adapters1(_this: int, index: int, out: ctypes._Pointer[ctypes.c_void_p]) -> int:
+            if index >= len(self.adapters):
+                return _DXGI_ERROR_NOT_FOUND
+            out[0] = self.adapters[index].address
+            return 0
+
+        callback = _ENUM(enum_adapters1)
+        self.callbacks.append(callback)
+        return ctypes.cast(callback, ctypes.c_void_p).value or 0
+
+    def library(self) -> SimpleNamespace:
+        def create_factory(iid: object, out: object) -> int:
+            self.iids.append(bytes(cast("_GuidRef", iid)._obj))
+            cast("_VoidRef", out)._obj.value = self.factory.address
+            return self.create
+
+        return SimpleNamespace(CreateDXGIFactory1=create_factory)
+
+
+def _dxgi(monkeypatch: pytest.MonkeyPatch, fake: _FakeDxgi) -> None:
+    def win_dll(name: str) -> SimpleNamespace:
+        assert name == "dxgi"
+        return fake.library()
+
+    monkeypatch.setattr(ctypes, "WinDLL", win_dll, raising=False)
+
+
+def test_dxgi_lists_adapters_with_counter_instances(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches the wrong factory IID, a LUID half misformatted, or an object not released."""
+    fake = _FakeDxgi([("Card A", 0x12D06, 0), ("Card A", 0x63C2F, -1)])
+    _dxgi(monkeypatch, fake)
+    assert hardware._WindowsAdapters().adapters() == [
+        ("Card A", "luid_0x00000000_0x00012d06_phys_0"),
+        ("Card A", "luid_0xffffffff_0x00063c2f_phys_0"),
+    ]
+    assert fake.iids == [bytes.fromhex("78ae0a776ff2ba4da829253c83d1b387")]
+    assert fake.released == ["Card A", "Card A", "factory"]
+
+
+def test_dxgi_failures_raise(monkeypatch: pytest.MonkeyPatch) -> None:
+    no_factory = _FakeDxgi([("Card A", 1, 0)], create=-1)
+    _dxgi(monkeypatch, no_factory)
+    with pytest.raises(OSError, match=r"CreateDXGIFactory1 failed \(0xffffffff\)"):
+        _ = hardware._WindowsAdapters().adapters()
+    assert no_factory.released == []
+    no_desc = _FakeDxgi([("Card A", 1, 0)], desc=1)
+    _dxgi(monkeypatch, no_desc)
+    with pytest.raises(OSError, match=r"GetDesc1 failed \(0x1\)"):
+        _ = hardware._WindowsAdapters().adapters()
+    assert no_desc.released == ["Card A", "factory"]
+
+
 def test_startup_line_lists_report(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -489,7 +835,7 @@ class _IndexedCard:
 
 def indexed_card(description: str) -> GpuDevice:
     """The card as the hardware report reads it from ggml."""
-    (card,) = hardware._read_gpus(_IndexedCard(description))
+    (card,) = hardware._read_gpus(_IndexedCard(description), None)
     return card
 
 

@@ -239,6 +239,162 @@ def ggml_devices(lib_dir: Path) -> DeviceApi:
     return _GgmlDevices(ggml, base)
 
 
+# Windows' own count of an adapter's dedicated memory in use. There the free
+# memory ggml reports is the driver's budget for this process, which stays put
+# when another process fills the card; the adapter-wide counter (the figure the
+# task manager shows) moves with it.
+class AdapterUsageApi(Protocol):
+    """The OS's adapters and their dedicated-memory counter."""
+
+    def adapters(self) -> Sequence[tuple[str, str]]:
+        """Each adapter's description and its counter instance name."""
+        ...
+
+    def dedicated_usage(self, instance: str) -> int | None:
+        """Bytes in use on the instance's adapter; ``None`` when it has no counter."""
+        ...
+
+
+_PDH_FMT_LARGE = 0x00000400
+_COM_RELEASE = 2
+_DXGI_GET_DESC1 = 10
+_DXGI_ENUM_ADAPTERS1 = 12
+
+
+@final
+class _Guid(ctypes.Structure):
+    _fields_ = (
+        ("data1", ctypes.c_uint32),
+        ("data2", ctypes.c_uint16),
+        ("data3", ctypes.c_uint16),
+        ("data4", ctypes.c_ubyte * 8),
+    )
+
+
+# IID_IDXGIFactory1, {770aae78-f26f-4dba-a829-253c83d1b387}.
+_IID_DXGI_FACTORY1 = (0x770AAE78, 0xF26F, 0x4DBA, (0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87))
+
+
+@final
+class _Luid(ctypes.Structure):
+    _fields_ = (("low", ctypes.c_uint32), ("high", ctypes.c_int32))
+
+
+@final
+class _AdapterDesc1(ctypes.Structure):
+    """``DXGI_ADAPTER_DESC1``."""
+
+    _fields_ = (
+        ("description", ctypes.c_wchar * 128),
+        ("vendor_id", ctypes.c_uint32),
+        ("device_id", ctypes.c_uint32),
+        ("subsys_id", ctypes.c_uint32),
+        ("revision", ctypes.c_uint32),
+        ("dedicated_video_memory", ctypes.c_size_t),
+        ("dedicated_system_memory", ctypes.c_size_t),
+        ("shared_system_memory", ctypes.c_size_t),
+        ("luid", _Luid),
+        ("flags", ctypes.c_uint32),
+    )
+
+
+@final
+class _CounterValue(ctypes.Structure):
+    """``PDH_FMT_COUNTERVALUE``, read as a 64-bit integer."""
+
+    _fields_ = (("status", ctypes.c_uint32), ("large", ctypes.c_int64))
+
+
+def _counter_instance(luid: _Luid) -> str:
+    """The ``GPU Adapter Memory`` instance name of the adapter with ``luid``."""
+    high, low = cast("int", luid.high), cast("int", luid.low)
+    return f"luid_0x{high & 0xFFFFFFFF:08x}_0x{low:08x}_phys_0"
+
+
+def _com_call(obj: int, slot: int, *args: object, argtypes: Sequence[type] = ()) -> int:
+    """Call method ``slot`` of the COM object at ``obj``; returns its HRESULT.
+
+    The app ships for 64-bit Windows only, where COM methods use the C calling
+    convention, so a ``CFUNCTYPE`` prototype binds the vtable entry.
+    """
+    vtable = ctypes.c_void_p.from_address(obj).value or 0
+    entry = ctypes.c_void_p.from_address(vtable + slot * ctypes.sizeof(ctypes.c_void_p))
+    prototype = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *argtypes)
+    return cast("int", prototype(entry.value or 0)(obj, *args))
+
+
+def _check(status: int, call: str) -> None:
+    if status:
+        msg = f"{call} failed ({status & 0xFFFFFFFF:#x})"
+        raise OSError(msg)
+
+
+@final
+class _WindowsAdapters:
+    """``AdapterUsageApi`` over DXGI's adapter list and PDH's adapter counter."""
+
+    def adapters(self) -> list[tuple[str, str]]:
+        dxgi = ctypes.WinDLL("dxgi")
+        iid = _Guid(*_IID_DXGI_FACTORY1[:3], (ctypes.c_ubyte * 8)(*_IID_DXGI_FACTORY1[3]))
+        factory = ctypes.c_void_p()
+        status = cast("int", dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)))
+        _check(status, "CreateDXGIFactory1")
+        found: list[tuple[str, str]] = []
+        out = ctypes.c_void_p()
+        try:
+            enum_types = (ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))
+            while not _com_call(
+                factory.value or 0,
+                _DXGI_ENUM_ADAPTERS1,
+                len(found),
+                ctypes.byref(out),
+                argtypes=enum_types,
+            ):
+                adapter = out.value or 0
+                desc = _AdapterDesc1()
+                status = _com_call(
+                    adapter,
+                    _DXGI_GET_DESC1,
+                    ctypes.byref(desc),
+                    argtypes=(ctypes.POINTER(_AdapterDesc1),),
+                )
+                _ = _com_call(adapter, _COM_RELEASE)
+                _check(status, "GetDesc1")
+                name, luid = cast("str", desc.description), cast("_Luid", desc.luid)
+                found.append((name, _counter_instance(luid)))
+        finally:
+            _ = _com_call(factory.value or 0, _COM_RELEASE)
+        return found
+
+    def dedicated_usage(self, instance: str) -> int | None:
+        pdh = ctypes.WinDLL("pdh")
+        query = ctypes.c_void_p()
+        _check(cast("int", pdh.PdhOpenQueryW(None, None, ctypes.byref(query))), "PdhOpenQueryW")
+        try:
+            counter = ctypes.c_void_p()
+            value = _CounterValue()
+            path = f"\\GPU Adapter Memory({instance})\\Dedicated Usage"
+            read = not (
+                cast("int", pdh.PdhAddEnglishCounterW(query, path, None, ctypes.byref(counter)))
+                or cast("int", pdh.PdhCollectQueryData(query))
+                or cast(
+                    "int",
+                    pdh.PdhGetFormattedCounterValue(
+                        counter, _PDH_FMT_LARGE, None, ctypes.byref(value)
+                    ),
+                )
+                or cast("int", value.status)
+            )
+        finally:
+            _ = cast("int", pdh.PdhCloseQuery(query))
+        return cast("int", value.large) if read else None
+
+
+def windows_adapter_usage() -> AdapterUsageApi | None:
+    """Windows' adapter counter; ``None`` elsewhere, where ggml's figure stands."""
+    return _WindowsAdapters() if sys.platform == "win32" else None
+
+
 # llama.cpp's split mode for "the whole model on one device".
 LLAMA_SPLIT_MODE_NONE = 0
 
@@ -276,6 +432,8 @@ class HardwareReport:
         gpus: The GPUs ggml offers, in device-index order.
         device_api: The binding the GPUs were read through; ``refresh``
             re-reads free memory with it.
+        adapter_usage: The OS's adapter counter that caps a discrete GPU's
+            free memory, or ``None`` where ggml's figure stands alone.
     """
 
     cpu_logical: int
@@ -287,6 +445,7 @@ class HardwareReport:
     lib_reason: str
     gpus: tuple[GpuDevice, ...]
     device_api: DeviceApi | None = field(default=None, compare=False, repr=False)
+    adapter_usage: AdapterUsageApi | None = field(default=None, compare=False, repr=False)
 
 
 class _CpuRam(TypedDict):
@@ -317,12 +476,15 @@ class _ProcessState:
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     report: HardwareReport | None = None
     guard: GuardState | None = None
+    # Set, without the lock, once the adapter counter could not be used.
+    counter_fallback_logged: bool = False
 
     def reset(self) -> None:
         """Forget everything read this process."""
         with self.lock:
             self.report = None
             self.guard = None
+            self.counter_fallback_logged = False
 
 
 _STATE = _ProcessState()
@@ -444,7 +606,45 @@ def _ram_available() -> int:
     return cast("int", psutil.virtual_memory().available)
 
 
-def _read_gpus(api: DeviceApi) -> tuple[GpuDevice, ...]:
+def _adapter_usage(source: AdapterUsageApi, description: str) -> int | None:
+    """Dedicated bytes in use on the one adapter named ``description`` that has a counter.
+
+    The OS may list one card twice, only one entry with a counter instance.
+    Not exactly one reading, or a failed read, gives ``None``, logged once.
+    """
+    try:
+        readings = [
+            used
+            for name, instance in source.adapters()
+            if name == description and (used := source.dedicated_usage(instance)) is not None
+        ]
+    except (OSError, AttributeError) as exc:
+        problem = f"unreadable ({type(exc).__name__})"
+    else:
+        if len(readings) == 1:
+            return readings[0]
+        problem = f"found on {len(readings)} adapters"
+    if not _STATE.counter_fallback_logged:
+        _STATE.counter_fallback_logged = True
+        log_warning(f"GPU adapter memory counter {problem}; using the driver's free memory")
+    return None
+
+
+def _cap_free(gpu: GpuDevice, source: AdapterUsageApi | None) -> GpuDevice:
+    """``gpu`` with its free memory capped by what the adapter counter leaves.
+
+    The counter counts this process's allocations too, so a read is right only
+    once the previous model is freed: a reload closes it before it refreshes.
+    """
+    if source is None or gpu.kind != KIND_DISCRETE:
+        return gpu
+    used = _adapter_usage(source, gpu.description)
+    if used is None:
+        return gpu
+    return replace(gpu, vram_free=min(gpu.vram_free, gpu.vram_total - used))
+
+
+def _read_gpus(api: DeviceApi, source: AdapterUsageApi | None) -> tuple[GpuDevice, ...]:
     """The GPUs and integrated GPUs among ggml's devices, in index order."""
     gpus: list[GpuDevice] = []
     for index in range(api.count()):
@@ -452,17 +652,16 @@ def _read_gpus(api: DeviceApi) -> tuple[GpuDevice, ...]:
         if kind is None:
             continue
         free, total = api.memory(index)
-        gpus.append(
-            GpuDevice(
-                index=index,
-                name=api.name(index),
-                description=api.description(index),
-                kind=kind,
-                vram_total=total,
-                vram_free=free,
-                device_id=api.device_id(index),
-            )
+        gpu = GpuDevice(
+            index=index,
+            name=api.name(index),
+            description=api.description(index),
+            kind=kind,
+            vram_total=total,
+            vram_free=free,
+            device_id=api.device_id(index),
         )
+        gpus.append(_cap_free(gpu, source))
     return tuple(gpus)
 
 
@@ -508,16 +707,23 @@ def detect_hardware(
         if _STATE.report is not None:
             return _STATE.report
         api: DeviceApi | None = None
+        source: AdapterUsageApi | None = None
         gpus: tuple[GpuDevice, ...] = ()
         if gpu_device_count > 0:
+            source = windows_adapter_usage()
             try:
                 api = device_api(lib_dir)
-                gpus = _read_gpus(api)
+                gpus = _read_gpus(api, source)
             except (OSError, AttributeError) as exc:
                 log_warning(f"GPU devices unreadable ({type(exc).__name__}); using the CPU")
-                api, gpus = None, ()
+                api, source, gpus = None, None, ()
         report = HardwareReport(
-            **_detect_cpu_ram(), lib_set=lib_set, lib_reason=lib_reason, gpus=gpus, device_api=api
+            **_detect_cpu_ram(),
+            lib_set=lib_set,
+            lib_reason=lib_reason,
+            gpus=gpus,
+            device_api=api,
+            adapter_usage=source,
         )
         _STATE.report = report
     log_info(_startup_line(report))
@@ -529,7 +735,10 @@ def refresh(report: HardwareReport) -> HardwareReport:
     gpus = report.gpus
     api = report.device_api
     if api is not None:
-        gpus = tuple(replace(g, vram_free=api.memory(g.index)[0]) for g in gpus)
+        gpus = tuple(
+            _cap_free(replace(g, vram_free=api.memory(g.index)[0]), report.adapter_usage)
+            for g in gpus
+        )
     return replace(report, ram_available=_ram_available(), gpus=gpus)
 
 
