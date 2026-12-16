@@ -93,12 +93,15 @@ class NativeLoadError(RuntimeError):
 
     Attributes:
         reason: Why, one of the ``ERROR_*`` values.
+        detail: What the failure line adds to the reason (the loader's error,
+            the foreign paths), escaped; empty when there is nothing to add.
     """
 
-    def __init__(self, reason: NativeLoadReason) -> None:
-        """Record the reason, which is also the message."""
+    def __init__(self, reason: NativeLoadReason, detail: str = "") -> None:
+        """Record the reason, which is also the message, and the detail."""
         super().__init__(reason)
         self.reason: NativeLoadReason = reason
+        self.detail: str = detail
 
 
 @dataclass(frozen=True)
@@ -438,6 +441,90 @@ def _installed_version() -> str | None:
         return None
 
 
+# Loader and ggml text is written escaped, so it can never start a new log line.
+_C0_ESCAPES: Final = {
+    **{code: f"\\x{code:02x}" for code in (*range(0x20), 0x7F)},
+    ord("\n"): "\\n",
+    ord("\r"): "\\r",
+    ord("\t"): "\\t",
+}
+_TEXT_CAP: Final = 512
+# ggml.h's log levels; the binding's own table in llama_cpp/_logger.py is stale.
+_GGML_WARN: Final = 3
+_GGML_ERROR: Final = 4
+_GGML_CONT: Final = 5
+
+
+def _escape_c0(text: str) -> str:
+    r"""``text`` with every C0 control and DEL escaped (``\n``, ``\r``, ``\t``, ``\xNN``)."""
+    return text.translate(_C0_ESCAPES)
+
+
+def _error_text(exc: BaseException) -> str:
+    """An exception as ``<type>: <message>``, escaped and capped for one log line."""
+    return _escape_c0(f"{type(exc).__name__}: {exc}")[:_TEXT_CAP]
+
+
+class _GgmlLogApi(Protocol):
+    """The binding's log hook, present from llama-cpp-python 0.3."""
+
+    def llama_log_callback(
+        self, function: Callable[[int, bytes | None, object], None], /
+    ) -> object:
+        """Wrap ``function`` as a C callback."""
+        ...
+
+    def llama_log_set(self, callback: object, user_data: ctypes.c_void_p, /) -> None:
+        """Make ``callback`` ggml's log sink."""
+        ...
+
+
+@dataclass
+class _GgmlLog:
+    """The installed C callback, kept alive while ggml holds it, and the last forwarded level."""
+
+    callback: object = None
+    level: int = 0
+
+
+_GGML = _GgmlLog()
+
+
+def _forward_record(level: int, text: bytes | None) -> None:
+    if level == _GGML_CONT:
+        level, prefix = _GGML.level, "ggml (cont): "
+    else:
+        _GGML.level, prefix = level, "ggml: "
+    body = _escape_c0((text or b"").decode("utf-8", "replace").removesuffix("\n"))[:_TEXT_CAP]
+    if not body:
+        return
+    if level == _GGML_WARN:
+        log_warning(prefix + body)
+    elif level == _GGML_ERROR:
+        log_error(prefix + body)
+
+
+def _forward_ggml(level: int, text: bytes | None, _user_data: object) -> None:
+    """The log sink handed to ggml: WARN and ERROR records and their continuations."""
+    try:
+        _forward_record(level, text)
+    except Exception:
+        # An exception cannot cross back into the C caller; the record is lost.
+        return
+
+
+def _install_ggml_log(module: ModuleType) -> bool:
+    """Send ggml's log to the app log instead of the binding's stderr printer."""
+    if not (hasattr(module, "llama_log_set") and hasattr(module, "llama_log_callback")):
+        log_warning("ggml log forwarding unavailable")
+        return False
+    api = cast("_GgmlLogApi", cast("object", module))
+    _GGML.callback = api.llama_log_callback(_forward_ggml)
+    _GGML.level = 0
+    api.llama_log_set(_GGML.callback, ctypes.c_void_p(0))
+    return True
+
+
 @dataclass
 class _NativeState:
     """The process's one selection and its module, or its one failure, under one lock."""
@@ -471,14 +558,18 @@ class _Chosen:
     gpu_device_count: int
     lib_path_overwritten: bool = False
     override_ignored: bool = False
+    # The V preload's error, escaped, when C was taken for it (row 7).
+    error: str | None = None
 
 
 def _import_or_fail(reason: NativeLoadReason) -> ModuleType:
-    """Import ``llama_cpp``; whatever the import raises becomes ``reason``."""
+    """Import ``llama_cpp`` and take over its log; whatever the import raises becomes ``reason``."""
     try:
-        return _import_llama_cpp()
+        module = _import_llama_cpp()
     except Exception as exc:
-        raise NativeLoadError(reason) from exc
+        raise NativeLoadError(reason, f"error={_error_text(exc)}") from exc
+    _ = _install_ggml_log(module)
+    return module
 
 
 def _point_lib_path(lib_dir: Path, inherited: str | None) -> bool:
@@ -509,12 +600,12 @@ def _load_cpu_set(lib_dir: Path) -> ModuleType:
     try:
         _ = _load_library(lib_dir / LLAMA_LIB_NAME)
     except OSError as exc:
-        raise NativeLoadError(ERROR_IMPORT_FAILED) from exc
+        raise NativeLoadError(ERROR_IMPORT_FAILED, f"error={_error_text(exc)}") from exc
     return _import_or_fail(ERROR_IMPORT_FAILED)
 
 
-def _load_vulkan(lib_dir: Path, sentinel: Path) -> tuple[ModuleType, int] | None:
-    """Preload, import and enumerate the V set; ``None`` when the preload fails (row 7).
+def _load_vulkan(lib_dir: Path, sentinel: Path) -> tuple[ModuleType, int] | str:
+    """Preload, import and enumerate the V set; the loader's error when the preload fails (row 7).
 
     Raises:
         NativeLoadError: The import or the enumeration failed after the preload
@@ -523,14 +614,15 @@ def _load_vulkan(lib_dir: Path, sentinel: Path) -> tuple[ModuleType, int] | None
     """
     try:
         _ = _load_library(lib_dir / LLAMA_LIB_NAME)
-    except OSError:
+    except OSError as exc:
         sentinel.unlink(missing_ok=True)
-        return None
+        return _error_text(exc)
     module = _import_or_fail(ERROR_VULKAN_IMPORT_FAILED)
     try:
         count = _count_gpu_devices(lib_dir)
     except (OSError, AttributeError) as exc:
-        raise NativeLoadError(ERROR_VULKAN_IMPORT_FAILED) from exc
+        detail = f"error={_error_text(exc)}"
+        raise NativeLoadError(ERROR_VULKAN_IMPORT_FAILED, detail) from exc
     sentinel.unlink(missing_ok=True)
     return module, count
 
@@ -544,7 +636,7 @@ def _choose_set(root: Path) -> _Chosen:
         lib_dir = root / SET_DIRS[SET_VULKAN]
         overwritten = _point_lib_path(lib_dir, inherited)
         loaded = _load_vulkan(lib_dir, decision.sentinel)
-        if loaded is not None:
+        if not isinstance(loaded, str):
             module, count = loaded
             return _Chosen(
                 chosen_set,
@@ -555,7 +647,9 @@ def _choose_set(root: Path) -> _Chosen:
                 lib_path_overwritten=overwritten,
                 override_ignored=decision.override_ignored,
             )
-        chosen_set, reason = SET_CPU, REASON_VULKAN_LOAD_FAILED
+        chosen_set, reason, error = SET_CPU, REASON_VULKAN_LOAD_FAILED, loaded
+    else:
+        error = None
     lib_dir = root / SET_DIRS[chosen_set]
     overwritten = _point_lib_path(lib_dir, inherited)
     return _Chosen(
@@ -566,6 +660,7 @@ def _choose_set(root: Path) -> _Chosen:
         0,
         lib_path_overwritten=overwritten,
         override_ignored=decision.override_ignored,
+        error=error,
     )
 
 
@@ -581,7 +676,7 @@ def _choose_source() -> _Chosen:
     try:
         count = _count_gpu_devices(lib_dir)
     except (OSError, AttributeError) as exc:
-        log_warning(f"GPU devices not counted ({type(exc).__name__}); reporting 0")
+        log_warning(f"native-selection enumeration failed: {_error_text(exc)}")
         count = 0
     reason = REASON_GPU_GUARD if suspended else REASON_SOURCE
     return _Chosen(SET_SOURCE, reason, lib_dir, module, count)
@@ -597,10 +692,15 @@ def _audit(lib_dir: Path) -> tuple[Path, ...]:
     modules = tuple(
         path for path in _loaded_module_paths() if path.name.lower().startswith(_AUDITED_PREFIXES)
     )
-    for path in modules:
-        owned = path.name.lower().startswith(_OWNED_PREFIXES)
-        if owned and not _normalized(path).is_relative_to(home):
-            raise NativeLoadError(ERROR_AUDIT_FOREIGN_MODULE)
+    foreign = [
+        path
+        for path in modules
+        if path.name.lower().startswith(_OWNED_PREFIXES)
+        and not _normalized(path).is_relative_to(home)
+    ]
+    if foreign:
+        paths = ", ".join(_escape_c0(str(path)) for path in foreign)
+        raise NativeLoadError(ERROR_AUDIT_FOREIGN_MODULE, f"path={paths}")
     return modules
 
 
@@ -635,6 +735,7 @@ def _select(set_root: Path | None) -> tuple[NativeSelection, ModuleType]:
         "env_set": list(selection.env_set),
         "lib_path_overwritten": chosen.lib_path_overwritten,
         "override_ignored": chosen.override_ignored,
+        "error": chosen.error,
     }
     log_info(NATIVE_LOG_PREFIX + json.dumps(record, sort_keys=True))
     return selection, chosen.module
@@ -654,7 +755,8 @@ def _selected(set_root: Path | None) -> tuple[NativeSelection, ModuleType]:
         try:
             _STATE.loaded = _select(set_root)
         except NativeLoadError as exc:
-            log_error(f"native-selection failed: {exc.reason}")
+            detail = f" {exc.detail}" if exc.detail else ""
+            log_error(f"native-selection failed: {exc.reason}{detail}")
             _STATE.error = exc
             raise
         return _STATE.loaded

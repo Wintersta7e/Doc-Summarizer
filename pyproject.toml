@@ -255,6 +255,9 @@ extend-ignore-names = [
 # on whatever it raises, so the report is still written; it keeps the error's
 # class, and a check's message, never document text.
 "src/docsummarizer/selftest.py" = ["BLE001"]
+# 1 hit: _forward_ggml is llama.cpp's log callback; an exception cannot cross
+# back into the C caller, so a record that fails to log is dropped.
+"src/docsummarizer/native.py" = ["BLE001"]
 "src/docsummarizer/model_manager.py" = [
     # 1 hit: _chat_json turns any failure of a JSON step's call into the "error"
     # class, which the step falls back from; it keeps the exception's class only,

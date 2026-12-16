@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, cast, final
 
 import pytest
 
-from docsummarizer import hardware, native
+from docsummarizer import hardware, logger, native
 from docsummarizer.native import (
     LIB_REASONS,
     LLAMA_LIB_NAME,
@@ -33,11 +33,13 @@ from docsummarizer.paths import app_data_dir
 from tests.test_gpu_guard import _dead_identity
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 _LOG = logging.getLogger(__name__)
 _ALL_FEATURES = {"SSE42": True, "AVX2": True, "FMA3": True, "F16C": True, "BMI2": True}
 _LIB_PATH = "LLAMA_CPP_LIB_PATH"
+# The longest loader or ggml text a log line carries.
+_CAPPED = 512
 # The variables the native line names when set, in its order.
 _NATIVE_ENV = [
     _LIB_PATH,
@@ -607,7 +609,7 @@ def _source_mode(
     runtime.count_error = None
     assert (selection.set, selection.reason) == ("source", "gpu-guard")
     assert (selection.lib_dir, selection.gpu_device_count) == (runtime.source_lib, 0)
-    assert "GPU devices not counted (OSError); reporting 0" in caplog.text
+    assert "native-selection enumeration failed: OSError: libggml.so.0" in caplog.text
 
 
 def test_decision_table_all_rows(
@@ -685,8 +687,141 @@ def test_native_line_names_not_values(
         "env_set": _NATIVE_ENV,
         "lib_path_overwritten": True,
         "override_ignored": True,
+        "error": None,
     }
     assert "VALUE-MUST-NOT-APPEAR" not in caplog.text
+
+
+def _failure_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+
+
+def test_native_line_carries_loader_error(
+    monkeypatch: pytest.MonkeyPatch,
+    runtime: _Runtime,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """AC-P1-2-5: catches a load failure logged by its reason without the loader's own text."""
+    procedure = "[WinError 127] The specified procedure could not be found"
+
+    def load(path: Path) -> object:
+        if path.parent.name == "lib_vulkan":
+            raise OSError(procedure)
+        return runtime.load(path)
+
+    monkeypatch.setattr(native, "_load_library", load)
+    with caplog.at_level(logging.INFO):
+        assert _picked(runtime.root) == ("cpu", "vulkan-load-failed")
+    assert [line["error"] for line in _native_lines(caplog)] == [f"OSError: {procedure}"]
+
+    _ = _fresh(monkeypatch)
+    monkeypatch.setenv(NATIVE_SET_ENV, "cpu")
+    runtime.import_error = ImportError("missing symbol")
+    caplog.clear()
+    with pytest.raises(NativeLoadError, match="import-failed"):
+        _ = select_native(runtime.root)
+    failed = "native-selection failed: import-failed error=ImportError: missing symbol"
+    assert _failure_lines(caplog) == [failed]
+
+    _ = _fresh(monkeypatch)
+    runtime.import_error = None
+    elsewhere = tmp_path / "elsewhere"
+    runtime.extra_maps = [elsewhere / "libggml-base.so.0", elsewhere / "libllama.so"]
+    caplog.clear()
+    with pytest.raises(NativeLoadError, match="audit-foreign-module"):
+        _ = select_native(runtime.root)
+    foreign = ", ".join(str(path) for path in runtime.extra_maps)
+    assert _failure_lines(caplog) == [
+        f"native-selection failed: audit-foreign-module path={foreign}"
+    ]
+
+    _ = _fresh(monkeypatch)
+    runtime.extra_maps = []
+    runtime.count_error = AttributeError("ggml_backend_dev_count\n" + "y" * 600)
+    caplog.clear()
+    assert select_native().gpu_device_count == 0
+    prefix = "native-selection enumeration failed: "
+    error = ("AttributeError: ggml_backend_dev_count\\n" + "y" * 600)[:_CAPPED]
+    enumeration = [r.getMessage() for r in caplog.records if r.getMessage().startswith(prefix)]
+    assert enumeration == [prefix + error]
+
+
+def _ggml_records(
+    forward: Callable[[int, bytes | None, int | None], None],
+    caplog: pytest.LogCaptureFixture,
+    level: int,
+    text: bytes | None,
+) -> list[tuple[int, str]]:
+    caplog.clear()
+    forward(level, text, None)
+    return [(r.levelno, r.getMessage()) for r in caplog.records]
+
+
+def test_ggml_log_forwarding(
+    monkeypatch: pytest.MonkeyPatch, runtime: _Runtime, caplog: pytest.LogCaptureFixture
+) -> None:
+    """AC-P1-2-5: catches llama.cpp text forging app-log lines, or its errors dropped.
+
+    Mutations: forwarding unescaped text adds two lines for the forged record;
+    the binding's own level table (4 is INFO there) drops the error.
+    """
+    installs: list[tuple[object, int]] = []
+
+    def log_set(callback: object, _user_data: object) -> None:
+        installs.append((callback, len(runtime.counts)))
+
+    callback_type = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p)
+    monkeypatch.setattr(runtime.module, "llama_log_callback", callback_type, raising=False)
+    monkeypatch.setattr(runtime.module, "llama_log_set", log_set, raising=False)
+    caplog.clear()
+    _ = select_native(runtime.root)
+    assert "ggml log forwarding unavailable" not in caplog.text
+    assert [counted for _, counted in installs] == [0]
+    forward = cast("Callable[[int, bytes | None, int | None], None]", installs[0][0])
+
+    handler = logger.get_logger().handlers[0]
+    assert isinstance(handler, logging.FileHandler)
+    log_file = Path(handler.baseFilename)
+    before = log_file.read_bytes().count(b"\n")
+    forged = b"x\n2026-01-01 00:00:00 | INFO     | forged"
+    records = _ggml_records(forward, caplog, 4, forged)
+    assert log_file.read_bytes().count(b"\n") == before + 1
+    assert records == [(logging.ERROR, "ggml: x\\n2026-01-01 00:00:00 | INFO     | forged")]
+
+    assert _ggml_records(forward, caplog, 2, b"info\n") == []
+    assert _ggml_records(forward, caplog, 1, b"debug\n") == []
+    assert _ggml_records(forward, caplog, 3, b"warn\n") == [(logging.WARNING, "ggml: warn")]
+    _ = _ggml_records(forward, caplog, 4, b"error\n")
+    assert _ggml_records(forward, caplog, 5, b"more\n") == [(logging.ERROR, "ggml (cont): more")]
+    _ = _ggml_records(forward, caplog, 2, b"info\n")
+    assert _ggml_records(forward, caplog, 5, b"more\n") == []
+    long = _ggml_records(forward, caplog, 3, b"a" * 600)
+    assert long == [(logging.WARNING, "ggml: " + "a" * _CAPPED)]
+    assert _ggml_records(forward, caplog, 3, b"\x1b[31m") == [(logging.WARNING, "ggml: \\x1b[31m")]
+    # A C string ends at NUL, so \x01 is the lowest control ggml can send.
+    controls = _ggml_records(forward, caplog, 3, "a\rb\tc\x01d\x1fe\x7ff é".encode())
+    assert controls == [(logging.WARNING, "ggml: a\\rb\\tc\\x01d\\x1fe\\x7ff é")]
+    assert _ggml_records(forward, caplog, 3, b"\n") == []
+    assert _ggml_records(forward, caplog, 3, None) == []
+
+    def unwritable(_message: str) -> None:
+        raise OSError(_message)
+
+    unraisable: list[object] = []
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "unraisablehook", unraisable.append)
+        patch.setattr(native, "log_error", unwritable)
+        assert _ggml_records(forward, caplog, 4, b"lost\n") == []
+    assert unraisable == []
+
+    _ = _fresh(monkeypatch)
+    monkeypatch.delattr(runtime.module, "llama_log_set")
+    caplog.clear()
+    assert _picked(runtime.root) == ("vulkan", "vulkan")
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings == ["ggml log forwarding unavailable"]
+    assert len(installs) == 1
 
 
 def test_cached_and_never_retried(
@@ -715,7 +850,9 @@ def test_cached_and_never_retried(
     with pytest.raises(ValueError, match="already selected"):
         _ = select_native(tmp_path / "other")
     failures = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
-    assert failures == ["native-selection failed: vulkan-import-failed"]
+    assert failures == [
+        "native-selection failed: vulkan-import-failed error=ImportError: llama_cpp"
+    ]
 
     _ = _fresh(monkeypatch)
     runtime.import_error = None
