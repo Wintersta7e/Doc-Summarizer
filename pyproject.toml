@@ -228,6 +228,7 @@ extend-ignore-names = [
 "tests/test_mutation_script.py" = ["S603"]  # 1 hit: git in a throwaway repository
 "tests/test_release_claims.py" = ["S603"]  # 2 hits: git ls-files in _tracked_files and in test_shebang_files_are_executable_in_git
 "tests/test_smoke.py" = ["S603"]  # 1 hit
+"tests/test_selftest.py" = ["S603"]  # 1 hit: run.py in a child interpreter
 "tests/test_native_crash.py" = ["S603"]  # 1 hit: _launch starts a child script it wrote with sys.executable
 "tests/acquisition_fakes.py" = ["S603"]  # 1 hit: run_child starts this file's child modes with sys.executable
 "scripts/eval/run.py" = [
@@ -247,6 +248,10 @@ extend-ignore-names = [
     # logged.
     "BLE001",
 ]
+# 2 hits: the self-test fails one check, or one module of the import check,
+# on whatever it raises, so the report is still written; it keeps the error's
+# class, and a check's message, never document text.
+"src/docsummarizer/selftest.py" = ["BLE001"]
 "src/docsummarizer/model_manager.py" = [
     # 1 hit: _chat_json turns any failure of a JSON step's call into the "error"
     # class, which the step falls back from; it keeps the exception's class only,
@@ -350,8 +355,9 @@ exhaustive = true
 # summarizer loads, reading the GPU crash guard in hardware, so it sits between
 # them. hardware reads model headers through gguf, so gguf sits a layer below
 # hardware.
+# selftest checks the packaged app from its top, beside the front ends.
 layers = [
-    "ui | cli",
+    "ui | cli | selftest",
     "model_files",
     "settings | io_helpers",
     "model_manager",
@@ -379,6 +385,7 @@ source_modules = [
     "docsummarizer.non_thinking",
     "docsummarizer.paths",
     "docsummarizer.provenance",
+    "docsummarizer.selftest",
     "docsummarizer.settings",
 ]
 forbidden_modules = ["docsummarizer.ui", "docsummarizer.cli", "PySide6"]

@@ -5,7 +5,9 @@
 Main entry point.
 """
 
+import importlib.util
 import multiprocessing
+import os
 import sys
 from pathlib import Path
 
@@ -28,19 +30,21 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _NullWriter()
 
+# Running from source without `pip install -e .`. Make src/ importable.
+if importlib.util.find_spec("docsummarizer") is None:
+    sys.path.insert(0, str(Path(__file__).parent / "src"))
+
 # A frozen build starts helper processes through this executable; hand
-# them off before the app and its UI toolkit are imported.
+# them off before the app and its UI toolkit are imported. The self-test
+# checks the bundle from inside it, also before the UI toolkit loads, and
+# helper processes never import the UI at all.
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    if report := os.environ.get("DOCSUMMARIZER_SELF_TEST"):
+        from docsummarizer.selftest import main as self_test
 
+        sys.exit(self_test(Path(report)))
 
-try:
-    from docsummarizer.ui.app import main
-except ImportError:
-    # Running from source without `pip install -e .`. Make src/ importable.
-    sys.path.insert(0, str(Path(__file__).parent / "src"))
     from docsummarizer.ui.app import main
 
-
-if __name__ == "__main__":
     sys.exit(main())
