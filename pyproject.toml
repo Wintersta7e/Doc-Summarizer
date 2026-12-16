@@ -491,7 +491,16 @@ markers = ["windows: also run by the windows-latest CI job (Windows filesystem s
 [tool.mutmut]
 source_paths = ["src/docsummarizer"]
 # What the tests read besides the package and themselves.
-also_copy = ["scripts", "run.py", "typings", "README.md", ".pre-commit-config.yaml", ".github"]
+also_copy = [
+    "scripts",
+    "run.py",
+    "typings",
+    "README.md",
+    ".pre-commit-config.yaml",
+    ".github",
+    "native-libs.json",
+    "release-requirements.txt",
+]
 # Left out of mutant runs: the deselected tests read the package's source text,
 # which in the mutated copy holds every mutant; the release claims read the git
 # index, which the untracked copy is not in. None of them runs the package's code.
