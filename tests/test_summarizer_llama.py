@@ -54,9 +54,10 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 
-# The warm-up's prompt length and output budget.
-_WARM_UP_PROMPT_TOKENS = 580
+# The warm-up's output budget: one token from the prompt, then one decode step.
 _WARM_UP_MAX_TOKENS = 2
+# llama.cpp's default batch: a prompt runs as full batches of this size, then a tail.
+_BATCH = 512
 _THREADS = 6
 _TEXT = "The river mill ground barley all week."
 # Small enough that ``long_document`` is cut into several parts.
@@ -180,23 +181,49 @@ def _load(package: FakeLlamaPackage, tmp_path: Path, plan: ComputePlan) -> Summa
     return loaded.summarizer
 
 
-def test_gpu_build_warms_up_once(fake_llama: FakeLlamaPackage, tmp_path: Path) -> None:
-    """A GPU build announces the warm-up, runs one short fixed prompt, then clears the context.
+def _batches(length: int) -> list[int]:
+    """The batch sizes a prompt of ``length`` tokens runs as."""
+    full, tail = divmod(length, _BATCH)
+    return [_BATCH] * full + ([tail] if tail else [])
 
-    Catches a warm-up before ``on_preparing``, a missing ``reset()``, and a
-    prompt that is not the same fixed text on every build.
+
+def test_gpu_build_warms_up_every_batch_shape(fake_llama: FakeLlamaPackage, tmp_path: Path) -> None:
+    """A GPU build announces the warm-up, then runs fixed prompts covering every batch shape.
+
+    A GPU compiles a kernel the first time a batch of a new size class runs; a
+    shape the warm-up skips is compiled inside the first summary instead
+    (measured on a cold shader cache: a 1,096-token prompt at 533 tok/s against
+    6,369 warm). Catches a warm-up with no second full batch (attention past
+    the first batch), no tail in the large, medium or small class, a missing
+    2-8-token batch (each size has its own kernel), no decode step, a context
+    left uncleared between prompts, a warm-up before ``on_preparing``, and
+    prompts that are not the same fixed text on every build.
     """
-    prompts: list[object] = []
+    builds: list[list[list[int]]] = []
     for _ in range(2):
         fake_llama.events.clear()
         _ = _load(fake_llama, tmp_path, gpu_plan())
-        assert _kinds(fake_llama) == ["Llama", "preparing", "completion", "reset"]
-        ((_, prompt, max_tokens),) = fake_llama.named("completion")
-        assert isinstance(prompt, list)
-        ids = cast("list[int]", prompt)
-        assert (len(ids), max_tokens) == (_WARM_UP_PROMPT_TOKENS, _WARM_UP_MAX_TOKENS)
-        prompts.append(ids)
-    assert prompts[0] == prompts[1]
+        kinds = _kinds(fake_llama)
+        assert kinds[:2] == ["Llama", "preparing"]
+        calls = kinds[2:]
+        assert calls
+        assert calls == ["completion", "reset"] * (len(calls) // 2)
+        prompts: list[list[int]] = []
+        for _, prompt, max_tokens in fake_llama.named("completion"):
+            assert isinstance(prompt, list)
+            assert max_tokens == _WARM_UP_MAX_TOKENS
+            prompts.append(cast("list[int]", prompt))
+        builds.append(prompts)
+    assert builds[0] == builds[1]
+
+    lengths = [len(prompt) for prompt in builds[0]]
+    sizes = {size for length in lengths for size in _batches(length)}
+    assert any(length > 2 * _BATCH for length in lengths)
+    assert _BATCH in sizes
+    assert sizes & set(range(65, 129))
+    assert sizes & set(range(33, 65))
+    assert sizes & set(range(9, 33))
+    assert set(range(2, 9)) <= sizes
 
 
 def test_cpu_build_never_warms(fake_llama: FakeLlamaPackage, tmp_path: Path) -> None:

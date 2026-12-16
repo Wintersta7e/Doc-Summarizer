@@ -410,10 +410,15 @@ def local_n_ctx(trained_ctx: int | None) -> int:
 _CLOSED_MESSAGE = "Summarizer has been closed; create a new instance."
 _BUSY_MESSAGE = "A summary request is already running on this summarizer."
 
-# The warm-up's fixed, content-free prompt: long enough that the GPU compiles
-# the kernels a real prompt batch uses, so the first summary does not pay that.
-_WARM_UP_TOKENS = 580
-_WARM_UP_TEXT = b" a" * 640
+# The warm-up's fixed, content-free prompts, as token counts. A GPU compiles a
+# kernel the first time a batch of a new size class runs, and a real prompt runs
+# as 512-token batches plus a tail of any size, so these cover every shape: two
+# full batches (the second attends past the first) with a 68-token tail, 40- and
+# 20-token batches, and each of 2 to 8 tokens, which get a kernel per size.
+# Generating two tokens covers the single-token decode. Missing one of them cost
+# the first summary up to 3 s on a cold shader cache.
+_WARM_UP_PROMPTS = (1092, 40, 20, 2, 3, 4, 5, 6, 7, 8)
+_WARM_UP_TEXT = b" a"
 
 _SYSTEM_PROMPT = (
     "You are a precise document-summarization assistant. Produce only the "
@@ -1848,10 +1853,10 @@ class Summarizer:
         self._llama_abort_callback_user_data: ctypes.c_void_p | None = None
 
     def warm_up(self) -> None:
-        """Run one short completion of a fixed prompt, then clear the context.
+        """Run short completions of fixed prompts, clearing the context after each.
 
         A GPU compiles its kernels on first use; paying that here keeps it out
-        of the first summary. The prompt is fixed, never document text.
+        of the first summary. The prompts are fixed, never document text.
 
         Raises:
             RuntimeError: The summarizer is closed.
@@ -1859,10 +1864,12 @@ class Summarizer:
         llm = self.llm
         if llm is None:
             raise RuntimeError(_CLOSED_MESSAGE)
-        tokens = llm.tokenize(_WARM_UP_TEXT, add_bos=False)[:_WARM_UP_TOKENS]
+        unit = llm.tokenize(_WARM_UP_TEXT, add_bos=False)
         # Through ``object``: the chat protocol does not declare the raw completion.
-        _ = cast("_WarmUpModel", cast("object", llm)).create_completion(prompt=tokens, max_tokens=2)
-        llm.reset()
+        raw = cast("_WarmUpModel", cast("object", llm))
+        for length in _WARM_UP_PROMPTS:
+            _ = raw.create_completion(prompt=(unit * length)[:length], max_tokens=2)
+            llm.reset()
 
     def set_threads(self, n: int) -> None:
         """Use ``n`` threads from the next request on, with no reload; safe from any thread."""
