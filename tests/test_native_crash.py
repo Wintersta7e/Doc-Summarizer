@@ -22,13 +22,17 @@ if TYPE_CHECKING:
 _CRASH_EXIT: Final = 3
 # A child launch: the real selector over a staged root, with every native seam
 # faked. In "crash" mode the process exits inside the GPU enumeration, the way a
-# driver fault inside the Vulkan probe ends it.
+# driver fault inside the Vulkan probe ends it. The child prints its own pid
+# first: on Windows a venv's python.exe is a launcher whose pid is not the
+# interpreter's that writes the sentinel.
 _CHILD: Final = f"""
 import json, os, sys
 from pathlib import Path
 from types import SimpleNamespace
 
 from docsummarizer import native
+
+print(os.getpid(), flush=True)
 
 
 def count(lib_dir):
@@ -67,7 +71,7 @@ def _staged_root(tmp_path: Path) -> Path:
 
 
 def _launch(script: Path, mode: str, root: Path, expect: int) -> tuple[int, str]:
-    """One child launch, inheriting the test's app data: its pid and output."""
+    """One child launch, inheriting the test's app data: its interpreter's pid and output."""
     env = {
         name: value
         for name, value in os.environ.items()
@@ -82,7 +86,8 @@ def _launch(script: Path, mode: str, root: Path, expect: int) -> tuple[int, str]
     ) as child:
         out, err = child.communicate(timeout=120)
     assert child.returncode == expect, err
-    return child.pid, out.strip()
+    pid, _, rest = out.partition("\n")
+    return int(pid), rest.strip()
 
 
 def test_crash_in_probe_window_then_rearm(tmp_path: Path) -> None:
