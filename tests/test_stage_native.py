@@ -421,11 +421,13 @@ def _licences(tmp_path: Path) -> tuple[Path, Path]:
 def test_third_party_notices(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Catches a bundled distribution, llama.cpp or the interpreter written without its licence."""
     found = stage_native.distributions_for(
-        ["pytest", "_pytest.main", "pluggy._hooks", "PySide6/QtCore.abi3.so", "libssl.so.3"]
+        ["pytest", "_pytest.main", "pluggy._hooks", "PySide6.QtCore", "libssl.so.3"]
     )
     _LOG.info("distributions: %s", found)
     assert {"pytest", "pluggy"} <= set(found)
     assert any(name.lower().startswith("pyside6") for name in found)
+    assert not any("addons" in name.lower() for name in found)
+    assert stage_native.distributions_for(["docsummarizer.native"]) == ["docsummarizer"]
     assert found == sorted(set(found))
     assert stage_native.distributions_for(["libssl.so.3"]) == []
 
@@ -459,8 +461,14 @@ def test_third_party_notices(tmp_path: Path, capsys: pytest.CaptureFixture[str])
 
 
 def _dist_info(
-    site: Path, name: str, files: dict[str, str], *, license_files: tuple[str, ...]
+    site: Path,
+    name: str,
+    files: dict[str, str],
+    *,
+    license_files: tuple[str, ...],
+    package_files: tuple[str, ...] = (),
 ) -> None:
+    """A stand-in installed distribution; ``package_files`` are written beside it and recorded."""
     info = site / f"{name}-1.0.dist-info"
     fields = ["Metadata-Version: 2.4", f"Name: {name}", "Version: 1.0"]
     fields += [f"License-File: {entry}" for entry in license_files]
@@ -468,7 +476,11 @@ def _dist_info(
     for relative, text in all_files.items():
         (info / relative).parent.mkdir(parents=True, exist_ok=True)
         _ = (info / relative).write_text(text, encoding="utf-8")
+    for relative in package_files:
+        (site / relative).parent.mkdir(parents=True, exist_ok=True)
+        _ = (site / relative).write_bytes(b"")
     record = "".join(f"{info.name}/{relative},,\n" for relative in [*all_files, "RECORD"])
+    record += "".join(f"{relative},,\n" for relative in package_files)
     _ = (info / "RECORD").write_text(record, encoding="utf-8")
 
 
@@ -505,6 +517,35 @@ def test_notices_read_metadata_and_record(
     sections = dict(_sections(text))
     assert sections["== standin_bare 1.0 =="] == "(no licence file in its metadata)"
     assert "notices: 2 distributions, 3 licence files" in printed
+
+
+def test_distributions_follow_files_then_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a shared package credited to every distribution, or an editable install missed.
+
+    Mutation: mapping by top-level package alone credits ``standin_addons``
+    with ``standin_pkg/core.so`` and finds no provider for ``standin_edit``,
+    whose record holds no package files (an editable install's shape). Both
+    stand-ins record ``standin_pkg/__init__.py``, as split wheels of one
+    package do; crediting every recorder of a shared file brings
+    ``standin_addons`` back.
+    """
+    site = tmp_path / "site"
+    core = ("standin_pkg/__init__.py", "standin_pkg/core.abi3.so")
+    _dist_info(site, "standin_core", {}, license_files=(), package_files=core)
+    addons = ("standin_pkg/__init__.py", "standin_pkg/addon.abi3.so")
+    _dist_info(site, "standin_addons", {}, license_files=(), package_files=addons)
+    _dist_info(site, "standin_edit", {}, license_files=(), package_files=("standin_edit.pth",))
+    monkeypatch.setattr(sys, "path", [str(site), *sys.path])
+    names = ["standin_pkg/core.abi3.so", "standin_pkg", "standin_edit.module"]
+    found = stage_native.distributions_for(names)
+    _LOG.info("distributions: %s", found)
+    assert found == ["standin_core", "standin_edit"]
+    assert stage_native.distributions_for(["standin_pkg.addon"]) == ["standin_addons"]
+    shared = stage_native.distributions_for(["standin_pkg"])
+    assert shared == ["standin_addons", "standin_core"]
+    assert stage_native.distributions_for(["standin_pkg/unrecorded.txt"]) == []
 
 
 def test_python_license_layouts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

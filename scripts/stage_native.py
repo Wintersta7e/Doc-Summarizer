@@ -481,17 +481,72 @@ def drop_foreign_native(
     return kept
 
 
-def distributions_for(names: Iterable[str]) -> list[str]:
-    """The installed distributions that provide the top-level packages of ``names``.
+def _module_key(path: str) -> str:
+    """``a/b/c`` for ``a/b/c.py``, ``a/b/c.abi3.so`` or ``a/b/c.pyd``."""
+    head, _, base = path.rpartition("/")
+    stem = base.split(".", 1)[0]
+    return f"{head}/{stem}" if head else stem
 
-    ``names`` are bundle entry names: dotted module names or paths with either separator.
+
+def _recorded_owners() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """The distributions recording each installed file, by path and by module path."""
+    by_path: dict[str, set[str]] = {}
+    by_module: dict[str, set[str]] = {}
+    for dist in importlib.metadata.distributions():
+        for file in dist.files or []:
+            path = file.as_posix()
+            by_path.setdefault(path, set()).add(dist.name)
+            by_module.setdefault(_module_key(path), set()).add(dist.name)
+    return by_path, by_module
+
+
+def _named_provider(top: str, providers: Mapping[str, list[str]]) -> list[str]:
+    """The one distribution providing ``top``, else the distribution named ``top``, else none."""
+    candidates = providers.get(top, [])
+    if len(candidates) == 1:
+        return candidates
+    try:
+        return [importlib.metadata.distribution(top).name] if top else []
+    except importlib.metadata.PackageNotFoundError:
+        return []
+
+
+def distributions_for(names: Iterable[str]) -> list[str]:
+    """The installed distributions that provide ``names``.
+
+    ``names`` are bundle entry names: dotted module names or paths with either
+    separator. Each is credited to the distributions whose installed-files
+    record holds it, so a package directory several distributions share is not
+    credited to all of them. A file several distributions record (each split
+    wheel of one package ships its ``__init__.py``) is covered when one of them
+    is credited for another file, and credits all of them otherwise. A name no
+    record holds goes to the one distribution providing its top-level package,
+    or to the distribution named like that package (an editable install
+    records no package files); a package several distributions share and none
+    records is credited to none.
     """
-    providers = importlib.metadata.packages_distributions()
+    by_path, by_module = _recorded_owners()
+    shared: list[set[str]] = []
     found: set[str] = set()
+    unrecorded: set[str] = set()
     for name in names:
         path = name.replace("\\", "/")
-        top = path.split("/", 1)[0] if "/" in path else name.split(".", 1)[0]
-        found.update(providers.get(top, []))
+        owners = by_path.get(path, set())
+        if not owners and "/" not in path:
+            module = path.replace(".", "/")
+            owners = by_module.get(module, set()) | by_module.get(f"{module}/__init__", set())
+        if len(owners) == 1:
+            found |= owners
+        elif owners:
+            shared.append(owners)
+        else:
+            unrecorded.add(path.split("/", 1)[0] if "/" in path else path.split(".", 1)[0])
+    providers = importlib.metadata.packages_distributions()
+    for top in unrecorded:
+        found.update(_named_provider(top, providers))
+    for owners in shared:
+        if not owners & found:
+            found |= owners
     return sorted(found)
 
 
