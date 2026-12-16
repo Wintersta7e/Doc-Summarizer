@@ -103,6 +103,9 @@ class _Recording:
         self.entries.append(_Entry(self.surface, "summarize", summary_type, None))
         return self.inner.summarize(text, summary_type, **options)
 
+    def set_threads(self, n: int) -> None:
+        self.inner.set_threads(n)
+
     def close(self) -> None:
         pass
 
@@ -144,6 +147,9 @@ class _Fixed:
 
     def warm_up(self) -> None:
         pass
+
+    def set_threads(self, n: int) -> None:
+        del n
 
     def close(self) -> None:
         pass

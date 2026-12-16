@@ -86,6 +86,8 @@ class _FakeSummarizer(SummaryEngine):
         # Last output language the bridge asked for, so tests can assert the
         # saved setting actually reaches inference.
         self.language: str | None = None
+        # Every thread count the bridge handed the loaded model, in order.
+        self.threads: list[int] = []
 
     @override
     def summarize_structured(
@@ -114,6 +116,10 @@ class _FakeSummarizer(SummaryEngine):
     @override
     def warm_up(self) -> None:
         pass
+
+    @override
+    def set_threads(self, n: int) -> None:
+        self.threads.append(n)
 
     @override
     def close(self) -> None:
@@ -467,7 +473,7 @@ def test_load_document_from_file_url(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Settings: GPU persists immediately; threads persist only on reload
+# Settings: every setter persists immediately; threads apply without reload
 # --------------------------------------------------------------------------- #
 @pytest.mark.usefixtures("qapp")
 def test_toggle_gpu_persists_immediately() -> None:
@@ -482,19 +488,24 @@ def test_toggle_gpu_persists_immediately() -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_threads_arm_reload_but_persist_only_on_reload() -> None:
-    _ = install_model()
-    bridge = _bridge()
-    bridge.checkModel()  # model loaded so reload can arm
+def test_threads_reach_the_loaded_model_without_reload(tmp_path: Path) -> None:
+    """A thread change is saved at once and handed to the loaded model; nothing reloads.
+
+    Catches a change kept in memory until a reload, and one that arms the reload.
+    """
+    bridge, fake = _loaded_bridge(tmp_path)
+    before = len(fake.threads)
 
     bridge.setThreads(3)
     assert _qt(bridge, "threads") == 3
-    assert _qt(bridge, "reloadArmed") is True
-    assert load_settings().n_threads is None  # not persisted yet
-
-    bridge.reloadModel()
-    assert load_settings().n_threads == 3  # persisted on reload
     assert _qt(bridge, "reloadArmed") is False
+    assert load_settings().n_threads == 3
+    assert fake.threads[before:] == [3]
+
+    bridge.setThreads(0)
+    assert _qt(bridge, "threadsAuto") is True
+    assert load_settings().n_threads is None
+    assert fake.threads[before:] == [3, _qt(bridge, "threads")]
 
 
 @pytest.mark.usefixtures("qapp")
@@ -545,13 +556,6 @@ def test_output_language_defaults_to_auto_at_summarize(tmp_path: Path) -> None:
     bridge, _ = _loaded_bridge(tmp_path, fake=fake)
     bridge.summarize()
     assert fake.language == LANGUAGE_AUTO
-
-
-@pytest.mark.usefixtures("qapp")
-def test_reload_not_armed_without_loaded_model() -> None:
-    bridge = _bridge()  # no checkModel → no summarizer
-    bridge.setThreads(5)
-    assert _qt(bridge, "reloadArmed") is False
 
 
 # --------------------------------------------------------------------------- #

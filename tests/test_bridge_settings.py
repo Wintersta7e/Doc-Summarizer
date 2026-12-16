@@ -3,18 +3,27 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
-from typing import cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QSignalSpy
 
+from docsummarizer import hardware
 from docsummarizer.settings import settings_path
-from docsummarizer.ui.bridge import ConsoleBridge
+from docsummarizer.ui.bridge import ConsoleBridge, SummaryEngine
 from tests.gguf_writer import install_model
 from tests.test_ui_bridge import _FakeSummarizer
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from docsummarizer.hardware import ComputePlan
+    from docsummarizer.model_manager import ModelRecord
 
 _LOG = logging.getLogger(__name__)
 
@@ -108,3 +117,57 @@ def test_upgrade_v2_file_through_setter() -> None:
     assert written["later_scalar"] == 7
     assert written["n_threads"] == 6
     assert written["output_language"] == "German"
+
+
+@pytest.mark.usefixtures("qapp")
+def test_set_threads_persists_without_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no model, a thread change is on disk at once and a new bridge reads it.
+
+    Fails against the setter that persisted threads only on a reload. Mutation
+    caught: the save deferred to the reload, or the clamp to the CPUs dropped.
+    """
+    eight_cpus = functools.partial(replace, hardware.detect_cpu(), cpu_logical=8)
+    monkeypatch.setattr(hardware, "detect_cpu", eight_cpus)
+    builds: list[ModelRecord] = []
+
+    def factory(record: ModelRecord, _plan: ComputePlan, _n_ctx: int) -> SummaryEngine:
+        builds.append(record)
+        return _FakeSummarizer()
+
+    bridge = ConsoleBridge(summarizer_factory=factory, synchronous=True)
+    flashes = QSignalSpy(bridge.savedFlash)
+
+    bridge.setThreads(5)
+    assert _on_disk()["n_threads"] == 5
+    assert flashes.count() == 1
+    again = _bridge()
+    assert (again.property("threads"), again.property("threadsAuto")) == (5, False)
+
+    bridge.setThreads(0)
+    assert _on_disk()["n_threads"] is None
+    assert bridge.property("threadsAuto") is True
+
+    bridge.setThreads(99)
+    assert _on_disk()["n_threads"] == 8
+    assert builds == []
+
+
+@pytest.mark.usefixtures("qapp")
+def test_failed_thread_save_posts_an_issue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A thread count that cannot be saved says so once, without the saved flash.
+
+    Mutation caught: the failed save dropped silently, or flashed as saved.
+    """
+    settings_path().mkdir()
+    bridge = _bridge()
+    issues: list[tuple[str, dict[str, object]]] = []
+
+    def post_issue(kind: str, detail: Mapping[str, object]) -> None:
+        issues.append((kind, dict(detail)))
+
+    monkeypatch.setattr(bridge, "_post_issue", post_issue)
+    flashes = QSignalSpy(bridge.savedFlash)
+    bridge.setThreads(3)
+    assert issues == [("settings-save-failed", {"field": "n_threads"})]
+    assert flashes.count() == 0
+    assert bridge.property("threads") == 3  # applies this session only

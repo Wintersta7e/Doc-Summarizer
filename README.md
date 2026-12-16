@@ -163,8 +163,9 @@ docsummarizer-cli document.pdf -l Chinese         # write the summary in a given
 
 Settings persist in the app-data `config/` directory and survive restarts.
 
-- **CPU threads** — defaults to half the cores. On hybrid CPUs (P+E cores), a count near the number of
-  performance cores is usually fastest; raising it further can *reduce* throughput.
+- **CPU threads** — defaults to the processor's performance cores (at least four, or all of them on a
+  smaller processor). A change applies to the next summary, without reloading the model. Raising it
+  further can *reduce* throughput.
 - **GPU offload** — disabled in the prebuilt (CPU-only) build; the toggle reflects this. Available only
   in a CUDA build from source.
 - **Appearance** — System / Light / Dark, restored on launch.

@@ -79,6 +79,10 @@ class SummaryEngine(ItemSummarizer, Protocol):
         """Run one content-free completion, so the first summary starts warm."""
         ...
 
+    def set_threads(self, n: int) -> None:
+        """Use ``n`` threads from the next request on, with no reload."""
+        ...
+
     def close(self) -> None:
         """Free the model."""
         ...
@@ -517,6 +521,11 @@ class ConsoleBridge(QObject):
 
     threads: Property = Property(int, _get_threads, notify=settingsChanged)
 
+    def _get_threads_auto(self) -> bool:
+        return self._settings.n_threads is None
+
+    threadsAuto: Property = Property(bool, _get_threads_auto, notify=settingsChanged)
+
     def _get_auto_threads(self) -> int:
         return hardware.default_threads(self._cpu_report)
 
@@ -947,6 +956,9 @@ class ConsoleBridge(QObject):
             if not self._gpu_fallback_posted:
                 self._gpu_fallback_posted = True
                 self._post_issue("gpu-fallback", {"reason": self._session_fallback})
+        threads = self._get_threads()
+        if threads != loaded.plan.n_threads:  # the count changed while the model was building
+            loaded.summarizer.set_threads(threads)
         self._loaded = job
         self._set_summarizer(loaded.summarizer)
 
@@ -1158,11 +1170,22 @@ class ConsoleBridge(QObject):
 
     @Slot(int)
     def setThreads(self, n_threads: int) -> None:
-        """Set the inference thread count (at least 1); applies on reload."""
-        self._settings.n_threads = max(1, n_threads)
-        # Threads persist on reload (not on every slider tick); just arm reload.
+        """Set the inference thread count; persists now, the loaded model uses it next summary.
+
+        ``n_threads <= 0`` goes back to the automatic count; any other value is
+        clamped to the logical CPUs.
+        """
+        self._settings.n_threads = (
+            None if n_threads <= 0 else min(n_threads, self._cpu_report.cpu_logical)
+        )
+        if save_settings(self._settings, "n_threads"):
+            self.savedFlash.emit()
+        else:
+            self._post_issue("settings-save-failed", {"field": "n_threads"})
         self.settingsChanged.emit()
-        self._arm_reload()
+        summarizer = self._get_summarizer()
+        if summarizer is not None:
+            summarizer.set_threads(self._get_threads())
 
     @Slot(str)
     def setAppearance(self, mode: str) -> None:

@@ -105,6 +105,9 @@ class _FakeSummarizer:
     def warm_up(self) -> None:
         pass
 
+    def set_threads(self, n: int) -> None:
+        del n
+
     def close(self) -> None:
         pass
 
