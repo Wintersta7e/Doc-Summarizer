@@ -1,0 +1,44 @@
+{
+  "llama_cpp_python": "0.3.35",
+  "wheels": {
+    "windows": {
+      "cpu": {
+        "url": "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.35/llama_cpp_python-0.3.35-py3-none-win_amd64.whl",
+        "sha256": "31590ea000d5aff6f05f1e428048e72318a83709288159a5bd4dabec530080bb",
+        "bytes": 7086788
+      },
+      "vulkan": {
+        "url": "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.35-vulkan/llama_cpp_python-0.3.35-py3-none-win_amd64.whl",
+        "sha256": "fa06c0c184801410be1ffdcc32cf5b57d92b23a6dff9e90e5870dea8710a233c",
+        "bytes": 45480907
+      }
+    },
+    "linux": {
+      "cpu": {
+        "url": "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.35/llama_cpp_python-0.3.35-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        "sha256": "d172f3d3c8cdd194c3c47c71cb077ed6e61354a2d0f939ceeac0c8fd29999596",
+        "bytes": 23912624
+      },
+      "vulkan": {
+        "url": "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.35-vulkan/llama_cpp_python-0.3.35-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        "sha256": "0acc0e07b9b607ce73da10eec7aea53838f7e540c5c43bddd805afb1892b45ea",
+        "bytes": 142838604
+      }
+    }
+  },
+  "sdist": {
+    "url": "https://files.pythonhosted.org/packages/1a/71/5ecdad726b87527b361d9d95313c6591f27bb3fad79c9ab524ad4250b4c9/llama_cpp_python-0.3.35.tar.gz",
+    "sha256": "1139dbb54509074b70893fab8554e3b079aa9f4d312058ce4018ef0019e3de12",
+    "bytes": 74868054
+  },
+  "legacy_cmake_args": [
+    "-DGGML_NATIVE=OFF",
+    "-DGGML_AVX=OFF",
+    "-DGGML_AVX2=OFF",
+    "-DGGML_BMI2=OFF",
+    "-DGGML_FMA=OFF",
+    "-DGGML_F16C=OFF",
+    "-DGGML_AVX512=OFF"
+  ],
+  "linux_vulkan": false
+}

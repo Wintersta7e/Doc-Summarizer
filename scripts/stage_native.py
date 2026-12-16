@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Fetch, verify and stage the pinned llama.cpp library sets.
+
+Reads ``native-libs.json``, downloads this OS's CPU and Vulkan wheels and the
+sdist into ``<out>/downloads/``, and checks every sha256 and size before it
+extracts anything. From each wheel it keeps only the libraries the loader
+reaches from ``llama`` (the import table on Windows, ``DT_NEEDED`` on Linux),
+never ``mtmd`` or a Vulkan loader, and writes them to ``<out>/lib`` (CPU) and
+``<out>/lib_vulkan``. ``--legacy`` also builds the SSE4.2 set from the sdist
+into ``<out>/lib_legacy``. It records the pinned version in
+``native-version.txt`` and copies llama.cpp's LICENSE out of the sdist.
+
+Standard library only: it runs before the package is installed.
+
+Usage:
+    python scripts/stage_native.py [--legacy] [--out build/native]
+        [--manifest native-libs.json] [--print-wheel cpu|vulkan]
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import urllib.request
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, BinaryIO, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+# Mirrors of docsummarizer.native's names: this script cannot import the package.
+SET_DIRS = {"vulkan": "lib_vulkan", "cpu": "lib", "legacy": "lib_legacy"}
+VERSION_RECORD = "native-version.txt"
+LLAMA_LIB_NAMES = {"windows": "llama.dll", "linux": "libllama.so"}
+LLAMA_LICENSE = "llama.cpp-LICENSE"
+HOST_PLATFORM = {"win32": "windows", "linux": "linux"}.get(sys.platform)
+
+_WHEEL_SETS = ("cpu", "vulkan")
+_WHEEL_LIB = "llama_cpp/lib/"
+_WHEEL_LIBS = "llama_cpp_python.libs/"
+_REQUIRED_STEMS = ("llama", "ggml", "ggml-base", "ggml-cpu")
+_LICENSE_PATTERN = "*/vendor/llama.cpp/LICENSE"
+_ORIGIN = ("$ORIGIN", "${ORIGIN}")
+_DOWNLOAD_TIMEOUT_S = 300
+_CHUNK = 1 << 20
+
+# ELF64 little-endian: header fields, section header layout, dynamic tags.
+_ELF_SHOFF = struct.Struct("<Q")
+_ELF_SHENT = struct.Struct("<HH")
+_ELF_SECTION = struct.Struct("<IIQQQQIIQQ")
+_ELF_DYN = struct.Struct("<qQ")
+_SHT_DYNAMIC = 6
+_DT_NULL, _DT_NEEDED, _DT_RPATH, _DT_RUNPATH = 0, 1, 15, 29
+# PE32+: the optional header's import directory entry and a section's address fields.
+_PE32_PLUS = 0x20B
+_PE_IMPORT_DIR = 120
+_PE_SECTION = 40
+_PE_DESCRIPTOR = 20
+
+
+class StageError(Exception):
+    """Staging cannot go on; the message names the file or field at fault."""
+
+
+@dataclass(frozen=True)
+class Artifact:
+    """One downloadable file of the manifest."""
+
+    url: str
+    sha256: str
+    size: int
+
+    @property
+    def filename(self) -> str:
+        """The file name the URL ends in."""
+        return self.url.rsplit("/", 1)[-1]
+
+
+def _child(node: object, key: str) -> object | None:
+    return cast("dict[str, object]", node).get(key) if isinstance(node, dict) else None
+
+
+def _field(manifest: Mapping[str, object], *path: str) -> object:
+    node: object = manifest
+    for key in path:
+        node = _child(node, key)
+        if node is None:
+            msg = f"manifest has no {'.'.join(path)}"
+            raise StageError(msg)
+    return node
+
+
+def _artifact(manifest: Mapping[str, object], *path: str) -> Artifact:
+    url, sha256, size = (_field(manifest, *path, key) for key in ("url", "sha256", "bytes"))
+    if not (isinstance(url, str) and isinstance(sha256, str) and isinstance(size, int)):
+        msg = f"manifest {'.'.join(path)} needs a string url and sha256 and an int bytes"
+        raise StageError(msg)
+    return Artifact(url, sha256, size)
+
+
+def _cstr(data: bytes, offset: int) -> str:
+    return data[offset : data.index(b"\0", offset)].decode("utf-8")
+
+
+def elf_dynamic(data: bytes) -> tuple[list[str], list[str]]:
+    """The ``DT_NEEDED`` names and the ``DT_RPATH`` / ``DT_RUNPATH`` entries of an ELF file.
+
+    Raises:
+        StageError: the bytes are not a 64-bit little-endian ELF file.
+    """
+    if data[:4] != b"\x7fELF" or data[4:6] != b"\x02\x01":
+        msg = "not a 64-bit little-endian ELF file"
+        raise StageError(msg)
+    (table,) = cast("tuple[int]", _ELF_SHOFF.unpack_from(data, 0x28))
+    entry, count = cast("tuple[int, int]", _ELF_SHENT.unpack_from(data, 0x3A))
+    sections = [
+        cast("tuple[int, ...]", _ELF_SECTION.unpack_from(data, table + index * entry))
+        for index in range(count)
+    ]
+    needed: list[str] = []
+    rpath: list[str] = []
+    for section in sections:
+        if section[1] != _SHT_DYNAMIC:
+            continue
+        strings = sections[section[6]][4]
+        for pos in range(section[4], section[4] + section[5], _ELF_DYN.size):
+            tag, value = cast("tuple[int, int]", _ELF_DYN.unpack_from(data, pos))
+            if tag == _DT_NULL:
+                break
+            if tag == _DT_NEEDED:
+                needed.append(_cstr(data, strings + value))
+            elif tag in {_DT_RPATH, _DT_RUNPATH}:
+                rpath.extend(_cstr(data, strings + value).split(":"))
+    return needed, rpath
+
+
+def pe_imports(data: bytes) -> list[str]:
+    """The DLL names in a PE32+ file's import directory.
+
+    Raises:
+        StageError: the bytes are not a PE32+ file, or an address lies outside every section.
+    """
+    (header,) = struct.unpack_from("<I", data, 0x3C)
+    if data[:2] != b"MZ" or data[header : header + 4] != b"PE\0\0":
+        msg = "not a PE file"
+        raise StageError(msg)
+    count, optional_size = struct.unpack_from("<2xH12xH", data, header + 4)
+    optional = header + 24
+    (magic,) = struct.unpack_from("<H", data, optional)
+    if magic != _PE32_PLUS:
+        msg = "not a PE32+ file"
+        raise StageError(msg)
+    (directory,) = struct.unpack_from("<I", data, optional + _PE_IMPORT_DIR)
+    table = optional + optional_size
+    sections = [
+        struct.unpack_from("<4I", data, table + index * _PE_SECTION + 8) for index in range(count)
+    ]
+
+    def offset(rva: int) -> int:
+        for virtual_size, address, raw_size, raw in sections:
+            if address <= rva < address + max(virtual_size, raw_size):
+                return rva - address + raw
+        msg = f"address {rva:#x} lies outside every section"
+        raise StageError(msg)
+
+    names: list[str] = []
+    pos = offset(directory) if directory else -1
+    while pos >= 0 and any(data[pos : pos + _PE_DESCRIPTOR]):
+        (name,) = struct.unpack_from("<I", data, pos + 12)
+        names.append(_cstr(data, offset(name)))
+        pos += _PE_DESCRIPTOR
+    return names
+
+
+def _elf_needed(data: bytes, _name: str) -> list[str]:
+    return elf_dynamic(data)[0]
+
+
+def _pe_needed(data: bytes, _name: str) -> list[str]:
+    return pe_imports(data)
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _problem(path: Path, artifact: Artifact) -> str | None:
+    size = path.stat().st_size
+    if size != artifact.size:
+        return f"{artifact.filename} is {size} bytes, the manifest says {artifact.size}"
+    digest = _sha256(path)
+    if digest != artifact.sha256:
+        return f"{artifact.filename} has sha256 {digest}, the manifest says {artifact.sha256}"
+    return None
+
+
+def _fetch(artifact: Artifact, dest: Path) -> Path:
+    if dest.exists():
+        problem = _problem(dest, artifact)
+        if problem:
+            msg = f"cached {problem}; delete {dest} to download it again"
+            raise StageError(msg)
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    try:
+        # The manifest's fixed release URLs; tests serve file: URLs.
+        with (
+            cast(
+                "BinaryIO", urllib.request.urlopen(artifact.url, timeout=_DOWNLOAD_TIMEOUT_S)
+            ) as response,
+            part.open("wb") as sink,
+        ):
+            shutil.copyfileobj(response, sink, _CHUNK)
+    except OSError as exc:
+        part.unlink(missing_ok=True)
+        msg = f"downloading {artifact.url} failed: {exc}"
+        raise StageError(msg) from exc
+    problem = _problem(part, artifact)
+    if problem:
+        part.unlink()
+        msg = f"downloaded {problem}"
+        raise StageError(msg)
+    return part.replace(dest)
+
+
+def _key(name: str, platform: str) -> str:
+    return name.lower() if platform == "windows" else name
+
+
+def _is_loader(name: str) -> bool:
+    lower = name.lower()
+    return lower == "vulkan-1.dll" or lower.startswith("libvulkan.so")
+
+
+def _stem(name: str) -> str:
+    return name.removeprefix("lib").split(".", 1)[0]
+
+
+def _members(wheel: zipfile.ZipFile, platform: str) -> tuple[dict[str, str], dict[str, str]]:
+    names = [name for name in wheel.namelist() if not name.endswith("/")]
+    lib = {_key(n.removeprefix(_WHEEL_LIB), platform): n for n in names if n.startswith(_WHEEL_LIB)}
+    libs = {
+        _key(n.removeprefix(_WHEEL_LIBS), platform): n for n in names if n.startswith(_WHEEL_LIBS)
+    }
+    return lib, libs
+
+
+def _require_origin(name: str, data: bytes, needed: list[str], private: set[str]) -> None:
+    """A library that needs a private dep must find it beside itself in the set dir."""
+    wants = [dep for dep in needed if dep in private]
+    if wants and not any(entry in _ORIGIN for entry in elf_dynamic(data)[1]):
+        msg = f"{name} needs {', '.join(wants)} but its RPATH/RUNPATH lacks $ORIGIN"
+        raise StageError(msg)
+
+
+def _closure(
+    wheel_path: Path, platform: str, needed_of: Callable[[bytes, str], list[str]]
+) -> dict[str, bytes]:
+    """The libraries the loader reaches from llama, by the name each was needed by.
+
+    A needed name outside the wheel is the host's and is not followed.
+    """
+    staged: dict[str, bytes] = {}
+    with zipfile.ZipFile(wheel_path) as wheel:
+        lib, libs = _members(wheel, platform)
+        private = set(libs) - set(lib)
+        queue = [LLAMA_LIB_NAMES[platform]]
+        while queue:
+            key = _key(queue.pop(), platform)
+            member = lib.get(key) or libs.get(key)
+            if member is None:
+                continue
+            # The member's own spelling: Windows matches import names case-blind.
+            name = member.rsplit("/", 1)[-1]
+            if name in staged or _stem(name).startswith("mtmd"):
+                continue
+            if _is_loader(name):
+                print(f"skipped the Vulkan loader {member} inside {wheel_path.name}")
+                continue
+            data = wheel.read(member)
+            try:
+                needed = needed_of(data, name)
+                if platform == "linux":
+                    _require_origin(name, data, needed, private)
+            except (struct.error, ValueError, IndexError) as exc:
+                msg = f"{wheel_path.name}: cannot read {member}'s dependencies: {exc}"
+                raise StageError(msg) from exc
+            staged[name] = data
+            queue.extend(needed)
+    return staged
+
+
+def _require_stems(set_name: str, files: Mapping[str, bytes]) -> None:
+    required = (*_REQUIRED_STEMS, "ggml-vulkan") if set_name == "vulkan" else _REQUIRED_STEMS
+    stems = {_stem(name) for name in files}
+    missing = [stem for stem in required if stem not in stems]
+    if missing:
+        msg = f"the {set_name} set lacks {', '.join(missing)}"
+        raise StageError(msg)
+
+
+def _extract_license(sdist: Path, out: Path) -> Path:
+    try:
+        with tarfile.open(sdist, "r:gz") as archive:
+            matches = [
+                m
+                for m in archive.getmembers()
+                if m.isfile() and fnmatch.fnmatchcase(m.name, _LICENSE_PATTERN)
+            ]
+            if len(matches) != 1:
+                msg = f"{sdist.name}: {len(matches)} members match {_LICENSE_PATTERN}, expected 1"
+                raise StageError(msg)
+            source = archive.extractfile(matches[0])
+            data = source.read() if source else b""
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        msg = f"cannot read the sdist {sdist.name}: {exc}"
+        raise StageError(msg) from exc
+    print(f"llama.cpp licence: {matches[0].name}")
+    target = out / LLAMA_LICENSE
+    _ = target.write_bytes(data)
+    return target
+
+
+def _build_legacy(manifest: Mapping[str, object], sdist: Path, out: Path) -> Path:
+    """Build the SSE4.2 wheel from the verified sdist with the manifest's CMake flags."""
+    flags = _field(manifest, "legacy_cmake_args")
+    if not isinstance(flags, list) or not all(
+        isinstance(flag, str) for flag in cast("list[object]", flags)
+    ):
+        msg = "manifest legacy_cmake_args must be a list of strings"
+        raise StageError(msg)
+    if importlib.util.find_spec("pip") is None:
+        msg = "--legacy builds with pip, which this interpreter lacks; use a venv that has pip"
+        raise StageError(msg)
+    wheel_dir = out / "legacy-wheel"
+    shutil.rmtree(wheel_dir, ignore_errors=True)
+    env = {**os.environ, "CMAKE_ARGS": " ".join(cast("list[str]", flags))}
+    command = [sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", str(wheel_dir), str(sdist)]
+    result = subprocess.run(command, env=env, check=False)
+    wheels = sorted(wheel_dir.glob("*.whl"))
+    if result.returncode or len(wheels) != 1:
+        msg = f"pip wheel exited {result.returncode} and left {len(wheels)} wheels in {wheel_dir}"
+        raise StageError(msg)
+    return wheels[0]
+
+
+def _write_set(out: Path, set_name: str, files: Mapping[str, bytes]) -> list[Path]:
+    target = out / SET_DIRS[set_name]
+    shutil.rmtree(target, ignore_errors=True)
+    target.mkdir(parents=True)
+    written: list[Path] = []
+    for name, data in sorted(files.items()):
+        _ = (target / name).write_bytes(data)
+        written.append(target / name)
+    return written
+
+
+def _download_all(manifest: Mapping[str, object], out: Path, platform: str) -> dict[str, Path]:
+    """Every artifact this OS needs, downloaded and verified before any is opened."""
+    wanted = {name: _artifact(manifest, "wheels", platform, name) for name in _WHEEL_SETS}
+    wanted["sdist"] = _artifact(manifest, "sdist")
+    return {
+        name: _fetch(item, out / "downloads" / name / item.filename)
+        for name, item in wanted.items()
+    }
+
+
+def stage(
+    manifest: dict[str, object],
+    out: Path,
+    *,
+    platform: str,
+    legacy: bool,
+    needed_of: Callable[[bytes, str], list[str]] | None = None,
+) -> list[Path]:
+    """Download, verify and stage the sets of ``platform`` (``windows`` or ``linux``) under ``out``.
+
+    Returns:
+        Every staged library file.
+
+    Raises:
+        StageError: a download, a hash, a size, a required library or the licence is wrong.
+    """
+    pin = _field(manifest, "llama_cpp_python")
+    if not isinstance(pin, str):
+        msg = "manifest llama_cpp_python must be a string"
+        raise StageError(msg)
+    downloads = _download_all(manifest, out, platform)
+    reader = needed_of or (_pe_needed if platform == "windows" else _elf_needed)
+    sets = {name: _closure(downloads[name], platform, reader) for name in _WHEEL_SETS}
+    if legacy:
+        sets["legacy"] = _closure(
+            _build_legacy(manifest, downloads["sdist"], out), platform, reader
+        )
+    for set_name, files in sets.items():
+        _require_stems(set_name, files)
+    _ = _extract_license(downloads["sdist"], out)
+    staged = [path for set_name, files in sets.items() for path in _write_set(out, set_name, files)]
+    _ = (out / VERSION_RECORD).write_text(pin + "\n", encoding="utf-8")
+    for path in staged:
+        print(f"{path.parent.name}/{path.name}  {_sha256(path)}  {path.stat().st_size}")
+    print(f"staged files: {len(staged)}")
+    return staged
+
+
+class _Args(argparse.Namespace):
+    """The parsed command line."""
+
+    legacy: bool = False
+    out: Path = Path("build/native")
+    manifest: Path = Path("native-libs.json")
+    print_wheel: str | None = None
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Stage the sets the command line asks for; 0 when every file verified and staged."""
+    parser = argparse.ArgumentParser(
+        description="Fetch, verify and stage the pinned llama.cpp library sets."
+    )
+    _ = parser.add_argument(
+        "--legacy", action="store_true", help="also build the SSE4.2 set from the sdist"
+    )
+    _ = parser.add_argument("--out", type=Path, default=_Args.out)
+    _ = parser.add_argument("--manifest", type=Path, default=_Args.manifest)
+    _ = parser.add_argument(
+        "--print-wheel", choices=_WHEEL_SETS, help="fetch one wheel and print its path"
+    )
+    args = parser.parse_args(argv, namespace=_Args())
+    if HOST_PLATFORM is None:
+        print(f"FAILED: no native sets are pinned for {sys.platform}")
+        return 1
+    try:
+        manifest = cast("dict[str, object]", json.loads(args.manifest.read_text(encoding="utf-8")))
+        if args.print_wheel:
+            item = _artifact(manifest, "wheels", HOST_PLATFORM, args.print_wheel)
+            print(_fetch(item, args.out / "downloads" / args.print_wheel / item.filename))
+            return 0
+        staged = stage(manifest, args.out, platform=HOST_PLATFORM, legacy=args.legacy)
+    except (StageError, OSError, ValueError) as exc:
+        print(f"FAILED: {exc}")
+        return 1
+    return 0 if staged else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

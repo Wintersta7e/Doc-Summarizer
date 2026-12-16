@@ -53,7 +53,7 @@ dependencies = [
 # `runtime` carries the heavy native LLM backend. CI installs the package
 # without it (tests stub the Llama import).
 runtime = [
-    "llama-cpp-python>=0.3.31,<0.4",
+    "llama-cpp-python==0.3.35",
     # Renders model chat templates in its sandbox; 3.1.5 and 3.1.6 fix sandbox escapes.
     "jinja2>=3.1.6",
 ]
@@ -220,6 +220,9 @@ extend-ignore-names = [
 "scripts/check_binary.py" = ["S603"]  # 1 hit: runs the binary it was asked to check
 "scripts/check_commits.py" = ["S603"]  # 1 hit: git log
 "scripts/mutation.py" = ["S603"]  # 2 hits: git and mutmut
+# S310: 1 hit, urlopen on the manifest's fixed release URLs (file: URLs in tests).
+# S603: 1 hit, pip wheel on the verified sdist.
+"scripts/stage_native.py" = ["S310", "S603"]
 "tests/test_eval_runner.py" = ["S603"]  # 1 hit
 "tests/test_check_commits.py" = ["S603"]  # 1 hit: git in a throwaway repository
 "tests/test_mutation_script.py" = ["S603"]  # 1 hit: git in a throwaway repository

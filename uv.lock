@@ -682,7 +682,7 @@ requires-dist = [
     { name = "hypothesis", marker = "extra == 'dev'", specifier = "==6.170.17" },
     { name = "import-linter", marker = "extra == 'dev'", specifier = "==2.17" },
     { name = "jinja2", marker = "extra == 'runtime'", specifier = ">=3.1.6" },
-    { name = "llama-cpp-python", marker = "extra == 'runtime'", specifier = ">=0.3.31,<0.4", index = "https://abetlen.github.io/llama-cpp-python/whl/cpu" },
+    { name = "llama-cpp-python", marker = "extra == 'runtime'", specifier = "==0.3.35", index = "https://abetlen.github.io/llama-cpp-python/whl/cpu" },
     { name = "markdown-it-py", marker = "extra == 'dev'", specifier = "==4.3.0" },
     { name = "mutmut", marker = "extra == 'dev'", specifier = "==3.8.1" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = "==4.7.0" },
@@ -1176,7 +1176,7 @@ wheels = [
 
 [[package]]
 name = "llama-cpp-python"
-version = "0.3.36"
+version = "0.3.35"
 source = { registry = "https://abetlen.github.io/llama-cpp-python/whl/cpu" }
 dependencies = [
     { name = "diskcache" },
@@ -1186,14 +1186,14 @@ dependencies = [
     { name = "typing-extensions" },
 ]
 wheels = [
-    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.36/llama_cpp_python-0.3.36-py3-none-linux_riscv64.whl", hash = "sha256:49b11462dc5e907afc15beba20be23c0df4e7263faedcc381e2a9ddd63f5d27e" },
-    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.36/llama_cpp_python-0.3.36-py3-none-macosx_11_0_arm64.whl", hash = "sha256:1bec5e1d9fc7c4919aaece647bbd3e1a7f36ac8fd2714c8cda7e6991a544557b" },
-    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.36/llama_cpp_python-0.3.36-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:410bdf3cf66478f55de0ad51dd6ab241424591bdd36aff086b000d155ac182c6" },
-    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.36/llama_cpp_python-0.3.36-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:c8a3e98093e950d7a770f794842e36f2db82b2933e8762ed7b5ffd435011e8e4" },
-    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.36/llama_cpp_python-0.3.36-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:cd36015cf5ccc1f9aae7411aa8f7d976930cb336b90edcabc935c62d838f1278" },
-    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.36/llama_cpp_python-0.3.36-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:1b7ba90f51316b590c22face58bc5902c7b8774e567f93c000a38149e25ed113" },
-    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.36/llama_cpp_python-0.3.36-py3-none-pyemscripten_2026_0_wasm32.whl", hash = "sha256:0d98eccea097f9e805c43da04997e242d1b6537135efb421d931bbf7883805bc" },
-    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.36/llama_cpp_python-0.3.36-py3-none-win_amd64.whl", hash = "sha256:ae5e88a2cf464e5a2dde7c8898c2d5c71cc24d03cac6396bf7509456bde0b9fb" },
+    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.35/llama_cpp_python-0.3.35-py3-none-linux_riscv64.whl", hash = "sha256:9bbbffd9638b62e53af0a211209c0c97ebbf868f15661368fae4c34b84ac5f24" },
+    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.35/llama_cpp_python-0.3.35-py3-none-macosx_11_0_arm64.whl", hash = "sha256:f16df6e77c2b9ced0ebe7b50de33a125b4d0463f758edf7b516e2b1296fbbcf5" },
+    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.35/llama_cpp_python-0.3.35-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:b5a4abd4d1d506d6f06b997c21d0532670a3f5350c9e6cfb3e54c33bf1322584" },
+    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.35/llama_cpp_python-0.3.35-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:d172f3d3c8cdd194c3c47c71cb077ed6e61354a2d0f939ceeac0c8fd29999596" },
+    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.35/llama_cpp_python-0.3.35-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:a024ca666cbc9137387edf6630e6939bc6d380758082db58f62f530cef78a781" },
+    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.35/llama_cpp_python-0.3.35-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:fb99983674286e418696ff18edddc790332c2e0745eab4b793510d07b3b5dc51" },
+    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.35/llama_cpp_python-0.3.35-py3-none-pyemscripten_2026_0_wasm32.whl", hash = "sha256:d1b9d58bde200c9d821b9a03cc2ae42801be9f5b4013e08c309185eb7832ba2d" },
+    { url = "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.35/llama_cpp_python-0.3.35-py3-none-win_amd64.whl", hash = "sha256:31590ea000d5aff6f05f1e428048e72318a83709288159a5bd4dabec530080bb" },
 ]
 
 [[package]]
