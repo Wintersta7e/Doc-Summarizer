@@ -4,19 +4,25 @@
 from __future__ import annotations
 
 import functools
+import json
+import logging
 import threading
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtTest import QSignalSpy
 
-from docsummarizer import hardware
+from docsummarizer import __version__, hardware, native
 from docsummarizer.model_manager import summarizer_factory
+from docsummarizer.paths import app_data_dir
+from docsummarizer.settings import load_settings
 from docsummarizer.ui.bridge import ConsoleBridge, SummaryEngine
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
 from tests.gguf_writer import install_model
+from tests.test_load_entry import _devices, _Factory, _gpu_bridge, _Model, _record
 from tests.test_ui_bridge import _FakeSummarizer
 
 if TYPE_CHECKING:
@@ -25,6 +31,8 @@ if TYPE_CHECKING:
     from docsummarizer.hardware import ComputePlan
     from docsummarizer.model_manager import ModelRecord
     from tests.fake_llama import FakeLlamaPackage
+
+_LOG = logging.getLogger(__name__)
 
 
 @pytest.fixture(scope="session")
@@ -44,9 +52,7 @@ def _thread_sets(events: list[tuple[object, ...]]) -> list[tuple[object, ...]]:
 
 
 def _open(bridge: ConsoleBridge, tmp_path: Path) -> None:
-    """Read the machine, load a model and a document, as at launch."""
-    bridge.start_up()
-    _settle(bridge)
+    """Load a model and a document; the load reads the machine itself."""
     bridge.request_load(make_record(tmp_path / "m.gguf", make_facts()), "acquired")
     _settle(bridge, LOAD_WAIT_MS)
     doc = tmp_path / "d.txt"
@@ -143,3 +149,219 @@ def test_threads_changed_during_load_apply_on_publish() -> None:
     bridge.reloadModel()  # built with the saved count: nothing left to apply
     assert plans[1].n_threads == plans[0].n_threads - 1
     assert fake.threads == [plans[0].n_threads - 1]
+
+
+# What ``compute`` carries, and nothing else.
+_COMPUTE_KEYS = frozenset(
+    {
+        "loaded",
+        "onGpu",
+        "device",
+        "layersOnGpu",
+        "layersTotal",
+        "threads",
+        "reason",
+        "libSet",
+        "libReason",
+        "suspended",
+        "pendingSwitch",
+        "restartNeeded",
+    }
+)
+
+
+def _compute(bridge: ConsoleBridge) -> dict[str, object]:
+    return cast("dict[str, object]", bridge.property("compute"))
+
+
+def _idle(bridge: ConsoleBridge) -> None:
+    """Settle until the slot is free: a finished call can start a waiting load."""
+    for _ in range(10):
+        _settle(bridge)
+        if not cast("bool", bridge.property("busy")):
+            return
+    pytest.fail("the bridge never freed its slot")
+
+
+def _hold(model: _Model) -> tuple[threading.Event, threading.Event]:
+    """Make the model's calls wait for ``release``; ``entered`` is set when one starts."""
+    entered, release = threading.Event(), threading.Event()
+
+    def during_call() -> None:
+        entered.set()
+        _ = release.wait(5)
+
+    model.during_call = during_call
+    return entered, release
+
+
+@pytest.mark.usefixtures("qapp")
+def test_graphics_change_never_stops_a_job(tmp_path: Path) -> None:
+    """A graphics-mode change during a summary is saved at once; the rebuild waits for it.
+
+    Mutation caught: the change requested through a stopping trigger, which
+    cancels the summary; a change reverted before the slot frees still
+    rebuilding, or leaving the switch shown as pending.
+    """
+    factory = _Factory()
+    bridge = ConsoleBridge(summarizer_factory=factory, synchronous=False)
+    bridge.request_load(_record(), "acquired")
+    _idle(bridge)
+    doc = tmp_path / "d.txt"
+    _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
+    bridge.loadDocument(str(doc))
+    _idle(bridge)
+    summaries = QSignalSpy(bridge.summaryReady)
+
+    entered, release = _hold(factory.models[0])
+    try:
+        bridge.summarize()
+        assert entered.wait(5)
+        bridge.setGpuMode("off")
+        bridge.summarize()  # the slot is held: this one is dropped, not queued
+        assert (_compute(bridge)["pendingSwitch"], bridge._cancel_requested) == (True, False)
+        assert (load_settings().gpu_mode, factory.builds) == ("off", 1)
+    finally:
+        release.set()
+    _idle(bridge)
+    _LOG.info("queued summary present: no")
+    assert summaries.count() == 1
+    assert [plan.request for plan, _ in factory.calls] == ["auto", "off"]
+    assert _compute(bridge)["pendingSwitch"] is False
+
+    entered, release = _hold(factory.models[1])
+    try:
+        bridge.summarize()
+        assert entered.wait(5)
+        bridge.setGpuMode("auto")
+        bridge.setGpuMode("off")  # reverted before the summary ends
+    finally:
+        release.set()
+    _idle(bridge)
+    assert (summaries.count(), factory.builds) == (2, 2)
+    assert _compute(bridge)["pendingSwitch"] is False
+
+
+@pytest.mark.usefixtures("qapp")
+def test_graphics_change_during_a_load_waits_for_it() -> None:
+    """A graphics-mode change while the model builds rebuilds it once that build ends.
+
+    Mutation caught: a re-request that looks only at the waiting and the
+    loaded model, so a change during the first build is dropped.
+    """
+    factory = _Factory()
+    building, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        building.set()
+        _ = release.wait(5)
+
+    factory.during_build = hold
+    bridge = ConsoleBridge(summarizer_factory=factory, synchronous=False)
+    try:
+        bridge.request_load(_record(), "acquired")
+        assert building.wait(5)
+        bridge.setGpuMode("off")
+        assert _compute(bridge)["pendingSwitch"] is True
+    finally:
+        release.set()
+    _idle(bridge)
+    assert [plan.request for plan, _ in factory.calls] == ["auto", "off"]
+    assert _compute(bridge)["pendingSwitch"] is False
+
+
+@pytest.mark.usefixtures("qapp")
+def test_compute_comes_from_loaded_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``compute`` and its label say where the model loaded, not what the setting asks for.
+
+    Mutation caught: the label read from the graphics setting, which names
+    the GPU after the load fell back to the CPU.
+    """
+    factory = _Factory()
+    bridge, _ = _gpu_bridge(monkeypatch, factory)
+    changes = QSignalSpy(bridge.computeChanged)
+    before = _compute(bridge)
+    assert (set(before), before["loaded"], before["onGpu"]) == (_COMPUTE_KEYS, False, False)
+
+    bridge.request_load(_record(), "acquired")
+    on_gpu = _compute(bridge)
+    label = cast("str", bridge.property("computeLabel"))
+    assert (on_gpu["loaded"], on_gpu["onGpu"], on_gpu["device"]) == (True, True, "Test GPU A")
+    assert label == f"GPU · {on_gpu['layersOnGpu']}/{on_gpu['layersTotal']}"
+    assert changes.count() > 0
+
+    factory.gpu_error = RuntimeError("device lost")
+    bridge.setGpuMode("off")
+    bridge.setGpuMode("auto")
+    after = _compute(bridge)
+    label = cast("str", bridge.property("computeLabel"))
+    _LOG.info("compute=%s label=%s", after, label)
+    assert set(after) == _COMPUTE_KEYS
+    assert "flashAttn" not in after
+    assert (after["onGpu"], after["reason"], bridge.property("gpuMode")) == (
+        False,
+        "fallback_load",
+        "auto",
+    )
+    assert label == f"CPU · {after['threads']}T"
+
+
+@pytest.mark.usefixtures("qapp")
+def test_resume_gpu_on_set_c(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resuming the GPU clears the crash suspension and re-arms the probe once.
+
+    On the CPU set that needs a restart; with a discrete GPU in the report
+    the model is rebuilt on it instead. Mutation caught: the probe not
+    re-armed, the restart never shown, or no rebuild on a GPU already there.
+    """
+    guard = app_data_dir("config") / "gpu-guard.json"
+    _ = guard.write_text(
+        json.dumps({"suspended_for": __version__, "device": "Test GPU A"}), encoding="utf-8"
+    )
+    rearms: list[str] = []
+    monkeypatch.setattr(native, "rearm_vulkan_probe", lambda: rearms.append("rearm"))
+    bridge = ConsoleBridge(synchronous=True)
+    bridge.start_up()
+    assert (_compute(bridge)["suspended"], _compute(bridge)["libSet"]) == (True, "cpu")
+
+    bridge.resumeGpu()
+    compute = _compute(bridge)
+    assert (compute["suspended"], compute["restartNeeded"], rearms) == (False, True, ["rearm"])
+
+    hardware._reset_process_state()
+    _ = guard.write_text(
+        json.dumps({"suspended_for": __version__, "device": "Test GPU A"}), encoding="utf-8"
+    )
+    factory = _Factory()
+    bridge, _ = _gpu_bridge(monkeypatch, factory)
+    bridge.request_load(_record(), "acquired")
+    bridge.resumeGpu()
+    assert _devices(factory) == ["guard_suspended", "Test GPU A"]
+    assert (_compute(bridge)["restartNeeded"], rearms) == (False, ["rearm", "rearm"])
+
+
+@pytest.mark.usefixtures("qapp")
+def test_load_keeps_the_report_it_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A load before the start-up report keeps the machine it read, so nothing is re-set.
+
+    Mutation caught: the job's report dropped, so the count shown comes from
+    the CPU read at launch and the publish re-sets the model's threads.
+    """
+    big_cpu = functools.partial(
+        replace, hardware.detect_cpu(), cpu_logical=32, cpu_physical=16, cpu_performance=16
+    )
+    monkeypatch.setattr(hardware, "detect_cpu", big_cpu)
+    fake = _FakeSummarizer()
+    plans: list[ComputePlan] = []
+
+    def factory(_record: ModelRecord, plan: ComputePlan, _n_ctx: int) -> SummaryEngine:
+        plans.append(plan)
+        return fake
+
+    bridge = ConsoleBridge(summarizer_factory=factory, synchronous=True)
+    bridge.request_load(_record(), "acquired")
+
+    compute = _compute(bridge)
+    assert (compute["libReason"], compute["threads"]) == ("test", plans[0].n_threads)
+    assert bridge.property("threads") == plans[0].n_threads
+    assert fake.threads == []

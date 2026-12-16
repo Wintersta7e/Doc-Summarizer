@@ -65,6 +65,7 @@ from docsummarizer.non_thinking import refusal_message
 from docsummarizer.settings import (
     GPU_MODE_AUTO,
     GPU_MODE_OFF,
+    GPU_MODES,
     Settings,
     load_settings,
     save_settings,
@@ -116,6 +117,8 @@ _AT_REST_DOWNLOAD_STATES: dict[DownloadState, ModelState] = {
 _STOPPING_TRIGGERS: frozenset[LoadTrigger] = frozenset({"acquired", "switch"})
 # The initial load still reports through loadComplete.
 _REPORTED_TRIGGERS: frozenset[LoadTrigger] = frozenset({"startup", "acquired"})
+# With no model to rebuild, a graphics-mode change is only saved.
+_SAVE_ONLY_STATES: frozenset[ModelState] = frozenset({"missing", "downloading", "failed"})
 
 
 @dataclass(frozen=True)
@@ -158,6 +161,14 @@ class _RamLow:
 
 # What a load job reports while it runs: a new phase, or a memory warning.
 _LoadPost = LoadPhase | _RamLow
+
+
+@dataclass(frozen=True)
+class _JobResult:
+    """A finished load, and the machine it read when the bridge had no report yet."""
+
+    outcome: hardware.Loaded[SummaryEngine] | LoadError
+    read: HardwareReport | None
 
 
 def model_state(
@@ -332,6 +343,7 @@ class ConsoleBridge(QObject):
     summaryTypeChanged: Signal = Signal()
     reloadArmedChanged: Signal = Signal()
     downloadChanged: Signal = Signal()
+    computeChanged: Signal = Signal()
 
     # One-shot events.
     progress: Signal = Signal(float, str)
@@ -375,6 +387,10 @@ class ConsoleBridge(QObject):
         self._loaded_plan: ComputePlan | None = None
         # The GPU fallback notice is raised once per session.
         self._gpu_fallback_posted: bool = False
+        # A graphics-mode change waits for the running call or load to end.
+        self._pending_switch: bool = False
+        # Resuming the GPU took effect on disk; this process needs a restart to use it.
+        self._restart_needed: bool = False
 
         self._busy: bool = False
         self._status_text: str = ""
@@ -508,11 +524,59 @@ class ConsoleBridge(QObject):
 
     contextSize: Property = Property(int, _get_context_size, constant=True)
 
-    def _get_compute_label(self) -> str:
-        gpu = self._settings.gpu_mode == GPU_MODE_AUTO and gpu_offload_supported()
-        return f"{'GPU' if gpu else 'CPU'} · {self._get_threads()}T"
+    def _compute_placement(self, *, guard: bool) -> tuple[str, int, int, str]:
+        """Device, layers on it, layers in all and why: from what loaded, else a preview."""
+        plan = self._loaded_plan
+        if plan is not None:
+            device = plan.device
+            on_gpu, total, reason = plan.layers_on_gpu, plan.layers_total, str(plan.reason)
+        elif self._report is not None:
+            device, preview = hardware.preview_plan(
+                self._report,
+                request=self._settings.gpu_mode,
+                guard_suspended=guard,
+                session_fallback=self._session_fallback,
+            )
+            on_gpu, total, reason = 0, 0, preview or ""
+        else:
+            return "", 0, 0, ""
+        return ("" if device is None else device.name), on_gpu, total, reason
 
-    computeLabel: Property = Property(str, _get_compute_label, notify=settingsChanged)
+    def _get_compute(self) -> dict[str, object]:
+        guard = self._guard_suspended()
+        report = self._report
+        device, on_gpu, total, reason = self._compute_placement(guard=guard)
+        plan = self._loaded_plan
+        return {
+            "loaded": plan is not None,
+            "onGpu": plan is not None and plan.device is not None,
+            "device": device,
+            "layersOnGpu": on_gpu,
+            "layersTotal": total,
+            "threads": self._get_threads(),
+            "reason": reason,
+            "libSet": "" if report is None else report.lib_set,
+            "libReason": "" if report is None else report.lib_reason,
+            "suspended": guard
+            or (report is not None and report.lib_reason == native.REASON_VULKAN_PROBE_CRASHED),
+            "pendingSwitch": self._pending_switch,
+            "restartNeeded": self._restart_needed,
+        }
+
+    compute: Property = Property(dict, _get_compute, notify=computeChanged)
+
+    def _get_compute_label(self) -> str:
+        compute = self._get_compute()
+        if compute["onGpu"]:
+            return f"GPU · {compute['layersOnGpu']}/{compute['layersTotal']}"
+        return f"CPU · {compute['threads']}T"
+
+    computeLabel: Property = Property(str, _get_compute_label, notify=computeChanged)
+
+    def _get_gpu_mode(self) -> str:
+        return self._settings.gpu_mode
+
+    gpuMode: Property = Property(str, _get_gpu_mode, notify=settingsChanged)
 
     def _get_threads(self) -> int:
         return hardware.effective_threads(
@@ -702,9 +766,16 @@ class ConsoleBridge(QObject):
 
     def _on_hardware_report(self, report: HardwareReport) -> None:
         """Keep the start-up report; the first model check sees it."""
-        self._report = report
-        self.settingsChanged.emit()
+        self._keep_report(report)
         self.checkModel()
+
+    def _keep_report(self, report: HardwareReport | None) -> None:
+        """Store a machine report; ``None`` (nothing new was read) keeps the stored one."""
+        if report is None:
+            return
+        self._report = report
+        self.settingsChanged.emit()  # the effective thread count reads it
+        self.computeChanged.emit()
 
     def _post_issue(self, kind: str, detail: Mapping[str, object]) -> None:
         """Report a problem the user should know about; the log records it.
@@ -740,13 +811,17 @@ class ConsoleBridge(QObject):
         One load runs at a time and one request waits for the slot; a newer
         request replaces the waiting one. A request for what is loaded or
         loading is a no-op. ``None`` re-requests the waiting target, else the
-        loaded one. ``on_failed`` receives the failure after ``load_error``
-        holds it.
+        one building, else the loaded one. ``on_failed`` receives the failure
+        after ``load_error`` holds it.
         """
         if self._quitting:
             return
         if target is None:
-            current = self._pending or (self._loaded.request if self._loaded else None)
+            current = (
+                self._pending
+                or (self._inflight.request if self._inflight else None)
+                or (self._loaded.request if self._loaded else None)
+            )
             if current is None:
                 log_debug(f"load ({trigger}): nothing to load")
                 return
@@ -824,6 +899,12 @@ class ConsoleBridge(QObject):
         self._loaded = None
         self._loaded_plan = None
         self._set_summarizer(None)
+        self.computeChanged.emit()
+
+    def _set_pending_switch(self, *, pending: bool) -> None:
+        if self._pending_switch != pending:
+            self._pending_switch = pending
+            self.computeChanged.emit()
 
     def _start_load_job(self) -> None:
         """Start the waiting load, re-keyed with the settings now; free the old model first.
@@ -836,6 +917,7 @@ class ConsoleBridge(QObject):
         if request is None or self._quitting:
             return
         snapshot = self._snapshot()
+        self._set_pending_switch(pending=False)  # a waiting switch is applied, or was reverted
         key = _load_key(request.record, snapshot)
         if self._loaded is not None and self._loaded.key == key:
             log_debug(f"load ({request.trigger}): already loaded")
@@ -853,17 +935,21 @@ class ConsoleBridge(QObject):
 
     def _load_job_worker(
         self, record: ModelRecord, snapshot: _LoadSnapshot, post: Callable[[_LoadPost], None]
-    ) -> hardware.Loaded[SummaryEngine] | LoadError:
+    ) -> _JobResult:
         """Size the context, plan the device and build, off the GUI thread.
 
         A failure comes back as its ``LoadError``. Each plan built, the CPU
         fallback's too, posts ``building`` and checks the free memory first.
+        A machine report the job had to read itself comes back with the result,
+        so the bridge shows the counts the plan was made from.
         """
         facts = record.facts
         if facts is None:
-            return ("refused", record.refusal or "model file missing")
+            return _JobResult(("refused", record.refusal or "model file missing"), None)
+        read: HardwareReport | None = None
         try:
             report = hardware.refresh(snapshot.report or self._probe())
+            read = None if snapshot.report is not None else report
             n_ctx, model_n_ctx, ceiling = _context_size(record, report.ram_total)
             log_info(
                 f"n_ctx {n_ctx} (model {model_n_ctx}, "
@@ -901,8 +987,8 @@ class ConsoleBridge(QObject):
         except Exception as exc:  # the native loader's errors have no common base
             logger = get_logger()
             logger.debug("Loading the model failed", exc_info=True)
-            return _load_failure(exc, record)
-        return loaded
+            return _JobResult(_load_failure(exc, record), read)
+        return _JobResult(loaded, read)
 
     def _on_load_post(self, post: object) -> None:
         """Show a phase the running load reached, or report its memory warning."""
@@ -914,12 +1000,14 @@ class ConsoleBridge(QObject):
         else:
             self._set_load_phase(cast("LoadPhase", post))
 
-    def _on_load_job_done(self, result: hardware.Loaded[SummaryEngine] | LoadError) -> None:
+    def _on_load_job_done(self, done: _JobResult) -> None:
         """Publish the model or record why it failed, tell the caller, then free the slot."""
         job = self._inflight
         self._inflight = None
         if job is None:
             return
+        self._keep_report(done.read)  # before the publish compares the thread counts
+        result = done.outcome
         error, loaded = (result, None) if isinstance(result, tuple) else (None, result)
         if self._quitting:
             if loaded is not None:
@@ -931,6 +1019,7 @@ class ConsoleBridge(QObject):
             self._keep_loaded(job, loaded)
         self._set_load_error(error)
         self._set_load_phase("idle")
+        self.computeChanged.emit()
         request = job.request
         if error is not None:
             log_error(f"Loading the model failed ({error[0]}): {error[1]}")
@@ -1164,9 +1253,50 @@ class ConsoleBridge(QObject):
         self._settings.gpu_mode = GPU_MODE_OFF if automatic else GPU_MODE_AUTO
         saved = save_settings(self._settings, "gpu_mode")  # persists immediately
         self.settingsChanged.emit()
+        self.computeChanged.emit()
         if saved:
             self.savedFlash.emit()
         self._arm_reload()
+
+    @Slot(str)
+    def setGpuMode(self, mode: str) -> None:
+        """Set the graphics mode; saved now, the model rebuilt once the slot is free.
+
+        A running summary, batch or load is never stopped: the rebuild waits
+        for it. An unknown mode is ignored.
+        """
+        if mode not in GPU_MODES:
+            return
+        self._settings.gpu_mode = mode
+        if save_settings(self._settings, "gpu_mode"):
+            self.savedFlash.emit()
+        else:
+            self._post_issue("settings-save-failed", {"field": "gpu_mode"})
+        self.settingsChanged.emit()
+        self._graphics_changed()
+
+    @Slot()
+    def resumeGpu(self) -> None:
+        """Turn the GPU back on after a crash turned it off.
+
+        When this process already offers a discrete GPU the model is rebuilt
+        on it; otherwise the GPU comes back at the next launch.
+        """
+        report = self._report or self._cpu_report
+        if hardware.resume_gpu(report, rearm=native.rearm_vulkan_probe):
+            self._restart_needed = True
+            self.computeChanged.emit()
+        else:
+            self._graphics_changed()
+
+    def _graphics_changed(self) -> None:
+        """Forget this session's GPU fallback and rebuild the model when nothing holds the slot."""
+        self._session_fallback = None
+        self.computeChanged.emit()
+        if self._get_model_state() in _SAVE_ONLY_STATES:
+            return
+        self.request_load(None, "graphics")
+        self._set_pending_switch(pending=self._busy and self._pending is not None)
 
     @Slot(int)
     def setThreads(self, n_threads: int) -> None:
@@ -1183,6 +1313,7 @@ class ConsoleBridge(QObject):
         else:
             self._post_issue("settings-save-failed", {"field": "n_threads"})
         self.settingsChanged.emit()
+        self.computeChanged.emit()
         summarizer = self._get_summarizer()
         if summarizer is not None:
             summarizer.set_threads(self._get_threads())

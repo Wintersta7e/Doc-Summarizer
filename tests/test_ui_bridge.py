@@ -28,7 +28,6 @@ from docsummarizer.model_manager import (
 from docsummarizer.provenance import SourceSpan
 from docsummarizer.settings import load_settings
 from docsummarizer.ui import app as app_mod
-from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.bridge import (
     ConsoleBridge,
     SummaryEngine,
@@ -392,23 +391,6 @@ def test_cancel_summarize_sets_flag_when_busy() -> None:
     bridge._busy = True
     bridge.cancelSummarize()
     assert bridge._cancel_requested is True
-
-
-@pytest.mark.usefixtures("qapp")
-def test_compute_label_honest_about_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
-    bridge = _bridge()  # automatic graphics by default
-    monkeypatch.setattr(bridge_mod, "gpu_offload_supported", lambda: False)
-    label = _qt(bridge, "computeLabel")
-    assert isinstance(label, str)
-    assert label.startswith("CPU")  # CPU-only build
-    monkeypatch.setattr(bridge_mod, "gpu_offload_supported", lambda: True)
-    label = _qt(bridge, "computeLabel")
-    assert isinstance(label, str)
-    assert label.startswith("GPU")
-    bridge.toggleGpu()  # automatic -> off
-    label = _qt(bridge, "computeLabel")
-    assert isinstance(label, str)
-    assert label.startswith("CPU")  # off wins over a runtime that could offload
 
 
 def _silent_excepthook(*_args: object) -> None:

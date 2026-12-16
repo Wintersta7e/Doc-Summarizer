@@ -20,7 +20,7 @@ from tests.gguf_writer import install_model
 from tests.test_ui_bridge import _FakeSummarizer
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from docsummarizer.hardware import ComputePlan
     from docsummarizer.model_manager import ModelRecord
@@ -65,32 +65,45 @@ def _on_disk() -> dict[str, object]:
 
 @pytest.mark.usefixtures("qapp")
 def test_setters_keep_unknown_keys() -> None:
+    """Each setter saves its own field; keys this build does not know stay as they were.
+
+    Mutation caught: a setter that writes the whole settings object back.
+    """
     _write(dict(_UNKNOWN))
     bridge = _bridge()
     _ = install_model()
-    bridge.checkModel()  # a loaded model, so a reload is armed
-    bridge.setAppearance("Dark")
-    bridge.setOutputLanguage("German")
-    bridge.toggleGpu()
-    bridge.setThreads(3)
-    bridge.reloadModel()
+    bridge.checkModel()  # a loaded model, so the graphics change rebuilds it
+    setters: list[tuple[str, Callable[[], None]]] = [
+        ("setThreads", lambda: bridge.setThreads(3)),
+        ("setGpuMode", lambda: bridge.setGpuMode("off")),
+        ("setAppearance", lambda: bridge.setAppearance("Dark")),
+        ("setOutputLanguage", lambda: bridge.setOutputLanguage("German")),
+    ]
+    for name, setter in setters:
+        setter()
+        written = _on_disk()
+        _LOG.info("%s: written=%s", name, written)
+        assert {key: written.get(key) for key in _UNKNOWN} == _UNKNOWN
     written = _on_disk()
-    _LOG.info("setters: setAppearance setOutputLanguage toggleGpu setThreads+reloadModel")
-    _LOG.info("written=%s", written)
-    assert {key: written.get(key) for key in _UNKNOWN} == _UNKNOWN
     assert (written["appearance"], written["output_language"]) == ("Dark", "German")
     assert (written["gpu_mode"], written["n_threads"]) == ("off", 3)
 
 
 @pytest.mark.usefixtures("qapp")
 def test_second_bridge_does_not_revert() -> None:
-    """Fails against a save of every field, where B writes back its stale appearance."""
+    """Fails against a save of every field, where B writes back its stale values."""
     first = _bridge()
     second = _bridge()
     first.setAppearance("Dark")
     second.setOutputLanguage("French")
+    first.setThreads(2)
+    second.setAppearance("Light")
     written = _on_disk()
-    assert (written["appearance"], written["output_language"]) == ("Dark", "French")
+    assert (written["appearance"], written["output_language"], written["n_threads"]) == (
+        "Light",
+        "French",
+        2,
+    )
 
 
 @pytest.mark.usefixtures("qapp")
@@ -153,8 +166,14 @@ def test_set_threads_persists_without_model(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.usefixtures("qapp")
-def test_failed_thread_save_posts_an_issue(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A thread count that cannot be saved says so once, without the saved flash.
+@pytest.mark.parametrize(
+    ("setter", "value", "field", "shown"),
+    [("setThreads", 3, "n_threads", "threads"), ("setGpuMode", "off", "gpu_mode", "gpuMode")],
+)
+def test_failed_compute_save_posts_an_issue(
+    monkeypatch: pytest.MonkeyPatch, setter: str, value: object, field: str, shown: str
+) -> None:
+    """A thread count or graphics mode that cannot be saved says so once, without the flash.
 
     Mutation caught: the failed save dropped silently, or flashed as saved.
     """
@@ -167,7 +186,36 @@ def test_failed_thread_save_posts_an_issue(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(bridge, "_post_issue", post_issue)
     flashes = QSignalSpy(bridge.savedFlash)
-    bridge.setThreads(3)
-    assert issues == [("settings-save-failed", {"field": "n_threads"})]
+    cast("Callable[[object], None]", getattr(bridge, setter))(value)
+    assert issues == [("settings-save-failed", {"field": field})]
     assert flashes.count() == 0
-    assert bridge.property("threads") == 3  # applies this session only
+    assert bridge.property(shown) == value  # applies this session only
+
+
+@pytest.mark.usefixtures("qapp")
+def test_set_gpu_mode_persists_without_model() -> None:
+    """With no model, a graphics-mode change is on disk at once and a new bridge reads it.
+
+    Mutation caught: the save tied to a load, or a mode outside the known ones kept.
+    """
+    builds: list[ModelRecord] = []
+
+    def factory(record: ModelRecord, _plan: ComputePlan, _n_ctx: int) -> SummaryEngine:
+        builds.append(record)
+        return _FakeSummarizer()
+
+    bridge = ConsoleBridge(summarizer_factory=factory, synchronous=True)
+    flashes = QSignalSpy(bridge.savedFlash)
+
+    bridge.setGpuMode("off")
+    assert (_on_disk()["gpu_mode"], flashes.count()) == ("off", 1)
+    assert _bridge().property("gpuMode") == "off"
+
+    bridge.setGpuMode("require")
+    bridge.setGpuMode("x")
+    assert (_on_disk()["gpu_mode"], bridge.property("gpuMode"), flashes.count()) == (
+        "off",
+        "off",
+        1,
+    )
+    assert builds == []

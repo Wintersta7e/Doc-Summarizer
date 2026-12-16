@@ -346,6 +346,57 @@ def test_repeat_request_never_stops_a_running_call(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize(
+    ("case", "modes", "log"),
+    [
+        (
+            "a graphics change during a running summary",
+            ["off"],
+            ["build", "call", "close", "build"],
+        ),
+        ("Off then Auto while waiting", ["off", "auto"], ["build", "call"]),
+    ],
+)
+def test_entry_point_graphics_cases(
+    tmp_path: Path, case: str, modes: list[str], log: list[str]
+) -> None:
+    """A graphics change during a summary never stops it; any rebuild comes after the call.
+
+    Mutation caught: the change requested through a stopping trigger; a change
+    reverted before the slot frees still rebuilding; the model closed under
+    the running call.
+    """
+    factory = _Factory()
+    bridge = _bridge(factory)
+    bridge.request_load(_record(), "acquired")
+    doc = tmp_path / "d.txt"
+    _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
+    bridge.loadDocument(str(doc))
+    stopped: list[bool] = []
+
+    def during_call() -> None:
+        factory.log.append("call")
+        for mode in modes:
+            bridge.setGpuMode(mode)
+        stopped.append(bridge._cancel_requested)
+
+    factory.models[0].during_call = during_call
+    bridge.summarize()
+
+    closed_in_call = [model.closed_in_call for model in factory.models]
+    _LOG.info(
+        "%s: stops=%d builds after the call=%d closes under a call=%d",
+        case,
+        stopped.count(True),
+        factory.builds - 1,
+        closed_in_call.count(True),
+    )
+    assert stopped == [False]
+    assert factory.log == log
+    assert True not in closed_in_call
+
+
+@pytest.mark.usefixtures("qapp")
 def test_pending_load_waits_for_the_slot() -> None:
     factory = _Factory()
     bridge = _bridge(factory)
@@ -779,12 +830,24 @@ def test_load_fallback_through_bridge(
     assert loaded_plan.reason == "fallback_load"
     assert issues == [("gpu-fallback", {"reason": "fallback_load"})]
 
+    compute = cast("dict[str, object]", bridge.property("compute"))
+    assert (compute["onGpu"], compute["reason"], bridge.property("gpuMode")) == (
+        False,
+        "fallback_load",
+        "auto",
+    )
+
     # A graphics-mode change clears the session fallback; a second failure raises no notice.
-    bridge._session_fallback = None
-    bridge.request_load(record, "switch")
+    bridge.setGpuMode("auto")
 
     assert _devices(factory)[3:] == ["Test GPU A", "fallback_load"]
     assert issues == [("gpu-fallback", {"reason": "fallback_load"})]
+    compute = cast("dict[str, object]", bridge.property("compute"))
+    assert (compute["loaded"], compute["onGpu"], compute["reason"]) == (
+        True,
+        False,
+        "fallback_load",
+    )
 
 
 @pytest.mark.usefixtures("qapp")

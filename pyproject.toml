@@ -185,12 +185,12 @@ notice-rgx = "SPDX-License-Identifier: MIT"
 # binds these exact camelCase names.
 extend-ignore-names = [
     "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRows", "batchRowsChanged", "beginDownload",
-    "busyChanged", "canSummarize", "cancelSummarize", "checkModel", "computeLabel", "contextSize",
+    "busyChanged", "canSummarize", "cancelSummarize", "checkModel", "computeChanged", "computeLabel", "contextSize",
     "cpuCount", "createRequest", "currentFileName", "docChanged", "downloadChanged", "downloadPercent",
-    "extractedText", "gpuEnabled", "gpuSupported", "hasDoc", "loadComplete", "loadDocument",
+    "extractedText", "gpuEnabled", "gpuMode", "gpuSupported", "hasDoc", "loadComplete", "loadDocument",
     "downloadInfo", "modelDownloaded", "modelName", "modelQuant", "modelReady", "modelReadyChanged",
-    "modelSizeGb", "modelState", "outgoingData", "outputLanguage", "outputLanguages", "reloadArmed", "reloadArmedChanged", "reloadModel",
-    "saveSummary", "savedFlash", "setAppearance", "setOutputLanguage", "setSummaryType", "setThreads",
+    "modelSizeGb", "modelState", "outgoingData", "outputLanguage", "outputLanguages", "reloadArmed", "reloadArmedChanged", "reloadModel", "resumeGpu",
+    "saveSummary", "savedFlash", "setAppearance", "setGpuMode", "setOutputLanguage", "setSummaryType", "setThreads",
     "settingsChanged", "statusChanged", "statusColor", "statusText", "summaryError", "summaryReady",
     "summaryType", "summaryTypeChanged", "summaryTypes", "threadsAuto", "toggleGpu", "unloadDocument", "urlToPath",
     # 2 hits: the chat-format protocol's read-only member and its test stand-in
@@ -202,13 +202,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 456 hits: a test's name states the behaviour it checks; a docstring that
+    # 454 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 217 hits: an assert compares against the literal the behaviour must
+    # 216 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 233 hits: white-box tests of module-private helpers and bridge state;
+    # 235 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -324,7 +324,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 278 hits: white-box tests of module-private helpers and bridge state; making
+# 285 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
