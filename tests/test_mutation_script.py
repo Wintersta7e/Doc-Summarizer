@@ -8,6 +8,8 @@ them. The changed files come from a throwaway git repository.
 
 from __future__ import annotations
 
+import json
+import os
 import shutil
 import subprocess
 from typing import TYPE_CHECKING
@@ -17,6 +19,7 @@ import pytest
 import mutation
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
 _STATS = {
@@ -111,7 +114,7 @@ def _nothing_changed(_ref: str) -> list[str]:
     return []
 
 
-def _no_run(_patterns: object) -> None:
+def _no_run(_patterns: object, _children: int) -> None:
     pytest.fail("mutmut ran for a change with no package module")
 
 
@@ -136,7 +139,7 @@ def test_a_change_to_no_package_module_passes_without_running(
 def test_the_run_fails_under_the_threshold(
     monkeypatch: pytest.MonkeyPatch, *, caught: int, passes: bool
 ) -> None:
-    def scored(_patterns: object) -> mutation.Score:
+    def scored(_patterns: object, _children: int) -> mutation.Score:
         return mutation.Score(caught=caught, checked=100)
 
     monkeypatch.setattr(mutation, "run", scored)
@@ -146,9 +149,67 @@ def test_the_run_fails_under_the_threshold(
 
 
 def test_a_failed_mutmut_run_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    def failed(_patterns: object) -> None:
+    def failed(_patterns: object, _children: int) -> None:
         return None
 
     monkeypatch.setattr(mutation, "run", failed)
 
     assert mutation.main(["--all"]) == 1
+
+
+def test_modules_lists_the_changed_modules_as_json_without_running(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    modules = [f"{_PACKAGE}/hardware.py", f"{_PACKAGE}/ui/bridge.py"]
+
+    def changed(ref: str) -> list[str]:
+        assert ref == "base"
+        return modules
+
+    monkeypatch.setattr(mutation, "changed_paths", changed)
+    monkeypatch.setattr(mutation, "run", _no_run)
+
+    assert mutation.main(["--modules", "base"]) == 0
+    assert json.loads(capsys.readouterr().out) == modules
+
+
+def test_module_runs_that_module_on_the_children_asked_for(monkeypatch: pytest.MonkeyPatch) -> None:
+    runs: list[tuple[list[str], int]] = []
+
+    def scored(patterns: Sequence[str], children: int) -> mutation.Score:
+        runs.append((list(patterns), children))
+        return mutation.Score(caught=1, checked=1)
+
+    monkeypatch.setattr(mutation, "run", scored)
+
+    assert mutation.main(["--module", f"{_PACKAGE}/hardware.py", "--max-children", "4"]) == 0
+    assert runs == [(["docsummarizer.hardware.*"], 4)]
+
+
+def test_a_module_outside_the_package_is_refused(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(mutation, "run", _no_run)
+
+    with pytest.raises(SystemExit) as refused:
+        _ = mutation.main(["--module", "scripts/check.py"])
+
+    assert refused.value.code == 2
+    assert f"scripts/check.py is not a Python module under {_PACKAGE}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("cores", "children"), [(8, 4), (1, 1), (None, 1)])
+def test_children_default_to_half_the_cores(
+    monkeypatch: pytest.MonkeyPatch, cores: int | None, children: int
+) -> None:
+    asked: list[int] = []
+
+    def scored(_patterns: object, count: int) -> mutation.Score:
+        asked.append(count)
+        return mutation.Score(caught=1, checked=1)
+
+    monkeypatch.setattr(os, "cpu_count", lambda: cores)
+    monkeypatch.setattr(mutation, "run", scored)
+
+    assert mutation.main(["--all"]) == 0
+    assert asked == [children]

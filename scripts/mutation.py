@@ -2,9 +2,9 @@
 """Mutation testing: run mutmut over the package and hold its score to a floor.
 
 ``--changed <ref>`` runs the mutants in the package modules changed since the
-merge base of ``<ref>`` and ``HEAD``; ``--all`` runs every mutant. Either way
-the run starts from a fresh ``mutants/`` copy, so no result from an earlier run
-counts, and the score is printed:
+merge base of ``<ref>`` and ``HEAD``; ``--module <path>`` runs one module's;
+``--all`` runs every mutant. Each run starts from a fresh ``mutants/`` copy, so
+no result from an earlier run counts, and the score is printed:
 
     caught / checked
 
@@ -13,8 +13,13 @@ mutant mutmut ran; a mutant no test reaches counts as checked and not caught.
 The script fails when the score is under ``MUTATION_THRESHOLD`` percent, and
 then lists the survivors. The threshold only ever goes up.
 
+``--modules <ref>`` runs nothing: it prints the changed modules as a JSON list,
+one ``--module`` run each, so CI can give every module a job of its own.
+``--max-children`` sets how many mutants run at once; half the cores by default.
+
 Usage:
-    python scripts/mutation.py --changed <ref> | --all
+    python scripts/mutation.py --changed <ref> | --module <path> | --all
+    python scripts/mutation.py --modules <ref>
 """
 
 from __future__ import annotations
@@ -136,16 +141,14 @@ else:
         resource.setrlimit(resource.RLIMIT_DATA, (_DATA_LIMIT_BYTES, _DATA_LIMIT_BYTES))
 
 
-def run(patterns: Sequence[str]) -> Score | None:
-    """Run the mutants ``patterns`` select (all when empty) from a fresh copy.
+def run(patterns: Sequence[str], children: int) -> Score | None:
+    """Run the mutants ``patterns`` select (all when empty) from a fresh copy, ``children`` at once.
 
     Returns:
         Their score, or None when mutmut itself failed.
     """
     shutil.rmtree(_WORK_DIR, ignore_errors=True)
     _limit_memory()
-    # Half the cores: the machine stays usable while the run goes on.
-    children = max(1, (os.cpu_count() or 2) // 2)
     if _mutmut("run", "--max-children", str(children), *patterns) != 0:
         return None
     if _mutmut("export-cicd-stats") != 0:
@@ -162,16 +165,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run mutation testing and check its score.")
     which = parser.add_mutually_exclusive_group(required=True)
     _ = which.add_argument("--changed", metavar="REF", help="only modules changed since REF")
+    _ = which.add_argument("--module", metavar="PATH", help="only the package module PATH")
     _ = which.add_argument("--all", action="store_true", help="every mutant")
+    _ = which.add_argument(
+        "--modules", metavar="REF", help="print the modules changed since REF as JSON; run nothing"
+    )
+    # Half the cores by default: the machine stays usable while the run goes on.
+    _ = parser.add_argument(
+        "--max-children",
+        type=int,
+        default=max(1, (os.cpu_count() or 2) // 2),
+        help="mutants run at once",
+    )
     args = parser.parse_args(argv)
+    listed = cast("str | None", args.modules)
+    if listed is not None:
+        print(json.dumps(changed_paths(listed)))
+        return 0
     changed = cast("str | None", args.changed)
+    module = cast("str | None", args.module)
     patterns: list[str] = []
     if changed is not None:
         patterns = mutant_patterns(changed_paths(changed))
         if not patterns:
             print(f"no package module changed since {changed}: nothing to mutate")
             return 0
-    result = run(patterns)
+    elif module is not None:
+        patterns = mutant_patterns([module])
+        if not patterns:
+            parser.error(f"{module} is not a Python module under {_PACKAGE}")
+    result = run(patterns, cast("int", args.max_children))
     if result is None:
         print("mutmut failed; its output is above")
         return 1
