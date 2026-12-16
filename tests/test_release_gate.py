@@ -835,7 +835,8 @@ def _self_tests(found: list[str]) -> dict[tuple[str, bool], tuple[int, str]]:
         ("vulkan", False): (0, _self_report("vulkan", "override", found)),
         ("cpu", False): (0, _self_report("cpu", "override", found)),
         ("legacy", False): (0, _self_report("legacy", "override", found)),
-        ("legacy", True): (0, _self_report("legacy", "override", found)),
+        # The CPU check outranks the override: without AVX2 the legacy set is the CPU's own answer.
+        ("legacy", True): (0, _self_report("legacy", "cpu-lacks-avx2", found)),
         # An emulated CPU without AVX2 cannot run the CPU set: the control's report fails.
         ("cpu", True): (1, _self_report("cpu", "override", found, ok=False)),
     }
@@ -865,6 +866,8 @@ def _g8(
 def test_g8_report_and_emulation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """AC-P1-2-14: each set's report passes; under emulation legacy passes and CPU must fail.
 
+    Under emulation legacy passes only as the CPU check's answer, never as the override.
+
     Mutation: dropping the negative control passes an emulator that never reached the binary.
     """
     found = release_gate.source_modules(_package(tmp_path, "docsummarizer"))
@@ -885,6 +888,13 @@ def test_g8_report_and_emulation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     reached = {**_self_tests(found), ("cpu", True): (0, _self_report("cpu", "override", found))}
     assert _g8(monkeypatch, tmp_path, reached, [], emulator).failures == [
         "emulation did not reach the child process"
+    ]
+    overridden = {
+        **_self_tests(found),
+        ("legacy", True): (0, _self_report("legacy", "override", found)),
+    }
+    assert _g8(monkeypatch, tmp_path, overridden, [], emulator).failures == [
+        "legacy emulated: answered legacy/override"
     ]
 
 

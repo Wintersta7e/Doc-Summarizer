@@ -926,13 +926,18 @@ def _boot_env(app_data: Path, set_name: str) -> dict[str, str]:
     }
 
 
-def _case(requested: str, answer: Mapping[str, object]) -> str | None:
+def _case(requested: str, answer: Mapping[str, object], *, emulated: bool = False) -> str | None:
     """Which accepted answer a request for ``requested`` got; None for a wrong one.
 
     A Vulkan request on a machine without the Vulkan loader answers with the
-    CPU set; with the loader and no device it keeps the Vulkan set.
+    CPU set; with the loader and no device it keeps the Vulkan set. On an
+    emulated CPU without AVX2 the CPU check outranks any override, so the one
+    accepted answer is the legacy set for that reason.
     """
     got = (answer.get("set"), answer.get("reason"))
+    if emulated:
+        lacks_avx2 = got == (native.SET_LEGACY, native.REASON_CPU_LACKS_AVX2)
+        return f"{requested} case: cpu lacks avx2" if lacks_avx2 else None
     if got == (requested, native.REASON_OVERRIDE):
         if requested != native.SET_VULKAN:
             return f"{requested} case: override"
@@ -1072,14 +1077,19 @@ def _check_failures(label: str, code: int, report: Mapping[str, object]) -> list
 
 
 def _report_verdict(
-    label: str, set_name: str, run: tuple[int, dict[str, object] | None], expected: list[str]
+    label: str,
+    set_name: str,
+    run: tuple[int, dict[str, object] | None],
+    expected: list[str],
+    *,
+    emulated: bool = False,
 ) -> tuple[list[str], list[str]]:
     """What one self-test run printed and how it failed, against the source walk ``expected``."""
     code, report = run
     if report is None:
         return [f"{label}: exit {code}, no report"], [f"{label}: exited {code}, no report"]
     checks = cast("dict[str, dict[str, object]]", report.get("checks", {}))
-    case = _case(set_name, checks.get("native", {}))
+    case = _case(set_name, checks.get("native", {}), emulated=emulated)
     found = set(cast("list[str]", checks.get("modules", {}).get("found", [])))
     missing = sorted(set(expected) - found)
     extra = sorted(found - set(expected))
@@ -1118,12 +1128,14 @@ def g8(
     tests = _SelfTest(asset, _manifest_pin(manifest), app_version, _run_bounded)
     lines = [f"source modules: {len(expected)}"]
     failures: list[str] = []
-    runs = [(set_name, set_name, tests.report(set_name)) for set_name in _BOOT_SETS]
+    runs = [(set_name, set_name, False, tests.report(set_name)) for set_name in _BOOT_SETS]
     if emulator:
         legacy = native.SET_LEGACY
-        runs.append((f"{legacy} emulated", legacy, tests.report(legacy, emulator)))
-    for label, set_name, result in runs:
-        run_lines, run_failures = _report_verdict(label, set_name, result, expected)
+        runs.append((f"{legacy} emulated", legacy, True, tests.report(legacy, emulator)))
+    for label, set_name, emulated, result in runs:
+        run_lines, run_failures = _report_verdict(
+            label, set_name, result, expected, emulated=emulated
+        )
         lines += run_lines
         failures += run_failures
     if emulator:
@@ -1134,7 +1146,7 @@ def g8(
         )
         if not control_failures:
             failures.append(_NOT_REACHED)
-        runs.append(("cpu emulated", native.SET_CPU, control))
+        runs.append(("cpu emulated", native.SET_CPU, True, control))
     return GateResult("g8", len(runs), lines, failures)
 
 
