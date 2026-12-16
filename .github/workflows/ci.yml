@@ -176,18 +176,50 @@ jobs:
           coverage xml -o coverage.xml
           diff-cover coverage.xml --compare-branch="$BASE" --fail-under=90
 
-  mutation:
-    name: Mutation testing of the changed modules
+  mutation-modules:
+    name: Modules changed for mutation testing
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    timeout-minutes: 60
+    timeout-minutes: 5
+    outputs:
+      modules: ${{ steps.changed.outputs.modules }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The changed modules come from the merge base with the base commit.
           fetch-depth: 0
+          persist-credentials: false
+
+      # The script lists them with the standard library alone: the runner's
+      # Python is enough.
+      - name: The changed package modules, as JSON
+        id: changed
+        run: |
+          modules=$(python3 scripts/mutation.py --modules "$BASE")
+          echo "modules=$modules" >> "$GITHUB_OUTPUT"
+
+  # One job per changed module, so a push touching several modules costs no
+  # job more than its largest module, and each gets the whole limit. Every
+  # core runs a mutant: mutmut's timeouts count CPU seconds (and wall seconds
+  # at 15 times the tests' own), which waiting for a core does not spend.
+  mutation:
+    name: Mutation testing of ${{ matrix.module }}
+    needs: mutation-modules
+    if: needs.mutation-modules.outputs.modules != '[]'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    strategy:
+      # One module's low score does not cancel the others' runs.
+      fail-fast: false
+      matrix:
+        module: ${{ fromJSON(needs.mutation-modules.outputs.modules) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
           persist-credentials: false
 
       - name: Set up uv and Python
@@ -207,8 +239,10 @@ jobs:
       - name: Install the locked dev and gui environment
         run: uv sync --locked --extra dev --extra gui
 
-      - name: Mutation score of the changed modules
-        run: python scripts/mutation.py --changed "$BASE"
+      - name: Mutation score of the module
+        env:
+          MODULE: ${{ matrix.module }}
+        run: python scripts/mutation.py --module "$MODULE" --max-children "$(nproc)"
 
   package:
     name: Wheel install and smoke test
@@ -377,7 +411,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [check, tests, mutation, package, build, visual, dependency-review]
+    needs: [check, tests, mutation-modules, mutation, package, build, visual, dependency-review]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

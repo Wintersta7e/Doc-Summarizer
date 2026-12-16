@@ -505,6 +505,53 @@ def test_ci_binary_builds_from_the_release_lock() -> None:
     assert problems == []
 
 
+def _checkout_options(job: Node) -> Node:
+    steps = _steps(job)
+    return _obj(steps[0].get("with")) if steps else {}
+
+
+def test_ci_mutation_tests_each_changed_module_in_its_own_job() -> None:
+    """CI mutation-tests each changed module in a job of its own, on every core.
+
+    Checked: ``mutation-modules`` lists the changed modules on a push or pull
+    request, from the whole history; ``mutation`` is a matrix over that list,
+    skipped when it is empty, each job one ``--module`` on ``nproc`` children;
+    both read-only, keeping no credentials; ``ci-ok`` needs both.
+    Mutation: restoring the one job running ``--changed "$BASE"`` fails it.
+    """
+    jobs = _workflow(_CI_WORKFLOW)
+    lister, runner = jobs.get("mutation-modules", {}), jobs.get("mutation", {})
+    pair = (lister, runner)
+    found = {
+        "lister if": _text(lister.get("if")),
+        "lister depth": _checkout_options(lister).get("fetch-depth"),
+        "lister lists": any('mutation.py --modules "$BASE"' in text for text in _texts(lister)),
+        "runner needs": runner.get("needs"),
+        "runner if": _text(runner.get("if")),
+        "matrix": _obj(_obj(runner.get("strategy")).get("matrix")).get("module"),
+        "runs": [text for text in _texts(runner) if "mutation.py" in text],
+        "credentials": [_checkout_options(job).get("persist-credentials") for job in pair],
+        "permissions": [_obj(job.get("permissions")) for job in pair],
+        "ci-ok needs both": {"mutation-modules", "mutation"}
+        <= set(_seq(jobs.get("ci-ok", {}).get("needs"))),
+        "step problems": _step_problems({"mutation-modules": lister, "mutation": runner}),
+    }
+    _LOG.info("mutation jobs: %s", found)
+    assert found == {
+        "lister if": "github.event_name != 'workflow_dispatch'",
+        "lister depth": 0,
+        "lister lists": True,
+        "runner needs": "mutation-modules",
+        "runner if": "needs.mutation-modules.outputs.modules != '[]'",
+        "matrix": "${{ fromJSON(needs.mutation-modules.outputs.modules) }}",
+        "runs": ['python scripts/mutation.py --module "$MODULE" --max-children "$(nproc)"'],
+        "credentials": [False, False],
+        "permissions": [{"contents": "read"}, {"contents": "read"}],
+        "ci-ok needs both": True,
+        "step problems": [],
+    }
+
+
 def test_readme_tells_how_to_verify_a_download() -> None:
     """README's "Verify a download" names the checksums, the attestation check and the SBOMs."""
     text = _README.read_text(encoding="utf-8")
