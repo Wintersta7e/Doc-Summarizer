@@ -10,7 +10,7 @@ import json
 import logging
 import re
 from functools import partial
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict
 
 from typing_extensions import override
 
@@ -23,11 +23,11 @@ from docsummarizer.model_manager import (
     SUMMARY_TYPE_BRIEF,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPE_STRUCTURED,
-    ChatModel,
     CreateChatCompletionResponse,
     StructuredSummary,
     Summarizer,
 )
+from tests.fake_llama import shell
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -182,10 +182,7 @@ class _RecordingLLM:
 
 def _shell(llm: object, n_ctx: int = 8192) -> Summarizer:
     """Build a Summarizer without running __init__ (no llama-cpp needed)."""
-    s = object.__new__(Summarizer)
-    s.llm = cast("ChatModel", llm)
-    s.n_ctx = n_ctx
-    return s
+    return shell(llm, n_ctx)
 
 
 def _structured(

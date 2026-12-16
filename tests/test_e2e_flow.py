@@ -4,7 +4,7 @@
 Each test builds the production engine (``create_engine`` + ``Main.qml``) and
 drives it through the QML handlers a user triggers: the open dialog, the
 Regenerate button, the summary-type control and the save dialog. Only the model
-is fake: a stand-in ``llama_cpp`` module whose ``Llama`` answers each prompt
+is fake: a stand-in ``llama_cpp`` package whose ``Llama`` answers each prompt
 the way the real one is asked to, so the real ``Summarizer``, the bridge's
 worker threads, the parsers and the exporters all run. Every wait is on a Qt
 signal with a timeout; nothing sleeps.
@@ -14,8 +14,6 @@ from __future__ import annotations
 
 import functools
 import json
-import sys
-import types
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -31,16 +29,19 @@ from docsummarizer.model_manager import (
     SUMMARY_TYPE_BRIEF,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPE_STRUCTURED,
+    get_model_path,
     gpu_offload_supported,
 )
 from docsummarizer.ui.app import create_engine
-from tests.gguf_writer import install_model
+from tests.fake_llama import LOAD_WAIT_MS
+from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from docsummarizer.ui.bridge import ConsoleBridge
+    from tests.fake_llama import FakeLlamaPackage
 
 _TIMEOUT_MS = 10_000
 
@@ -208,19 +209,18 @@ def qapp() -> QGuiApplication:
 
 
 @pytest.fixture
-def app(qapp: QGuiApplication, monkeypatch: pytest.MonkeyPatch) -> Iterator[_App]:
+def app(qapp: QGuiApplication, fake_llama: FakeLlamaPackage) -> Iterator[_App]:
     """The production window and bridge with a downloaded fake model loaded.
 
     Yields:
         The running app.
     """
     prompts: list[str] = []
-    fake = types.ModuleType("llama_cpp")
-    fake.__dict__["Llama"] = functools.partial(_FakeLlama, prompts)
-    monkeypatch.setitem(sys.modules, "llama_cpp", fake)
+    fake_llama.Llama = functools.partial(_FakeLlama, prompts)
     # The GPU probe caches its answer; keep the fake module's out of other tests.
     gpu_offload_supported.cache_clear()
-    _ = install_model()  # the app reads the header before it loads
+    # The app reads the header before it loads; the stand-in library renders its template.
+    _ = write_model_gguf(get_model_path(), chat_template="shape:closed")
     engine, bridge = create_engine(qapp)
     window = engine.rootObjects()[0]
     assert isinstance(window, QQuickWindow)
@@ -229,6 +229,7 @@ def app(qapp: QGuiApplication, monkeypatch: pytest.MonkeyPatch) -> Iterator[_App
         lambda: bridge.property("modelReady") is True,
         bridge.checkModel,
         bridge,
+        timeout_ms=LOAD_WAIT_MS,
     )
     yield _App(window, bridge, prompts)
     # Delete the engine (and its window) while the bridge its bindings read is alive.
@@ -256,6 +257,8 @@ def _wait_for(
     done: Callable[[], bool],
     start: Callable[[], object],
     bridge: ConsoleBridge,
+    *,
+    timeout_ms: int = _TIMEOUT_MS,
 ) -> None:
     """Run ``start``, then spin the event loop until ``done`` holds after ``signal``."""
     loop = QEventLoop()
@@ -265,12 +268,12 @@ def _wait_for(
             loop.quit()
 
     _ = signal.connect(check)
-    QTimer.singleShot(_TIMEOUT_MS, loop.quit)
+    QTimer.singleShot(timeout_ms, loop.quit)
     _ = start()
     if not done():
         _ = loop.exec()
     _ = signal.disconnect(check)
-    assert done(), f"not there after {_TIMEOUT_MS} ms: {_bridge_state(bridge)}"
+    assert done(), f"not there after {timeout_ms} ms: {_bridge_state(bridge)}"
 
 
 def _items(root: QQuickItem) -> Iterator[QQuickItem]:

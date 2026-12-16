@@ -13,10 +13,15 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
 from hypothesis import settings
+
+from docsummarizer import hardware, native
+from tests import render_fakes
+from tests.fake_llama import FakeLlamaPackage, chat_handler_from
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -92,3 +97,33 @@ def _reset_logger_singleton() -> Iterator[None]:
     for handler in list(named.handlers):
         handler.close()
         named.removeHandler(handler)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process_state() -> Iterator[None]:
+    """Forget the library selection and the hardware facts around each test.
+
+    Both are cached per process, a failure included: a test that reached the
+    real selector would otherwise decide the library for every later test.
+    """
+    native._reset_native_state()
+    hardware._reset_process_state()
+    yield
+    native._reset_native_state()
+    hardware._reset_process_state()
+
+
+@pytest.fixture
+def fake_llama(monkeypatch: pytest.MonkeyPatch) -> FakeLlamaPackage:
+    """A fresh stand-in ``llama_cpp``, the package the selector hands the summarizer.
+
+    Its chat-format library is ``tests.render_fakes``, given for this test the
+    one function only the parent process calls: the handler builder.
+    """
+    package = FakeLlamaPackage()
+    monkeypatch.setitem(sys.modules, "llama_cpp", package)
+    monkeypatch.setattr(native, "load_llama_cpp", lambda: package)
+    monkeypatch.setattr(
+        render_fakes, "chat_formatter_to_chat_completion_handler", chat_handler_from, raising=False
+    )
+    return package

@@ -4,8 +4,8 @@
 Path resolution, model existence checks, and the tqdm progress wrapper are
 exercised directly. The summarization logic (chunking + chat completion) is
 exercised against a fake ``llm`` object, so we never need llama-cpp-python
-installed: ``Summarizer.__init__`` imports ``Llama`` lazily, and we build the
-instance with ``object.__new__`` to bypass it.
+installed: the instance is built without ``Summarizer.__init__``, which loads
+the runtime.
 """
 
 from __future__ import annotations
@@ -15,11 +15,10 @@ import io
 import json
 import logging
 import re
-import sys
 import types
 from dataclasses import FrozenInstanceError
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, TypedDict, cast
+from typing import TYPE_CHECKING, NoReturn, TypedDict
 
 import pytest
 from typing_extensions import override
@@ -32,7 +31,6 @@ from docsummarizer.model_manager import (
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPE_STRUCTURED,
     SUMMARY_TYPES,
-    ChatModel,
     CreateChatCompletionResponse,
     CreateChatCompletionStreamResponse,
     ModelConfig,
@@ -41,6 +39,7 @@ from docsummarizer.model_manager import (
     Summarizer,
     normalize_language,
 )
+from tests.fake_llama import shell
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -291,12 +290,9 @@ class _FakeLLM:
         return _completion(text)
 
 
-def _shell(fake_llm: object, n_ctx: int = 8192) -> Summarizer:
+def _shell(fake_llm: object, n_ctx: int = 8192, *, llama: object | None = None) -> Summarizer:
     """Build a Summarizer without running __init__ (no llama-cpp needed)."""
-    s = object.__new__(Summarizer)
-    s.llm = cast("ChatModel", fake_llm)
-    s.n_ctx = n_ctx
-    return s
+    return shell(fake_llm, n_ctx, llama=llama)
 
 
 def _stats(summary: StructuredSummary) -> RunStats:
@@ -382,8 +378,8 @@ class _PerfLLM:
         yield {"choices": [{"delta": {}, "finish_reason": "stop"}]}
 
 
-def _fake_llama_cpp(monkeypatch: pytest.MonkeyPatch, llm: _PerfLLM) -> None:
-    """Install a ``llama_cpp`` package whose low-level module reads ``llm.perf``.
+def _fake_llama_cpp(llm: _PerfLLM) -> types.ModuleType:
+    """A ``llama_cpp`` package whose low-level module reads ``llm.perf``.
 
     It defines no abort-callback setter, so Stop degrades to streaming as in CI.
     """
@@ -393,10 +389,9 @@ def _fake_llama_cpp(monkeypatch: pytest.MonkeyPatch, llm: _PerfLLM) -> None:
     def llama_perf_context(_ctx: object) -> types.SimpleNamespace:
         return types.SimpleNamespace(**llm.perf)
 
-    monkeypatch.setattr(low, "llama_perf_context", llama_perf_context, raising=False)
-    monkeypatch.setattr(pkg, "llama_cpp", low, raising=False)
-    monkeypatch.setitem(sys.modules, "llama_cpp", pkg)
-    monkeypatch.setitem(sys.modules, "llama_cpp.llama_cpp", low)
+    low.__dict__["llama_perf_context"] = llama_perf_context
+    pkg.__dict__["llama_cpp"] = low
+    return pkg
 
 
 def test_summarize_single_pass_uses_chat_completion() -> None:
@@ -457,8 +452,7 @@ def test_summarize_handles_empty_content() -> None:
 
 def test_summarizer_close_is_idempotent_without_llama_cpp() -> None:
     """`close()` must work even if llama-cpp wasn't importable."""
-    s = object.__new__(Summarizer)
-    s.llm = None
+    s = shell(None)
     s.close()  # no-op
     s.close()  # second call must also be a no-op
 
@@ -574,7 +568,7 @@ def _assert_counter_sums(stats: RunStats, calls: Sequence[_PerfCall]) -> None:
     assert stats.prompt_tokens == prompt
 
 
-def test_run_stats_counts_from_perf_counters(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_stats_counts_from_perf_counters() -> None:
     """Each request's ``RunStats`` sums its own completions' counter deltas.
 
     Every summary request must report what it cost. Catches absolute counters
@@ -584,8 +578,10 @@ def test_run_stats_counts_from_perf_counters(monkeypatch: pytest.MonkeyPatch) ->
     """
     # (a) Detailed, single part, blocking.
     fake = _PerfLLM(_DETAILED_JSON)
-    _fake_llama_cpp(monkeypatch, fake)
-    r = _shell(fake).summarize_structured("A short note about the bakery.", SUMMARY_TYPE_DETAILED)
+    llama = _fake_llama_cpp(fake)
+    r = _shell(fake, llama=llama).summarize_structured(
+        "A short note about the bakery.", SUMMARY_TYPE_DETAILED
+    )
     _LOG.info("calls counted: a %s", _stats(r).calls)
     assert isinstance(_stats(r), RunStats)
     assert _stats(r).calls == len(fake.calls) == 1
@@ -593,8 +589,8 @@ def test_run_stats_counts_from_perf_counters(monkeypatch: pytest.MonkeyPatch) ->
 
     # (b) The same, streamed: no usage, so the prompt comes from n_tokens.
     fake = _PerfLLM(_DETAILED_JSON, with_usage=False)
-    _fake_llama_cpp(monkeypatch, fake)
-    r = _shell(fake).summarize_structured(
+    llama = _fake_llama_cpp(fake)
+    r = _shell(fake, llama=llama).summarize_structured(
         "A short note about the bakery.", SUMMARY_TYPE_DETAILED, should_cancel=lambda: False
     )
     _LOG.info("calls counted: b %s", _stats(r).calls)
@@ -605,16 +601,20 @@ def test_run_stats_counts_from_perf_counters(monkeypatch: pytest.MonkeyPatch) ->
 
     # (c) Detailed, multi-part.
     fake = _PerfLLM(_DETAILED_JSON)
-    _fake_llama_cpp(monkeypatch, fake)
-    r = _shell(fake, n_ctx=4096).summarize_structured(_bakery_document(), SUMMARY_TYPE_DETAILED)
+    llama = _fake_llama_cpp(fake)
+    r = _shell(fake, llama=llama, n_ctx=4096).summarize_structured(
+        _bakery_document(), SUMMARY_TYPE_DETAILED
+    )
     _LOG.info("calls counted: c %s", _stats(r).calls)
     assert _stats(r).calls == len(fake.calls) > 1
     _assert_counter_sums(_stats(r), fake.calls)
 
     # (d) Brief delegates to summarize(): the nested call shares the scope.
     fake = _PerfLLM()
-    _fake_llama_cpp(monkeypatch, fake)
-    r = _shell(fake, n_ctx=4096).summarize_structured(_bakery_document(), SUMMARY_TYPE_BRIEF)
+    llama = _fake_llama_cpp(fake)
+    r = _shell(fake, llama=llama, n_ctx=4096).summarize_structured(
+        _bakery_document(), SUMMARY_TYPE_BRIEF
+    )
     _LOG.info("calls counted: d %s", _stats(r).calls)
     assert _stats(r).calls == len(fake.calls) > 1
     _assert_counter_sums(_stats(r), fake.calls)
@@ -622,8 +622,8 @@ def test_run_stats_counts_from_perf_counters(monkeypatch: pytest.MonkeyPatch) ->
     # (e) A prefix hit: the repeat evaluates fewer tokens than its prompt holds.
     # Seed 1: seed 0 resets the cache before each request, so nothing would hit.
     fake = _PerfLLM("A short paragraph.")
-    _fake_llama_cpp(monkeypatch, fake)
-    s = _shell(fake)
+    llama = _fake_llama_cpp(fake)
+    s = _shell(fake, llama=llama)
     _ = s.summarize_structured("A short note about the bakery.", SUMMARY_TYPE_BRIEF, seed=1)
     r = s.summarize_structured("A short note about the bakery.", SUMMARY_TYPE_BRIEF, seed=1)
     _LOG.info("calls counted: e %s", _stats(r).calls)
@@ -635,8 +635,10 @@ def test_run_stats_counts_from_perf_counters(monkeypatch: pytest.MonkeyPatch) ->
 
     # (f) No counters: the tokenizer counts the output, never a character ratio.
     fake = _PerfLLM(_DETAILED_JSON, counters=False)
-    _fake_llama_cpp(monkeypatch, fake)
-    r = _shell(fake).summarize_structured("A short note about the bakery.", SUMMARY_TYPE_DETAILED)
+    llama = _fake_llama_cpp(fake)
+    r = _shell(fake, llama=llama).summarize_structured(
+        "A short note about the bakery.", SUMMARY_TYPE_DETAILED
+    )
     _LOG.info("calls counted: f %s", _stats(r).calls)
     assert _stats(r).calls == len(fake.calls) == 1
     assert _stats(r).prompt_evaluated is None
@@ -718,7 +720,7 @@ _LOG_SHAPES: list[_LogShape] = [
 
 @pytest.mark.parametrize("shape", _LOG_SHAPES, ids=[shape[0] for shape in _LOG_SHAPES])
 def test_run_stats_log_line_once_per_request(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, shape: _LogShape
+    caplog: pytest.LogCaptureFixture, shape: _LogShape
 ) -> None:
     """Each request logs exactly one ``run_stats`` line of counts and times.
 
@@ -729,8 +731,8 @@ def test_run_stats_log_line_once_per_request(
     _, entry, summary_type, document, n_ctx, content, prefix_hit = shape
     caplog.set_level(logging.INFO, logger="DocSummarizer")
     fake = _PerfLLM(_DETAILED_JSON if content == "json" else content)
-    _fake_llama_cpp(monkeypatch, fake)
-    s = _shell(fake, n_ctx=n_ctx)
+    llama = _fake_llama_cpp(fake)
+    s = _shell(fake, llama=llama, n_ctx=n_ctx)
     text = document()
 
     # Seed 1 keeps the cache warm across requests; seed 0 would reset it.
@@ -794,9 +796,7 @@ class _CancellingLLM(_PerfLLM):
             yield chunk
 
 
-def test_run_stats_partial_on_cancel_and_fallback(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_run_stats_partial_on_cancel_and_fallback(caplog: pytest.LogCaptureFixture) -> None:
     """A cancelled or degraded request still logs what it spent.
 
     Catches finalizing only on the success path; deltas taken after the call
@@ -808,9 +808,9 @@ def test_run_stats_partial_on_cancel_and_fallback(
     for after_first_chunk in (False, True):
         caplog.clear()
         fake = _CancellingLLM(_DETAILED_JSON, after_first_chunk=after_first_chunk)
-        _fake_llama_cpp(monkeypatch, fake)
+        llama = _fake_llama_cpp(fake)
         with pytest.raises(model_manager.SummarizationCancelledError):
-            _ = _shell(fake, n_ctx=4096).summarize_structured(
+            _ = _shell(fake, llama=llama, n_ctx=4096).summarize_structured(
                 _bakery_document(), SUMMARY_TYPE_DETAILED, should_cancel=lambda f=fake: f.flag
             )
         records = _run_stats_records(caplog)
@@ -823,8 +823,8 @@ def test_run_stats_partial_on_cancel_and_fallback(
     # (iii): JSON that never parses falls back to prose; both halves count.
     caplog.clear()
     fake = _PerfLLM("not json")
-    _fake_llama_cpp(monkeypatch, fake)
-    result = _shell(fake, n_ctx=4096).summarize_structured(
+    llama = _fake_llama_cpp(fake)
+    result = _shell(fake, llama=llama, n_ctx=4096).summarize_structured(
         _bakery_document(), SUMMARY_TYPE_DETAILED
     )
     json_calls = sum(1 for c in fake.calls if "response_format" in c["kwargs"])

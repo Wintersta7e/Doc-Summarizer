@@ -5,7 +5,6 @@ import ctypes
 import functools
 import importlib
 import json
-import os
 import time
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -33,8 +32,9 @@ from huggingface_hub import hf_hub_download
 from typing_extensions import override
 
 from docsummarizer import language as _language_detection
+from docsummarizer import native
 from docsummarizer.gguf import N_CTX_FLOOR, GgufFacts, IncompatibleModelError, inspect_gguf
-from docsummarizer.hardware import ComputePlan
+from docsummarizer.hardware import LLAMA_SPLIT_MODE_NONE, ComputePlan
 from docsummarizer.logger import (
     get_logger,
     get_memory_usage_mb,
@@ -42,6 +42,12 @@ from docsummarizer.logger import (
     log_error,
     log_info,
     log_warning,
+)
+from docsummarizer.non_thinking import (
+    ChatFormatModule,
+    NonThinkingFormatter,
+    build_chat_formatter,
+    check_render,
 )
 from docsummarizer.paths import app_data_dir
 from docsummarizer.provenance import SourceSpan, locate_quote, split_sentences
@@ -154,15 +160,26 @@ class ChatModel(Protocol):
 
 
 class _LlamaFactory(Protocol):
-    """``llama_cpp.Llama``'s constructor: the model path, then its integer and flag options."""
+    """``llama_cpp.Llama``'s constructor: model path, chat handler, then numbers and flags."""
 
-    def __call__(self, *, model_path: str, **options: int) -> ChatModel: ...
+    def __call__(self, *, model_path: str, chat_handler: object, **options: int) -> ChatModel: ...
+
+
+class _LlamaChatFormat(ChatFormatModule, Protocol):
+    """``llama_cpp.llama_chat_format``: the template formatter and the handler serving it."""
+
+    def chat_formatter_to_chat_completion_handler(
+        self, formatter: NonThinkingFormatter, /
+    ) -> object:
+        """The chat handler ``Llama`` renders every conversation through."""
+        ...
 
 
 class _LlamaCpp(Protocol):
     """The members of the ``llama_cpp`` package this module uses."""
 
     Llama: _LlamaFactory
+    llama_chat_format: _LlamaChatFormat
     # The low-level ctypes binding. Its functions vary by build, so ``_binding``
     # probes each one by name.
     llama_cpp: object
@@ -1773,38 +1790,51 @@ class Summarizer:
             facts: The file's header facts, read before the load.
             n_ctx: The resolved context window. Documents longer than this
                 are summarized via map-reduce chunking.
-            plan: How the load uses the machine: CPU threads and GPU offload
-                come from the compute plan, never from the caller.
+            plan: The compute plan: device, layers, threads and flash
+                attention all come from it, never from the caller.
 
         Raises:
             ValueError: ``n_ctx`` is below ``N_CTX_FLOOR``, where the step budgets
                 leave a step no room; checked before the model is built.
+            IncompatibleModelError: The file's chat template cannot serve a
+                summary with thinking off; checked before any weights load.
         """
         if n_ctx < N_CTX_FLOOR:
             msg = f"n_ctx {n_ctx} is below the floor of {N_CTX_FLOOR} tokens"
             raise ValueError(msg)
-        llama = _load_llama_cpp().Llama
+        # Through ``object``: a module and a protocol share no declared members.
+        lib = cast("_LlamaCpp", cast("object", native.load_llama_cpp()))
+        chat_format = lib.llama_chat_format
+        verdict = check_render(facts, chat_format=chat_format)
+        formatter = build_chat_formatter(
+            facts, merge_system=verdict == "merge_system", chat_format=chat_format
+        )
+        handler = chat_format.chat_formatter_to_chat_completion_handler(formatter)
 
         self.facts = facts
         self.n_ctx = n_ctx
         self.plan = plan
-        offload = "GPU offload enabled" if plan.n_gpu_layers else "CPU only"
+        # Every runtime reach into the library goes through the package this
+        # process selected, never a fresh import.
+        self._llama: _LlamaCpp = lib
 
         log_info("Initializing Summarizer")
         log_info(f"Model path: {model_path}")
         log_info(f"Context window: {n_ctx} tokens")
-        log_info(f"CPU threads: {plan.n_threads} of {os.cpu_count() or 8} available")
-        log_info(f"GPU layers: {plan.n_gpu_layers} ({offload}; {plan.reason})")
         log_debug(f"Memory before loading: {get_memory_usage_mb()} MB")
 
         start_time = time.time()
 
-        self.llm: ChatModel | None = llama(
+        self.llm: ChatModel | None = lib.Llama(
             model_path=str(model_path),
             n_ctx=n_ctx,
             n_threads=plan.n_threads,
             n_threads_batch=plan.n_threads_batch,
             n_gpu_layers=plan.n_gpu_layers,
+            main_gpu=plan.main_gpu,
+            split_mode=LLAMA_SPLIT_MODE_NONE,
+            flash_attn=plan.flash_attn,
+            chat_handler=handler,
             verbose=False,
         )
 
@@ -1847,7 +1877,7 @@ class Summarizer:
         existing streaming cancellation path remains in force.
         """
         try:
-            llama_cpp = _load_llama_cpp().llama_cpp
+            llama_cpp = self._llama.llama_cpp
         except Exception as exc:  # the optional binding varies by build
             logger = get_logger()
             logger.debug("llama abort callback unavailable: %s", exc, exc_info=True)
@@ -1887,7 +1917,7 @@ class Summarizer:
         if getattr(self, "_llama_abort_callback", None) is None:
             return
         try:
-            llama_cpp = _load_llama_cpp().llama_cpp
+            llama_cpp = self._llama.llama_cpp
             set_abort_callback = _binding(llama_cpp, "llama_set_abort_callback")
             callback_type = _binding(llama_cpp, "ggml_abort_callback")
             ctx = self._llama_context()
@@ -1997,7 +2027,7 @@ class Summarizer:
         if ctx is None:
             return None
         try:
-            llama_cpp = _load_llama_cpp().llama_cpp
+            llama_cpp = self._llama.llama_cpp
             perf_context = _binding(llama_cpp, "llama_perf_context")
             if not callable(perf_context):
                 return None

@@ -41,6 +41,7 @@ from docsummarizer.model_manager import (
 )
 from eval import cases, metrics, run
 from tests import render_fakes
+from tests.fake_llama import shell
 from tests.gguf_writer import write_model_gguf
 from tests.test_gguf import _qwen35_hybrid
 
@@ -49,7 +50,6 @@ if TYPE_CHECKING:
     from typing import TypeAlias
 
     from docsummarizer.model_manager import (
-        ChatModel,
         CreateChatCompletionResponse,
         CreateChatCompletionStreamResponse,
     )
@@ -634,12 +634,9 @@ class _EvalLLM:
         yield {"choices": [{"delta": {}, "finish_reason": "stop"}]}
 
 
-def _shell(fake: object, n_ctx: int) -> Summarizer:
+def _shell(fake: object, n_ctx: int, llama: object | None = None) -> Summarizer:
     """A Summarizer around ``fake`` without running ``__init__`` (no llama-cpp needed)."""
-    s = object.__new__(Summarizer)
-    s.llm = cast("ChatModel", fake)
-    s.n_ctx = n_ctx
-    return s
+    return shell(fake, n_ctx, llama=llama)
 
 
 @pytest.fixture
@@ -1673,7 +1670,7 @@ def _counted(monkeypatch: pytest.MonkeyPatch, fake: _CountedLLM) -> None:
     monkeypatch.setitem(sys.modules, "llama_cpp.llama_cpp", low)
 
     def build(_model: Path, *, n_ctx: int, **_options: object) -> Summarizer:
-        return _shell(fake, n_ctx)
+        return _shell(fake, n_ctx, pkg)
 
     monkeypatch.setattr(run, "build_summarizer", build)
     monkeypatch.setattr(sys, "path", list(sys.path))

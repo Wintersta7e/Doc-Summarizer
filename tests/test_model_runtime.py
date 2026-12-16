@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 """Tests for the summarizer's glue to the llama runtime, against a fake ``llama_cpp``.
 
-The gate never installs the runtime extra, so a stand-in package takes its
-place in ``sys.modules``. These pin what the model is loaded with, how Stop
+The gate never installs the runtime extra, so a stand-in package is what the
+library selector hands the summarizer. These pin what the model is loaded with, how Stop
 installs and clears llama.cpp's abort callback (and degrades when a build
 lacks it), how the context pointer and perf counters are found, and the
 download's success and failure reports.
@@ -10,7 +10,6 @@ download's success and failure reports.
 
 from __future__ import annotations
 
-import sys
 import types
 from typing import TYPE_CHECKING, NoReturn, cast
 
@@ -26,6 +25,7 @@ from docsummarizer.model_manager import (
     build_model_record,
     summarizer_factory,
 )
+from tests.fake_llama import FakeHandler
 from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from docsummarizer.hardware import PlanReason
+    from tests.fake_llama import FakeLlamaPackage
 
 
 class _CallbackType:
@@ -89,17 +90,14 @@ class _FakeLlama:
 
 
 def _install_llama_cpp(
-    monkeypatch: pytest.MonkeyPatch, setter: _AbortBinding | None = None
+    package: FakeLlamaPackage, setter: _AbortBinding | None = None
 ) -> types.ModuleType:
-    """Put a fake ``llama_cpp`` in ``sys.modules``; returns its low-level module."""
-    pkg = types.ModuleType("llama_cpp")
+    """Serve ``_FakeLlama`` from the stand-in package; returns its low-level module."""
     low = types.ModuleType("llama_cpp.llama_cpp")
     if setter is not None:
-        monkeypatch.setattr(low, "llama_set_abort_callback", setter, raising=False)
-        monkeypatch.setattr(low, "ggml_abort_callback", _CallbackType, raising=False)
-    monkeypatch.setattr(pkg, "Llama", _FakeLlama, raising=False)
-    monkeypatch.setattr(pkg, "llama_cpp", low, raising=False)
-    monkeypatch.setitem(sys.modules, "llama_cpp", pkg)
+        low.__dict__.update(llama_set_abort_callback=setter, ggml_abort_callback=_CallbackType)
+    package.Llama = _FakeLlama
+    package.llama_cpp = low
     return low
 
 
@@ -108,9 +106,14 @@ def _llm(summarizer: Summarizer) -> _FakeLlama:
     return summarizer.llm
 
 
+def _model(tmp_path: Path) -> Path:
+    """A valid header whose template the stand-in chat-format library renders."""
+    return write_model_gguf(tmp_path / "model.gguf", chat_template="shape:closed")
+
+
 def _summarizer(tmp_path: Path) -> Summarizer:
     """The model built the way the app builds it: a valid header and a CPU plan."""
-    record = build_model_record(write_model_gguf(tmp_path / "model.gguf"), None)
+    record = build_model_record(_model(tmp_path), None)
     plan = plan_from_layers(0, 4, request="off", reason="user_off")
     return summarizer_factory(record, plan, 8192)
 
@@ -119,21 +122,26 @@ def _summarizer(tmp_path: Path) -> Summarizer:
     ("layers", "mode", "reason"), [(0, "off", "user_off"), (-1, "require", "gpu_full")]
 )
 def test_the_model_loads_with_the_runtime_settings(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, layers: int, mode: str, reason: PlanReason
+    fake_llama: FakeLlamaPackage, tmp_path: Path, layers: int, mode: str, reason: PlanReason
 ) -> None:
     """Catches a construction that drops the plan's layer count or adds an unmeasured kwarg."""
-    _ = _install_llama_cpp(monkeypatch)
-    record = build_model_record(write_model_gguf(tmp_path / "model.gguf"), None)
+    _ = _install_llama_cpp(fake_llama)
+    record = build_model_record(_model(tmp_path), None)
     plan = plan_from_layers(layers, 3, request=mode, reason=reason)
 
     summarizer = summarizer_factory(record, plan, 4096)
 
-    assert _llm(summarizer).options == {
+    options = dict(_llm(summarizer).options)
+    assert isinstance(options.pop("chat_handler"), FakeHandler)
+    assert options == {
         "model_path": str(record.path),
         "n_ctx": 4096,
         "n_threads": 3,
         "n_threads_batch": 3,
         "n_gpu_layers": layers,
+        "main_gpu": plan.main_gpu,
+        "split_mode": 0,
+        "flash_attn": True,
         "verbose": False,
     }
     assert summarizer.facts is record.facts
@@ -142,10 +150,10 @@ def test_the_model_loads_with_the_runtime_settings(
 
 
 def test_stop_installs_the_abort_callback_for_one_completion_then_clears_it(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    fake_llama: FakeLlamaPackage, tmp_path: Path
 ) -> None:
     setter = _AbortBinding()
-    _ = _install_llama_cpp(monkeypatch, setter)
+    _ = _install_llama_cpp(fake_llama, setter)
     stop = {"now": False}
     answers: list[bool] = []
 
@@ -176,10 +184,10 @@ def test_stop_installs_the_abort_callback_for_one_completion_then_clears_it(
 
 
 def test_a_cancel_check_that_raises_never_reaches_llama_cpp(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    fake_llama: FakeLlamaPackage, tmp_path: Path
 ) -> None:
     setter = _AbortBinding()
-    _ = _install_llama_cpp(monkeypatch, setter)
+    _ = _install_llama_cpp(fake_llama, setter)
     summarizer = _summarizer(tmp_path)
     broken = {"now": False}
 
@@ -205,10 +213,10 @@ def test_a_cancel_check_that_raises_never_reaches_llama_cpp(
 
 
 def test_a_build_that_cannot_set_the_callback_still_streams(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    fake_llama: FakeLlamaPackage, tmp_path: Path
 ) -> None:
     setter = _AbortBinding(fail=True)
-    _ = _install_llama_cpp(monkeypatch, setter)
+    _ = _install_llama_cpp(fake_llama, setter)
     summarizer = _summarizer(tmp_path)
 
     result = summarizer.summarize(
@@ -220,9 +228,9 @@ def test_a_build_that_cannot_set_the_callback_still_streams(
 
 
 def test_a_failure_while_stopping_is_reported_as_cancelled(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    fake_llama: FakeLlamaPackage, tmp_path: Path
 ) -> None:
-    _ = _install_llama_cpp(monkeypatch, _AbortBinding())
+    _ = _install_llama_cpp(fake_llama, _AbortBinding())
     summarizer = _summarizer(tmp_path)
     stop = {"now": False}
     llm = _llm(summarizer)
@@ -240,9 +248,9 @@ def test_a_failure_while_stopping_is_reported_as_cancelled(
 
 
 def test_a_failure_without_stop_is_raised_as_itself(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    fake_llama: FakeLlamaPackage, tmp_path: Path
 ) -> None:
-    _ = _install_llama_cpp(monkeypatch)
+    _ = _install_llama_cpp(fake_llama)
     summarizer = _summarizer(tmp_path)
     _llm(summarizer).fail_with = RuntimeError("llama_decode returned 1")
 
@@ -253,9 +261,9 @@ def test_a_failure_without_stop_is_raised_as_itself(
 
 
 def test_a_closed_summarizer_refuses_to_summarize(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    fake_llama: FakeLlamaPackage, tmp_path: Path
 ) -> None:
-    _ = _install_llama_cpp(monkeypatch)
+    _ = _install_llama_cpp(fake_llama)
     summarizer = _summarizer(tmp_path)
     summarizer.close()
 
@@ -274,27 +282,27 @@ class _BrokenProperty:
         raise RuntimeError(msg)
 
 
-def _with_llm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, llm: object) -> Summarizer:
-    _ = _install_llama_cpp(monkeypatch)
+def _with_llm(fake_llama: FakeLlamaPackage, tmp_path: Path, llm: object) -> Summarizer:
+    _ = _install_llama_cpp(fake_llama)
     summarizer = _summarizer(tmp_path)
     summarizer.llm = cast("model_manager.ChatModel", llm)
     return summarizer
 
 
 def test_the_context_falls_back_to_the_internal_context(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    fake_llama: FakeLlamaPackage, tmp_path: Path
 ) -> None:
     inner = object()
     llm = types.SimpleNamespace(ctx=None, _ctx=types.SimpleNamespace(ctx=inner))
 
-    assert _with_llm(monkeypatch, tmp_path, llm)._llama_context() is inner
+    assert _with_llm(fake_llama, tmp_path, llm)._llama_context() is inner
 
 
 def test_a_context_property_that_raises_reads_as_no_context(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    fake_llama: FakeLlamaPackage, tmp_path: Path
 ) -> None:
     llm = types.SimpleNamespace(_ctx=_BrokenProperty())
-    summarizer = _with_llm(monkeypatch, tmp_path, llm)
+    summarizer = _with_llm(fake_llama, tmp_path, llm)
 
     assert summarizer._llama_context() is None
     summarizer.llm = cast("model_manager.ChatModel", cast("object", _BrokenProperty()))
@@ -302,9 +310,9 @@ def test_a_context_property_that_raises_reads_as_no_context(
 
 
 def test_perf_counters_are_none_without_the_binding_or_when_it_fails(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    fake_llama: FakeLlamaPackage, tmp_path: Path
 ) -> None:
-    low = _install_llama_cpp(monkeypatch)
+    low = _install_llama_cpp(fake_llama)
     summarizer = _summarizer(tmp_path)
 
     assert summarizer.perf_snapshot() is None  # this build has no llama_perf_context
@@ -313,7 +321,7 @@ def test_perf_counters_are_none_without_the_binding_or_when_it_fails(
         msg = "perf counters are off"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(low, "llama_perf_context", broken, raising=False)
+    low.__dict__["llama_perf_context"] = broken
     assert summarizer.perf_snapshot() is None
 
 

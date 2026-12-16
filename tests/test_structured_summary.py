@@ -24,7 +24,6 @@ from docsummarizer.model_manager import (
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPE_STRUCTURED,
     CancelledRun,
-    ChatModel,
     CreateChatCompletionResponse,
     DegradedReason,
     RunStats,
@@ -34,6 +33,7 @@ from docsummarizer.model_manager import (
     SummaryPoint,
 )
 from docsummarizer.provenance import SourceSpan
+from tests.fake_llama import shell
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -85,10 +85,7 @@ class _JsonLLM:
 
 def _shell(fake_llm: object, n_ctx: int = 8192) -> Summarizer:
     """A Summarizer around ``fake_llm``, which answers only the calls these tests make."""
-    s = object.__new__(Summarizer)
-    s.llm = cast("ChatModel", fake_llm)
-    s.n_ctx = n_ctx
-    return s
+    return shell(fake_llm, n_ctx)
 
 
 def _detailed_payload() -> str:

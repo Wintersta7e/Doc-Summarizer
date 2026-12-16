@@ -10,14 +10,16 @@ from __future__ import annotations
 
 import ast
 import logging
-import sys
-import types
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from docsummarizer.hardware import plan_from_layers
 from docsummarizer.model_manager import build_model_record, summarizer_factory
+
+if TYPE_CHECKING:
+    from tests.fake_llama import FakeLlamaPackage
 
 _LOG = logging.getLogger(__name__)
 _REPO = Path(__file__).resolve().parents[1]
@@ -25,25 +27,14 @@ _SCANNED_ROOTS = ("src", "scripts")
 _FACTORY = "summarizer_factory"
 
 
-def test_factory_refuses_record_without_facts(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_factory_refuses_record_without_facts(fake_llama: FakeLlamaPackage, tmp_path: Path) -> None:
     """A missing file has no header facts, so it is never handed to the runtime."""
-    built: list[dict[str, object]] = []
-
-    def llama(**options: object) -> object:
-        built.append(options)
-        return object()
-
-    pkg = types.ModuleType("llama_cpp")
-    monkeypatch.setattr(pkg, "Llama", llama, raising=False)
-    monkeypatch.setitem(sys.modules, "llama_cpp", pkg)
     record = build_model_record(tmp_path / "missing.gguf", None)
     plan = plan_from_layers(0, 3, request="off", reason="user_off")
 
     with pytest.raises(ValueError, match="model file missing"):
         _ = summarizer_factory(record, plan, 8192)
-    assert built == []
+    assert fake_llama.named("Llama") == []
 
 
 def _constructions(tree: ast.AST) -> list[tuple[int, str | None]]:

@@ -5,9 +5,8 @@ from __future__ import annotations
 
 import ast
 import logging
-import sys
-import types
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -22,6 +21,9 @@ from docsummarizer.model_manager import (
 )
 from eval import cases
 from tests.gguf_writer import write_model_gguf
+
+if TYPE_CHECKING:
+    from tests.fake_llama import FakeLlamaPackage
 
 _LOG = logging.getLogger(__name__)
 _CASES = Path(__file__).resolve().parents[1] / "scripts" / "eval" / "cases.py"
@@ -49,30 +51,20 @@ def test_local_n_ctx_rows(trained: int | None, expected: int) -> None:
     assert local_n_ctx(trained) == expected
 
 
-def test_summarizer_refuses_n_ctx_below_floor(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_summarizer_refuses_n_ctx_below_floor(fake_llama: FakeLlamaPackage, tmp_path: Path) -> None:
     """Below the floor the constructor raises before it builds the model; at the floor it builds.
 
     Mutation caught: the check after the model is built, or missing.
     """
-    built: list[object] = []
-
-    class _Llama:
-        def __init__(self, **options: object) -> None:
-            built.append(options["n_ctx"])
-
-    runtime = types.ModuleType("llama_cpp")
-    monkeypatch.setattr(runtime, "Llama", _Llama, raising=False)
-    monkeypatch.setitem(sys.modules, "llama_cpp", runtime)
-    record = build_model_record(write_model_gguf(tmp_path / "model.gguf"), None)
+    model = write_model_gguf(tmp_path / "model.gguf", chat_template="shape:closed")
+    record = build_model_record(model, None)
     plan = plan_from_layers(0, 4, request="off", reason="user_off")
 
     with pytest.raises(ValueError, match="below the floor"):
         _ = summarizer_factory(record, plan, 2048)
-    assert built == []
+    assert fake_llama.named("Llama") == []
     _ = summarizer_factory(record, plan, N_CTX_FLOOR)
-    assert built == [N_CTX_FLOOR]
+    assert [model.options["n_ctx"] for model in fake_llama.models] == [N_CTX_FLOOR]
 
 
 def test_split_pass_runs_at_the_floor() -> None:
