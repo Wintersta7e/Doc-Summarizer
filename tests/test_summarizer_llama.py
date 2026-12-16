@@ -7,8 +7,10 @@ own child process, through the stand-in package the selector hands over.
 
 from __future__ import annotations
 
+import ast
 import logging
 import threading
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -44,7 +46,6 @@ from tests.render_fakes import SHAPES, Jinja2ChatFormatter, Prompt
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
-    from pathlib import Path
 
     from docsummarizer.hardware import ComputePlan
     from docsummarizer.model_manager import StructuredSummary
@@ -326,3 +327,82 @@ def test_gpu_fatal_part_error_fails_request(plan: ComputePlan) -> None:
 
     result = _structured(failing_second_part(1), plan)
     assert (result.parts_failed, result.degraded_reason) == (1, None)
+
+
+_SRC = Path(__file__).resolve().parents[1] / "src" / "docsummarizer"
+_FACTORY_NAMES = frozenset({"factory", "_factory", "summarizer_factory"})
+# The build sequence: the one place a summarizer factory is called.
+_BUILD_SEQUENCE = frozenset({"build_summarizer", "_build_cpu"})
+
+
+def _call_name(node: ast.Call) -> str | None:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    return func.attr if isinstance(func, ast.Attribute) else None
+
+
+def _build_wrappers(scope: ast.AST) -> frozenset[str]:
+    """Names ``scope`` passes as ``build_summarizer``'s first argument."""
+    return frozenset(
+        node.args[0].id
+        for node in ast.walk(scope)
+        if isinstance(node, ast.Call)
+        and _call_name(node) == "build_summarizer"
+        and node.args
+        and isinstance(node.args[0], ast.Name)
+    )
+
+
+def _scanned_calls(tree: ast.Module) -> list[tuple[str, int, tuple[str, ...], bool]]:
+    """Each ``Llama`` or factory call: name, line, enclosing defs, whether a wrapper holds it.
+
+    A wrapper is a nested def its enclosing def passes to ``build_summarizer``.
+    """
+    found: list[tuple[str, int, tuple[str, ...], bool]] = []
+    watched = {"Llama", *_FACTORY_NAMES}
+
+    def walk(
+        node: ast.AST, owners: tuple[str, ...], wrappers: frozenset[str], *, wrapped: bool
+    ) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                inner = wrapped or child.name in wrappers
+                walk(child, (*owners, child.name), _build_wrappers(child), wrapped=inner)
+                continue
+            if isinstance(child, ast.Call) and _call_name(child) in watched:
+                found.append((str(_call_name(child)), child.lineno, owners, wrapped))
+            walk(child, owners, wrappers, wrapped=wrapped)
+
+    walk(tree, (), frozenset(), wrapped=False)
+    return found
+
+
+def test_one_llama_scan() -> None:
+    """One ``Llama(`` call, in ``Summarizer.__init__``; no factory call outside the build.
+
+    Exempt: hardware's build sequence itself, a nested def handed to
+    ``build_summarizer`` as its factory, and the CLI's own load path, which
+    is reported as pending. Mutation caught: a second construction site; a
+    bridge path calling the factory directly.
+    """
+    files = sorted(_SRC.rglob("*.py"))
+    _LOG.info("files scanned: %d", len(files))
+    assert files, "no source files found to scan"
+    llamas: list[tuple[str, str]] = []
+    offenders: list[str] = []
+    pending = 0
+    for path in files:
+        rel = path.relative_to(_SRC).as_posix()
+        for name, line, owners, wrapped in _scanned_calls(ast.parse(path.read_text("utf-8"))):
+            if name == "Llama":
+                llamas.append((f"{rel}:{line}", ".".join(owners)))
+            elif rel == "cli.py":
+                pending += 1
+            elif not wrapped and not (rel == "hardware.py" and _BUILD_SEQUENCE & set(owners)):
+                offenders.append(f"{rel}:{line}")
+    _LOG.info("Llama calls: %s", llamas)
+    _LOG.info("pending (CLI load path): %d hits", pending)
+    _LOG.info("factory calls outside the build: %s", offenders)
+    assert [owner for _, owner in llamas] == ["Summarizer.__init__"]
+    assert offenders == []

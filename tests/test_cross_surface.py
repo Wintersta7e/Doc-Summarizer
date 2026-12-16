@@ -142,6 +142,9 @@ class _Fixed:
     def summarize(self, text: str, summary_type: str = SUMMARY_TYPE_DETAILED, **_: object) -> str:
         return self.summarize_structured(text, summary_type).text
 
+    def warm_up(self) -> None:
+        pass
+
     def close(self) -> None:
         pass
 

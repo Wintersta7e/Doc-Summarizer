@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, get_type_hints
 import pytest
 
 from docsummarizer import hardware, settings
-from docsummarizer.gguf import GgufFacts, inspect_gguf
+from docsummarizer.gguf import GgufFacts, IncompatibleModelError, inspect_gguf
 from docsummarizer.hardware import DeviceApi, GpuDevice, HardwareReport
 from docsummarizer.model_manager import DEFAULT_MODEL, ModelConfig
 from docsummarizer.paths import app_data_dir
@@ -1092,6 +1092,18 @@ def test_require_propagates() -> None:
         _ = _build(factory, _GPU_PLAN, allow_fallback=False)
     assert caught.value is warm_error
     assert factory.calls == ["factory", "on_preparing", "warm_up", "close"]
+    assert list(app_data_dir("config").glob("gpu-inflight-*.json")) == []
+
+
+@pytest.mark.parametrize("plan", [_GPU_PLAN, _OFF_PLAN], ids=["gpu", "cpu"])
+def test_refusal_is_not_a_gpu_failure(plan: hardware.ComputePlan) -> None:
+    """Mutation caught: a refused file wrapped as a failed build, or retried on the CPU."""
+    refusal = IncompatibleModelError("no_chat_template")
+    factory = _BuildFactory(construct_error=refusal)
+    with pytest.raises(IncompatibleModelError) as caught:
+        _ = _build(factory, plan)
+    assert caught.value is refusal
+    assert factory.calls == ["factory"]
     assert list(app_data_dir("config").glob("gpu-inflight-*.json")) == []
 
 

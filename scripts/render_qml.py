@@ -102,6 +102,9 @@ class _FakeSummarizer:
     ) -> StructuredSummary:
         return _sample_summary()
 
+    def warm_up(self) -> None:
+        pass
+
     def close(self) -> None:
         pass
 

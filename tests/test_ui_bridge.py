@@ -112,6 +112,10 @@ class _FakeSummarizer(SummaryEngine):
         )
 
     @override
+    def warm_up(self) -> None:
+        pass
+
+    @override
     def close(self) -> None:
         self.closed = True
 

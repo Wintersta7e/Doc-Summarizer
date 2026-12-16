@@ -34,6 +34,7 @@ from typing import (
     get_args,
 )
 
+from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.logger import get_logger, log_info, log_warning
 from docsummarizer.paths import app_data_dir
 
@@ -1196,6 +1197,8 @@ def _build_cpu(
     available = _ram_available()
     try:
         summarizer = factory(record, plan, n_ctx)
+    except IncompatibleModelError:
+        raise  # a refused file is not a failed build
     except Exception as exc:
         out_of_memory = isinstance(exc, MemoryError) or plan.ram_need > available
         kind: LoadFailureKind = "out-of-memory" if out_of_memory else "load-failed"
@@ -1244,6 +1247,8 @@ def build_summarizer(
 
     Raises:
         LoadFailedError: The CPU build failed.
+        IncompatibleModelError: The factory refused the file, on either plan;
+            it is raised as it is, with no fallback.
     """
     if plan.device is None:
         summarizer = _build_cpu(factory, record, n_ctx, plan, ceiling)
@@ -1254,6 +1259,8 @@ def build_summarizer(
             half_built = factory(record, plan, n_ctx)
             on_preparing()
             half_built.warm_up()
+    except IncompatibleModelError:
+        raise  # refused before any weight loaded: the CPU would refuse it too
     except Exception as exc:
         if not allow_fallback:
             if half_built is not None:

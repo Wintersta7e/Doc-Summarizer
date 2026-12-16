@@ -23,10 +23,15 @@ if TYPE_CHECKING:
 
 @final
 class WorkerSignals(QObject):
-    """Result channel for a :class:`Worker` (a QObject so signals are bound)."""
+    """Result channel for a :class:`Worker` (a QObject so signals are bound).
+
+    ``post`` carries progress the work reports while it runs; it arrives in
+    order, ahead of ``done`` or ``failed``.
+    """
 
     done = Signal(object)
     failed = Signal(str)
+    post = Signal(object)
 
 
 @final

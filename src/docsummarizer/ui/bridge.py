@@ -17,16 +17,16 @@ import functools
 import re
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar, cast
 
 from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QUrl, Signal, Slot
 
-from docsummarizer import document_parser, hardware, native
+from docsummarizer import __version__, document_parser, hardware, native
 from docsummarizer.acquisition import DownloadInfo, DownloadState, idle_download_info
 from docsummarizer.gguf import IncompatibleModelError
-from docsummarizer.hardware import ComputePlan, HardwareReport, plan_from_request
+from docsummarizer.hardware import ComputePlan, HardwareReport, PlanReason, plan_from_request
 from docsummarizer.io_helpers import (
     SKIPPED_EXISTS,
     FolderRunRefusedError,
@@ -55,7 +55,9 @@ from docsummarizer.model_manager import (
     get_model_path,
     gpu_offload_supported,
     is_model_downloaded,
+    local_n_ctx,
     normalize_language,
+    resolve_n_ctx,
 )
 from docsummarizer.model_manager import summarizer_factory as _summarizer_factory
 from docsummarizer.native import NativeLoadError
@@ -71,6 +73,10 @@ from docsummarizer.ui.workers import Worker
 
 class SummaryEngine(ItemSummarizer, Protocol):
     """The part of ``Summarizer`` the bridge calls; previews and tests pass stand-ins."""
+
+    def warm_up(self) -> None:
+        """Run one content-free completion, so the first summary starts warm."""
+        ...
 
     def close(self) -> None:
         """Free the model."""
@@ -125,6 +131,30 @@ class _LoadJob:
     key: tuple[Path, int, ComputePlan]
 
 
+@dataclass(frozen=True)
+class _LoadSnapshot:
+    """What a load reads on the GUI thread before it starts; the worker reads only this."""
+
+    request: str
+    threads: int | None
+    guard_suspended: bool
+    session_fallback: PlanReason | None
+    report: HardwareReport | None
+    ram_total: int
+
+
+@dataclass(frozen=True)
+class _RamLow:
+    """A load whose plan may need more memory than is free; it goes ahead anyway."""
+
+    need_bytes: int
+    available_bytes: int
+
+
+# What a load job reports while it runs: a new phase, or a memory warning.
+_LoadPost = LoadPhase | _RamLow
+
+
 def model_state(
     *,
     loaded: bool,
@@ -150,8 +180,37 @@ def model_state(
     return "failed" if load_error is not None else at_rest
 
 
-def _load_key(record: ModelRecord, plan: ComputePlan) -> tuple[Path, int, ComputePlan]:
-    return (record.path.resolve(), DEFAULT_MODEL.n_ctx, plan)
+def _context_size(record: ModelRecord, ram_total: int) -> tuple[int, int, int | None]:
+    """The context a record loads at, the model's own window and the memory ceiling.
+
+    The ceiling (``None`` = no cap) only guards against running out of memory:
+    it reads the installed RAM, never the free RAM.
+    """
+    facts = record.facts
+    if record.config is not None:
+        model_n_ctx = record.config.n_ctx
+    else:
+        model_n_ctx = local_n_ctx(None if facts is None else facts.trained_ctx)
+    ceiling = None if facts is None else hardware.max_ctx(facts, ram_total)
+    return resolve_n_ctx(model_n_ctx, ceiling), model_n_ctx, ceiling
+
+
+def _load_key(record: ModelRecord, snapshot: _LoadSnapshot) -> tuple[Path, int, ComputePlan]:
+    """The file, its context size and the plan's identity: what makes a repeat load a no-op."""
+    n_ctx, _, _ = _context_size(record, snapshot.ram_total)
+    plan = plan_from_request(
+        snapshot.request, snapshot.threads, offload_supported=gpu_offload_supported()
+    )
+    identity = replace(
+        plan,
+        guard_suspended=snapshot.guard_suspended,
+        session_fallback=snapshot.session_fallback,
+    )
+    return (record.path.resolve(), n_ctx, identity)
+
+
+def _ignore_post(_post: object) -> None:
+    """Drop a post: the work behind ``_run`` reports only through its result."""
 
 
 def _default_record() -> ModelRecord:
@@ -298,6 +357,8 @@ class ConsoleBridge(QObject):
         # The CPU half is read now, so the thread figures never wait for the probe.
         self._cpu_report: HardwareReport = hardware.detect_cpu()
         self._report: HardwareReport | None = None
+        # A fallback this session chose; the next load plans with it.
+        self._session_fallback: PlanReason | None = None
 
         self._busy: bool = False
         self._status_text: str = ""
@@ -342,12 +403,24 @@ class ConsoleBridge(QObject):
         keyed off the current status text (never document content) — so a silent
         hang shows up in the log as a "started" with no matching "done".
         """
+        self._run_posting(lambda _post: work(), on_done, _ignore_post)
+
+    def _run_posting(
+        self,
+        work: Callable[[Callable[[object], None]], _T],
+        on_done: Callable[[_T], None],
+        on_post: Callable[[object], None],
+    ) -> None:
+        """As ``_run``; ``work`` gets a ``post`` whose values reach ``on_post`` on this thread.
+
+        Posts arrive in the order made, all before ``on_done``.
+        """
         if self._synchronous:
-            on_done(work())
+            on_done(work(on_post))
             return
         op = self._status_text or "operation"
         started = time.monotonic()
-        worker = Worker(work)
+        worker = Worker(lambda: work(worker.signals.post.emit))
         self._active_workers.add(worker)  # keep alive until run() finishes
         log_debug(f"{op}: started")
 
@@ -361,6 +434,7 @@ class ConsoleBridge(QObject):
             log_error(f"{op}: failed after {time.monotonic() - started:.2f}s — {message}")
             self._on_worker_failed(message)
 
+        _ = worker.signals.post.connect(on_post)
         _ = worker.signals.done.connect(on_success)
         _ = worker.signals.failed.connect(on_failure)
         self._pool.start(worker)
@@ -656,7 +730,7 @@ class ConsoleBridge(QObject):
                 log_debug(f"load ({trigger}): nothing to load")
                 return
             target = current.record
-        key = _load_key(target, self._plan())
+        key = _load_key(target, self._snapshot())
         if any(job is not None and job.key == key for job in (self._loaded, self._inflight)):
             log_debug(f"load ({trigger}): already loaded or loading")
             return
@@ -699,11 +773,18 @@ class ConsoleBridge(QObject):
         self._enqueue(run)
         return True
 
-    def _plan(self) -> ComputePlan:
-        return plan_from_request(
-            self._settings.gpu_mode,
-            self._settings.n_threads,
-            offload_supported=gpu_offload_supported(),
+    def _guard_suspended(self) -> bool:
+        """Whether a crash inside a GPU call turned the GPU off for this version."""
+        return hardware.gpu_guard_check(__version__).suspended
+
+    def _snapshot(self) -> _LoadSnapshot:
+        return _LoadSnapshot(
+            request=self._settings.gpu_mode,
+            threads=self._settings.n_threads,
+            guard_suspended=self._guard_suspended(),
+            session_fallback=self._session_fallback,
+            report=self._report,
+            ram_total=(self._report or self._cpu_report).ram_total,
         )
 
     def _enqueue(self, action: Callable[[], None]) -> None:
@@ -723,34 +804,80 @@ class ConsoleBridge(QObject):
         self._set_summarizer(None)
 
     def _start_load_job(self) -> None:
-        """Start the waiting load, re-keyed with the plan now; free the old model first."""
+        """Start the waiting load, re-keyed with the settings now; free the old model first.
+
+        The device is planned on the worker, after the free, so it sees the
+        memory the old model gave back.
+        """
         request = self._pending
         self._pending = None
         if request is None or self._quitting:
             return
-        plan = self._plan()
-        key = _load_key(request.record, plan)
+        snapshot = self._snapshot()
+        key = _load_key(request.record, snapshot)
         if self._loaded is not None and self._loaded.key == key:
             log_debug(f"load ({request.trigger}): already loaded")
             return
-        n_ctx = key[1]
         self._set_busy(busy=True)
         self._inflight = _LoadJob(request, key)
         self._set_load_phase("building")
         self._unload()  # two models never coexist (a reload would run out of VRAM)
         self._set_status("Reloading…" if request.trigger == "graphics" else "Loading model…", "ok")
-        self._run(
-            lambda: self._load_job_worker(request.record, plan, n_ctx), self._on_load_job_done
+        self._run_posting(
+            lambda post: self._load_job_worker(request.record, snapshot, post),
+            self._on_load_job_done,
+            self._on_load_post,
         )
 
     def _load_job_worker(
-        self, record: ModelRecord, plan: ComputePlan, n_ctx: int
+        self, record: ModelRecord, snapshot: _LoadSnapshot, post: Callable[[_LoadPost], None]
     ) -> SummaryEngine | LoadError:
-        """Build the model off the GUI thread; a failure comes back as its ``LoadError``."""
-        if record.facts is None:
+        """Size the context, plan the device and build, off the GUI thread.
+
+        A failure comes back as its ``LoadError``. Each plan built, the CPU
+        fallback's too, posts ``building`` and checks the free memory first.
+        """
+        facts = record.facts
+        if facts is None:
             return ("refused", record.refusal or "model file missing")
         try:
-            return self._factory(record, plan, n_ctx)
+            report = hardware.refresh(snapshot.report or self._probe())
+            n_ctx, model_n_ctx, ceiling = _context_size(record, report.ram_total)
+            log_info(
+                f"n_ctx {n_ctx} (model {model_n_ctx}, "
+                f"ceiling {'none' if ceiling is None else ceiling})"
+            )
+
+            def plan(session_fallback: PlanReason | None) -> ComputePlan:
+                return hardware.plan_compute(
+                    report,
+                    facts,
+                    n_ctx=n_ctx,
+                    request=snapshot.request,
+                    threads=snapshot.threads,
+                    guard_suspended=snapshot.guard_suspended,
+                    session_fallback=session_fallback,
+                )
+
+            def job_factory(job: ModelRecord, job_plan: ComputePlan, job_ctx: int) -> SummaryEngine:
+                post("building")
+                now = hardware.refresh(report)
+                if hardware.ram_is_low(job_plan, now):
+                    post(_RamLow(need_bytes=job_plan.ram_need, available_bytes=now.ram_available))
+                return self._factory(job, job_plan, job_ctx)
+
+            loaded = hardware.build_summarizer(
+                job_factory,
+                record,
+                n_ctx=n_ctx,
+                plan=plan(snapshot.session_fallback),
+                allow_fallback=snapshot.request == GPU_MODE_AUTO,
+                on_preparing=lambda: post("warming"),
+                plan_cpu=lambda: plan(hardware.REASON_FALLBACK_LOAD),
+                ceiling=ceiling,
+            )
+        except hardware.LoadFailedError as exc:
+            return (exc.kind, exc.message)
         except MemoryError as exc:
             return ("out-of-memory", _error_text(exc))
         except IncompatibleModelError as exc:
@@ -759,6 +886,17 @@ class ConsoleBridge(QObject):
             logger = get_logger()
             logger.debug("Loading the model failed", exc_info=True)
             return ("load-failed", _error_text(exc))
+        return loaded.summarizer
+
+    def _on_load_post(self, post: object) -> None:
+        """Show a phase the running load reached, or report its memory warning."""
+        if isinstance(post, _RamLow):
+            self._post_issue(
+                "ram-low",
+                {"need_bytes": post.need_bytes, "available_bytes": post.available_bytes},
+            )
+        else:
+            self._set_load_phase(cast("LoadPhase", post))
 
     def _on_load_job_done(self, result: SummaryEngine | LoadError) -> None:
         """Publish the model or record why it failed, tell the caller, then free the slot."""

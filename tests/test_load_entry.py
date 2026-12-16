@@ -9,27 +9,33 @@ call runs, and a file operation on a file being loaded is refused.
 
 from __future__ import annotations
 
+import functools
 import logging
+import threading
+from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
+from PySide6.QtCore import QCoreApplication
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QSignalSpy
 from typing_extensions import override
 
+from docsummarizer import hardware, non_thinking
 from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.model_manager import DEFAULT_MODEL, ModelRecord, build_model_record
 from docsummarizer.settings import load_settings
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.bridge import ConsoleBridge, LoadError
+from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
 from tests.gguf_writer import install_model, write_model_gguf
 from tests.test_ui_bridge import _FakeSummarizer
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
-    from docsummarizer.hardware import ComputePlan
+    from docsummarizer.hardware import ComputePlan, HardwareReport
     from docsummarizer.model_manager import StructuredSummary, SummaryProgress
 
 _LOG = logging.getLogger(__name__)
@@ -91,6 +97,7 @@ class _Factory:
         self.log: list[str] = []
         self.models: list[_Model] = []
         self.live_at_build: list[int] = []
+        self.calls: list[tuple[ComputePlan, int]] = []
         self.error: BaseException | None = None
         self.during_build: Callable[[], None] = lambda: None
 
@@ -98,7 +105,8 @@ class _Factory:
     def builds(self) -> int:
         return self.log.count("build")
 
-    def __call__(self, _record: ModelRecord, _plan: ComputePlan, _n_ctx: int) -> _Model:
+    def __call__(self, _record: ModelRecord, plan: ComputePlan, n_ctx: int) -> _Model:
+        self.calls.append((plan, n_ctx))
         self.live_at_build.append(sum(not model.closed for model in self.models))
         self.log.append("build")
         self.during_build()
@@ -109,8 +117,15 @@ class _Factory:
         return model
 
 
-def _bridge(factory: _Factory) -> ConsoleBridge:
-    return ConsoleBridge(summarizer_factory=factory, synchronous=True)
+def _bridge(
+    factory: _Factory, machine: HardwareReport | None = None, *, synchronous: bool = True
+) -> ConsoleBridge:
+    """A bridge building with ``factory``; ``machine`` replaces the fixed test machine."""
+    return ConsoleBridge(
+        summarizer_factory=factory,
+        synchronous=synchronous,
+        hardware_probe=None if machine is None else lambda: machine,
+    )
 
 
 def _record() -> ModelRecord:
@@ -163,9 +178,9 @@ def test_startup_without_file_builds_nothing() -> None:
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
-        (RuntimeError("boom"), ("load-failed", "boom")),
-        (RuntimeError(), ("load-failed", "RuntimeError")),
-        (MemoryError("no room"), ("out-of-memory", "no room")),
+        (RuntimeError("boom"), ("load-failed", "RuntimeError: boom")),
+        (RuntimeError(), ("load-failed", "RuntimeError: ")),
+        (MemoryError("no room"), ("out-of-memory", "MemoryError: no room")),
         (IncompatibleModelError("context_too_short"), ("refused", "context_too_short")),
     ],
 )
@@ -480,3 +495,192 @@ def test_bridge_slot_delta() -> None:
 
     assert meta.indexOfMethod("checkModel()") == -1
     assert meta.indexOfMethod("loadModel()") == -1
+
+
+# For ``make_facts()``, the installed RAM whose CPU-plan ceiling is exactly 8192 tokens;
+# one byte less drops it a whole step, to 7168.
+_BOUNDARY_RAM = 6_765_028_749
+_STEP_BELOW = 7168
+_GIB = 1 << 30
+
+
+def _with_free_ram(available: int, report: HardwareReport) -> HardwareReport:
+    """``hardware.refresh`` on a machine whose free RAM reads ``available``."""
+    return replace(report, ram_available=available)
+
+
+def _spy(monkeypatch: pytest.MonkeyPatch, owner: object, name: str, log: list[str]) -> None:
+    """Replace ``owner.name`` with a wrapper that logs its name, then calls the real one."""
+    real = cast("Callable[..., object]", getattr(owner, name))
+
+    def spy(*args: object, **kwargs: object) -> object:
+        log.append(name)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, spy)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_load_runs_in_order(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Free, re-read the machine, size the context, plan, check the RAM, then build.
+
+    Mutation caught: the plan computed before the old model is freed and used
+    for the build; the RAM check skipped.
+    """
+    factory = _Factory()
+    bridge = _bridge(factory)
+    _ = install_model()
+    bridge.checkModel()
+    for owner, name in (
+        (hardware, "refresh"),
+        (hardware, "max_ctx"),
+        (bridge_mod, "resolve_n_ctx"),
+        (hardware, "plan_compute"),
+        (hardware, "ram_is_low"),
+    ):
+        _spy(monkeypatch, owner, name, factory.log)
+    other = build_model_record(write_model_gguf(tmp_path / "other.gguf"), None)
+
+    bridge.request_load(other, "switch")
+
+    _LOG.info("log=%s", factory.log)
+    assert factory.log[factory.log.index("close") :] == [
+        "close",
+        "refresh",
+        "max_ctx",
+        "resolve_n_ctx",
+        "plan_compute",
+        "refresh",
+        "ram_is_low",
+        "build",
+    ]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_ceiling_is_an_oom_guard_only(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    """The ceiling reads the installed RAM, never the free RAM, and only the log shows it.
+
+    Mutation caught: the ceiling taken from the free RAM; the ceiling exposed
+    as a bridge property.
+    """
+    record = make_record(tmp_path / "m.gguf", make_facts())
+    sizes: dict[tuple[int, int], int] = {}
+    bridge = None
+    for ram_total in (_BOUNDARY_RAM, _BOUNDARY_RAM - 1):
+        for available in (_GIB, 4 * _GIB):
+            monkeypatch.setattr(hardware, "refresh", functools.partial(_with_free_ram, available))
+            factory = _Factory()
+            bridge = _bridge(factory, replace(hardware.detect_cpu(), ram_total=ram_total))
+            with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+                bridge.request_load(record, "switch")
+            sizes[ram_total, available] = factory.calls[0][1]
+
+    _LOG.info("n_ctx by (ram_total, ram_available): %s", sizes)
+    assert sizes == {
+        (_BOUNDARY_RAM, _GIB): 8192,
+        (_BOUNDARY_RAM, 4 * _GIB): 8192,
+        (_BOUNDARY_RAM - 1, _GIB): _STEP_BELOW,
+        (_BOUNDARY_RAM - 1, 4 * _GIB): _STEP_BELOW,
+    }
+    assert f"n_ctx {_STEP_BELOW} (model 8192, ceiling {_STEP_BELOW})" in caplog.messages
+    assert bridge is not None
+    meta = bridge.metaObject()
+    values = [cast("object", meta.property(i).read(bridge)) for i in range(meta.propertyCount())]
+    _LOG.info("bridge properties read: %d", len(values))
+    assert values
+    assert _STEP_BELOW not in values
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("large", [False, True], ids=["small", "above-2-gib"])
+def test_ram_warning_never_refuses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, large: bool
+) -> None:
+    """Too little free RAM raises one issue with both byte counts, and the load goes ahead.
+
+    The large case runs on the worker pool, so its counts cross the thread
+    boundary. Mutation caught: the RAM check skipped; a warning that refuses
+    the load; a count cut to 32 bits on the way.
+    """
+    available = 2**31 + 1 if large else 2**20
+    monkeypatch.setattr(hardware, "refresh", functools.partial(_with_free_ram, available))
+    factory = _Factory()
+    bridge = _bridge(factory, synchronous=not large)
+    issues: list[tuple[str, dict[str, object]]] = []
+
+    def post_issue(kind: str, detail: Mapping[str, object]) -> None:
+        issues.append((kind, dict(detail)))
+
+    monkeypatch.setattr(bridge, "_post_issue", post_issue)
+    record = make_record(tmp_path / "m.gguf", make_facts()) if large else _record()
+
+    bridge.request_load(record, "switch")
+    assert bridge._pool.waitForDone(5000)
+    QCoreApplication.processEvents()
+
+    need = factory.calls[0][0].ram_need
+    _LOG.info("issues=%s", issues)
+    assert issues == [("ram-low", {"need_bytes": need, "available_bytes": available})]
+    assert (min(need, available) > 2**31) is large
+    assert factory.builds == 1
+    assert bridge.load_error is None
+    assert bridge.property("modelReady") is True
+
+
+@pytest.mark.usefixtures("qapp", "fake_llama")
+def test_render_check_runs_off_gui_thread(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The real build, render check included, runs on the worker pool.
+
+    Mutation caught: the build called on the GUI thread instead of through the pool.
+    """
+    calls: list[tuple[int, str]] = []
+    real = non_thinking.check_render
+
+    def check_render(*args: object, **kwargs: object) -> str:
+        verdict = cast("Callable[..., str]", real)(*args, **kwargs)
+        calls.append((threading.get_ident(), verdict))
+        return verdict
+
+    monkeypatch.setattr("docsummarizer.model_manager.check_render", check_render)
+    bridge = ConsoleBridge(synchronous=False)
+    phases = _phases(bridge)
+    try:
+        bridge.request_load(make_record(tmp_path / "m.gguf", make_facts()), "acquired")
+        assert bridge._pool.waitForDone(LOAD_WAIT_MS)
+        QCoreApplication.processEvents()
+
+        _LOG.info("render checks=%s phases=%s", calls, phases)
+        assert len(calls) == 1
+        assert calls[0][0] != threading.get_ident()
+        assert calls[0][1] == "ok"
+        assert bridge.load_error is None
+        assert phases == ["building", "idle"]
+    finally:
+        bridge.release_model()
+
+
+@pytest.mark.usefixtures("qapp")
+def test_load_paths_pass_resolved_n_ctx(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The load builds at the resolved window; a file trained below the floor is refused.
+
+    Fails against a load key that fixed the window at the catalog's 8192
+    (``_load_key``). Mutation caught: a load path that skips ``resolve_n_ctx``.
+    """
+
+    def max_ctx(_facts: object, _budget: int) -> int:
+        return 6144
+
+    monkeypatch.setattr(hardware, "max_ctx", max_ctx)
+    factory = _Factory()
+    bridge = _bridge(factory)
+
+    bridge.request_load(_record(), "switch")
+
+    assert [n_ctx for _, n_ctx in factory.calls] == [6144]
+    short = build_model_record(write_model_gguf(tmp_path / "short.gguf", context_length=2048), None)
+    failures: list[LoadError] = []
+    bridge.request_load(short, "switch", on_failed=failures.append)
+    assert failures == [("refused", "context_too_short")]
+    assert factory.builds == 1
