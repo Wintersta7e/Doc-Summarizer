@@ -8,24 +8,33 @@ fake ``pip freeze``. No real tool, wheel or network is needed.
 
 from __future__ import annotations
 
+import importlib
 import io
 import json
 import logging
+import os
+import pkgutil
 import sys
 import tarfile
+import threading
+import time
 import types
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
+from typing_extensions import override
 
 import check_binary
 import release_gate
 import stage_native
+from docsummarizer import native, selftest
+from docsummarizer.model_manager import ModelConfig
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator, Mapping
 
 _LOG = logging.getLogger(__name__)
 _PIN = "0.3.35"
@@ -561,3 +570,436 @@ def test_archive_readers_through_pyinstaller(monkeypatch: pytest.MonkeyPatch) ->
     assert sorted(entries) == ["PYZ.pyz", "llama_cpp/lib/llama.dll"]
     assert entries["llama_cpp/lib/llama.dll"]() == b"app.exe:llama_cpp\\lib\\llama.dll"
     assert release_gate.pyz_names(Path("app.exe")) == {"httpx", "httpx._client"}
+
+
+# A script that records its pid, starts one copy of itself as a grandchild, and sleeps.
+_TREE = """\
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+_ = (Path(sys.argv[1]) / f"{os.getpid()}.pid").write_text("", encoding="utf-8")
+if len(sys.argv) == 2:
+    child = subprocess.Popen([sys.executable, sys.argv[0], sys.argv[1], "grandchild"])
+time.sleep(60)
+"""
+_EARLY_EXIT = 3
+
+
+def _gone(pid: int) -> bool:
+    import psutil
+
+    try:
+        return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+
+
+def test_run_bounded_kills_the_tree(tmp_path: Path) -> None:
+    """A run still alive at the timeout reads 124 and leaves no process of its tree behind.
+
+    Mutation: killing only the direct child leaves the grandchild running.
+    """
+    script = tmp_path / "tree.py"
+    _ = script.write_text(_TREE, encoding="utf-8")
+    pids = tmp_path / "pids"
+    pids.mkdir()
+    code = release_gate._run_bounded(
+        [sys.executable, str(script), str(pids)], dict(os.environ), timeout=3.0
+    )
+    assert code == release_gate.STILL_RUNNING
+    started = [int(path.stem) for path in pids.glob("*.pid")]
+    assert len(started) == 2, "the child and its grandchild both started"
+    deadline = time.monotonic() + 10
+    while not all(_gone(pid) for pid in started) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert [pid for pid in started if not _gone(pid)] == []
+    early = [sys.executable, "-c", f"raise SystemExit({_EARLY_EXIT})"]
+    assert release_gate._run_bounded(early, dict(os.environ), timeout=60.0) == _EARLY_EXIT
+
+
+_SET_DIRS = {"vulkan": "lib_vulkan", "cpu": "lib", "legacy": "lib_legacy"}
+_Answer = tuple[int, "dict[str, object] | None"]
+
+
+def _record(
+    root: Path, set_name: str, reason: str, *extra: Path, devices: int = 0
+) -> dict[str, object]:
+    lib_dir = root / "llama_cpp" / _SET_DIRS[set_name]
+    modules = [lib_dir / "libllama.so", lib_dir / "libggml-cpu.so", *extra]
+    return {
+        "set": set_name,
+        "reason": reason,
+        "lib_dir": str(lib_dir),
+        "module_count": len(modules),
+        "modules": [str(module) for module in modules],
+        "gpu_device_count": devices,
+    }
+
+
+def _fake_boot(answers: Mapping[str, _Answer], seen: list[dict[str, str]]) -> release_gate.Run:
+    """A boot that logs the native line ``answers`` gives for the requested set."""
+
+    def run(_cmd: list[str], env: Mapping[str, str], _timeout: float) -> int:
+        seen.append(dict(env))
+        code, record = answers[env[native.NATIVE_SET_ENV]]
+        logs = Path(env["XDG_DATA_HOME"]) / "DocSummarizer" / "logs"
+        logs.mkdir(parents=True)
+        text = "2026-12-16 10:00:00 | INFO     | Application started\n"
+        if record is not None:
+            line = native.NATIVE_LOG_PREFIX + json.dumps(record)
+            text += f"2026-12-16 10:00:01 | INFO     | {line}\n"
+        _ = (logs / "docsummarizer_20261216.log").write_text(text, encoding="utf-8")
+        return code
+
+    return run
+
+
+def _boots(root: Path) -> dict[str, _Answer]:
+    still = release_gate.STILL_RUNNING
+    return {
+        "vulkan": (still, _record(root, "cpu", "vulkan-load-failed")),
+        "cpu": (still, _record(root, "cpu", "override")),
+        "legacy": (still, _record(root, "legacy", "override")),
+    }
+
+
+def _g7(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    answers: Mapping[str, _Answer],
+    seen: list[dict[str, str]] | None = None,
+) -> release_gate.GateResult:
+    monkeypatch.setattr(
+        release_gate, "_run_bounded", _fake_boot(answers, [] if seen is None else seen)
+    )
+    result = release_gate.g7(tmp_path / "app")
+    _LOG.info("%s", result)
+    return result
+
+
+def test_g7_boot_expectations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC-P1-2-13: each set boots past the window and logs its own set, loaded from its own dir.
+
+    Mutation: accepting any exit code passes the boot that exited at once.
+    """
+    root = tmp_path / "bundle"
+    seen: list[dict[str, str]] = []
+    result = _g7(monkeypatch, tmp_path, _boots(root), seen)
+    assert result.ok
+    assert result.scanned == 3
+    assert "vulkan case: no loader: cpu/vulkan-load-failed, modules 2" in result.lines
+    assert [env[native.NATIVE_SET_ENV] for env in seen] == ["vulkan", "cpu", "legacy"]
+    for env in seen:
+        homes = {env[name] for name in ("LOCALAPPDATA", "XDG_DATA_HOME", "HOME", "USERPROFILE")}
+        assert len(homes) == 1
+        assert homes != {str(tmp_path)}, "each boot gets fresh app data"
+        assert (env["QT_QPA_PLATFORM"], env["QT_QUICK_BACKEND"]) == ("offscreen", "software")
+    loader = _g7(
+        monkeypatch,
+        tmp_path,
+        {**_boots(root), "vulkan": (124, _record(root, "vulkan", "override"))},
+    )
+    assert loader.ok
+    assert "vulkan case: loader, 0 devices: vulkan/override, modules 2" in loader.lines
+
+
+@pytest.mark.parametrize(
+    ("set_name", "answer", "expected"),
+    [
+        ("cpu", (124, "vulkan"), "cpu: answered vulkan/override"),
+        ("legacy", (0, "legacy"), "legacy: exited 0 inside the 40 s boot window"),
+        ("vulkan", (124, None), "vulkan: no native-selection line in the log"),
+        ("cpu", (124, "foreign"), "cpu: foreign module"),
+    ],
+)
+def test_g7_wrong_boots_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    set_name: str,
+    answer: tuple[int, str | None],
+    expected: str,
+) -> None:
+    """A wrong set, an early exit, a missing native line or a foreign module each fail one boot."""
+    root = tmp_path / "bundle"
+    code, kind = answer
+    record = {
+        None: None,
+        "vulkan": _record(root, "vulkan", "override"),
+        "legacy": _record(root, "legacy", "override"),
+        "foreign": _record(root, "cpu", "override", tmp_path / "elsewhere" / "libggml-base.so"),
+    }[kind]
+    answers = {**_boots(root), set_name: (code, record)}
+    result = _g7(monkeypatch, tmp_path, answers)
+    assert len(result.failures) == 1
+    assert result.failures[0].startswith(expected)
+
+
+_PACKAGE_TREE = (
+    "__init__.py",
+    "alpha.py",
+    "sub/__init__.py",
+    "sub/beta.py",
+    "sub/deep/__init__.py",
+)
+
+
+def _package(tmp_path: Path, name: str) -> Path:
+    package = tmp_path / name
+    for relative in _PACKAGE_TREE:
+        path = package / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text("", encoding="utf-8")
+    return package
+
+
+def test_source_walk_matches_the_import_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The source walk finds what ``pkgutil.walk_packages`` finds once the package is imported."""
+    name = "release_gate_walk_stand_in"
+    package = _package(tmp_path, name)
+    walked = release_gate.source_modules(package)
+    assert walked == [f"{name}.alpha", f"{name}.sub", f"{name}.sub.beta", f"{name}.sub.deep"]
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+    try:
+        imported = importlib.import_module(name)
+        found = sorted(info.name for info in pkgutil.walk_packages(imported.__path__, f"{name}."))
+    finally:
+        for module in [key for key in sys.modules if key.startswith(name)]:
+            del sys.modules[module]
+    assert walked == found
+
+
+def _self_report(set_name: str, reason: str, found: list[str], **change: object) -> str:
+    checks: dict[str, dict[str, object]] = {
+        "native": {"ok": True, "set": set_name, "reason": reason},
+        "language": {"ok": True, "language": change.get("language", "German")},
+        "modules": {"ok": True, "found": found, "failures": change.get("failures", [])},
+    }
+    return json.dumps({"ok": change.get("ok", True), "checks": checks})
+
+
+def _fake_self_test(
+    answers: Mapping[tuple[str, bool], tuple[int, str]], seen: list[dict[str, str]]
+) -> release_gate.Run:
+    """A self-test that writes the report ``answers`` gives for (set, emulated)."""
+
+    def run(cmd: list[str], env: Mapping[str, str], _timeout: float) -> int:
+        seen.append(dict(env))
+        code, report = answers[env[native.NATIVE_SET_ENV], len(cmd) > 1]
+        if report:
+            _ = Path(env[selftest.SELF_TEST_ENV]).write_text(report, encoding="utf-8")
+        return code
+
+    return run
+
+
+def _self_tests(found: list[str]) -> dict[tuple[str, bool], tuple[int, str]]:
+    return {
+        ("vulkan", False): (0, _self_report("vulkan", "override", found)),
+        ("cpu", False): (0, _self_report("cpu", "override", found)),
+        ("legacy", False): (0, _self_report("legacy", "override", found)),
+        ("legacy", True): (0, _self_report("legacy", "override", found)),
+        # An emulated CPU without AVX2 cannot run the CPU set: the control's report fails.
+        ("cpu", True): (1, _self_report("cpu", "override", found, ok=False)),
+    }
+
+
+def _g8(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    answers: Mapping[tuple[str, bool], tuple[int, str]],
+    seen: list[dict[str, str]],
+    emulator: list[str] | None,
+) -> release_gate.GateResult:
+    manifest = tmp_path / "native-libs.json"
+    _ = manifest.write_text(json.dumps({"llama_cpp_python": _PIN}), encoding="utf-8")
+    monkeypatch.setattr(release_gate, "_run_bounded", _fake_self_test(answers, seen))
+    result = release_gate.g8(
+        tmp_path / "app",
+        emulator=emulator,
+        manifest=manifest,
+        app_version="9.8.7",
+        source_pkg=tmp_path / "docsummarizer",
+    )
+    _LOG.info("%s", result)
+    return result
+
+
+def test_g8_report_and_emulation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC-P1-2-14: each set's report passes; under emulation legacy passes and CPU must fail.
+
+    Mutation: dropping the negative control passes an emulator that never reached the binary.
+    """
+    found = release_gate.source_modules(_package(tmp_path, "docsummarizer"))
+    seen: list[dict[str, str]] = []
+    emulator = ["sde64", "-nhm", "--"]
+    result = _g8(monkeypatch, tmp_path, _self_tests(found), seen, emulator)
+    assert result.ok
+    assert result.scanned == 5
+    assert seen[0][selftest.LLAMA_CPP_ENV] == _PIN
+    assert seen[0][selftest.APP_VERSION_ENV] == "9.8.7"
+    assert len({env[selftest.SELF_TEST_ENV] for env in seen}) == len(seen)
+    assert _g8(monkeypatch, tmp_path, _self_tests(found), [], None).scanned == 3
+    short_report = _self_report("cpu", "override", found[1:])
+    missing = {**_self_tests(found), ("cpu", False): (0, short_report)}
+    short = _g8(monkeypatch, tmp_path, missing, [], None)
+    assert short.failures == ["cpu: modules differ from the source (1 missing, 0 extra)"]
+    assert f"cpu: missing module {found[0]}" in short.lines
+    reached = {**_self_tests(found), ("cpu", True): (0, _self_report("cpu", "override", found))}
+    assert _g8(monkeypatch, tmp_path, reached, [], emulator).failures == [
+        "emulation did not reach the child process"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ({"code": 1}, "cpu: the self-test exited 1"),
+        ({"ok": False}, "cpu: the report is not ok"),
+        ({"set": "legacy"}, "cpu: answered legacy/override"),
+        ({"language": "English"}, "cpu: German text detected as English"),
+        ({"failures": [{"module": "x", "error": "ImportError"}]}, "cpu: module imports failed"),
+        ({"report": ""}, "cpu: exited 0, no report"),
+    ],
+)
+def test_g8_wrong_reports_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, object], expected: str
+) -> None:
+    """Each wrong exit code or report fact fails the run it came from."""
+    found = release_gate.source_modules(_package(tmp_path, "docsummarizer"))
+    report = _self_report(cast("str", change.get("set", "cpu")), "override", found, **change)
+    code = cast("int", change.get("code", 0))
+    answer = (code, cast("str", change["report"]) if "report" in change else report)
+    answers = {**_self_tests(found), ("cpu", False): answer}
+    result = _g8(monkeypatch, tmp_path, answers, [], None)
+    assert any(failure.startswith(expected) for failure in result.failures), result.failures
+
+
+def test_g9_published_bytes(tmp_path: Path) -> None:
+    """AC-P1-2-11: each uploaded file must be on the release with its built size."""
+    assets: list[Path] = []
+    for name, size in (("DocSummarizer-v9.8.7-linux-x64", 7), ("THIRD_PARTY_NOTICES.txt", 3)):
+        path = tmp_path / name
+        _ = path.write_bytes(b"x" * size)
+        assets.append(path)
+    commands: list[list[str]] = []
+
+    def view(*sizes: int) -> Callable[[list[str]], str]:
+        def run(command: list[str]) -> str:
+            commands.append(command)
+            published = zip(assets, sizes, strict=False)
+            return json.dumps({"assets": [{"name": p.name, "size": n} for p, n in published]})
+
+        return run
+
+    equal = release_gate.g9("v9.8.7", assets, view(7, 3))
+    assert equal.ok
+    assert equal.scanned == 2
+    assert commands[0][:3] == ["gh", "release", "view"]
+    assert commands[0][3:] == ["v9.8.7", "--json", "assets"]
+    off = release_gate.g9("v9.8.7", assets, view(8, 3))
+    assert off.failures == ["DocSummarizer-v9.8.7-linux-x64: published 8 bytes, built 7"]
+    absent = release_gate.g9("v9.8.7", assets, view(7))
+    assert absent.failures == ["THIRD_PARTY_NOTICES.txt is not published on v9.8.7"]
+
+
+_HUB_SHA = "ab" * 32
+_HUB_SIZE = 4096
+
+
+class _HeadServer(ThreadingHTTPServer):
+    daemon_threads: bool = True
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _HeadHandler)
+        self.requests: list[tuple[str, str | None]] = []
+
+
+class _HeadHandler(BaseHTTPRequestHandler):
+    def do_HEAD(self) -> None:
+        server = cast("_HeadServer", self.server)
+        server.requests.append((self.path, self.headers.get("Accept-Encoding")))
+        self.send_response(302)
+        self.send_header("Location", "https://cdn.invalid/blob")
+        self.send_header("x-linked-etag", f'"{_HUB_SHA}"')
+        self.send_header("x-linked-size", str(_HUB_SIZE))
+        self.end_headers()
+
+    @override
+    def log_message(self, format: str, *args: object) -> None:
+        """Keep the test output clean."""
+
+
+@pytest.fixture
+def head_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[_HeadServer]:
+    """A local hub answering HEAD with a redirect and the linked file's etag and size."""
+    server = _HeadServer()
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    monkeypatch.setenv("HF_ENDPOINT", f"http://127.0.0.1:{server.server_address[1]}")
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("all_proxy", raising=False)
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def _entry(size: int) -> ModelConfig:
+    return ModelConfig(
+        id="stand-in-model",
+        name="Stand-in model",
+        repo_id="stand-in/models",
+        filename="stand-in.gguf",
+        revision="0" * 40,
+        sha256=_HUB_SHA,
+        size_bytes=size,
+        license="MIT",
+        n_ctx=2048,
+        min_ram_gb=1.0,
+        min_vram_gb=None,
+        peak_rss_mb=100,
+        retired=False,
+    )
+
+
+def test_g10_head_check(head_server: _HeadServer) -> None:
+    """AC-P1-5-24: each pin's sha256 and size must match the hub's linked file, unredirected."""
+    result = release_gate.g10([_entry(_HUB_SIZE)])
+    _LOG.info("%s", result)
+    assert result.ok
+    assert "entries checked: 1" in result.lines
+    assert head_server.requests == [
+        (f"/stand-in/models/resolve/{'0' * 40}/stand-in.gguf", "identity")
+    ]
+    wrong = release_gate.g10([_entry(_HUB_SIZE + 1)])
+    assert wrong.failures == [f"stand-in-model: the hub serves {_HUB_SIZE} bytes, pinned 4097"]
+    empty = release_gate.g10([])
+    assert empty.scanned == 0
+    assert not empty.ok
+
+
+def test_main_runs_the_new_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``g9`` takes ``--asset`` once per file and ``--tag``; a binary gate refuses two assets."""
+    asset = tmp_path / "notices.txt"
+    _ = asset.write_bytes(b"abc")
+
+    def published(_command: list[str]) -> str:
+        return json.dumps({"assets": [{"name": asset.name, "size": 3}]})
+
+    monkeypatch.setattr(release_gate, "_run_text", published)
+    assert release_gate.main(["g9", "--tag", "v9.8.7", "--asset", str(asset)]) == 0
+    assert "notices.txt: built 3, published 3" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="pass --asset once"):
+        _ = release_gate.main(["g7", "--asset", str(asset), "--asset", str(asset)])
+    with pytest.raises(SystemExit, match="pass --tag"):
+        _ = release_gate.main(["g9", "--asset", str(asset)])

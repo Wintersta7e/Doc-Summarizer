@@ -20,13 +20,24 @@ failure, and exits 1 when the gate failed or scanned nothing.
 - ``g5``: the asset's size, by the binary budget of the OS its magic names.
 - ``g6``: the newest glibc the asset's ELF files need, held to the oldest
   supported build image and, on a tag run, to the floor README states.
+- ``g7``: the asset boots offscreen once per library set, still runs after
+  40 s and logs the native line of the set it was asked for, with no llama or
+  ggml module loaded from outside that set.
+- ``g8``: the asset's self-test passes once per set, with the versions and
+  modules this checkout expects; with ``--emulator``, the legacy set passes on
+  the emulated CPU and the CPU set must fail there.
+- ``g9``: every uploaded file is on the release with its built size.
+- ``g10``: every catalog pin's sha256 and size still match what the hub serves.
 
 Usage:
     python scripts/release_gate.py g1 [--native-root build/native] [--objdump PATH]
     python scripts/release_gate.py g2 [--native-root build/native]
         [--manifest native-libs.json] [--lock release-requirements.txt]
-    python scripts/release_gate.py g3|g4|g5|g6 --asset dist/DocSummarizer[.exe]
+    python scripts/release_gate.py g3|g4|g5|g6|g7 --asset dist/DocSummarizer[.exe]
         [--native-root build/native] [--manifest native-libs.json] [--tag-run]
+    python scripts/release_gate.py g8 --asset dist/DocSummarizer[.exe] [--emulator CMD]
+    python scripts/release_gate.py g9 --tag vX.Y.Z --asset FILE [--asset FILE ...]
+    python scripts/release_gate.py g10
 """
 
 from __future__ import annotations
@@ -37,8 +48,12 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import os
+import pkgutil
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -49,15 +64,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
+import httpx
+
 import check_binary
+import docsummarizer
 import stage_native
+from docsummarizer import native, selftest
+from docsummarizer.acquisition import download_url
+from docsummarizer.model_manager import CATALOG
 from stage_native import HOST_PLATFORM, SET_DIRS, sha256_file
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+
+    from docsummarizer.model_manager import ModelConfig
 
     ToolLines = Callable[[list[str]], Iterable[str]]
     Entries = Mapping[str, Callable[[], bytes]]
+    # Runs a command with an environment for at most a timeout; returns its exit code.
+    Run = Callable[[list[str], Mapping[str, str], float], int]
 
 _PACKAGE = "llama-cpp-python"
 _PROJECT = "pyproject.toml"
@@ -449,11 +474,7 @@ def g2(
     Returns:
         The gate's result; ``scanned`` counts the lock's pins (other than llama-cpp-python).
     """
-    pin = str(
-        cast("dict[str, object]", json.loads(manifest.read_text(encoding="utf-8")))[
-            "llama_cpp_python"
-        ]
-    )
+    pin = _manifest_pin(manifest)
     package = _installed_package()
     lines, failures = _version_checks(pin, package, native_root, pyproject)
     lib_lines, lib_failures = _lib_checks(package, native_root)
@@ -830,16 +851,358 @@ def _format(maxima: dict[str, tuple[int, ...]]) -> str:
     return " ".join(f"{kind}_{_dotted(v)}" for kind, v in sorted(maxima.items())) or "none"
 
 
+# Runs of the built binary: a boot that must outlive its window, and the self-test.
+STILL_RUNNING = 124
+_BOOT_TIMEOUT_S = 40.0
+# The self-test imports every module, under an emulator that models the CPU in software.
+_SELF_TEST_TIMEOUT_S = 900.0
+_APP_DATA_ENV = ("LOCALAPPDATA", "XDG_DATA_HOME", "HOME", "USERPROFILE")
+_LOG_GLOB = "docsummarizer_*.log"
+_BOOT_SETS = (native.SET_VULKAN, native.SET_CPU, native.SET_LEGACY)
+_NOT_REACHED = "emulation did not reach the child process"
+_SOURCE_PKG = "src/docsummarizer"
+_HUB_HEADERS = {"Accept-Encoding": "identity"}
+
+
+def _kill_tree(pid: int) -> None:
+    if sys.platform == "win32":
+        taskkill = shutil.which("taskkill") or "taskkill"
+        _ = subprocess.run(
+            [taskkill, "/F", "/T", "/PID", str(pid)], capture_output=True, check=False
+        )
+    else:
+        os.killpg(pid, signal.SIGKILL)
+
+
+def _run_bounded(cmd: list[str], env: Mapping[str, str], timeout: float = _BOOT_TIMEOUT_S) -> int:
+    """Run ``cmd`` for at most ``timeout`` seconds.
+
+    Returns:
+        Its exit code, or 124 when it still ran at the timeout and its process
+        tree was killed (a onefile binary runs as a parent and a child).
+    """
+    with subprocess.Popen(
+        cmd,
+        env=dict(env),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=sys.platform != "win32",
+    ) as child:
+        try:
+            return child.wait(timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(child.pid)
+            _ = child.wait()
+            return STILL_RUNNING
+
+
+def _boot_env(app_data: Path, set_name: str) -> dict[str, str]:
+    """This environment with fresh app data, offscreen Qt and the set to request."""
+    return {
+        **os.environ,
+        **dict.fromkeys(_APP_DATA_ENV, str(app_data)),
+        "QT_QPA_PLATFORM": "offscreen",
+        "QT_QUICK_BACKEND": "software",
+        native.NATIVE_SET_ENV: set_name,
+    }
+
+
+def _case(requested: str, answer: Mapping[str, object]) -> str | None:
+    """Which accepted answer a request for ``requested`` got; None for a wrong one.
+
+    A Vulkan request on a machine without the Vulkan loader answers with the
+    CPU set; with the loader and no device it keeps the Vulkan set.
+    """
+    got = (answer.get("set"), answer.get("reason"))
+    if got == (requested, native.REASON_OVERRIDE):
+        if requested != native.SET_VULKAN:
+            return f"{requested} case: override"
+        return f"vulkan case: loader, {answer.get('gpu_device_count')} devices"
+    if requested == native.SET_VULKAN and got == (native.SET_CPU, native.REASON_VULKAN_LOAD_FAILED):
+        return "vulkan case: no loader"
+    return None
+
+
+def _native_record(app_data: Path) -> dict[str, object] | None:
+    """The last native line the app logs under ``app_data`` hold, parsed."""
+    record = None
+    for log in sorted(app_data.rglob(_LOG_GLOB)):
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            _, found, text = line.partition(native.NATIVE_LOG_PREFIX)
+            if found:
+                record = cast("dict[str, object]", json.loads(text))
+    return record
+
+
+def _foreign(record: Mapping[str, object]) -> list[str]:
+    """The loaded llama/ggml modules outside the record's set dir."""
+    home = Path(os.path.normcase(str(record.get("lib_dir", ""))))
+    return [
+        module
+        for module in cast("list[str]", record.get("modules", []))
+        if Path(module).name.lower().startswith(_NATIVE_PREFIXES)
+        and not Path(os.path.normcase(module)).is_relative_to(home)
+    ]
+
+
+def _boot_verdict(
+    set_name: str, code: int, record: Mapping[str, object] | None
+) -> tuple[list[str], list[str]]:
+    lines = [f"{set_name}: exit {code}"]
+    failures: list[str] = []
+    if code != STILL_RUNNING:
+        failures.append(f"{set_name}: exited {code} inside the {_BOOT_TIMEOUT_S:g} s boot window")
+    if record is None:
+        failures.append(f"{set_name}: no {native.NATIVE_LOG_PREFIX.strip()} line in the log")
+        return lines, failures
+    case = _case(set_name, record)
+    answer = f"{record.get('set')}/{record.get('reason')}"
+    lines.append(f"{case or 'wrong set'}: {answer}, modules {record.get('module_count')}")
+    if case is None:
+        failures.append(f"{set_name}: answered {answer}")
+    foreign = [f"{set_name}: foreign module {module}" for module in _foreign(record)]
+    return [*lines, *foreign], [*failures, *foreign]
+
+
+def g7(asset: Path) -> GateResult:
+    """G7: boot the binary once per library set; it must still run and log its set's native line.
+
+    Returns:
+        The gate's result; ``scanned`` counts the boots.
+    """
+    lines: list[str] = []
+    failures: list[str] = []
+    for set_name in _BOOT_SETS:
+        with tempfile.TemporaryDirectory(
+            prefix="release-gate-boot-", ignore_cleanup_errors=True
+        ) as tmp:
+            app_data = Path(tmp)
+            code = _run_bounded(
+                [str(asset.resolve())], _boot_env(app_data, set_name), _BOOT_TIMEOUT_S
+            )
+            record = _native_record(app_data)
+        boot_lines, boot_failures = _boot_verdict(set_name, code, record)
+        lines += boot_lines
+        failures += boot_failures
+    return GateResult("g7", len(_BOOT_SETS), lines, failures)
+
+
+def source_modules(package_dir: Path, prefix: str | None = None) -> list[str]:
+    """Every module of the package in ``package_dir``, from its source tree, importing nothing."""
+    prefix = f"{package_dir.name}." if prefix is None else prefix
+    names: list[str] = []
+    for info in pkgutil.iter_modules([str(package_dir)], prefix):
+        names.append(info.name)
+        if info.ispkg:
+            names += source_modules(package_dir / info.name.rpartition(".")[2], f"{info.name}.")
+    return sorted(names)
+
+
+def _manifest_pin(manifest: Path) -> str:
+    return str(
+        cast("dict[str, object]", json.loads(manifest.read_text(encoding="utf-8")))[
+            "llama_cpp_python"
+        ]
+    )
+
+
+@dataclass(frozen=True)
+class _SelfTest:
+    """One binary's self-test runs, with the versions the build expects."""
+
+    asset: Path
+    pin: str
+    app_version: str
+    run: Run
+
+    def report(
+        self, set_name: str, emulator: Sequence[str] = ()
+    ) -> tuple[int, dict[str, object] | None]:
+        """The exit code and the report of one self-test run with ``set_name`` requested."""
+        with tempfile.TemporaryDirectory(
+            prefix="release-gate-self-test-", ignore_cleanup_errors=True
+        ) as tmp:
+            app_data = Path(tmp)
+            report = app_data / "report.json"
+            env = {
+                **_boot_env(app_data, set_name),
+                selftest.SELF_TEST_ENV: str(report),
+                selftest.LLAMA_CPP_ENV: self.pin,
+                selftest.APP_VERSION_ENV: self.app_version,
+            }
+            code = self.run([*emulator, str(self.asset.resolve())], env, _SELF_TEST_TIMEOUT_S)
+            text = report.read_text(encoding="utf-8") if report.is_file() else None
+        return code, None if text is None else cast("dict[str, object]", json.loads(text))
+
+
+def _check_failures(label: str, code: int, report: Mapping[str, object]) -> list[str]:
+    checks = cast("dict[str, dict[str, object]]", report.get("checks", {}))
+    failures: list[str] = []
+    if code != 0:
+        failures.append(f"{label}: the self-test exited {code}")
+    failed = sorted(name for name, check in checks.items() if check.get("ok") is not True)
+    if report.get("ok") is not True:
+        failures.append(f"{label}: the report is not ok (failed: {', '.join(failed) or 'none'})")
+    language = checks.get("language", {}).get("language")
+    if language != "German":
+        failures.append(f"{label}: German text detected as {language}")
+    imports = checks.get("modules", {}).get("failures")
+    if imports != []:
+        failures.append(f"{label}: module imports failed: {imports}")
+    return failures
+
+
+def _report_verdict(
+    label: str, set_name: str, run: tuple[int, dict[str, object] | None], expected: list[str]
+) -> tuple[list[str], list[str]]:
+    """What one self-test run printed and how it failed, against the source walk ``expected``."""
+    code, report = run
+    if report is None:
+        return [f"{label}: exit {code}, no report"], [f"{label}: exited {code}, no report"]
+    checks = cast("dict[str, dict[str, object]]", report.get("checks", {}))
+    case = _case(set_name, checks.get("native", {}))
+    found = set(cast("list[str]", checks.get("modules", {}).get("found", [])))
+    missing = sorted(set(expected) - found)
+    extra = sorted(found - set(expected))
+    lines = [f"{label}: exit {code}, {case or 'wrong set'}, modules {len(found)}"]
+    lines += [f"{label}: missing module {name}" for name in missing]
+    lines += [f"{label}: extra module {name}" for name in extra]
+    failures = _check_failures(label, code, report)
+    if case is None:
+        native_check = checks.get("native", {})
+        failures.append(f"{label}: answered {native_check.get('set')}/{native_check.get('reason')}")
+    if missing or extra:
+        failures.append(
+            f"{label}: modules differ from the source ({len(missing)} missing, {len(extra)} extra)"
+        )
+    return lines, failures
+
+
+def g8(
+    asset: Path,
+    *,
+    emulator: list[str] | None,
+    manifest: Path,
+    app_version: str,
+    source_pkg: Path,
+) -> GateResult:
+    """G8: the binary's self-test passes once per library set.
+
+    With ``emulator``, the legacy set must also pass under it, and the CPU set
+    must fail under it: an emulated CPU without AVX that still runs the CPU set
+    never reached the child process.
+
+    Returns:
+        The gate's result; ``scanned`` counts the self-test runs.
+    """
+    expected = source_modules(source_pkg)
+    tests = _SelfTest(asset, _manifest_pin(manifest), app_version, _run_bounded)
+    lines = [f"source modules: {len(expected)}"]
+    failures: list[str] = []
+    runs = [(set_name, set_name, tests.report(set_name)) for set_name in _BOOT_SETS]
+    if emulator:
+        legacy = native.SET_LEGACY
+        runs.append((f"{legacy} emulated", legacy, tests.report(legacy, emulator)))
+    for label, set_name, result in runs:
+        run_lines, run_failures = _report_verdict(label, set_name, result, expected)
+        lines += run_lines
+        failures += run_failures
+    if emulator:
+        control = tests.report(native.SET_CPU, emulator)
+        _, control_failures = _report_verdict("cpu emulated", native.SET_CPU, control, expected)
+        lines.append(
+            f"cpu emulated (must fail): exit {control[0]}, failures {len(control_failures)}"
+        )
+        if not control_failures:
+            failures.append(_NOT_REACHED)
+        runs.append(("cpu emulated", native.SET_CPU, control))
+    return GateResult("g8", len(runs), lines, failures)
+
+
+def _run_text(command: list[str]) -> str:
+    """A tool's standard output.
+
+    Raises:
+        ToolError: the tool is not on ``PATH``.
+    """
+    tool = shutil.which(command[0])
+    if tool is None:
+        msg = f"{command[0]} is not on PATH"
+        raise ToolError(msg)
+    return subprocess.run(
+        [tool, *command[1:]], capture_output=True, text=True, encoding="utf-8", check=True
+    ).stdout
+
+
+def g9(tag: str, assets: list[Path], run: Callable[[list[str]], str] = _run_text) -> GateResult:
+    """G9: each uploaded file is published on the release with the size it was built with.
+
+    Returns:
+        The gate's result; ``scanned`` counts the local files compared.
+    """
+    view = cast(
+        "dict[str, list[dict[str, object]]]",
+        json.loads(run(["gh", "release", "view", tag, "--json", "assets"])),
+    )
+    published = {str(asset.get("name")): asset.get("size") for asset in view.get("assets", [])}
+    lines: list[str] = []
+    failures: list[str] = []
+    for path in assets:
+        built = path.stat().st_size
+        size = published.get(path.name)
+        lines.append(f"{path.name}: built {built}, published {'absent' if size is None else size}")
+        if size is None:
+            failures.append(f"{path.name} is not published on {tag}")
+        elif size != built:
+            failures.append(f"{path.name}: published {size} bytes, built {built}")
+    return GateResult("g9", len(assets), lines, failures)
+
+
+def _header(headers: Mapping[str, str], name: str) -> str:
+    return headers.get(name, "")
+
+
+def g10(entries: Sequence[ModelConfig] | None = None) -> GateResult:
+    """G10: every catalog pin still names the file the hub serves, by its sha256 and size.
+
+    Returns:
+        The gate's result; ``scanned`` counts the entries checked.
+    """
+    checked = CATALOG if entries is None else entries
+    lines: list[str] = []
+    failures: list[str] = []
+    for entry in checked:
+        response = httpx.head(download_url(entry), follow_redirects=False, headers=_HUB_HEADERS)
+        etag = _header(response.headers, "x-linked-etag").strip('"')
+        size = _header(response.headers, "x-linked-size")
+        lines.append(
+            f"{entry.id}: x-linked-etag {etag or 'absent'}, x-linked-size {size or 'absent'}"
+        )
+        if etag != entry.sha256:
+            failures.append(
+                f"{entry.id}: the hub serves sha256 {etag or 'none'}, pinned {entry.sha256}"
+            )
+        if not size.isdigit() or int(size) != entry.size_bytes:
+            failures.append(
+                f"{entry.id}: the hub serves {size or 'no'} bytes, pinned {entry.size_bytes}"
+            )
+    lines.append(f"entries checked: {len(checked)}")
+    return GateResult("g10", len(checked), lines, failures)
+
+
 class _Args(argparse.Namespace):
     """The parsed command line."""
 
     gate: str = ""
     native_root: Path = Path("build/native")
     manifest: Path = Path("native-libs.json")
-    asset: Path | None = None
+    assets: list[Path] | None = None
     lock: Path = Path("release-requirements.txt")
     objdump: str | None = None
     tag_run: bool = False
+    emulator: str | None = None
+    tag: str | None = None
     platform: str = ""
 
 
@@ -857,15 +1220,27 @@ def _objdump(args: _Args) -> str:
 
 
 def _asset(args: _Args) -> Path:
-    """The ``--asset`` path.
+    """The one ``--asset`` path.
 
     Raises:
-        SystemExit: no asset was given.
+        SystemExit: no asset, or more than one, was given.
     """
-    if args.asset is None:
-        msg = f"FAILED: {args.gate} reads the built binary; pass --asset"
+    if not args.assets or len(args.assets) > 1:
+        msg = f"FAILED: {args.gate} reads one built binary; pass --asset once"
         raise SystemExit(msg)
-    return args.asset
+    return args.assets[0]
+
+
+def _tag(args: _Args) -> str:
+    """The ``--tag``.
+
+    Raises:
+        SystemExit: no tag was given.
+    """
+    if not args.tag:
+        msg = f"FAILED: {args.gate} reads a published release; pass --tag"
+        raise SystemExit(msg)
+    return args.tag
 
 
 def _run_g1(args: _Args) -> GateResult:
@@ -895,6 +1270,28 @@ def _run_g6(args: _Args) -> GateResult:
     return g6(archive_entries(asset), asset, readme, _objdump(args), _tool_lines)
 
 
+def _run_g7(args: _Args) -> GateResult:
+    return g7(_asset(args))
+
+
+def _run_g8(args: _Args) -> GateResult:
+    return g8(
+        _asset(args),
+        emulator=shlex.split(args.emulator) if args.emulator else None,
+        manifest=args.manifest,
+        app_version=docsummarizer.__version__,
+        source_pkg=Path(_SOURCE_PKG),
+    )
+
+
+def _run_g9(args: _Args) -> GateResult:
+    return g9(_tag(args), args.assets or [], _run_text)
+
+
+def _run_g10(_args: _Args) -> GateResult:
+    return g10()
+
+
 _GATES: dict[str, Callable[[_Args], GateResult]] = {
     "g1": _run_g1,
     "g2": _run_g2,
@@ -902,6 +1299,10 @@ _GATES: dict[str, Callable[[_Args], GateResult]] = {
     "g4": _run_g4,
     "g5": _run_g5,
     "g6": _run_g6,
+    "g7": _run_g7,
+    "g8": _run_g8,
+    "g9": _run_g9,
+    "g10": _run_g10,
 }
 
 
@@ -911,12 +1312,22 @@ def main(argv: list[str] | None = None) -> int:
     _ = parser.add_argument("gate", choices=sorted(_GATES))
     _ = parser.add_argument("--native-root", type=Path, default=_Args.native_root)
     _ = parser.add_argument("--manifest", type=Path, default=_Args.manifest)
-    _ = parser.add_argument("--asset", type=Path, help="the built binary (g3 and later)")
+    _ = parser.add_argument(
+        "--asset",
+        dest="assets",
+        type=Path,
+        action="append",
+        help="the built binary (g3-g8); g9: each uploaded file, once per file",
+    )
     _ = parser.add_argument("--lock", type=Path, default=_Args.lock)
     _ = parser.add_argument("--objdump", help="the objdump to run (default: objdump on PATH)")
     _ = parser.add_argument(
         "--tag-run", action="store_true", help="g6: also hold README's glibc floor to the asset"
     )
+    _ = parser.add_argument(
+        "--emulator", help="g8: an emulator command line the legacy set must also pass under"
+    )
+    _ = parser.add_argument("--tag", help="g9: the release the files were uploaded to")
     args = parser.parse_args(argv, namespace=_Args())
     if HOST_PLATFORM is None:
         print(f"FAILED: no native sets are built for {sys.platform}")
