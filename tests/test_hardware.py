@@ -32,6 +32,8 @@ _LOG = logging.getLogger(__name__)
 
 _GIB = 2**30
 _RECORD = 16
+# Taken before conftest stubs it for every test.
+_REAL_ADAPTER_USAGE = hardware.windows_adapter_usage
 
 
 @pytest.fixture(autouse=True)
@@ -553,9 +555,9 @@ def test_binding_error_drops_the_counter(monkeypatch: pytest.MonkeyPatch) -> Non
 
 def test_adapter_counter_is_read_on_windows_only(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
-    assert hardware.windows_adapter_usage() is None
+    assert _REAL_ADAPTER_USAGE() is None
     monkeypatch.setattr(sys, "platform", "win32")
-    assert isinstance(hardware.windows_adapter_usage(), hardware._WindowsAdapters)
+    assert isinstance(_REAL_ADAPTER_USAGE(), hardware._WindowsAdapters)
 
 
 class _VoidRef(Protocol):

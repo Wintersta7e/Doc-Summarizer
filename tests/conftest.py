@@ -114,6 +114,16 @@ def _fresh_process_state() -> Iterator[None]:
     hardware._reset_process_state()
 
 
+@pytest.fixture(autouse=True)
+def _no_adapter_counter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read no adapter counter unless a test hands one in.
+
+    On Windows the real counter is a live query of the host's cards: it finds
+    none matching a fake GPU and logs its fallback, a line a test did not ask for.
+    """
+    monkeypatch.setattr(hardware, "windows_adapter_usage", lambda: None)
+
+
 # The machine every bridge reads at start-up unless a test patches its probe:
 # a CPU library set and no GPU.
 _CPU_REPORT = hardware.HardwareReport(
