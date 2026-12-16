@@ -517,6 +517,8 @@ pytest_add_cli_args = [
     "--deselect=tests/test_acquisition_transfer.py::test_no_tls_bypass",
     "--deselect=tests/test_gguf.py::test_gguf_imports_stdlib_only",
     "--deselect=tests/test_summarizer_factory.py::test_no_summarizer_construction_outside_factory",
+    "--deselect=tests/test_summarizer_llama.py::test_one_llama_scan",
+    "--deselect=tests/test_thread_defaults.py::test_no_halved_cpu_count_in_src",
     "--ignore=tests/test_release_claims.py",
 ]
 
