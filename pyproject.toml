@@ -80,6 +80,8 @@ dev = [
     # A CommonMark renderer: the export tests read a Markdown summary the way a
     # viewer would, to prove document text displays literally.
     "markdown-it-py==4.3.0",
+    # A YAML parser: the release workflow's contract test reads the workflow file.
+    "pyyaml==6.0.4",
     # A throwaway certificate authority: the TLS failure tests' loopback certificates.
     "trustme==1.2.1",
     # Mutation testing (scripts/mutation.py); runs on Linux and macOS only.
@@ -421,6 +423,11 @@ llama-cpp-python = "llama_cpp"
 # cannot see a by-name import. jinja2 is pinned as the floor of the sandbox that
 # renders model chat templates; only llama-cpp-python imports it.
 DEP002 = ["llama-cpp-python", "jinja2"]
+# 1 hit: scripts/release_gate.py reads the release lock's environment markers
+# with packaging. It is a release-build tool, so packaging is declared beside
+# PyInstaller in the release lock's compile command (release.yml), not as an app
+# dependency; the dev environment has it through pytest.
+DEP003 = ["packaging"]
 
 # --------------------------------------------------------------------------- #
 # vulture: dead code. At 80 it reports unused imports, variables and

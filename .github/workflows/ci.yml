@@ -84,8 +84,7 @@ jobs:
         run: pre-commit run --all-files --show-diff-on-failure
 
       # Through uvx: the zizmor action installs with the active venv's pip, and a
-      # uv venv has none. Fails on any finding. release.yml still has unpinned
-      # actions and a pip cache; it joins this list in the change that hardens it.
+      # uv venv has none. Fails on any finding.
       - name: zizmor
         env:
           GH_TOKEN: ${{ github.token }}
@@ -93,6 +92,7 @@ jobs:
           uvx zizmor@1.32.0 --persona regular
           .github/dependabot.yml
           .github/workflows/ci.yml
+          .github/workflows/release.yml
           .github/workflows/weekly.yml
 
       # Every commit in the history, not only the tree the hook scans.

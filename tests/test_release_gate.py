@@ -269,6 +269,39 @@ def test_g2_equal_passes_and_empty_lock_fails(
     assert not empty.ok
 
 
+_WINDOWS_ONLY = "pywin32-ctypes==0.2.3 ; sys_platform == 'win32' \\\n    --hash=sha256:0a1b2c3d\n"
+
+
+@pytest.mark.parametrize(
+    ("platform", "installed", "expected"),
+    [
+        ("linux", None, None),
+        ("win32", "0.2.3", None),
+        ("win32", None, "pywin32-ctypes: installed absent, locked 0.2.3"),
+        ("win32", "0.2.2", "pywin32-ctypes: installed 0.2.2, locked 0.2.3"),
+    ],
+)
+def test_g2_lock_markers_follow_the_platform(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    installed: str | None,
+    expected: str | None,
+) -> None:
+    """AC-P1-2-9: a lock line under an environment marker binds only where its marker holds.
+
+    One universal lock serves both build legs, so a Windows-only pin must not be
+    required on Linux, and must still be compared on Windows.
+    Mutation: ignoring the marker fails the Linux row; skipping every marked
+    line passes the two Windows mismatches.
+    """
+    monkeypatch.setattr(release_gate, "_marker_environment", lambda: {"sys_platform": platform})
+    freeze = [*_FREEZE, f"pywin32-ctypes=={installed}"] if installed else _FREEZE
+    result = _g2(tmp_path, monkeypatch, freeze, lock=_LOCK + _WINDOWS_ONLY)
+    assert result.failures == ([expected] if expected else [])
+    assert result.scanned == (2 if platform == "linux" else 3)
+
+
 def test_main_prints_scanned_and_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

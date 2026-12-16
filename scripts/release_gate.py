@@ -11,7 +11,7 @@ failure, and exits 1 when the gate failed or scanned nothing.
 - ``g2``: one llama-cpp-python version in the installed package, the staged
   Vulkan wheel, the sdist, the manifest and the ``runtime`` extra; the
   installed libraries equal to the staged CPU set; the build environment's
-  ``pip freeze`` equal to the release lock.
+  ``pip freeze`` equal to the release lock's lines for this platform.
 - ``g3``: every staged library in the built archive as staged, and no copy of
   one, mtmd library or Vulkan loader where the loader could find it first.
 - ``g4``: the download stack ``pyproject.toml`` declares is bundled and the one
@@ -65,6 +65,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
 import httpx
+from packaging.markers import Marker
 
 import check_binary
 import docsummarizer
@@ -331,16 +332,33 @@ def _pip_freeze() -> list[str]:
     return subprocess.run(command, capture_output=True, text=True, check=True).stdout.splitlines()
 
 
+def _marker_environment() -> dict[str, str]:
+    """Overrides of the running interpreter's marker environment; none outside the tests."""
+    return {}
+
+
+def _applies(line: str) -> bool:
+    """Whether a requirement line's ``; <marker>``, when it has one, holds for this interpreter."""
+    _, separator, marker = line.partition(";")
+    return not separator or Marker(marker.strip().rstrip("\\").strip()).evaluate(
+        _marker_environment()
+    )
+
+
 def _pins(lines: Iterable[str]) -> dict[str, tuple[str, str]]:
     """``{normalized name: (name, version)}`` of requirement or freeze lines.
 
     A ``name @ <url>`` line takes its version from the wheel file name it ends in.
+    A line whose environment marker does not hold here is skipped: one lock
+    serves every platform the release builds on.
     """
     pins: dict[str, tuple[str, str]] = {}
     for raw in lines:
         line = raw.strip()
         pin = _PIN_LINE.match(line)
         url = None if pin else _URL_LINE.match(line)
+        if (pin or url) and not _applies(line):
+            continue
         if pin:
             pins[normalize(pin[1])] = (pin[1], pin[2])
         elif url:
