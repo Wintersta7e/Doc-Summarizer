@@ -230,6 +230,7 @@ extend-ignore-names = [
 "tests/test_check_commits.py" = ["S603"]  # 1 hit: git in a throwaway repository
 "tests/test_mutation_script.py" = ["S603"]  # 1 hit: git in a throwaway repository
 "tests/test_release_claims.py" = ["S603"]  # 2 hits: git ls-files in _tracked_files and in test_shebang_files_are_executable_in_git
+"tests/test_release_workflow.py" = ["S603"]  # 1 hit: _resolve_tag runs the release workflow's own tag step in bash
 "tests/test_smoke.py" = ["S603"]  # 1 hit
 "tests/test_selftest.py" = ["S603"]  # 1 hit: run.py in a child interpreter
 "tests/test_native_crash.py" = ["S603"]  # 1 hit: _launch starts a child script it wrote with sys.executable

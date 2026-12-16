@@ -5,11 +5,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import shutil
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from typing import cast
 
+import pytest
 import yaml
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
@@ -525,3 +530,123 @@ def test_readme_tells_how_to_verify_a_download() -> None:
     _LOG.info("section: %d lines", section.count("\n"))
     assert [part for part in required if part not in section] == []
     assert "DEVELOPMENT" not in section
+    # Without both flags any workflow of the repository, run from any branch,
+    # signs an attestation the check accepts.
+    flags = (
+        f"--signer-workflow {repo[1]}/{_WORKFLOW.relative_to(_REPO).as_posix()}",
+        "--source-ref refs/tags/vX.Y.Z",
+    )
+    verifies = [line for line in lines if line.startswith("gh attestation verify ")]
+    assert len(verifies) == len(_BINARIES)
+    assert [(line, flag) for line in verifies for flag in flags if flag not in line] == []
+
+
+# Tag runs publish; a dispatch publishes only when started from the tag it names,
+# so the workflow that signs and uploads is the tagged commit's own.
+_PUBLISH_IF = (
+    "(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))"
+    " || (github.event_name == 'workflow_dispatch' && inputs.publish_tag != ''"
+    " && github.ref == format('refs/tags/{0}', inputs.publish_tag))"
+)
+_EXPRESSION = re.compile(r"^\$\{\{\s*([\w.]+)\s*\}\}$")
+_FROM_THE_TAG = "run the workflow from the tag"
+_TAG_RUNS = {
+    "branch dispatch": {
+        "github.event_name": "workflow_dispatch",
+        "github.ref": "refs/heads/topic",
+        "github.ref_name": "topic",
+        "inputs.publish_tag": "v1.2.3",
+        "github.sha": "0123456789abcdef",
+    },
+    "tag dispatch": {
+        "github.event_name": "workflow_dispatch",
+        "github.ref": "refs/tags/v1.2.3",
+        "github.ref_name": "v1.2.3",
+        "inputs.publish_tag": "v1.2.3",
+        "github.sha": "0123456789abcdef",
+    },
+    "tag push": {
+        "github.event_name": "push",
+        "github.ref": "refs/tags/v1.2.3",
+        "github.ref_name": "v1.2.3",
+        "inputs.publish_tag": "",
+        "github.sha": "0123456789abcdef",
+    },
+    "dry run": {
+        "github.event_name": "workflow_dispatch",
+        "github.ref": "refs/heads/topic",
+        "github.ref_name": "topic",
+        "inputs.publish_tag": "",
+        "github.sha": "0123456789abcdef",
+    },
+}
+
+
+def test_attest_and_publish_run_only_from_the_tag() -> None:
+    """A dispatch naming a tag attests and publishes only when it runs from that tag.
+
+    Mutation: restoring ``startsWith(github.ref, 'refs/tags/v') ||
+    inputs.publish_tag != ''`` fails it.
+    """
+    jobs = _workflow(_WORKFLOW)
+    conditions = {
+        name: " ".join(_text(jobs.get(name, {}).get("if")).split())
+        for name in ("attest", "publish")
+    }
+    _LOG.info("conditions: %s", conditions)
+    assert conditions == dict.fromkeys(conditions, _PUBLISH_IF)
+
+
+def _resolve_tag(job: Node, run: dict[str, str], output: Path) -> subprocess.CompletedProcess[str]:
+    """Run a job's ``tag`` step in bash, its env expressions read from ``run``."""
+    step = next(step for step in _steps(job) if step.get("id") == "tag")
+    env = {"PATH": os.environ.get("PATH", ""), "GITHUB_OUTPUT": str(output)}
+    for name, value in _obj(step.get("env")).items():
+        expression = _EXPRESSION.match(_text(value))
+        assert expression, f"env {name} = {value!r} is not one expression"
+        env[str(name)] = run[expression[1]]
+    bash = shutil.which("bash")
+    assert bash is not None, "bash is not on PATH"
+    script = _text(step.get("run"))
+    return subprocess.run(
+        [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("bash") is None,
+    reason="runs the steps' bash; Windows may resolve bash to a launcher that drops the env",
+)
+def test_tag_resolution_refuses_a_dispatch_from_another_ref(tmp_path: Path) -> None:
+    """``build``, ``pins`` and ``publish`` refuse a tag dispatched from another ref.
+
+    Each job's ``tag`` step runs in bash: a dispatch naming ``v1.2.3`` from a
+    branch exits non-zero naming the fix; the same dispatch from the tag, a tag
+    push and (outside ``publish``) a dry run pass, a dispatch from the tag
+    checking out that tag.
+    Mutation: dropping the ref check from ``pins`` fails it.
+    """
+    jobs = _workflow(_WORKFLOW)
+    problems: list[str] = []
+    for name in ("build", "pins", "publish"):
+        for case, run in _TAG_RUNS.items():
+            if name == "publish" and case == "dry run":
+                continue
+            output = tmp_path / f"{name}-{case.replace(' ', '-')}.txt"
+            output.touch()
+            result = _resolve_tag(jobs.get(name, {}), run, output)
+            written = output.read_text(encoding="utf-8")
+            refused = result.returncode != 0
+            if case == "branch dispatch":
+                if not refused or _FROM_THE_TAG not in result.stderr:
+                    problems.append(f"{name}: {case} exit {result.returncode}: {result.stderr!r}")
+            elif refused:
+                problems.append(f"{name}: {case} refused: {result.stderr!r}")
+            elif case == "tag dispatch" and "ref=refs/tags/v1.2.3" not in written.splitlines():
+                problems.append(f"{name}: {case} wrote {written!r}")
+    _LOG.info("tag steps run: %d jobs x %d cases", 3, len(_TAG_RUNS))
+    assert problems == []

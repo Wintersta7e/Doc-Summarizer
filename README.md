@@ -98,20 +98,24 @@ Each release now carries, beside the two executables:
   `DocSummarizer-vX.Y.Z-windows-x64.exe.spdx.json` — listing the Python packages
   of the environment it was built from.
 
-Download `SHA256SUMS` into the folder holding the executable, then:
+Download `SHA256SUMS` into the folder holding the executable, then (with your
+version in place of `vX.Y.Z`):
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing          # Linux: prints "<file>: OK"
-gh attestation verify DocSummarizer-vX.Y.Z-linux-x64 --repo Wintersta7e/Doc-Summarizer
+gh attestation verify DocSummarizer-vX.Y.Z-linux-x64 --repo Wintersta7e/Doc-Summarizer --signer-workflow Wintersta7e/Doc-Summarizer/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
 ```
 
 ```powershell
 # Windows: prints True when the hash matches the line in SHA256SUMS
 (Get-FileHash .\DocSummarizer-vX.Y.Z-windows-x64.exe).Hash -eq (Select-String 'windows-x64\.exe$' .\SHA256SUMS).Line.Split(' ')[0]
-gh attestation verify .\DocSummarizer-vX.Y.Z-windows-x64.exe --repo Wintersta7e/Doc-Summarizer
+gh attestation verify .\DocSummarizer-vX.Y.Z-windows-x64.exe --repo Wintersta7e/Doc-Summarizer --signer-workflow Wintersta7e/Doc-Summarizer/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
 ```
 
 `gh attestation verify` needs the [GitHub CLI](https://cli.github.com/), signed in.
+`--signer-workflow` and `--source-ref` accept only an attestation signed by the
+release workflow running from that version's tag, so one made by an edited copy
+of the workflow on another branch fails the check.
 
 ### Option B — Run from source
 

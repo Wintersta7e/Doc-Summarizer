@@ -1,18 +1,19 @@
 name: Release
 
 # A tag push builds both assets, gates them and publishes them to the release
-# created beforehand. A manual run with publish_tag does the same for that
-# existing tag; a manual run without it is a dry run of the selected ref: every
-# build and gate, no upload. One job publishes, after both builds, the pin
-# check and the provenance attestation pass, so the release gets both assets or
-# neither, with their checksums and SBOMs.
+# created beforehand. A manual run started from an existing tag, with
+# publish_tag naming that tag, does the same; one started from any other ref
+# with publish_tag set is refused. A manual run without it is a dry run of the
+# selected ref: every build and gate, no upload. One job publishes, after both
+# builds, the pin check and the provenance attestation pass, so the release
+# gets both assets or neither, with their checksums and SBOMs.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
     inputs:
       publish_tag:
-        description: 'Existing vX.Y.Z tag to publish; empty = dry run of the selected ref'
+        description: 'Existing vX.Y.Z tag to publish, run from that tag; empty = dry run of the selected ref'
         required: false
         default: ''
         type: string
@@ -70,11 +71,14 @@ jobs:
           echo "runner image: $ImageOS $ImageVersion"
 
       # The tag arrives through env and must look like vX.Y.Z before any use.
-      # A dry run names its files after the commit instead.
+      # A dry run names its files after the commit instead. A run that publishes
+      # must be the tag's own workflow, or a branch's edited copy would build,
+      # sign and upload the tagged release.
       - name: Resolve and validate tag
         id: tag
         env:
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           PUBLISH_TAG: ${{ inputs.publish_tag }}
           SHA: ${{ github.sha }}
@@ -89,6 +93,10 @@ jobs:
           fi
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9._-]+)?$ ]]; then
             echo "Refusing to build: tag '$TAG' does not look like vX.Y.Z" >&2
+            exit 1
+          fi
+          if [[ "$REF" != "refs/tags/$TAG" ]]; then
+            echo "Refusing to build $TAG from $REF: run the workflow from the tag $TAG" >&2
             exit 1
           fi
           {
@@ -269,6 +277,7 @@ jobs:
       - name: Resolve and validate tag
         id: tag
         env:
+          REF: ${{ github.ref }}
           PUBLISH_TAG: ${{ inputs.publish_tag }}
         run: |
           if [[ -z "$PUBLISH_TAG" ]]; then
@@ -276,6 +285,10 @@ jobs:
           fi
           if [[ ! "$PUBLISH_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9._-]+)?$ ]]; then
             echo "Refusing to check: tag '$PUBLISH_TAG' does not look like vX.Y.Z" >&2
+            exit 1
+          fi
+          if [[ "$REF" != "refs/tags/$PUBLISH_TAG" ]]; then
+            echo "Refusing to check $PUBLISH_TAG from $REF: run the workflow from the tag $PUBLISH_TAG" >&2
             exit 1
           fi
           echo "ref=refs/tags/$PUBLISH_TAG" >> "$GITHUB_OUTPUT"
@@ -299,10 +312,15 @@ jobs:
 
   # Signs build provenance for both binaries. The only job holding an OIDC
   # token; publish waits for it, so no asset ships without its attestation.
+  # Both run for a tag push, or a dispatch started from the tag it publishes:
+  # the attestation then names the tag's own workflow as its signer.
   attest:
     name: Provenance
     needs: [build]
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_tag != ''
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+      || (github.event_name == 'workflow_dispatch' && inputs.publish_tag != ''
+      && github.ref == format('refs/tags/{0}', inputs.publish_tag))
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -324,7 +342,10 @@ jobs:
   publish:
     name: Publish
     needs: [build, pins, attest]
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_tag != ''
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+      || (github.event_name == 'workflow_dispatch' && inputs.publish_tag != ''
+      && github.ref == format('refs/tags/{0}', inputs.publish_tag))
     runs-on: ubuntu-22.04
     permissions:
       contents: write # uploads the assets to the release
@@ -335,6 +356,7 @@ jobs:
         id: tag
         env:
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           PUBLISH_TAG: ${{ inputs.publish_tag }}
         run: |
@@ -345,6 +367,10 @@ jobs:
           fi
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9._-]+)?$ ]]; then
             echo "Refusing to publish: tag '$TAG' does not look like vX.Y.Z" >&2
+            exit 1
+          fi
+          if [[ "$REF" != "refs/tags/$TAG" ]]; then
+            echo "Refusing to publish $TAG from $REF: run the workflow from the tag $TAG" >&2
             exit 1
           fi
           {
