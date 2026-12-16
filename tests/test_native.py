@@ -877,6 +877,9 @@ class _Devices:
     def name(self, index: int) -> str:
         return f"Device {index}"
 
+    def description(self, index: int) -> str:
+        return f"Card {index}"
+
     def memory(self, index: int) -> tuple[int, int]:
         return index, 2 * index
 

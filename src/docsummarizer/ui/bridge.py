@@ -569,7 +569,8 @@ class ConsoleBridge(QObject):
             on_gpu, total, reason = 0, 0, preview or ""
         else:
             return "", 0, 0, ""
-        return ("" if device is None else device.name), on_gpu, total, reason
+        label = "" if device is None else device.description or device.name
+        return label, on_gpu, total, reason
 
     def _get_compute(self) -> dict[str, object]:
         guard = self._guard_suspended()

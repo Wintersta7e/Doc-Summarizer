@@ -202,6 +202,7 @@ def gpu_plan(**overrides: object) -> ComputePlan:
     device = GpuDevice(
         index=0,
         name="Test GPU A",
+        description="",
         kind="discrete",
         vram_total=8 * 2**30,
         vram_free=7 * 2**30,

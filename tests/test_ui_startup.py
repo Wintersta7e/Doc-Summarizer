@@ -30,6 +30,7 @@ _WAIT_S = 5.0
 _GPU = hardware.GpuDevice(
     index=0,
     name="Test GPU A",
+    description="",
     kind=hardware.KIND_DISCRETE,
     vram_total=8 * 2**30,
     vram_free=6 * 2**30,

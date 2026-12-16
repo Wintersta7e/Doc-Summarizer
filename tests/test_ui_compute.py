@@ -22,8 +22,19 @@ from docsummarizer.settings import load_settings
 from docsummarizer.ui.bridge import ConsoleBridge, SummaryEngine
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
 from tests.gguf_writer import install_model
-from tests.test_load_entry import _devices, _Factory, _gpu_bridge, _Model, _record
+from tests.test_hardware import indexed_card
+from tests.test_load_entry import (
+    _GIB,
+    _bridge,
+    _devices,
+    _Factory,
+    _gpu_bridge,
+    _Model,
+    _record,
+    _with_free_ram,
+)
 from tests.test_ui_bridge import _FakeSummarizer
+from tests.test_ui_startup import _REPORT as _GPU_MACHINE
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -303,6 +314,27 @@ def test_compute_comes_from_loaded_plan(monkeypatch: pytest.MonkeyPatch) -> None
         "auto",
     )
     assert label == f"CPU · {after['threads']}T"
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize(
+    ("description", "shown"), [("Example GPU 1234", "Example GPU 1234"), ("", "Vulkan0")]
+)
+def test_compute_names_card_by_description(
+    monkeypatch: pytest.MonkeyPatch, description: str, shown: str
+) -> None:
+    """The Performance line names the user's card, not ggml's backend index.
+
+    Mutation caught: ``device`` read from the ggml name (``Vulkan0``), or an
+    empty description shown instead of falling back to the name.
+    """
+    monkeypatch.setattr(hardware, "refresh", functools.partial(_with_free_ram, 64 * _GIB))
+    machine = replace(_GPU_MACHINE, gpus=(indexed_card(description),))
+    bridge = _bridge(_Factory(), machine)
+    bridge.request_load(_record(), "acquired")
+    loaded = _compute(bridge)
+    _LOG.info("loaded=%s", loaded)
+    assert (loaded["onGpu"], loaded["device"]) == (True, shown)
 
 
 @pytest.mark.usefixtures("qapp")

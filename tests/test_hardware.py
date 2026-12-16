@@ -14,7 +14,7 @@ import struct
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, get_type_hints
+from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, final, get_type_hints
 
 import pytest
 
@@ -296,6 +296,9 @@ class _FakeDevices:
     def name(self, index: int) -> str:
         return self.devices[index][1]
 
+    def description(self, index: int) -> str:
+        return f"{self.devices[index][1]} card"
+
     def memory(self, index: int) -> tuple[int, int]:
         return self.devices[index][2], self.devices[index][3]
 
@@ -326,21 +329,18 @@ _FOUR_TYPES: list[tuple[int, str, int, int, str | None]] = [
 ]
 
 
-def test_removed_device_members_absent() -> None:
-    """Mutation caught: a `description` field or binding re-added."""
+def test_device_fields() -> None:
+    """Mutation caught: a field dropped or reordered, or ``description`` gone again."""
     assert [f.name for f in dataclasses.fields(GpuDevice)] == [
         "index",
         "name",
+        "description",
         "kind",
         "vram_total",
         "vram_free",
         "device_id",
     ]
-    assert "description" not in dir(DeviceApi)
-    source = Path(hardware.__file__).read_text(encoding="utf-8")
-    _LOG.info("hardware.py read: %s characters", len(source))
-    assert len(source) > 0
-    assert "ggml_backend_dev_description" not in source
+    assert "description" in dir(DeviceApi)
 
 
 def test_ggml_types_map_to_kinds() -> None:
@@ -350,6 +350,7 @@ def test_ggml_types_map_to_kinds() -> None:
         GpuDevice(
             index=1,
             name="Discrete Card",
+            description="Discrete Card card",
             kind=hardware.KIND_DISCRETE,
             vram_total=8 * _GIB,
             vram_free=7 * _GIB,
@@ -358,6 +359,7 @@ def test_ggml_types_map_to_kinds() -> None:
         GpuDevice(
             index=2,
             name="Integrated Graphics",
+            description="Integrated Graphics card",
             kind=hardware.KIND_INTEGRATED,
             vram_total=4 * _GIB,
             vram_free=2 * _GIB,
@@ -454,6 +456,61 @@ def test_startup_line_lists_report(
         assert part in lines[0], part
 
 
+@final
+class _IndexedCard:
+    """One discrete card that ggml names by backend index, as Vulkan does."""
+
+    def __init__(self, description: str) -> None:
+        self._description: str = description
+
+    def count(self) -> int:
+        return 1
+
+    def kind(self, index: int) -> int:
+        assert index == 0
+        return 1
+
+    def name(self, index: int) -> str:
+        assert index == 0
+        return "Vulkan0"
+
+    def description(self, index: int) -> str:
+        assert index == 0
+        return self._description
+
+    def memory(self, index: int) -> tuple[int, int]:
+        assert index == 0
+        return 6 * _GIB, 8 * _GIB
+
+    def device_id(self, index: int) -> str | None:
+        assert index == 0
+        return None
+
+
+def indexed_card(description: str) -> GpuDevice:
+    """The card as the hardware report reads it from ggml."""
+    (card,) = hardware._read_gpus(_IndexedCard(description))
+    return card
+
+
+@pytest.mark.parametrize(
+    ("description", "shown"), [("Example GPU 1234", "Example GPU 1234"), ("", "Vulkan0")]
+)
+def test_startup_line_names_card_by_description(
+    caplog: pytest.LogCaptureFixture, description: str, shown: str
+) -> None:
+    """The log names the card the user owns, not ggml's backend index.
+
+    Mutation caught: the line printing ``name`` (``Vulkan0``) over the
+    description, or an empty description printed instead of the name.
+    """
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        _ = _detect(gpu_device_count=1, device_api=_Factory(_IndexedCard(description)))
+    (line,) = [r.getMessage() for r in caplog.records if r.name == "DocSummarizer"]
+    _LOG.info("startup line: %s", line)
+    assert f"GPU 0 {shown} (discrete" in line
+
+
 class _Ref(Protocol):
     _obj: ctypes.c_size_t
 
@@ -482,6 +539,9 @@ def _fake_ggml(*, props: bool) -> tuple[SimpleNamespace, SimpleNamespace]:
     def dev_name(dev: int) -> bytes:
         return devices[dev - 1000][1]
 
+    def dev_description(dev: int) -> bytes:
+        return b"Model " + devices[dev - 1000][1]
+
     def dev_memory(dev: int, free: object, total: object) -> None:
         cast("_Ref", free)._obj.value = devices[dev - 1000][2]
         cast("_Ref", total)._obj.value = devices[dev - 1000][3]
@@ -493,6 +553,7 @@ def _fake_ggml(*, props: bool) -> tuple[SimpleNamespace, SimpleNamespace]:
     base = SimpleNamespace(
         ggml_backend_dev_type=dev_type,
         ggml_backend_dev_name=dev_name,
+        ggml_backend_dev_description=dev_description,
         ggml_backend_dev_memory=dev_memory,
     )
     if props:
@@ -529,6 +590,8 @@ def test_ggml_devices_against_fake_cdll(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert _bound(ggml, "get", "restype") is ctypes.c_void_p
     assert _bound(base, "type", "restype") is ctypes.c_int
     assert _bound(base, "name", "restype") is ctypes.c_char_p
+    assert _bound(base, "description", "argtypes") == [ctypes.c_void_p]
+    assert _bound(base, "description", "restype") is ctypes.c_char_p
     assert _bound(base, "memory", "argtypes") == [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_size_t),
@@ -538,6 +601,7 @@ def test_ggml_devices_against_fake_cdll(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert api.count() == 2
     assert [api.kind(i) for i in range(2)] == [0, 1]
     assert api.name(1) == "Card �"
+    assert api.description(1) == "Model Card �"
     assert api.memory(1) == (5, 8)
     assert api.device_id(0) is None
     assert api.device_id(1) == "0000:03:00.0"
@@ -728,6 +792,7 @@ def _gpu(
     return GpuDevice(
         index=index,
         name=f"gpu{index}",
+        description="",
         kind=kind,
         vram_total=total,
         vram_free=free,

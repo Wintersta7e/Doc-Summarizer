@@ -97,7 +97,8 @@ class GpuDevice:
 
     Attributes:
         index: ggml's device index.
-        name: The device's name.
+        name: ggml's name for the device (``Vulkan0`` on the Vulkan backend).
+        description: The card's own name, as its driver reports it.
         kind: ``KIND_DISCRETE`` or ``KIND_INTEGRATED``.
         vram_total: Bytes of device memory.
         vram_free: Bytes of device memory free when last read.
@@ -106,6 +107,7 @@ class GpuDevice:
 
     index: int
     name: str
+    description: str
     kind: str
     vram_total: int
     vram_free: int
@@ -125,6 +127,10 @@ class DeviceApi(Protocol):
 
     def name(self, index: int) -> str:
         """The device's name."""
+        ...
+
+    def description(self, index: int) -> str:
+        """The card's own name."""
         ...
 
     def memory(self, index: int) -> tuple[int, int]:
@@ -167,6 +173,8 @@ class _GgmlDevices:
         base.ggml_backend_dev_type.restype = ctypes.c_int
         base.ggml_backend_dev_name.argtypes = [ctypes.c_void_p]
         base.ggml_backend_dev_name.restype = ctypes.c_char_p
+        base.ggml_backend_dev_description.argtypes = [ctypes.c_void_p]
+        base.ggml_backend_dev_description.restype = ctypes.c_char_p
         base.ggml_backend_dev_memory.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_size_t),
@@ -192,6 +200,10 @@ class _GgmlDevices:
 
     def name(self, index: int) -> str:
         raw = cast("bytes | None", self._base.ggml_backend_dev_name(self._device(index)))
+        return _decode(raw or b"")
+
+    def description(self, index: int) -> str:
+        raw = cast("bytes | None", self._base.ggml_backend_dev_description(self._device(index)))
         return _decode(raw or b"")
 
     def memory(self, index: int) -> tuple[int, int]:
@@ -444,6 +456,7 @@ def _read_gpus(api: DeviceApi) -> tuple[GpuDevice, ...]:
             GpuDevice(
                 index=index,
                 name=api.name(index),
+                description=api.description(index),
                 kind=kind,
                 vram_total=total,
                 vram_free=free,
@@ -455,7 +468,8 @@ def _read_gpus(api: DeviceApi) -> tuple[GpuDevice, ...]:
 
 def _startup_line(report: HardwareReport) -> str:
     gpus = "; ".join(
-        f"GPU {g.index} {g.name} ({g.kind}, {g.vram_total} B total, {g.vram_free} B free)"
+        f"GPU {g.index} {g.description or g.name} ({g.kind}, "
+        f"{g.vram_total} B total, {g.vram_free} B free)"
         for g in report.gpus
     )
     return (
