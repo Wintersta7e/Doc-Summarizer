@@ -8,24 +8,58 @@ own child process, through the stand-in package the selector hands over.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+import threading
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from docsummarizer import hardware
 from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.hardware import LLAMA_SPLIT_MODE_NONE
-from docsummarizer.model_manager import Summarizer, summarizer_factory
+from docsummarizer.model_manager import (
+    SUMMARY_TYPE_BRIEF,
+    SUMMARY_TYPE_STRUCTURED,
+    Summarizer,
+    summarizer_factory,
+)
 from docsummarizer.non_thinking import NonThinkingFormatter
-from tests.fake_llama import FakeHandler, cpu_plan, gpu_plan, make_facts, make_record
+from docsummarizer.paths import app_data_dir
+from tests.fake_llama import (
+    REPLY,
+    FakeHandler,
+    cpu_plan,
+    gpu_plan,
+    make_facts,
+    make_record,
+    shell,
+)
+from tests.pipeline_fakes import (
+    STRUCTURED_CT_REPLY,
+    STRUCTURED_REPLY,
+    ScriptLLM,
+    consolidate,
+    long_document,
+)
 from tests.render_fakes import SHAPES, Jinja2ChatFormatter, Prompt
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
     from docsummarizer.hardware import ComputePlan
+    from docsummarizer.model_manager import StructuredSummary
     from tests.fake_llama import FakeLlama, FakeLlamaPackage
+    from tests.pipeline_fakes import Respond
 
 _LOG = logging.getLogger(__name__)
+
+# The warm-up's prompt length and output budget.
+_WARM_UP_PROMPT_TOKENS = 580
+_WARM_UP_MAX_TOKENS = 2
+_THREADS = 6
+_TEXT = "The river mill ground barley all week."
+# Small enough that ``long_document`` is cut into several parts.
+_MULTI_PART_N_CTX = 4096
 
 _SYSTEM = "SYSTEM-TURN"
 _USER = "USER-TURN"
@@ -125,3 +159,170 @@ def test_llama_receives_every_plan_field(
         assert triple == (0, 0, -1)
     assert summarizer.plan is plan
     assert "GPU offload enabled" not in caplog.text
+
+
+def _kinds(package: FakeLlamaPackage) -> list[object]:
+    return [event[0] for event in package.events]
+
+
+def _load(package: FakeLlamaPackage, tmp_path: Path, plan: ComputePlan) -> Summarizer:
+    loaded = hardware.build_summarizer(
+        summarizer_factory,
+        make_record(tmp_path / "m.gguf", make_facts()),
+        n_ctx=8192,
+        plan=plan,
+        allow_fallback=False,
+        on_preparing=lambda: package.events.append(("preparing",)),
+        plan_cpu=cpu_plan,
+        ceiling=None,
+    )
+    return loaded.summarizer
+
+
+def test_gpu_build_warms_up_once(fake_llama: FakeLlamaPackage, tmp_path: Path) -> None:
+    """A GPU build announces the warm-up, runs one short fixed prompt, then clears the context.
+
+    Catches a warm-up before ``on_preparing``, a missing ``reset()``, and a
+    prompt that is not the same fixed text on every build.
+    """
+    prompts: list[object] = []
+    for _ in range(2):
+        fake_llama.events.clear()
+        _ = _load(fake_llama, tmp_path, gpu_plan())
+        assert _kinds(fake_llama) == ["Llama", "preparing", "completion", "reset"]
+        ((_, prompt, max_tokens),) = fake_llama.named("completion")
+        assert isinstance(prompt, list)
+        ids = cast("list[int]", prompt)
+        assert (len(ids), max_tokens) == (_WARM_UP_PROMPT_TOKENS, _WARM_UP_MAX_TOKENS)
+        prompts.append(ids)
+    assert prompts[0] == prompts[1]
+
+
+def test_cpu_build_never_warms(fake_llama: FakeLlamaPackage, tmp_path: Path) -> None:
+    """A CPU build has no kernels to compile: no preparing notice, no completion, no reset.
+
+    Catches a warm-up run on every build, whatever the device.
+    """
+    summarizer = _load(fake_llama, tmp_path, cpu_plan())
+    assert _kinds(fake_llama) == ["Llama"]
+
+    summarizer.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        summarizer.warm_up()
+
+
+def test_set_threads_applies_at_next_request(fake_llama: FakeLlamaPackage, tmp_path: Path) -> None:
+    """A thread change is set once, by the thread running the next request, before its first call.
+
+    Catches a set-threads call on the calling thread, one after the first
+    completion, and one repeated on every later request.
+    """
+    summarizer = _build(tmp_path, cpu_plan())
+    summarizer.set_threads(_THREADS)
+    assert fake_llama.named("set_threads") == []
+
+    results: list[str] = []
+    worker = threading.Thread(
+        target=lambda: results.append(summarizer.summarize(_TEXT, SUMMARY_TYPE_BRIEF))
+    )
+    worker.start()
+    worker.join()
+    assert results == [REPLY]
+    kinds = _kinds(fake_llama)
+    assert kinds.index("set_threads") < kinds.index("chat")
+    ((_, n, n_batch, ident),) = fake_llama.named("set_threads")
+    assert (n, n_batch) == (_THREADS, _THREADS)
+    assert ident == worker.ident
+    assert ident != threading.get_ident()
+
+    _ = summarizer.summarize(_TEXT, SUMMARY_TYPE_BRIEF)
+    assert len(fake_llama.named("set_threads")) == 1
+
+
+def test_set_threads_without_the_binding_warns_once(
+    fake_llama: FakeLlamaPackage, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A build that cannot change threads live says so once, and the request still runs.
+
+    Catches a crash on such a build, and a pending count never cleared, which
+    would warn on every request.
+    """
+    summarizer = _build(tmp_path, cpu_plan())
+    delattr(fake_llama.llama_cpp, "llama_set_n_threads")
+    summarizer.set_threads(_THREADS)
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        for _ in range(2):
+            assert summarizer.summarize(_TEXT, SUMMARY_TYPE_BRIEF) == REPLY
+    assert caplog.text.count(f"threads not set to {_THREADS}") == 1
+    assert "threads set to" not in caplog.text
+
+
+def _markers() -> list[Path]:
+    return sorted(app_data_dir("config").glob("gpu-inflight-*.json"))
+
+
+def _structured(respond: Respond, plan: ComputePlan) -> StructuredSummary:
+    summarizer = shell(ScriptLLM(respond), _MULTI_PART_N_CTX, plan=plan)
+    return summarizer.summarize_structured(long_document(), SUMMARY_TYPE_STRUCTURED)
+
+
+def test_gpu_request_leaves_no_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A GPU request holds one crash marker across all its model calls, then removes it.
+
+    Catches a guard per model call (one marker written per call), a missing
+    guard (a call that sees no marker), and a CPU request that writes one.
+    """
+    written: list[str] = []
+    write = hardware.write_json_atomic
+
+    def spy(path: Path, payload: Mapping[str, object]) -> None:
+        written.append(path.name)
+        write(path, payload)
+
+    monkeypatch.setattr(hardware, "write_json_atomic", spy)
+    seen: list[int] = []
+    respond = consolidate(STRUCTURED_REPLY, STRUCTURED_CT_REPLY)
+
+    def counting(
+        index: int, messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]
+    ) -> str:
+        seen.append(len(_markers()))
+        return respond(index, messages, kwargs)
+
+    for plan, markers in ((gpu_plan(), 1), (cpu_plan(), 0)):
+        seen.clear()
+        written.clear()
+        result = _structured(counting, plan)
+        assert result.parts_total > 1
+        assert len(seen) > result.parts_total
+        assert set(seen) == {markers}
+        assert len(written) == markers
+        assert _markers() == []
+
+
+@pytest.mark.parametrize("plan", [cpu_plan(), gpu_plan()], ids=["cpu", "gpu"])
+def test_gpu_fatal_part_error_fails_request(plan: ComputePlan) -> None:
+    """A fatal decode error in one part fails the request; a full context fails only that part.
+
+    Catches a fatal error counted as one failed part (the request goes on
+    feeding a dead context), and every decode error re-raised.
+    """
+    respond = consolidate(STRUCTURED_REPLY, STRUCTURED_CT_REPLY)
+
+    def failing_second_part(code: int) -> Respond:
+        def answer(
+            index: int, messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]
+        ) -> str:
+            if index == 1:
+                msg = f"llama_decode returned {code}"
+                raise RuntimeError(msg)
+            return respond(index, messages, kwargs)
+
+        return answer
+
+    with pytest.raises(RuntimeError, match="llama_decode returned -3"):
+        _ = _structured(failing_second_part(-3), plan)
+    assert _markers() == []
+
+    result = _structured(failing_second_part(1), plan)
+    assert (result.parts_failed, result.degraded_reason) == (1, None)

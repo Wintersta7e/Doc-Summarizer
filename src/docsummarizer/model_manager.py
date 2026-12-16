@@ -34,7 +34,12 @@ from typing_extensions import override
 from docsummarizer import language as _language_detection
 from docsummarizer import native
 from docsummarizer.gguf import N_CTX_FLOOR, GgufFacts, IncompatibleModelError, inspect_gguf
-from docsummarizer.hardware import LLAMA_SPLIT_MODE_NONE, ComputePlan
+from docsummarizer.hardware import (
+    LLAMA_SPLIT_MODE_NONE,
+    ComputePlan,
+    gpu_call_guard,
+    is_gpu_fatal_decode,
+)
 from docsummarizer.logger import (
     get_logger,
     get_memory_usage_mb,
@@ -186,6 +191,14 @@ class _LlamaCpp(Protocol):
 
     def llama_supports_gpu_offload(self) -> bool:
         """Whether this build can offload layers to a GPU."""
+        ...
+
+
+class _WarmUpModel(Protocol):
+    """``llama_cpp.Llama``'s raw completion, which only the warm-up calls."""
+
+    def create_completion(self, *, prompt: list[int], max_tokens: int) -> object:
+        """Complete a prompt given as token ids."""
         ...
 
 
@@ -415,6 +428,11 @@ def local_n_ctx(trained_ctx: int | None) -> int:
 
 _CLOSED_MESSAGE = "Summarizer has been closed; create a new instance."
 _BUSY_MESSAGE = "A summary request is already running on this summarizer."
+
+# The warm-up's fixed, content-free prompt: long enough that the GPU compiles
+# the kernels a real prompt batch uses, so the first summary does not pay that.
+_WARM_UP_TOKENS = 580
+_WARM_UP_TEXT = b" a" * 640
 
 _SYSTEM_PROMPT = (
     "You are a precise document-summarization assistant. Produce only the "
@@ -1779,6 +1797,8 @@ class Summarizer:
 
     # The open request; a class default so every instance starts without one.
     _request: _Request | None = None
+    # A thread count set since the last request began; the next one applies it.
+    _pending_threads: int | None = None
 
     def __init__(
         self, model_path: Path, *, facts: GgufFacts, n_ctx: int, plan: ComputePlan
@@ -1845,6 +1865,41 @@ class Summarizer:
         # owns the callback pointer. These are cleared after each completion.
         self._llama_abort_callback: object | None = None
         self._llama_abort_callback_user_data: ctypes.c_void_p | None = None
+
+    def warm_up(self) -> None:
+        """Run one short completion of a fixed prompt, then clear the context.
+
+        A GPU compiles its kernels on first use; paying that here keeps it out
+        of the first summary. The prompt is fixed, never document text.
+
+        Raises:
+            RuntimeError: The summarizer is closed.
+        """
+        llm = self.llm
+        if llm is None:
+            raise RuntimeError(_CLOSED_MESSAGE)
+        tokens = llm.tokenize(_WARM_UP_TEXT, add_bos=False)[:_WARM_UP_TOKENS]
+        # Through ``object``: the chat protocol does not declare the raw completion.
+        _ = cast("_WarmUpModel", cast("object", llm)).create_completion(prompt=tokens, max_tokens=2)
+        llm.reset()
+
+    def set_threads(self, n: int) -> None:
+        """Use ``n`` threads from the next request on, with no reload; safe from any thread."""
+        self._pending_threads = n
+
+    def _apply_pending_threads(self) -> None:
+        """Set a thread count changed since the last request, on the thread running this one."""
+        n = self._pending_threads
+        if n is None:
+            return
+        self._pending_threads = None
+        set_n_threads = _binding(self._llama.llama_cpp, "llama_set_n_threads")
+        ctx = self._llama_context()
+        if set_n_threads is None or ctx is None:
+            log_warning(f"threads not set to {n}: this build cannot change them live")
+            return
+        _ = set_n_threads(ctx, n, n)
+        log_info(f"threads set to {n}")
 
     def _llama_context(self) -> object | None:
         """Return the low-level llama_context pointer, if this backend exposes it."""
@@ -2148,6 +2203,7 @@ class Summarizer:
         """The one request both entry points run; ``req`` holds the caller's options.
 
         Before the first model call, in order: the language is resolved once,
+        a GPU plan's crash marker is written, a pending thread count is set,
         the text is stripped and cut into parts, the seed rule is applied, and
         the request's stats are opened. The one handler below attaches a
         stopped run's counts to the cancellation and re-raises it; every exit
@@ -2165,18 +2221,22 @@ class Summarizer:
         self._request = req
         result: StructuredSummary | None = None
         try:
-            stripped = text.strip()
-            tokens = self._count_tokens(stripped)
-            req.point_count = detailed_point_count(tokens)
-            parts = self._cut(stripped, summary_type, tokens, req.point_count)
-            req.parts_total = len(parts)
-            req.steps = 1 if len(parts) == 1 else len(parts) + 1
-            if req.seed == 0:
-                llm.reset()
-            # Opened after the reset: re-reading the cold cache is the request's
-            # cost, the reset itself is not.
-            req.stats = _RunStatsAccumulator()
-            result = self._run_steps(req, stripped, summary_type, parts)
+            # One crash marker for the whole request, however many model calls
+            # it makes: a marker left behind means this request died mid-call.
+            with gpu_call_guard(self.plan):
+                self._apply_pending_threads()
+                stripped = text.strip()
+                tokens = self._count_tokens(stripped)
+                req.point_count = detailed_point_count(tokens)
+                parts = self._cut(stripped, summary_type, tokens, req.point_count)
+                req.parts_total = len(parts)
+                req.steps = 1 if len(parts) == 1 else len(parts) + 1
+                if req.seed == 0:
+                    llm.reset()
+                # Opened after the reset: re-reading the cold cache is the request's
+                # cost, the reset itself is not.
+                req.stats = _RunStatsAccumulator()
+                result = self._run_steps(req, stripped, summary_type, parts)
         except SummarizationCancelledError as exc:
             exc.result = CancelledRun(
                 language=req.language,
@@ -2500,6 +2560,8 @@ class Summarizer:
         except SummarizationCancelledError:
             raise  # a clean stop must not fall back to more inference
         except Exception as exc:
+            if is_gpu_fatal_decode(exc):
+                raise  # a dead GPU context fails the request, not just this part
             # The class only: an exception's message can carry document text.
             return _Unusable("error", f"error: {type(exc).__name__}")
         parsed = parse_structured_json(raw)

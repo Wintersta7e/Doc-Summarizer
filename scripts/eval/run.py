@@ -1921,6 +1921,8 @@ def replay_summarizer(llm: ReplayLlama, n_ctx: int) -> Summarizer:
     summarizer = object.__new__(Summarizer)
     summarizer.llm = llm
     summarizer.n_ctx = n_ctx
+    # A CPU plan: a replay touches no device, so it writes no crash marker.
+    summarizer.plan = _build_plan(0, None)
     return summarizer
 
 
