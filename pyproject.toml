@@ -504,7 +504,13 @@ also_copy = [
 # Left out of mutant runs: the deselected tests read the package's source text,
 # which in the mutated copy holds every mutant; the release claims read the git
 # index, which the untracked copy is not in. None of them runs the package's code.
+# The timeout: mutmut's stats run records every call a test makes, which slows
+# the 2**20-token walk in test_gguf 6.6x (16 s plain, 104 s in stats mode, one
+# core): too close to the 120 s that holds the plain suite on a slower core. A
+# hung mutant is still caught by mutmut's own per-mutant limit, which it sizes
+# from each test's measured time.
 pytest_add_cli_args = [
+    "--timeout=600",
     "--deselect=tests/test_model_manager.py::test_no_character_ratio_speed_log",
     "--deselect=tests/test_acquisition_transfer.py::test_no_tls_bypass",
     "--deselect=tests/test_gguf.py::test_gguf_imports_stdlib_only",
