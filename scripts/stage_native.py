@@ -203,7 +203,8 @@ def _pe_needed(data: bytes, _name: str) -> list[str]:
     return pe_imports(data)
 
 
-def _sha256(path: Path) -> str:
+def sha256_file(path: Path) -> str:
+    """The hex sha256 of the file at ``path``, read in chunks."""
     digest = hashlib.sha256()
     with path.open("rb") as source:
         while chunk := source.read(_CHUNK):
@@ -215,7 +216,7 @@ def _problem(path: Path, artifact: Artifact) -> str | None:
     size = path.stat().st_size
     if size != artifact.size:
         return f"{artifact.filename} is {size} bytes, the manifest says {artifact.size}"
-    digest = _sha256(path)
+    digest = sha256_file(path)
     if digest != artifact.sha256:
         return f"{artifact.filename} has sha256 {digest}, the manifest says {artifact.sha256}"
     return None
@@ -426,7 +427,7 @@ def stage(
     staged = [path for set_name, files in sets.items() for path in _write_set(out, set_name, files)]
     _ = (out / VERSION_RECORD).write_text(pin + "\n", encoding="utf-8")
     for path in staged:
-        print(f"{path.parent.name}/{path.name}  {_sha256(path)}  {path.stat().st_size}")
+        print(f"{path.parent.name}/{path.name}  {sha256_file(path)}  {path.stat().st_size}")
     print(f"staged files: {len(staged)}")
     return staged
 

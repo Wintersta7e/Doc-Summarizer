@@ -203,7 +203,7 @@ extend-ignore-names = [
     # 457 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 197 hits: an assert compares against the literal the behaviour must
+    # 199 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
     # 217 hits: white-box tests of module-private helpers and bridge state;
@@ -223,6 +223,7 @@ extend-ignore-names = [
 # S310: 1 hit, urlopen on the manifest's fixed release URLs (file: URLs in tests).
 # S603: 1 hit, pip wheel on the verified sdist.
 "scripts/stage_native.py" = ["S310", "S603"]
+"scripts/release_gate.py" = ["S603"]  # 2 hits: objdump on the staged libraries, pip freeze
 "tests/test_eval_runner.py" = ["S603"]  # 1 hit
 "tests/test_check_commits.py" = ["S603"]  # 1 hit: git in a throwaway repository
 "tests/test_mutation_script.py" = ["S603"]  # 1 hit: git in a throwaway repository
@@ -404,9 +405,10 @@ ancestors = ["docsummarizer"]
 # deptry: every import declared, every declared dependency used
 # --------------------------------------------------------------------------- #
 [tool.deptry]
-# scripts/ is on the path of the scripts and the tests, so check.py and the
-# eval package import as top-level `check` and `eval`.
-known_first_party = ["docsummarizer", "check", "eval"]
+# scripts/ is on the path of the scripts and the tests, so check.py, the eval
+# package and the staging script import as top-level `check`, `eval` and
+# `stage_native`.
+known_first_party = ["docsummarizer", "check", "eval", "stage_native"]
 # The gate tools in the dev extra are run, never imported.
 optional_dependencies_dev_groups = ["dev"]
 
