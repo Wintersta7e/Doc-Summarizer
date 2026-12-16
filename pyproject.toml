@@ -202,7 +202,7 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 453 hits: a test's name states the behaviour it checks; a docstring that
+    # 454 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
     # 216 hits: an assert compares against the literal the behaviour must
