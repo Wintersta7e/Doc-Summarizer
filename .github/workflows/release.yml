@@ -3,8 +3,9 @@ name: Release
 # A tag push builds both assets, gates them and publishes them to the release
 # created beforehand. A manual run with publish_tag does the same for that
 # existing tag; a manual run without it is a dry run of the selected ref: every
-# build and gate, no upload. One job publishes, after both builds and the pin
-# check pass, so the release gets both assets or neither.
+# build and gate, no upload. One job publishes, after both builds, the pin
+# check and the provenance attestation pass, so the release gets both assets or
+# neither, with their checksums and SBOMs.
 on:
   push:
     tags: ['v*']
@@ -28,6 +29,9 @@ env:
   SDE_URL: https://downloadmirror.intel.com/934942/sde-external-10.17.0-2026-12-02-lin.tar.xz
   SDE_SHA256: 3e09681a4580a9385fb9446b949797ac2a36478aa0af6486ccab96481361035c
   SDE_DIR: sde-external-10.17.0-2026-12-02-lin
+  # syft writes each asset's SBOM; each leg's archive sha256 sits in the matrix
+  # and matches syft's published checksums file for this version.
+  SYFT_VERSION: 1.57.2
 
 defaults:
   run:
@@ -49,10 +53,14 @@ jobs:
             os_label: linux-x64
             artifact_path: dist/DocSummarizer
             asset_suffix: linux-x64
+            syft_archive: syft_1.57.2_linux_amd64.tar.gz
+            syft_sha256: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
           - os: windows-2022
             os_label: windows-x64
             artifact_path: dist/DocSummarizer.exe
             asset_suffix: windows-x64.exe
+            syft_archive: syft_1.57.2_windows_amd64.zip
+            syft_sha256: 0a10e03ffd124c304fd7e7491262dba2e5f68eb12378b106d7525146675b2e3a
 
     steps:
       # Bash on both legs: PowerShell would read $ImageOS as its own variable.
@@ -197,6 +205,21 @@ jobs:
           ASSET: ${{ matrix.artifact_path }}
         run: python scripts/check_binary.py "$ASSET"
 
+      - name: Install syft
+        env:
+          ARCHIVE: ${{ matrix.syft_archive }}
+          ARCHIVE_SHA256: ${{ matrix.syft_sha256 }}
+        run: |
+          mkdir -p build/syft
+          curl -fsSL --retry 3 -o "build/syft/$ARCHIVE" \
+            "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/${ARCHIVE}"
+          echo "$ARCHIVE_SHA256  build/syft/$ARCHIVE" | sha256sum --check --strict
+          if [[ "$ARCHIVE" == *.zip ]]; then
+            python -m zipfile -e "build/syft/$ARCHIVE" build/syft
+          else
+            tar -xzf "build/syft/$ARCHIVE" -C build/syft
+          fi
+
       - name: Stage the asset and its licence notices
         env:
           TAG: ${{ steps.tag.outputs.tag }}
@@ -208,6 +231,24 @@ jobs:
           DEST="staging/DocSummarizer-${TAG}-${SUFFIX}"
           cp "$ASSET" "$DEST"
           cp build/THIRD_PARTY_NOTICES.txt "staging/THIRD_PARTY_NOTICES-${OS_LABEL}.txt"
+          ls -l staging
+
+      # The SBOM lists the Python environment the asset was built from, which
+      # holds every package PyInstaller bundled.
+      - name: Write the SBOM
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          SUFFIX: ${{ matrix.asset_suffix }}
+          SYFT_CHECK_FOR_APP_UPDATE: 'false'
+        run: |
+          SYFT=build/syft/syft
+          if [[ -f "$SYFT.exe" ]]; then
+            SYFT="$SYFT.exe"
+          fi
+          SITE="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          "$SYFT" scan --from dir "$SITE" -q \
+            --source-name "DocSummarizer-${TAG}-${SUFFIX}" --source-version "$TAG" \
+            -o "spdx-json=staging/DocSummarizer-${TAG}-${SUFFIX}.spdx.json"
           ls -l staging
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -256,9 +297,33 @@ jobs:
       - name: G10 catalog pins against the hub
         run: python scripts/release_gate.py g10
 
+  # Signs build provenance for both binaries. The only job holding an OIDC
+  # token; publish waits for it, so no asset ships without its attestation.
+  attest:
+    name: Provenance
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_tag != ''
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      id-token: write # signs the attestation with the workflow's identity
+      attestations: write # stores the attestation on the repository
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: staging
+          merge-multiple: true
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            staging/DocSummarizer-*-linux-x64
+            staging/DocSummarizer-*-windows-x64.exe
+
   publish:
     name: Publish
-    needs: [build, pins]
+    needs: [build, pins, attest]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_tag != ''
     runs-on: ubuntu-22.04
     permissions:
@@ -313,13 +378,25 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
         run: gh release view "$TAG" --json tagName
 
-      - name: Upload both assets and their licence notices
+      # Bare file names, so `sha256sum -c SHA256SUMS` runs beside the downloads.
+      - name: Write the checksums
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          cd staging
+          sha256sum "DocSummarizer-${TAG}-linux-x64" "DocSummarizer-${TAG}-windows-x64.exe" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload both assets, their checksums, SBOMs and licence notices
         env:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           gh release upload "$TAG" \
             "staging/DocSummarizer-${TAG}-linux-x64" \
             "staging/DocSummarizer-${TAG}-windows-x64.exe" \
+            staging/SHA256SUMS \
+            "staging/DocSummarizer-${TAG}-linux-x64.spdx.json" \
+            "staging/DocSummarizer-${TAG}-windows-x64.exe.spdx.json" \
             staging/THIRD_PARTY_NOTICES-linux-x64.txt \
             staging/THIRD_PARTY_NOTICES-windows-x64.txt \
             --clobber
@@ -331,5 +408,8 @@ jobs:
           python scripts/release_gate.py g9 --tag "$TAG" \
             --asset "staging/DocSummarizer-${TAG}-linux-x64" \
             --asset "staging/DocSummarizer-${TAG}-windows-x64.exe" \
+            --asset staging/SHA256SUMS \
+            --asset "staging/DocSummarizer-${TAG}-linux-x64.spdx.json" \
+            --asset "staging/DocSummarizer-${TAG}-windows-x64.exe.spdx.json" \
             --asset staging/THIRD_PARTY_NOTICES-linux-x64.txt \
             --asset staging/THIRD_PARTY_NOTICES-windows-x64.txt

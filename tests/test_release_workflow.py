@@ -33,6 +33,12 @@ _PINNED_USES = re.compile(r"^\s*(?:-\s+)?uses:\s+[\w.-]+/[\w./-]+@[0-9a-f]{40} #
 _PYTHON = re.compile(r"^3\.12\.\d+$")
 _RELEASE_UPLOAD = "gh release upload"
 _NOTICES = ("THIRD_PARTY_NOTICES-linux-x64.txt", "THIRD_PARTY_NOTICES-windows-x64.txt")
+_CI_WORKFLOW = _REPO / ".github" / "workflows" / "ci.yml"
+_README = _REPO / "README.md"
+_BINARIES = ("DocSummarizer-${TAG}-linux-x64", "DocSummarizer-${TAG}-windows-x64.exe")
+_SBOMS = tuple(f"{binary}.spdx.json" for binary in _BINARIES)
+_ATTEST_PERMISSIONS = {"contents": "read", "id-token": "write", "attestations": "write"}
+_ATTEST_ACTION = re.compile(r"^actions/attest-build-provenance@[0-9a-f]{40}$")
 # What each build step runs, in the order the build must run it; the last is the
 # artifact upload, so every gate and the binary check come before it.
 _BUILD_ORDER = (
@@ -194,7 +200,11 @@ def _permission_problems(data: Node, jobs: dict[str, Node]) -> list[str]:
     if data.get("permissions") != {}:
         problems.append(f"top-level permissions {data.get('permissions')!r}, expected {{}}")
     for name, job in jobs.items():
-        want = {"contents": "write" if name == "publish" else "read"}
+        want = (
+            _ATTEST_PERMISSIONS
+            if name == "attest"
+            else {"contents": "write" if name == "publish" else "read"}
+        )
         if job.get("permissions") != want:
             problems.append(f"{name}: permissions {job.get('permissions')!r}, expected {want!r}")
     return problems
@@ -328,3 +338,190 @@ def test_release_lock_contract() -> None:
     _LOG.info("runtime jinja2 %s, locked %s", floor, locked)
     assert locked
     assert all(floor.contains(version) for version in locked)
+
+
+def _workflow(path: Path) -> dict[str, Node]:
+    data = _obj(yaml.safe_load(path.read_text(encoding="utf-8")))
+    return {str(name): _obj(job) for name, job in _obj(data.get("jobs")).items()}
+
+
+def _texts(job: Node) -> list[str]:
+    """Each step's script, or the action it uses."""
+    return [_text(step.get("run")) or _text(step.get("uses")) for step in _steps(job)]
+
+
+def _first(texts: list[str], marker: str) -> int | None:
+    return next((i for i, text in enumerate(texts) if marker in text), None)
+
+
+def _checksum_problems(publish: list[str]) -> list[str]:
+    sums = _first(publish, "> SHA256SUMS")
+    upload = _first(publish, _RELEASE_UPLOAD)
+    if sums is None or upload is None:
+        return [f"publish: SHA256SUMS written at step {sums}, release upload at step {upload}"]
+    problems: list[str] = []
+    if sums > upload:
+        problems.append("publish: SHA256SUMS is written after the upload")
+    line = next(line for line in publish[sums].splitlines() if "> SHA256SUMS" in line)
+    names = [part.strip('"') for part in line.split("> SHA256SUMS")[0].split()[1:]]
+    if "cd staging" not in publish[sums] or not line.lstrip().startswith("sha256sum "):
+        problems.append(f"publish: SHA256SUMS is not sha256sum run inside staging: {line.strip()}")
+    if sorted(names) != sorted(_BINARIES):
+        problems.append(f"publish: SHA256SUMS covers {names}, expected {list(_BINARIES)}")
+    g9 = publish[_first(publish, "release_gate.py g9") or 0]
+    for name in ("SHA256SUMS", *_SBOMS):
+        if f"staging/{name}" not in publish[upload]:
+            problems.append(f"publish's upload does not name {name}")
+        if f"staging/{name}" not in g9:
+            problems.append(f"G9 does not check {name}")
+    return problems
+
+
+def _sbom_problems(build: list[str]) -> list[str]:
+    verify = next(
+        (i for i, text in enumerate(build) if "sha256sum --check" in text and "syft" in text), None
+    )
+    sbom = _first(build, "spdx-json=")
+    staged = _first(build, "mkdir -p staging")
+    artifact = _first(build, "actions/upload-artifact@")
+    order = [verify, staged, sbom, artifact]
+    if None in order or order != sorted(i for i in order if i is not None):
+        return [f"build: syft verified, staging, SBOM, artifact at steps {order}"]
+    target = "staging/DocSummarizer-${TAG}-${SUFFIX}.spdx.json"
+    if "syft" not in build[sbom or 0] or target not in build[sbom or 0]:
+        return [f"build: the SBOM step does not run syft into {target}"]
+    return []
+
+
+def test_release_ships_checksums_and_sboms() -> None:
+    """A downloader can check each asset: SHA256SUMS over both binaries, an SPDX SBOM per binary.
+
+    Checked: ``publish`` writes ``SHA256SUMS`` with ``sha256sum`` inside ``staging``
+    (bare names) over exactly the two binaries, before its one release upload,
+    which names it and both SBOMs, and G9 checks all three; ``build`` verifies
+    syft's archive by sha256 before running it, and writes the SBOM into
+    ``staging`` before the artifact upload.
+    Mutation: dropping ``SHA256SUMS`` from the upload, or the SBOM step, fails it.
+    """
+    jobs = _workflow(_WORKFLOW)
+    publish = _texts(jobs.get("publish", {}))
+    build = _texts(jobs.get("build", {}))
+    _LOG.info("publish steps: %d, build steps: %d", len(publish), len(build))
+    assert publish
+    assert build
+    assert [*_checksum_problems(publish), *_sbom_problems(build)] == []
+
+
+def test_attest_job_contract() -> None:
+    """Build provenance is signed in its own job, the only one holding an OIDC token.
+
+    Checked: ``attest`` needs ``build``, runs under ``publish``'s condition, holds
+    exactly ``contents: read``, ``id-token: write`` and ``attestations: write``,
+    attests both binaries with the commit-pinned provenance action; ``publish``
+    waits for it, so no asset is published without its attestation; no other job
+    gets ``id-token``.
+    Mutation: granting ``id-token: write`` to ``publish`` fails it.
+    """
+    jobs = _workflow(_WORKFLOW)
+    attest = jobs.get("attest", {})
+    publish = jobs.get("publish", {})
+    problems: list[str] = []
+    if attest.get("permissions") != _ATTEST_PERMISSIONS:
+        problems.append(f"attest: permissions {attest.get('permissions')!r}")
+    if "build" not in _seq(attest.get("needs")):
+        problems.append(f"attest needs {attest.get('needs')!r}, expected build")
+    if "attest" not in _seq(publish.get("needs")):
+        problems.append(f"publish needs {publish.get('needs')!r}, expected attest among them")
+    if not publish.get("if") or attest.get("if") != publish.get("if"):
+        problems.append(f"attest.if {attest.get('if')!r} is not publish's {publish.get('if')!r}")
+    steps = [step for step in _steps(attest) if _ATTEST_ACTION.match(_text(step.get("uses")))]
+    paths = {
+        line.strip()
+        for step in steps
+        for line in _text(_obj(step.get("with")).get("subject-path")).splitlines()
+        if line.strip()
+    }
+    expected = {"staging/DocSummarizer-*-linux-x64", "staging/DocSummarizer-*-windows-x64.exe"}
+    if len(steps) != 1 or paths != expected:
+        problems.append(f"attest: {len(steps)} provenance steps over {sorted(paths)}")
+    problems.extend(
+        f"{name} holds id-token"
+        for name, job in jobs.items()
+        if name != "attest" and "id-token" in _obj(job.get("permissions"))
+    )
+    _LOG.info("jobs scanned: %d", len(jobs))
+    assert problems == []
+
+
+def test_every_action_is_pinned_to_a_commit() -> None:
+    """Both workflows run each action at a full commit SHA, its version in a comment.
+
+    Mutation: replacing one SHA by its tag fails it.
+    """
+    uses = [
+        (path.name, number, line.strip())
+        for path in (_WORKFLOW, _CI_WORKFLOW)
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if "uses:" in line
+    ]
+    _LOG.info("uses lines: %d", len(uses))
+    assert uses
+    assert [use for use in uses if not _PINNED_USES.match(use[2])] == []
+
+
+def test_ci_binary_builds_from_the_release_lock() -> None:
+    """CI's binary is built from the same hash-locked install as the release's.
+
+    Checked: staging, the locked install, the verified CPU wheel, the package
+    without dependencies, PyInstaller and the binary check, in that order; no
+    ``uv sync``; every install hashed or dependency-free; checkout and
+    setup-python as the release sets them.
+    Mutation: restoring ``uv sync --extra gui --extra runtime`` fails it.
+    """
+    build = _workflow(_CI_WORKFLOW).get("build", {})
+    texts = _texts(build)
+    _LOG.info("ci build steps: %d", len(texts))
+    assert texts
+    markers = (
+        "stage_native.py",
+        "--require-hashes -r release-requirements.txt",
+        "--print-wheel cpu",
+        "--no-deps -e .",
+        "pyinstaller --noconfirm DocSummarizer.spec",
+        "check_binary.py",
+    )
+    found = [_first(texts, marker) for marker in markers]
+    pairs = list(zip(markers, found, strict=True))
+    problems = [f"no step runs {marker!r}" for marker, i in pairs if i is None]
+    if None not in found and found != sorted(i for i in found if i is not None):
+        problems.append(f"steps out of order: {pairs}")
+    problems.extend(f"step runs uv sync: {text}" for text in texts if "uv sync" in text)
+    problems.extend(_step_problems({"build": build}))
+    assert problems == []
+
+
+def test_readme_tells_how_to_verify_a_download() -> None:
+    """README's "Verify a download" names the checksums, the attestation check and the SBOMs."""
+    text = _README.read_text(encoding="utf-8")
+    heading = re.search(r"^(#+) Verify a download$", text, re.MULTILINE)
+    assert heading, "README has no 'Verify a download' section"
+    lines: list[str] = []
+    fenced = False
+    for line in text[heading.end() :].splitlines():
+        fenced ^= line.startswith("```")
+        if not fenced and re.match(rf"#{{1,{len(heading[1])}}} ", line):
+            break
+        lines.append(line)
+    section = "\n".join(lines)
+    repo = re.search(r"github\.com/([\w.-]+/[\w.-]+)/releases", text)
+    assert repo, "README links no releases page"
+    required = (
+        "sha256sum -c SHA256SUMS",
+        "Get-FileHash",
+        f"gh attestation verify DocSummarizer-vX.Y.Z-linux-x64 --repo {repo[1]}",
+        "DocSummarizer-vX.Y.Z-linux-x64.spdx.json",
+        "DocSummarizer-vX.Y.Z-windows-x64.exe.spdx.json",
+    )
+    _LOG.info("section: %d lines", section.count("\n"))
+    assert [part for part in required if part not in section] == []
+    assert "DEVELOPMENT" not in section
