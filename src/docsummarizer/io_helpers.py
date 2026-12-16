@@ -416,12 +416,14 @@ def summarize_item(
     publish: Callable[[StructuredSummary], bool],
     should_cancel: Callable[[], bool] | None = None,
     on_progress: Callable[[SummaryProgress], None] | None = None,
+    fatal: Callable[[BaseException], bool] | None = None,
 ) -> ItemOutcome:
     """Extract, summarize and publish one input; the one path of Batch and the CLI.
 
     `publish` writes or prints the result and returns False when its target
     appeared during the run. A stop request gives `stopped`; any other
-    failure gives `failed` and leaves the rest of a run going.
+    failure gives `failed` and leaves the rest of a run going, except one
+    `fatal` accepts: that is raised, for the caller to recover from.
     """
     text, error = extract_text(str(source))
     if error:
@@ -439,6 +441,8 @@ def summarize_item(
     except SummarizationCancelledError:
         return ItemOutcome("stopped", "", (), None)
     except Exception as exc:  # one bad input must not end the run
+        if fatal is not None and fatal(exc):
+            raise  # a broken model would fail every input after this one
         error_class = type(exc).__name__
         # The class only: an exception's message can carry document text.
         get_logger().warning("Summarizing an input failed (%s)", error_class)

@@ -17,7 +17,7 @@ import functools
 import re
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar, cast
 
@@ -30,6 +30,7 @@ from docsummarizer.hardware import ComputePlan, HardwareReport, PlanReason, plan
 from docsummarizer.io_helpers import (
     SKIPPED_EXISTS,
     FolderRunRefusedError,
+    ItemOutcome,
     ItemSummarizer,
     PlannedOutput,
     export_summary,
@@ -167,6 +168,36 @@ class _JobResult:
 
     outcome: hardware.Loaded[SummaryEngine] | LoadError
     read: HardwareReport | None
+
+
+@dataclass(frozen=True)
+class _GpuFatal:
+    """A call the graphics card failed fatally: its error's class, never its message."""
+
+    exc_class: str
+
+
+@dataclass
+class _BatchRun:
+    """One Batch run's inputs and tallies; they outlive a reload on the processor.
+
+    A leg's worker writes the tallies, the GUI thread reads them after it.
+    """
+
+    planned: list[PlannedOutput]
+    out: Path
+    summary_type: str
+    language: str
+    done_count: int = 0
+    failures: list[dict[str, str]] = field(default_factory=list)
+    # Inputs that already stopped a leg on the graphics card; each gets one retry.
+    retried: set[int] = field(default_factory=set)
+    on_gpu: bool = False
+
+
+def _gpu_fatal(exc: BaseException, *, on_gpu: bool) -> bool:
+    """Whether ``exc`` means the graphics card the model runs on is gone for good."""
+    return on_gpu and hardware.is_gpu_fatal_decode(exc)
 
 
 def model_state(
@@ -384,6 +415,8 @@ class ConsoleBridge(QObject):
         self._loaded_plan: ComputePlan | None = None
         # The GPU fallback notice is raised once per session.
         self._gpu_fallback_posted: bool = False
+        # A Batch run waiting for the processor reload, told whether the model loaded.
+        self._resume_after_reload: Callable[[bool], None] | None = None
         # A graphics-mode change waits for the running call or load to end.
         self._pending_switch: bool = False
         # Resuming the GPU took effect on disk; this process needs a restart to use it.
@@ -1003,6 +1036,7 @@ class ConsoleBridge(QObject):
                 request.on_failed(error)
         if request.trigger in _REPORTED_TRIGGERS:
             self.loadComplete.emit(error is None, "" if error is None else error[1])
+        self._queue_resume(loaded=error is None)
         if error is None:
             self._finish("Ready")
         else:
@@ -1018,14 +1052,43 @@ class ConsoleBridge(QObject):
             fallen_back = replace(identity, session_fallback=self._session_fallback)
             job = replace(job, key=(path, n_ctx, fallen_back))
             log_info("GPU off for the rest of the session: the model loaded on the CPU")
-            if not self._gpu_fallback_posted:
-                self._gpu_fallback_posted = True
-                self._post_issue("gpu-fallback", {"reason": self._session_fallback})
+            self._post_gpu_fallback()
         threads = self._get_threads()
         if threads != loaded.plan.n_threads:  # the count changed while the model was building
             loaded.summarizer.set_threads(threads)
         self._loaded = job
         self._set_summarizer(loaded.summarizer)
+
+    def _post_gpu_fallback(self) -> None:
+        """Raise the fallback notice once per session; one notice covers both fallbacks."""
+        if not self._gpu_fallback_posted:
+            self._gpu_fallback_posted = True
+            self._post_issue("gpu-fallback", {"reason": self._session_fallback})
+
+    def _on_gpu(self) -> bool:
+        """Whether the loaded model runs on a graphics card; read on the GUI thread."""
+        plan = self._loaded_plan
+        return plan is not None and plan.device is not None
+
+    def _on_gpu_fatal(
+        self, op: str, fatal: _GpuFatal, resume: Callable[[bool], None] | None
+    ) -> None:
+        """Keep the session on the processor and reload there once the slot is free.
+
+        ``resume`` is told whether the reload loaded; the caller frees the slot.
+        """
+        self._session_fallback = hardware.REASON_FALLBACK_INFERENCE
+        # The class only: an exception's message can carry document text.
+        log_warning(f"{op}: the graphics card failed ({fatal.exc_class}); reloading on the CPU")
+        self._post_gpu_fallback()
+        self._resume_after_reload = resume
+        self.request_load(None, "graphics")
+
+    def _queue_resume(self, *, loaded: bool) -> None:
+        """Hand a waiting continuation the reload's result; it runs on the slot the load frees."""
+        resume, self._resume_after_reload = self._resume_after_reload, None
+        if resume is not None:
+            self._enqueue(functools.partial(resume, loaded))
 
     def _set_load_phase(self, phase: LoadPhase) -> None:
         if self.load_phase != phase:
@@ -1144,11 +1207,12 @@ class ConsoleBridge(QObject):
         text = self._extracted_text
         summary_type = self._summary_type
         language = self._settings.output_language
+        on_gpu = self._on_gpu()
         self._cancel_requested = False
         self._set_busy(busy=True)
         self._set_status("Generating summary…", "ok")
 
-        def work() -> StructuredSummary | None:
+        def work() -> StructuredSummary | _GpuFatal | None:
             try:
                 return summarizer.summarize_structured(
                     text,
@@ -1158,8 +1222,15 @@ class ConsoleBridge(QObject):
                 )
             except SummarizationCancelledError:
                 return None
+            except RuntimeError as exc:
+                if not _gpu_fatal(exc, on_gpu=on_gpu):
+                    raise
+                return _GpuFatal(type(exc).__name__)
 
-        def done(summary: StructuredSummary | None) -> None:
+        def done(summary: StructuredSummary | _GpuFatal | None) -> None:
+            if isinstance(summary, _GpuFatal):
+                self._fail_on_gpu(summary)
+                return
             if summary is None:  # cancelled cleanly between chunks
                 self._finish("Stopped", "warn")
                 return
@@ -1168,6 +1239,16 @@ class ConsoleBridge(QObject):
             self.summaryReady.emit(summary_to_variant(summary))
 
         self._run(work, done)
+
+    def _fail_on_gpu(self, fatal: _GpuFatal) -> None:
+        """Fail the summary once, naming the error's class, then free the slot for the reload."""
+        self._on_gpu_fatal("summary", fatal, None)
+        message = (
+            f"The graphics card failed ({fatal.exc_class}); the model reloads on the processor"
+        )
+        self._set_status(f"Error: {message}", "error")
+        self.summaryError.emit(message)
+        self._set_busy(busy=False)  # the waiting reload takes the slot
 
     @Slot()
     def cancelSummarize(self) -> None:
@@ -1331,23 +1412,47 @@ class ConsoleBridge(QObject):
         except OSError:
             self.toast.emit("Could not create the output folder")
             return
-        language = self._settings.output_language
-        total = len(planned)
+        run = _BatchRun(planned, out, summary_type, self._settings.output_language)
         self._batch_rows = _batch_rows(planned)
         self.batchRowsChanged.emit()
         self._set_busy(busy=True)
-        self._set_status(f"Processing 0/{total}…", "ok")
+        self._set_status(f"Processing 0/{len(planned)}…", "ok")
+        self._start_batch_leg(run, 0, summarizer)
 
-        def work() -> tuple[int, list[dict[str, str]]]:
-            return self._run_batch(summarizer, planned, summary_type, language)
+    def _start_batch_leg(self, run: _BatchRun, start: int, summarizer: SummaryEngine) -> None:
+        """Run the batch from input ``start`` on ``summarizer``; the caller holds the slot."""
+        run.on_gpu = self._on_gpu()
+        self._run(
+            lambda: self._run_batch(run, start, summarizer),
+            functools.partial(self._on_batch_leg_done, run),
+        )
 
-        def done(result: tuple[int, list[dict[str, str]]]) -> None:
-            done_count, failures = result
-            color = "ok" if not failures else "warn"
-            self._finish(f"Batch complete: {done_count}/{total}", color)
-            self.batchComplete.emit(done_count, total, failures, str(out))
+    def _on_batch_leg_done(self, run: _BatchRun, stop: tuple[int, _GpuFatal] | None) -> None:
+        """Finish the batch, or hand the slot to a processor reload that resumes it."""
+        if stop is not None:
+            index, fatal = stop
+            self._on_gpu_fatal(
+                "batch", fatal, lambda loaded: self._resume_batch(run, index, loaded=loaded)
+            )
+            self._set_busy(busy=False)  # the waiting reload takes the slot
+            return
+        total = len(run.planned)
+        color = "ok" if not run.failures else "warn"
+        self._finish(f"Batch complete: {run.done_count}/{total}", color)
+        self.batchComplete.emit(run.done_count, total, run.failures, str(run.out))
 
-        self._run(work, done)
+    def _resume_batch(self, run: _BatchRun, start: int, *, loaded: bool) -> None:
+        """Go on from input ``start`` on the reloaded model; without one, end the batch there.
+
+        The inputs from ``start`` on stay queued when nothing loaded: they never ran.
+        """
+        summarizer = self._get_summarizer() if loaded else None
+        if summarizer is None:
+            self.batchComplete.emit(run.done_count, len(run.planned), run.failures, str(run.out))
+            return
+        self._set_busy(busy=True)
+        self._set_status(f"Processing {start}/{len(run.planned)}…", "ok")
+        self._start_batch_leg(run, start, summarizer)
 
     def _set_batch_row(self, index: int, status: str, tokens: int = 0, reason: str = "") -> None:
         changes: dict[str, object] = {"status": status, "reason": reason, "step": ""}
@@ -1367,39 +1472,49 @@ class ConsoleBridge(QObject):
         self.batchRowsChanged.emit()
 
     def _run_batch(
-        self,
-        summarizer: SummaryEngine,
-        planned: list[PlannedOutput],
-        summary_type: str,
-        language: str,
-    ) -> tuple[int, list[dict[str, str]]]:
-        """Summarize each planned input to its target; return the done count and failures."""
-        total = len(planned)
-        done_count = 0
-        failures: list[dict[str, str]] = []
-        for index, item in enumerate(planned):
+        self, run: _BatchRun, start: int, summarizer: SummaryEngine
+    ) -> tuple[int, _GpuFatal] | None:
+        """Summarize each planned input from ``start`` on, tallying into ``run``.
+
+        Returns where a fatal graphics-card error stopped the leg: that input
+        goes back to the queue, for one retry after the reload.
+        """
+        total = len(run.planned)
+        for index in range(start, total):
+            item = run.planned[index]
             if self._batch_rows[index]["status"] == "SKIPPED":  # planned skip
                 continue
             self._set_batch_row(index, "PROCESSING")
             self.batchProgress.emit(index, total, item.name)
-            outcome = summarize_item(
-                summarizer,
-                item.source,
-                summary_type=summary_type,
-                language=language,
-                publish=functools.partial(_publish_txt, item),
-                on_progress=functools.partial(self._set_batch_step, index),
-            )
-            if outcome.status == "written" and outcome.result is not None:
-                tokens = max(len(outcome.result.text) // 4, 1)
-                self._set_batch_row(index, "DONE", tokens, "; ".join(outcome.notes))
-                done_count += 1
-            elif outcome.status == "skipped":  # another writer created it after the check
-                self._set_batch_row(index, "SKIPPED", reason=outcome.reason)
-            else:
-                self._set_batch_row(index, "FAILED", reason=outcome.reason)
-                failures.append({"name": item.name, "error": outcome.reason})
-        return done_count, failures
+            retry = index in run.retried
+            try:
+                outcome = summarize_item(
+                    summarizer,
+                    item.source,
+                    summary_type=run.summary_type,
+                    language=run.language,
+                    publish=functools.partial(_publish_txt, item),
+                    on_progress=functools.partial(self._set_batch_step, index),
+                    fatal=None if retry else functools.partial(_gpu_fatal, on_gpu=run.on_gpu),
+                )
+            except RuntimeError as exc:  # summarize_item raises only what `fatal` accepted
+                run.retried.add(index)
+                self._set_batch_row(index, "QUEUED")
+                return index, _GpuFatal(type(exc).__name__)
+            self._tally(run, index, outcome)
+        return None
+
+    def _tally(self, run: _BatchRun, index: int, outcome: ItemOutcome) -> None:
+        """Show one input's outcome on its row and count it."""
+        if outcome.status == "written" and outcome.result is not None:
+            tokens = max(len(outcome.result.text) // 4, 1)
+            self._set_batch_row(index, "DONE", tokens, "; ".join(outcome.notes))
+            run.done_count += 1
+        elif outcome.status == "skipped":  # another writer created it after the check
+            self._set_batch_row(index, "SKIPPED", reason=outcome.reason)
+        else:
+            self._set_batch_row(index, "FAILED", reason=outcome.reason)
+            run.failures.append({"name": run.planned[index].name, "error": outcome.reason})
 
     @Slot()
     def shutdown(self) -> None:
@@ -1407,6 +1522,7 @@ class ConsoleBridge(QObject):
         log_info("UI shutting down; releasing model")
         self._quitting = True
         self._pending = None
+        self._resume_after_reload = None
         self._queued.clear()
         self._unload()
 

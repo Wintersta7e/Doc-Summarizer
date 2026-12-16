@@ -1,0 +1,361 @@
+# SPDX-License-Identifier: MIT
+"""A fatal graphics-card error during a summary reloads the model on the processor.
+
+Single document and Batch, on an asynchronous bridge with a fake factory: the
+first build on the test machine's graphics card, the reload on the processor.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+from typing import TYPE_CHECKING, cast
+
+import pytest
+from PySide6.QtCore import QCoreApplication
+from PySide6.QtGui import QGuiApplication
+from typing_extensions import override
+
+from docsummarizer import hardware
+from docsummarizer.ui.bridge import ConsoleBridge
+from tests.test_load_entry import _GIB, _record, _with_free_ram
+from tests.test_ui_bridge import _FakeSummarizer
+from tests.test_ui_startup import _REPORT as _GPU_MACHINE
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+    from pathlib import Path
+
+    from docsummarizer.hardware import ComputePlan, GpuDevice, HardwareReport, PlanReason
+    from docsummarizer.model_manager import ModelRecord, StructuredSummary, SummaryProgress
+
+_LOG = logging.getLogger(__name__)
+_FATAL = "llama_decode returned -3"
+_Issues = list[tuple[str, dict[str, object]]]
+
+
+@pytest.fixture(scope="session")
+def qapp() -> QGuiApplication:
+    app = QGuiApplication.instance() or QGuiApplication([])
+    assert isinstance(app, QGuiApplication)
+    return app
+
+
+class _Engine(_FakeSummarizer):
+    """A built model: records each call's first word and the bridge's busy flag then."""
+
+    def __init__(self, raises: Mapping[str, BaseException], busy: Callable[[], bool]) -> None:
+        super().__init__()
+        self.raises: dict[str, BaseException] = dict(raises)
+        self.busy: Callable[[], bool] = busy
+        self.calls: list[str] = []
+        self.busy_in_call: list[bool] = []
+
+    @override
+    def summarize_structured(
+        self,
+        text: str,
+        summary_type: str,
+        /,
+        *,
+        should_cancel: Callable[[], bool] | None,
+        language: str,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
+    ) -> StructuredSummary:
+        word = text.split(maxsplit=1)[0]
+        self.calls.append(word)
+        self.busy_in_call.append(self.busy())
+        error = self.raises.get(word)
+        if error is not None:
+            raise error
+        return super().summarize_structured(
+            text,
+            summary_type,
+            should_cancel=should_cancel,
+            language=language,
+            on_progress=on_progress,
+        )
+
+
+class _Factory:
+    """Builds a graphics-card engine or a CPU engine, by the plan; records each plan."""
+
+    def __init__(self) -> None:
+        self.plans: list[ComputePlan] = []
+        self.gpu: list[_Engine] = []
+        self.cpu: list[_Engine] = []
+        self.gpu_raises: dict[str, BaseException] = {}
+        self.cpu_raises: dict[str, BaseException] = {}
+        self.cpu_build_error: BaseException | None = None
+        self.events: list[str] = []
+        self.busy: Callable[[], bool] = lambda: False
+        self.on_build: Callable[[], None] = lambda: None
+
+    def __call__(self, _record: ModelRecord, plan: ComputePlan, _n_ctx: int) -> _Engine:
+        on_gpu = plan.device is not None
+        self.plans.append(plan)
+        self.events.append("build gpu" if on_gpu else "build cpu")
+        self.on_build()
+        if not on_gpu and self.cpu_build_error is not None:
+            raise self.cpu_build_error
+        engine = _Engine(self.gpu_raises if on_gpu else self.cpu_raises, self.busy)
+        (self.gpu if on_gpu else self.cpu).append(engine)
+        return engine
+
+
+def _idle(bridge: ConsoleBridge) -> None:
+    """Settle until the slot stays free: a finished call can start a reload, and a reload a leg."""
+    for _ in range(20):
+        assert bridge._pool.waitForDone(5000)
+        QCoreApplication.processEvents()
+        if not cast("bool", bridge.property("busy")):
+            return
+    pytest.fail("the bridge never freed its slot")
+
+
+def _loaded(
+    monkeypatch: pytest.MonkeyPatch, factory: _Factory, *, gpu: bool = True
+) -> tuple[ConsoleBridge, _Issues]:
+    """An asynchronous bridge with the model loaded, on the test GPU or the fixed CPU machine."""
+    monkeypatch.setattr(hardware, "refresh", functools.partial(_with_free_ram, 64 * _GIB))
+    bridge = ConsoleBridge(
+        summarizer_factory=factory,
+        synchronous=False,
+        hardware_probe=(lambda: _GPU_MACHINE) if gpu else None,
+    )
+    issues: _Issues = []
+
+    def post_issue(kind: str, detail: Mapping[str, object]) -> None:
+        issues.append((kind, dict(detail)))
+
+    monkeypatch.setattr(bridge, "_post_issue", post_issue)
+    factory.busy = lambda: cast("bool", bridge.property("busy"))
+    bridge.request_load(_record(), "acquired")
+    _idle(bridge)
+    assert [plan.device is not None for plan in factory.plans] == [gpu]
+    return bridge, issues
+
+
+def _open(bridge: ConsoleBridge, tmp_path: Path) -> None:
+    doc = tmp_path / "doc.txt"
+    _ = doc.write_text("Alpha is a document about a river mill.", encoding="utf-8")
+    bridge.loadDocument(str(doc))
+    _idle(bridge)
+
+
+def _errors(bridge: ConsoleBridge, events: list[str]) -> None:
+    def record(message: str) -> None:
+        events.append(f"error {message}")
+
+    _ = bridge.summaryError.connect(record)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_gpu_fatal_decode_reloads_on_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A fatal decode error on the graphics card rebuilds the model on the CPU, once.
+
+    Catches a fatal error left to the next request on the same broken setup, a
+    reload that plans the GPU again, a notice per fallback, and a log line that
+    carries the error's message instead of its class.
+    """
+    factory = _Factory()
+    factory.gpu_raises["Alpha"] = RuntimeError(_FATAL)
+    bridge, issues = _loaded(monkeypatch, factory)
+    _open(bridge, tmp_path)
+    caplog.set_level(logging.INFO)
+
+    bridge.summarize()
+    _idle(bridge)
+
+    cpu = factory.plans[1:]
+    assert [(plan.device, plan.reason) for plan in cpu] == [(None, "fallback_inference")]
+    assert issues == [("gpu-fallback", {"reason": "fallback_inference"})]
+    assert any(
+        "RuntimeError" in r.getMessage() and "summary" in r.getMessage() for r in caplog.records
+    )
+    assert "llama_decode" not in caplog.text
+
+
+@pytest.mark.usefixtures("qapp")
+def test_single_document_gpu_fatal_fails_once_then_reloads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The failed summary reports its cause once, before the CPU build; the next one runs there.
+
+    Catches a single-document failure that skips the CPU reload, and a second
+    re-run mechanism beside the summary queue (the continuation slot is never
+    filled, and the CPU model never serves the failed request).
+    """
+    factory = _Factory()
+    factory.gpu_raises["Alpha"] = RuntimeError(_FATAL)
+    bridge, _ = _loaded(monkeypatch, factory)
+    _open(bridge, tmp_path)
+    resumes: list[object] = []
+    factory.on_build = lambda: resumes.append(bridge._resume_after_reload)
+    _errors(bridge, factory.events)
+    ready: list[object] = []
+    _ = bridge.summaryReady.connect(ready.append)
+
+    bridge.summarize()
+    _idle(bridge)
+
+    events = factory.events[1:]
+    _LOG.info("events after the failure: %s", events)
+    assert [e.split()[0] for e in events] == ["error", "build"]
+    assert "RuntimeError" in events[0]
+    assert "llama_decode" not in events[0]
+    assert events[1] == "build cpu"
+    assert resumes == [None]
+    assert bridge._resume_after_reload is None
+    assert [engine.calls for engine in factory.cpu] == [[]]
+    assert ready == []
+
+    bridge.summarize()
+    _idle(bridge)
+
+    assert [engine.calls for engine in factory.cpu] == [["Alpha"]]
+    assert len(ready) == 1
+    assert len(factory.plans) == 2
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("code", [1, 2, -1])
+def test_benign_decode_codes_do_not_reload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, code: int
+) -> None:
+    """A full context, the request's own Stop and a recoverable error keep the model.
+
+    Catches a classifier on the message text of other errors, and a reload on
+    the request's own abort.
+    """
+    factory = _Factory()
+    factory.gpu_raises["Alpha"] = RuntimeError(f"llama_decode returned {code}")
+    bridge, issues = _loaded(monkeypatch, factory)
+    _open(bridge, tmp_path)
+    errors: list[str] = []
+    _errors(bridge, errors)
+
+    bridge.summarize()
+    _idle(bridge)
+
+    assert len(factory.plans) == 1
+    assert errors == [f"error llama_decode returned {code}"]
+    assert issues == []
+
+
+@pytest.mark.usefixtures("qapp")
+def test_cpu_plan_decode_error_does_not_reload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A fatal decode error on a CPU plan fails the request through the usual path.
+
+    Catches a reload decided by the error alone, without the loaded plan's device.
+    """
+    factory = _Factory()
+    factory.cpu_raises["Alpha"] = RuntimeError(_FATAL)
+    bridge, issues = _loaded(monkeypatch, factory, gpu=False)
+    _open(bridge, tmp_path)
+    errors: list[str] = []
+    _errors(bridge, errors)
+
+    bridge.summarize()
+    _idle(bridge)
+
+    assert len(factory.plans) == 1
+    assert errors == [f"error {_FATAL}"]
+    assert issues == []
+
+
+def _folder(tmp_path: Path) -> Path:
+    folder = tmp_path / "in"
+    folder.mkdir()
+    for name, word in (("a.txt", "Alpha"), ("b.txt", "Bravo"), ("c.txt", "Charlie")):
+        _ = (folder / name).write_text(
+            f"{word} is a document about a river mill.", encoding="utf-8"
+        )
+    return folder
+
+
+def _ignore_session_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Plan as if no fallback happened: the reload lands on the graphics card again."""
+    real = hardware.preview_plan
+
+    def preview_plan(
+        report: HardwareReport,
+        *,
+        request: str,
+        guard_suspended: bool,
+        session_fallback: PlanReason | None,
+    ) -> tuple[GpuDevice | None, PlanReason | None]:
+        del session_fallback
+        return real(report, request=request, guard_suspended=guard_suspended, session_fallback=None)
+
+    monkeypatch.setattr(hardware, "preview_plan", preview_plan)
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("variant", ["continues", "retry-fails", "reload-fails", "gpu-again"])
+def test_batch_gpu_fatal_reloads_on_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, variant: str
+) -> None:
+    """A fatal error mid-batch reloads on the CPU; the batch retries that file once and goes on.
+
+    Catches a batch that keeps feeding a dead context, one that drops its
+    remaining items after the reload, an item retried more than once, a
+    continuation that runs without holding the slot, and a completion signal
+    sent twice or never. "gpu-again" reloads onto the graphics card, which
+    fails the retried input the same way: it must fail that row, not reload
+    a second time (a no-op reload that never resumes the batch).
+    """
+    factory = _Factory()
+    factory.gpu_raises["Bravo"] = RuntimeError(_FATAL)
+    if variant == "retry-fails":
+        factory.cpu_raises["Bravo"] = ValueError("the retry failed")
+    if variant == "reload-fails":
+        factory.cpu_build_error = RuntimeError("the CPU build failed")
+    if variant == "gpu-again":
+        _ignore_session_fallback(monkeypatch)
+    bridge, issues = _loaded(monkeypatch, factory)
+    completions: list[tuple[int, int, list[object], str]] = []
+
+    def complete(done: int, total: int, failures: list[object], out: str) -> None:
+        completions.append((done, total, failures, out))
+
+    _ = bridge.batchComplete.connect(complete)
+    out = tmp_path / "out"
+
+    bridge.batchProcess(str(_folder(tmp_path)), str(out))
+    _idle(bridge)
+
+    rows = cast("list[dict[str, object]]", bridge.property("batchRows"))
+    states = [row["status"] for row in rows]
+    _LOG.info("%s: rows %s, completions %s", variant, states, completions)
+    assert issues == [("gpu-fallback", {"reason": "fallback_inference"})]
+    if variant == "gpu-again":  # the retry fails the same way: one reload, no second
+        assert [plan.device is not None for plan in factory.plans] == [True, True]
+        assert [engine.calls for engine in factory.gpu] == [
+            ["Alpha", "Bravo"],
+            ["Bravo", "Charlie"],
+        ]
+        assert states == ["DONE", "FAILED", "DONE"]
+        assert completions == [(2, 3, [{"name": "b.txt", "error": _FATAL}], str(out))]
+        return
+    assert [(plan.device, plan.reason) for plan in factory.plans[1:]] == [
+        (None, "fallback_inference")
+    ]
+    assert [engine.calls for engine in factory.gpu] == [["Alpha", "Bravo"]]
+    if variant == "reload-fails":
+        assert states == ["DONE", "QUEUED", "QUEUED"]
+        assert factory.cpu == []
+        assert completions == [(1, 3, [], str(out))]
+        return
+    assert [engine.calls for engine in factory.cpu] == [["Bravo", "Charlie"]]
+    assert factory.cpu[0].busy_in_call == [True, True]
+    if variant == "continues":
+        assert states == ["DONE", "DONE", "DONE"]
+        assert completions == [(3, 3, [], str(out))]
+    else:
+        assert states == ["DONE", "FAILED", "DONE"]
+        assert completions == [(2, 3, [{"name": "b.txt", "error": "the retry failed"}], str(out))]

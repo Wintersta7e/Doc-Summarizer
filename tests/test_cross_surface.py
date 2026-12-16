@@ -547,6 +547,40 @@ def test_item_step_stops_without_publishing(tmp_path: Path) -> None:
     assert published == []
 
 
+def test_item_step_reraises_only_what_the_caller_recovers_from(tmp_path: Path) -> None:
+    """Catches a fatal error turned into one failed input, and every error re-raised.
+
+    A broken model that fails one input would fail every input after it; the
+    caller recovers from that (a reload), so the item step must not bury it.
+    """
+    doc = _source(tmp_path, "A document about a river mill.")
+    fatal = RuntimeError("llama_decode returned -3")
+
+    def is_fatal(exc: BaseException) -> bool:
+        return exc is fatal
+
+    with pytest.raises(RuntimeError) as raised:
+        _ = io_helpers.summarize_item(
+            _Fixed({}, error=fatal),
+            doc,
+            summary_type=SUMMARY_TYPE_DETAILED,
+            language=LANGUAGE_AUTO,
+            publish=lambda _r: True,
+            fatal=is_fatal,
+        )
+    other = io_helpers.summarize_item(
+        _Fixed({}, error=RuntimeError("llama_decode returned 1")),
+        doc,
+        summary_type=SUMMARY_TYPE_DETAILED,
+        language=LANGUAGE_AUTO,
+        publish=lambda _r: True,
+        fatal=is_fatal,
+    )
+
+    assert raised.value is fatal
+    assert (other.status, other.error_class) == ("failed", "RuntimeError")
+
+
 def test_cli_notes_and_progress_go_to_stderr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
