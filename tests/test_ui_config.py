@@ -85,6 +85,12 @@ def _config(
         if kind != QtMsgType.QtDebugMsg:
             warnings.append(message)
 
+    # Not only the probe reads the machine: the bridge's CPU half (the slider's
+    # range, the automatic count), a plan's default threads and the free-RAM
+    # re-read do too. Pin them all, or the drag measures the host's CPUs.
+    patch = pytest.MonkeyPatch()
+    patch.setattr(hardware, "detect_cpu", lambda: report)
+    patch.setattr(hardware, "_ram_available", lambda: report.ram_available)
     previous = qInstallMessageHandler(collect)
     bridge = ConsoleBridge(
         summarizer_factory=lambda _record, _plan, _n_ctx: _FakeSummarizer(),
@@ -94,6 +100,7 @@ def _config(
     engine = QQmlApplicationEngine()
     try:
         bridge.start_up()
+        assert bridge.property("cpuCount") == report.cpu_logical
         engine.addImportPath(str(_QML_DIR))
         engine.setInitialProperties({"bridge": bridge})
         engine.load(QUrl.fromLocalFile(str(_QML_DIR / "App" / "Main.qml")))
@@ -107,6 +114,7 @@ def _config(
         # The engine (and its window) goes while the bridge its bindings read is alive.
         shiboken6.delete(engine)
         _ = qInstallMessageHandler(previous)
+        patch.undo()
 
 
 def _find(window: QQuickWindow, name: str) -> QQuickItem:
