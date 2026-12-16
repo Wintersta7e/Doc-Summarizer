@@ -12,16 +12,29 @@ failure, and exits 1 when the gate failed or scanned nothing.
   Vulkan wheel, the sdist, the manifest and the ``runtime`` extra; the
   installed libraries equal to the staged CPU set; the build environment's
   ``pip freeze`` equal to the release lock.
+- ``g3``: every staged library in the built archive as staged, and no copy of
+  one, mtmd library or Vulkan loader where the loader could find it first.
+- ``g4``: the download stack ``pyproject.toml`` declares is bundled and the one
+  it dropped is not; the licence notices name every bundled distribution,
+  llama.cpp and the interpreter.
+- ``g5``: the asset's size, by the binary budget of the OS its magic names.
+- ``g6``: the newest glibc the asset's ELF files need, held to the oldest
+  supported build image and, on a tag run, to the floor README states.
 
 Usage:
     python scripts/release_gate.py g1 [--native-root build/native] [--objdump PATH]
     python scripts/release_gate.py g2 [--native-root build/native]
         [--manifest native-libs.json] [--lock release-requirements.txt]
+    python scripts/release_gate.py g3|g4|g5|g6 --asset dist/DocSummarizer[.exe]
+        [--native-root build/native] [--manifest native-libs.json] [--tag-run]
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
+import hashlib
+import importlib
 import importlib.util
 import json
 import re
@@ -29,21 +42,26 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import tomllib
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
+import check_binary
+import stage_native
 from stage_native import HOST_PLATFORM, SET_DIRS, sha256_file
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator, Mapping
 
     ToolLines = Callable[[list[str]], Iterable[str]]
+    Entries = Mapping[str, Callable[[], bytes]]
 
 _PACKAGE = "llama-cpp-python"
 _PROJECT = "pyproject.toml"
+_README = "README.md"
 
 # objdump: an instruction line starts with its address; LLVM puts the raw bytes
 # in a field of their own.
@@ -445,6 +463,373 @@ def g2(
     )
 
 
+# The built archive. These name rules are the gate's own, not the bundling
+# filter's, so a fault in the filter is not repeated by its check.
+_ELF_MAGIC = b"\x7fELF"
+_PE_MAGIC = b"MZ"
+_PYZ_TYPE = "z"
+_SET_DIR = re.compile(r"^llama_cpp/(lib[^/]*)/[^/]+$")
+_NATIVE_PREFIXES = ("ggml", "llama", "libggml", "libllama")
+_MTMD_PREFIXES = ("mtmd", "libmtmd")
+_EXAMPLES = 5
+_DOWNLOAD_STACK = ("huggingface_hub", "hf_xet", "tqdm")
+_LANGID_DATA = "py3langid/data/"
+_CACERT = "certifi/cacert.pem"
+_NOTICES = "THIRD_PARTY_NOTICES.txt"
+_HEADER = re.compile(r"^== .* ==$")
+_DIST_HEADER = re.compile(r"^== (\S+) (\S+) ==$")
+_NO_LICENCE = "(no licence file in its metadata)"
+_GLIBC = re.compile(r"\b(GLIBC|GLIBCXX)_(\d+(?:\.\d+)*)\b")
+_README_FLOOR = re.compile(r"glibc\s*(?:≥|>=)\s*(\d+(?:\.\d+)+)", re.IGNORECASE)
+# The glibc of the oldest build image the release supports (ubuntu-22.04). When
+# that image is retired, this and README's floor move in one commit.
+GLIBC_TARGET = (2, 35)
+
+
+class _Embedded(Protocol):
+    """PyInstaller's reader of the PYZ inside the archive."""
+
+    toc: dict[str, object]
+
+
+class _CArchive(Protocol):
+    """PyInstaller's reader of an executable's archive."""
+
+    toc: dict[str, tuple[int, int, int, int, str]]
+
+    def extract(self, name: str) -> bytes:
+        """The entry's bytes, decompressed."""
+        ...
+
+    def open_embedded_archive(self, name: str) -> _Embedded:
+        """A reader of the embedded archive ``name``."""
+        ...
+
+
+class _Readers(Protocol):
+    """``PyInstaller.archive.readers``."""
+
+    CArchiveReader: Callable[[str], _CArchive]
+
+
+def _import(name: str) -> object:
+    return importlib.import_module(name)
+
+
+def _carchive(asset: Path) -> _CArchive:
+    """PyInstaller's reader of ``asset``, loaded by name: PyInstaller is a build tool."""
+    readers = cast("_Readers", _import("PyInstaller.archive.readers"))
+    return readers.CArchiveReader(str(asset))
+
+
+def archive_entries(asset: Path) -> dict[str, Callable[[], bytes]]:
+    """Every entry of the asset's archive by its ``/``-separated name, read on demand."""
+    reader = _carchive(asset)
+    return {name.replace("\\", "/"): functools.partial(reader.extract, name) for name in reader.toc}
+
+
+def pyz_names(asset: Path) -> set[str]:
+    """The module names in the asset's embedded PYZ archives."""
+    reader = _carchive(asset)
+    return {
+        module
+        for name, entry in reader.toc.items()
+        if entry[4] == _PYZ_TYPE
+        for module in reader.open_embedded_archive(name).toc
+    }
+
+
+def _basename(name: str) -> str:
+    return name.rsplit("/", 1)[-1].lower()
+
+
+def _is_vulkan_loader(name: str) -> bool:
+    base = _basename(name)
+    return base == "vulkan-1.dll" or base.startswith("libvulkan.so")
+
+
+def _staged_checks(
+    entries: Entries, native_root: Path, shipped: Iterable[str]
+) -> tuple[list[str], list[str]]:
+    lines: list[str] = []
+    failures: list[str] = []
+    for dir_name in shipped:
+        files = _set_files(native_root, dir_name)
+        equal = 0
+        for path in files:
+            key = f"llama_cpp/{dir_name}/{path.name}"
+            read = entries.get(key)
+            if read is None:
+                failures.append(f"{key} is staged but not in the archive")
+            elif hashlib.sha256(read()).hexdigest() != sha256_file(path):
+                failures.append(f"{key} differs from the staged file")
+            else:
+                equal += 1
+        lines.append(f"{dir_name}: {equal} of {len(files)} staged files shipped as staged")
+    return lines, failures
+
+
+def _set_duplicates(entries: Entries) -> list[str]:
+    """Entries of one set dir with the same bytes as an earlier one (a soname copy)."""
+    seen: dict[tuple[str, str], str] = {}
+    found: list[str] = []
+    for name in sorted(entries):
+        match = _SET_DIR.match(name)
+        if match:
+            key = (match[1], hashlib.sha256(entries[name]()).hexdigest())
+            if key in seen:
+                found.append(f"{name} = {seen[key]}")
+            else:
+                seen[key] = name
+    return found
+
+
+def _archive_counts(entries: Entries, staged: set[str], platform: str) -> dict[str, list[str]]:
+    names = sorted(entries)
+    outside = [name for name in names if not _SET_DIR.match(name)]
+    counts = {
+        "native outside the set dirs": [
+            name for name in outside if _basename(name).startswith(_NATIVE_PREFIXES)
+        ],
+        "mtmd": [name for name in names if _basename(name).startswith(_MTMD_PREFIXES)],
+        "Vulkan loader": [name for name in names if _is_vulkan_loader(name)],
+    }
+    if platform == "linux":
+        staged_copies = [name for name in outside if _basename(name) in staged]
+        counts["duplicates"] = [*_set_duplicates(entries), *staged_copies]
+    return counts
+
+
+def g3(entries: Entries, native_root: Path, manifest: Path, platform: str) -> GateResult:
+    """G3: the archive ships each staged set as staged, and nothing the loader could find first.
+
+    Returns:
+        The gate's result; ``scanned`` counts the archive's entries.
+    """
+    fields = cast("dict[str, object]", json.loads(manifest.read_text(encoding="utf-8")))
+    linux_vulkan = fields.get("linux_vulkan") is True
+    skipped = SET_DIRS["vulkan"] if platform == "linux" and not linux_vulkan else None
+    shipped = [dir_name for dir_name in SET_DIRS.values() if dir_name != skipped]
+    staged = {path.name.lower() for d in SET_DIRS.values() for path in _set_files(native_root, d)}
+    lines, failures = _staged_checks(entries, native_root, shipped)
+    for what, found in _archive_counts(entries, staged, platform).items():
+        lines.append(f"{what}: {len(found)}")
+        if found:
+            failures.append(f"{what}: {len(found)} ({', '.join(found[:_EXAMPLES])})")
+    present = {match[1] for name in entries if (match := _SET_DIR.match(name))}
+    lines.append(f"set dirs in the archive: {', '.join(sorted(present)) or 'none'}")
+    if SET_DIRS["legacy"] not in present:
+        failures.append("no legacy set in the archive")
+    if platform == "linux" and (SET_DIRS["vulkan"] in present) != linux_vulkan:
+        failures.append(
+            f"lib_vulkan in the archive: {SET_DIRS['vulkan'] in present}, "
+            f"the manifest's linux_vulkan: {linux_vulkan}"
+        )
+    return GateResult("g3", len(entries), lines, failures)
+
+
+def _declared(pyproject: Path) -> set[str]:
+    data = cast("dict[str, dict[str, list[str]]]", tomllib.loads(pyproject.read_text("utf-8")))
+    names = (_NAME.match(dep) for dep in data.get("project", {}).get("dependencies", []))
+    return {normalize(name[1]) for name in names if name}
+
+
+def _top_count(names: Iterable[str], top: str) -> int:
+    return sum(1 for name in names if re.split(r"[/.]", name, maxsplit=1)[0] == top)
+
+
+def _stack_checks(
+    entries: Entries, pyz: set[str], declared: set[str]
+) -> tuple[list[str], list[str]]:
+    """The data the language classifier loads, and the download stack the app ships."""
+    data = sum(1 for name in entries if name.startswith(_LANGID_DATA))
+    lines = [f"py3langid data files: {data}"]
+    failures: list[str] = []
+    if "py3langid" in declared and not data:
+        failures.append(f"py3langid is declared but no {_LANGID_DATA} file is bundled")
+    dropped = "huggingface-hub" not in declared
+    for top in _DOWNLOAD_STACK:
+        count = _top_count(entries, top) + _top_count(pyz, top)
+        lines.append(f"{top}: {count}")
+        if dropped and count:
+            failures.append(f"{top}: {count}, expected 0")
+    httpx = _top_count(pyz, "httpx")
+    cacert = sum(1 for name in entries if name == _CACERT or name.endswith(f"/{_CACERT}"))
+    lines += [f"httpx: {httpx}", f"{_CACERT}: {cacert}"]
+    if dropped and not httpx:
+        failures.append("httpx: 0 modules in the PYZ")
+    if dropped and not cacert:
+        failures.append(f"{_CACERT}: 0 entries")
+    return lines, failures
+
+
+def _sections(text: str) -> list[tuple[str, str]]:
+    """``(header, body)`` of each ``== … ==`` section of a notices file."""
+    sections: list[tuple[str, list[str]]] = []
+    for line in text.splitlines():
+        if _HEADER.match(line):
+            sections.append((line, []))
+        elif sections:
+            sections[-1][1].append(line)
+    return [(header, "\n".join(body).strip()) for header, body in sections]
+
+
+def _section_failures(sections: list[tuple[str, str]]) -> list[str]:
+    failures: list[str] = []
+    if not any(header.startswith("== llama.cpp ") for header, _body in sections):
+        failures.append("no llama.cpp section in the notices")
+    cpython = [body for header, body in sections if header.startswith("== CPython ")]
+    if not cpython:
+        failures.append("no CPython section in the notices")
+    elif not cpython[0]:
+        failures.append("the CPython section is empty")
+    return failures
+
+
+def _notice_checks(entries: Entries, pyz: set[str]) -> tuple[list[str], list[str]]:
+    """The notices' distributions against the archive's, by the bundling step's own mapping."""
+    found = stage_native.distributions_for(sorted({*entries, *pyz}))
+    bundled = {normalize(name): name for name in found}
+    read = entries.get(_NOTICES)
+    if read is None:
+        return [f"distributions: {len(bundled)}"], [f"no {_NOTICES} in the archive"]
+    sections = _sections(read().decode("utf-8"))
+    heads = [(match[1], body) for header, body in sections if (match := _DIST_HEADER.match(header))]
+    noticed = {normalize(name): name for name, _body in heads}
+    counts = f"distributions: {len(bundled)} / notices: {len(noticed)}"
+    lines = [counts]
+    failures = [counts] if not bundled or bundled.keys() != noticed.keys() else []
+    failures += [
+        f"{bundled[k]} is bundled but has no notice"
+        for k in sorted(bundled.keys() - noticed.keys())
+    ]
+    failures += [
+        f"{noticed[k]} has a notice but is not bundled"
+        for k in sorted(noticed.keys() - bundled.keys())
+    ]
+    bare = [name for name, body in heads if body == _NO_LICENCE]
+    if bare:
+        lines.append(f"no licence file: {', '.join(bare)}")
+    return lines, [*failures, *_section_failures(sections)]
+
+
+def g4(entries: Entries, pyz: set[str], pyproject: Path) -> GateResult:
+    """G4: what other changes own is bundled as they left it, and the notices cover the bundle.
+
+    Returns:
+        The gate's result; ``scanned`` counts archive entries and PYZ modules.
+    """
+    stack_lines, stack_failures = _stack_checks(entries, pyz, _declared(pyproject))
+    notice_lines, notice_failures = _notice_checks(entries, pyz)
+    return GateResult(
+        "g4",
+        len(entries) + len(pyz),
+        [*stack_lines, *notice_lines],
+        [*stack_failures, *notice_failures],
+    )
+
+
+def g5(asset: Path) -> GateResult:
+    """G5: the asset's size within the budget of the OS its magic bytes name.
+
+    Returns:
+        The gate's result; ``scanned`` is 1.
+    """
+    with asset.open("rb") as source:
+        magic = source.read(len(_ELF_MAGIC))
+    platform = "linux" if magic == _ELF_MAGIC else "win32" if magic.startswith(_PE_MAGIC) else None
+    size = asset.stat().st_size
+    lines = [f"{asset.name}: {size} bytes, {platform or 'neither PE nor ELF'}"]
+    if platform is None:
+        return GateResult("g5", 1, lines, [f"{asset.name} is neither a PE nor an ELF file"])
+    return GateResult("g5", 1, lines, check_binary.size_problems(size, platform))
+
+
+def readme_glibc_floor(text: str) -> str | None:
+    """The one glibc floor README states (``glibc ≥ 2.35``); None for none or several."""
+    found = [match[1] for match in _README_FLOOR.finditer(text)]
+    return found[0] if len(found) == 1 else None
+
+
+def _version(text: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in text.split("."))
+
+
+def _dotted(version: tuple[int, ...] | None) -> str:
+    return ".".join(str(part) for part in version) if version else "none"
+
+
+def _glibc_maxima(lines: Iterable[str], into: dict[str, tuple[int, ...]]) -> None:
+    for line in lines:
+        for match in _GLIBC.finditer(line):
+            version = _version(match[2])
+            into[match[1]] = max(into.get(match[1], version), version)
+
+
+def _elf_files(entries: Entries, asset: Path, tmp: Path) -> Iterator[tuple[str, Path]]:
+    """``(set dir or other, path)`` of every ELF entry, written to ``tmp``, and of the asset."""
+    for index, name in enumerate(sorted(entries)):
+        data = entries[name]()
+        if data.startswith(_ELF_MAGIC):
+            path = tmp / f"{index}.elf"
+            _ = path.write_bytes(data)
+            match = _SET_DIR.match(name)
+            yield (f"llama_cpp/{match[1]}" if match else "other"), path
+    with asset.open("rb") as source:
+        if source.read(len(_ELF_MAGIC)) == _ELF_MAGIC:
+            yield "other", asset
+
+
+def _readme_failures(readme: Path, top: tuple[int, ...] | None) -> tuple[list[str], list[str]]:
+    floor = readme_glibc_floor(readme.read_text(encoding="utf-8"))
+    lines = [f"{readme.name} glibc floor: {floor or 'none'}"]
+    if floor is None or _version(floor) != top:
+        return lines, [
+            f"{readme.name} states glibc floor {floor or 'none'}; the asset needs {_dotted(top)}"
+        ]
+    return lines, []
+
+
+def g6(
+    entries: Entries, asset: Path, readme: Path | None, objdump: str, tool_lines: ToolLines
+) -> GateResult:
+    """G6: the newest glibc any ELF file needs, held to the target and, on a tag run, to README.
+
+    Returns:
+        The gate's result; ``scanned`` counts the ELF files read.
+    """
+    per_set: dict[str, dict[str, tuple[int, ...]]] = {}
+    scanned = 0
+    with tempfile.TemporaryDirectory(prefix="release-gate-") as tmp:
+        for set_name, path in _elf_files(entries, asset, Path(tmp)):
+            scanned += 1
+            _glibc_maxima(tool_lines([objdump, "-T", str(path)]), per_set.setdefault(set_name, {}))
+    overall: dict[str, tuple[int, ...]] = {}
+    for maxima in per_set.values():
+        for kind, version in maxima.items():
+            overall[kind] = max(overall.get(kind, version), version)
+    lines = [f"ELF files: {scanned}"]
+    lines += [f"{name}: {_format(maxima)}" for name, maxima in sorted(per_set.items())]
+    lines.append(f"overall: {_format(overall)}")
+    failures: list[str] = []
+    top = overall.get("GLIBC")
+    if top and top > GLIBC_TARGET:
+        holders = [name for name, maxima in sorted(per_set.items()) if maxima.get("GLIBC") == top]
+        failures.append(
+            f"GLIBC_{_dotted(top)} is above the target {_dotted(GLIBC_TARGET)} "
+            f"(needed in {', '.join(holders)})"
+        )
+    if readme is not None:
+        readme_lines, readme_failures = _readme_failures(readme, top)
+        lines += readme_lines
+        failures += readme_failures
+    return GateResult("g6", scanned, lines, failures)
+
+
+def _format(maxima: dict[str, tuple[int, ...]]) -> str:
+    return " ".join(f"{kind}_{_dotted(v)}" for kind, v in sorted(maxima.items())) or "none"
+
+
 class _Args(argparse.Namespace):
     """The parsed command line."""
 
@@ -454,22 +839,70 @@ class _Args(argparse.Namespace):
     asset: Path | None = None
     lock: Path = Path("release-requirements.txt")
     objdump: str | None = None
+    tag_run: bool = False
+    platform: str = ""
+
+
+def _objdump(args: _Args) -> str:
+    """The objdump to run.
+
+    Raises:
+        SystemExit: none was given and none is on ``PATH``.
+    """
+    objdump = args.objdump or shutil.which("objdump") or shutil.which("llvm-objdump")
+    if objdump is None:
+        msg = "FAILED: no objdump on PATH; pass --objdump"
+        raise SystemExit(msg)
+    return objdump
+
+
+def _asset(args: _Args) -> Path:
+    """The ``--asset`` path.
+
+    Raises:
+        SystemExit: no asset was given.
+    """
+    if args.asset is None:
+        msg = f"FAILED: {args.gate} reads the built binary; pass --asset"
+        raise SystemExit(msg)
+    return args.asset
 
 
 def _run_g1(args: _Args) -> GateResult:
-    objdump = args.objdump or shutil.which("objdump") or shutil.which("llvm-objdump")
-    if objdump is None or HOST_PLATFORM is None:
-        return GateResult(
-            "g1", 0, [], [f"no objdump on PATH, or no native sets for {sys.platform}"]
-        )
-    return g1(args.native_root, HOST_PLATFORM, objdump, _tool_lines)
+    return g1(args.native_root, args.platform, _objdump(args), _tool_lines)
 
 
 def _run_g2(args: _Args) -> GateResult:
     return g2(args.native_root, args.manifest, Path(_PROJECT), args.lock)
 
 
-_GATES: dict[str, Callable[[_Args], GateResult]] = {"g1": _run_g1, "g2": _run_g2}
+def _run_g3(args: _Args) -> GateResult:
+    return g3(archive_entries(_asset(args)), args.native_root, args.manifest, args.platform)
+
+
+def _run_g4(args: _Args) -> GateResult:
+    asset = _asset(args)
+    return g4(archive_entries(asset), pyz_names(asset), Path(_PROJECT))
+
+
+def _run_g5(args: _Args) -> GateResult:
+    return g5(_asset(args))
+
+
+def _run_g6(args: _Args) -> GateResult:
+    asset = _asset(args)
+    readme = Path(_README) if args.tag_run else None
+    return g6(archive_entries(asset), asset, readme, _objdump(args), _tool_lines)
+
+
+_GATES: dict[str, Callable[[_Args], GateResult]] = {
+    "g1": _run_g1,
+    "g2": _run_g2,
+    "g3": _run_g3,
+    "g4": _run_g4,
+    "g5": _run_g5,
+    "g6": _run_g6,
+}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -481,7 +914,14 @@ def main(argv: list[str] | None = None) -> int:
     _ = parser.add_argument("--asset", type=Path, help="the built binary (g3 and later)")
     _ = parser.add_argument("--lock", type=Path, default=_Args.lock)
     _ = parser.add_argument("--objdump", help="the objdump to run (default: objdump on PATH)")
+    _ = parser.add_argument(
+        "--tag-run", action="store_true", help="g6: also hold README's glibc floor to the asset"
+    )
     args = parser.parse_args(argv, namespace=_Args())
+    if HOST_PLATFORM is None:
+        print(f"FAILED: no native sets are built for {sys.platform}")
+        return 1
+    args.platform = HOST_PLATFORM
     result = _GATES[args.gate](args)
     for line in result.lines:
         print(line)

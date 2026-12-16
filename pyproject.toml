@@ -203,7 +203,7 @@ extend-ignore-names = [
     # 457 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 199 hits: an assert compares against the literal the behaviour must
+    # 200 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
     # 217 hits: white-box tests of module-private helpers and bridge state;
@@ -406,9 +406,9 @@ ancestors = ["docsummarizer"]
 # --------------------------------------------------------------------------- #
 [tool.deptry]
 # scripts/ is on the path of the scripts and the tests, so check.py, the eval
-# package and the staging script import as top-level `check`, `eval` and
-# `stage_native`.
-known_first_party = ["docsummarizer", "check", "eval", "stage_native"]
+# package, the staging script and the binary check import as top-level `check`,
+# `eval`, `stage_native` and `check_binary`.
+known_first_party = ["docsummarizer", "check", "eval", "stage_native", "check_binary"]
 # The gate tools in the dev extra are run, never imported.
 optional_dependencies_dev_groups = ["dev"]
 

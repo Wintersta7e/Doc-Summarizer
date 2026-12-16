@@ -13,16 +13,19 @@ import json
 import logging
 import sys
 import tarfile
+import types
 import zipfile
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
+import check_binary
 import release_gate
+import stage_native
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-    from pathlib import Path
+    from collections.abc import Callable, Iterable
 
 _LOG = logging.getLogger(__name__)
 _PIN = "0.3.35"
@@ -272,3 +275,289 @@ def test_main_prints_scanned_and_failures(
     assert "FAILED: lib/ggml-cpu.dll: zmm 1" in printed
     monkeypatch.setattr(release_gate, "_tool_lines", _fake_objdump({"ggml-cpu.dll": [_FMA]}))
     assert release_gate.main(argv) == 0
+
+
+def _entries(files: dict[str, bytes]) -> dict[str, Callable[[], bytes]]:
+    return {name: (lambda data=data: data) for name, data in files.items()}
+
+
+def _staged(tmp_path: Path, platform: str) -> tuple[Path, Path, dict[str, bytes]]:
+    """A staged root, its manifest (Linux ships no Vulkan set) and the archive matching it."""
+    names = {
+        "windows": {
+            "lib": ("llama.dll", "ggml.dll"),
+            "lib_vulkan": ("llama.dll", "ggml-vulkan.dll"),
+        },
+        "linux": {"lib": ("libllama.so", "libggml.so.0"), "lib_vulkan": ("libllama.so",)},
+    }[platform]
+    sets = {**names, "lib_legacy": names["lib"]}
+    root = tmp_path / "native"
+    archive: dict[str, bytes] = {"PySide6/QtCore.abi3.so": b"qt", "base_library.zip": b"zip"}
+    for dir_name, files in sets.items():
+        (root / dir_name).mkdir(parents=True)
+        for name in files:
+            data = f"{dir_name}/{name}".encode()
+            _ = (root / dir_name / name).write_bytes(data)
+            if platform == "windows" or dir_name != "lib_vulkan":
+                archive[f"llama_cpp/{dir_name}/{name}"] = data
+    manifest = tmp_path / "native-libs.json"
+    _ = manifest.write_text(json.dumps({"linux_vulkan": False}), encoding="utf-8")
+    return root, manifest, archive
+
+
+@pytest.mark.parametrize(
+    ("platform", "add", "drop", "expected"),
+    [
+        ("windows", {"ggml.dll": b"hoisted"}, "", "native outside the set dirs: 1"),
+        ("windows", {"mtmd.dll": b"mtmd"}, "", "mtmd: 1"),
+        ("windows", {"vulkan-1.dll": b"loader"}, "", "Vulkan loader: 1"),
+        ("windows", {"llama_cpp/lib/ggml.dll": b"changed"}, "", "llama_cpp/lib/ggml.dll differs"),
+        ("linux", {"libllama.so.0": b"hoisted"}, "", "native outside the set dirs: 1"),
+        ("linux", {"llama_cpp/lib/libllama.so.0": b"lib/libllama.so"}, "", "duplicates: 1"),
+        ("linux", {"other/libggml.so.0": b"copy"}, "", "duplicates: 1"),
+        ("linux", {}, "lib_legacy", "no legacy set"),
+        (
+            "linux",
+            {"llama_cpp/lib_vulkan/libllama.so": b"lib_vulkan/libllama.so"},
+            "",
+            "lib_vulkan",
+        ),
+    ],
+)
+def test_g3_archive_counts(
+    tmp_path: Path, platform: str, add: dict[str, bytes], drop: str, expected: str
+) -> None:
+    """AC-P1-2-10: each staged library ships as staged, and no copy the loader finds first.
+
+    Mutation: counting root entries only for the ``.dll`` suffix passes the
+    Linux library hoisted to the bundle root.
+    """
+    root, manifest, archive = _staged(tmp_path, platform)
+    clean = release_gate.g3(_entries(archive), root, manifest, platform)
+    _LOG.info("clean: %s", clean)
+    assert clean.ok
+    assert clean.scanned == len(archive)
+    changed = {name: data for name, data in archive.items() if drop not in name or not drop}
+    result = release_gate.g3(_entries({**changed, **add}), root, manifest, platform)
+    _LOG.info("%s %s -%s: %s", platform, sorted(add), drop, result.failures)
+    assert any(expected in failure for failure in result.failures)
+
+
+def _notices(
+    *dists: str, llama: bool = True, cpython: str | None = "stand-in interpreter licence"
+) -> bytes:
+    sections = [f"== {name} 1.0 ==\nstand-in licence of {name}" for name in dists]
+    if llama:
+        sections.append("== llama.cpp (bundled native libraries) ==\nstand-in llama.cpp licence")
+    if cpython is not None:
+        sections.append(f"== CPython 3.12.0 (bundled interpreter) ==\n{cpython}")
+    return "\n\n".join(sections).encode()
+
+
+def _pyproject(tmp_path: Path, *deps: str) -> Path:
+    path = tmp_path / "pyproject.toml"
+    _ = path.write_text(f"[project]\ndependencies = {json.dumps(list(deps))}\n", encoding="utf-8")
+    return path
+
+
+def _g4(
+    tmp_path: Path, files: dict[str, bytes], pyz: set[str], *deps: str
+) -> release_gate.GateResult:
+    """G4 over ``files`` and ``pyz`` with notices for exactly the distributions they map to."""
+    dists = stage_native.distributions_for(sorted({*files, *pyz}))
+    archive = {**files, "THIRD_PARTY_NOTICES.txt": _notices(*dists)}
+    result = release_gate.g4(_entries(archive), pyz, _pyproject(tmp_path, *deps))
+    _LOG.info("%s: %s", sorted(deps), result)
+    return result
+
+
+def test_g4_lines_owned_elsewhere(tmp_path: Path) -> None:
+    """AC-P1-2-10: the download stack the app declares is bundled, and the one it dropped is not.
+
+    Mutation: requiring the language model's data file whatever the
+    dependencies say fails the build that declares no classifier.
+    """
+    files = {"hf_xet/hf_xet.abi3.so": b"xet", "certifi/cacert.pem": b"pem", "_pytest/main.pyc": b""}
+    pyz = {"httpx", "httpx._client", "tqdm"}
+    owned = _g4(tmp_path, files, pyz, "huggingface-hub>=1.21,<3", "httpx>=0.28,<1")
+    assert owned.ok
+    assert "hf_xet: 1" in owned.lines
+    assert "tqdm: 1" in owned.lines
+    dropped = _g4(tmp_path, files, pyz, "httpx>=0.28,<1")
+    assert sorted(dropped.failures) == ["hf_xet: 1, expected 0", "tqdm: 1, expected 0"]
+    no_httpx = _g4(
+        tmp_path, {"certifi/cacert.pem": b"pem", "_pytest/main.pyc": b""}, set(), "httpx"
+    )
+    assert no_httpx.failures == ["httpx: 0 modules in the PYZ"]
+    no_data = _g4(tmp_path, {"_pytest/main.pyc": b""}, set(), "huggingface-hub", "py3langid>=0.4")
+    assert no_data.failures == ["py3langid is declared but no py3langid/data/ file is bundled"]
+    data = {"_pytest/main.pyc": b"", "py3langid/data/model.plzma": b"model"}
+    assert _g4(tmp_path, data, set(), "huggingface-hub", "py3langid>=0.4").ok
+
+
+@pytest.mark.parametrize(
+    ("notices", "expected"),
+    [
+        (_notices("pytest"), "pluggy is bundled but has no notice"),
+        (None, "no THIRD_PARTY_NOTICES.txt"),
+        (_notices("pytest", "pluggy", llama=False), "no llama.cpp section"),
+        (_notices("pytest", "pluggy", cpython=None), "no CPython section"),
+        (_notices("pytest", "pluggy", cpython=""), "the CPython section is empty"),
+    ],
+)
+def test_g4_notices_count(tmp_path: Path, notices: bytes | None, expected: str) -> None:
+    """AC-P1-2-10: the notices name every bundled distribution, llama.cpp and the interpreter.
+
+    Mutation: a check that only tests the notices entry exists passes every
+    case here but the missing entry; skipping the CPython-section check passes
+    the notices without one.
+    """
+    files = {"_pytest/main.pyc": b"", "pluggy/_hooks.pyc": b""}
+    pyproject = _pyproject(tmp_path, "huggingface-hub")
+    complete = {**files, "THIRD_PARTY_NOTICES.txt": _notices("pytest", "pluggy")}
+    ok = release_gate.g4(_entries(complete), set(), pyproject)
+    assert ok.ok
+    assert "distributions: 2 / notices: 2" in ok.lines
+    broken = files if notices is None else {**files, "THIRD_PARTY_NOTICES.txt": notices}
+    result = release_gate.g4(_entries(broken), set(), pyproject)
+    _LOG.info("%s", result)
+    assert any(expected in failure for failure in result.failures)
+    nothing = release_gate.g4(_entries({"THIRD_PARTY_NOTICES.txt": _notices()}), set(), pyproject)
+    assert "distributions: 0 / notices: 0" in nothing.failures
+
+
+def test_g4_lists_distributions_without_licence(tmp_path: Path) -> None:
+    """A distribution whose metadata ships no licence file is named, not hidden."""
+    bare = b"(no licence file in its metadata)"
+    notices = _notices("pytest").replace(b"stand-in licence of pytest", bare)
+    archive = {"_pytest/main.pyc": b"", "THIRD_PARTY_NOTICES.txt": notices}
+    result = release_gate.g4(_entries(archive), set(), _pyproject(tmp_path, "huggingface-hub"))
+    assert result.ok
+    assert "no licence file: pytest" in result.lines
+
+
+def _sized(path: Path, magic: bytes, size: int) -> Path:
+    with path.open("wb") as sink:
+        _ = sink.write(magic)
+        _ = sink.truncate(size)
+    return path
+
+
+def test_g5_window(tmp_path: Path) -> None:
+    """AC-P1-2-11: the asset's size is held to the binary budget of the OS its magic names.
+
+    Mutation: reading the OS from the build host instead of the magic judges
+    the Windows asset by the Linux budget.
+    """
+    floor = check_binary.MIN_BYTES
+    small = release_gate.g5(_sized(tmp_path / "small", b"\x7fELF", floor - 1))
+    _LOG.info("%s", small)
+    assert not small.ok
+    assert "floor" in small.failures[0]
+    assert release_gate.g5(_sized(tmp_path / "floor", b"\x7fELF", floor)).ok
+    windows = check_binary.MEASURED_BYTES["win32"]
+    assert release_gate.g5(_sized(tmp_path / "win.exe", b"MZ", windows)).ok
+    large = release_gate.g5(_sized(tmp_path / "large.exe", b"MZ", windows * 3 // 2))
+    assert "budget" in large.failures[0]
+    assert not release_gate.g5(_sized(tmp_path / "text", b"text", floor)).ok
+
+
+def _objdump_text(command: list[str]) -> list[str]:
+    """A stand-in ``objdump -T``: each file holds the ELF magic, then its symbol lines."""
+    return Path(command[-1]).read_bytes()[4:].decode().splitlines()
+
+
+def _g6(tmp_path: Path, symbols: str, readme: str | None) -> release_gate.GateResult:
+    elf = b"\x7fELF" + symbols.encode()
+    entries = _entries(
+        {"llama_cpp/lib/libllama.so": elf, "PySide6/QtCore.abi3.so": elf, "base_library.zip": b"PK"}
+    )
+    asset = tmp_path / "DocSummarizer"
+    _ = asset.write_bytes(b"\x7fELF" + b"(GLIBC_2.2.5) exit\n")
+    readme_path = None
+    if readme is not None:
+        readme_path = tmp_path / "README.md"
+        _ = readme_path.write_text(readme, encoding="utf-8")
+    result = release_gate.g6(entries, asset, readme_path, "objdump", _objdump_text)
+    _LOG.info("%r: %s", readme, result)
+    return result
+
+
+_SYMBOLS = """\
+0000000000000000      DF *UND*  0000000000000000 (GLIBC_2.17) memcpy
+0000000000000000      DF *UND*  0000000000000000 (GLIBC_2.35) pthread_create
+0000000000000000      DF *UND*  0000000000000000 (GLIBCXX_3.4.30) _ZSt4cout
+0000000000000000      DF *UND*  0000000000000000 (GLIBC_PRIVATE) _dl_find_object
+"""
+
+
+def test_g6_tag_run_requires_readme_floor(tmp_path: Path) -> None:
+    """AC-P1-2-12 (CD-25): a tag run holds README's stated glibc floor to the asset's real one.
+
+    Mutation: skipping the comparison when the README states no floor passes
+    the README without one.
+    """
+    plain = _g6(tmp_path, _SYMBOLS, None)
+    assert plain.ok
+    assert plain.scanned == 3
+    assert "overall: GLIBC_2.35 GLIBCXX_3.4.30" in plain.lines
+    assert "llama_cpp/lib: GLIBC_2.35 GLIBCXX_3.4.30" in plain.lines
+    assert not _g6(tmp_path, _SYMBOLS, "Runs on any recent Linux.").ok
+    assert not _g6(tmp_path, _SYMBOLS, "Linux x64, glibc ≥ 2.34.").ok
+    assert _g6(tmp_path, _SYMBOLS, "Linux x64, glibc ≥ 2.35.").ok
+    assert _g6(tmp_path, _SYMBOLS, "Linux x64, GLIBC >= 2.35.").ok
+    assert release_gate.readme_glibc_floor("glibc ≥ 2.35, or glibc >= 2.31 with care") is None
+
+
+def test_g6_fails_above_glibc_target(tmp_path: Path) -> None:
+    """R117(a): an asset needing a glibc newer than the oldest supported build image fails.
+
+    Mutation: the README-equality rule alone passes this asset, whose README
+    states its real floor of 2.38 on tag and non-tag runs alike.
+    """
+    newer = _SYMBOLS.replace("GLIBC_2.35", "GLIBC_2.38")
+    for readme in ("Linux x64, glibc ≥ 2.38.", None):
+        result = _g6(tmp_path, newer, readme)
+        assert len(result.failures) == 1
+        assert "2.38" in result.failures[0]
+        assert "2.35" in result.failures[0]
+        assert "llama_cpp/lib" in result.failures[0]
+
+
+def test_g6_without_elf_fails(tmp_path: Path) -> None:
+    """A Windows asset or an archive with no ELF entry scans nothing."""
+    asset = _sized(tmp_path / "app.exe", b"MZ", 64)
+    result = release_gate.g6(_entries({"a.dll": b"MZ"}), asset, None, "objdump", _objdump_text)
+    assert result.scanned == 0
+    assert not result.ok
+
+
+def test_archive_readers_through_pyinstaller(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The archive is read through PyInstaller's reader, loaded by name, with ``/`` separators."""
+
+    class _Embedded:
+        def __init__(self) -> None:
+            self.toc: dict[str, object] = {"httpx": 0, "httpx._client": 0}
+
+    class _Reader:
+        def __init__(self, filename: str) -> None:
+            self.filename: str = filename
+            self.toc: dict[str, tuple[int, int, int, int, str]] = {
+                "llama_cpp\\lib\\llama.dll": (0, 0, 0, 0, "b"),
+                "PYZ.pyz": (0, 0, 0, 0, "z"),
+            }
+
+        def extract(self, name: str) -> bytes:
+            return f"{self.filename}:{name}".encode()
+
+        def open_embedded_archive(self, name: str) -> _Embedded:
+            assert name == "PYZ.pyz"
+            return _Embedded()
+
+    readers = types.ModuleType("PyInstaller.archive.readers")
+    monkeypatch.setattr(readers, "CArchiveReader", _Reader, raising=False)
+    monkeypatch.setitem(sys.modules, "PyInstaller.archive.readers", readers)
+    entries = release_gate.archive_entries(Path("app.exe"))
+    assert sorted(entries) == ["PYZ.pyz", "llama_cpp/lib/llama.dll"]
+    assert entries["llama_cpp/lib/llama.dll"]() == b"app.exe:llama_cpp\\lib\\llama.dll"
+    assert release_gate.pyz_names(Path("app.exe")) == {"httpx", "httpx._client"}

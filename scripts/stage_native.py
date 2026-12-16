@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import functools
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -488,16 +489,24 @@ def _module_key(path: str) -> str:
     return f"{head}/{stem}" if head else stem
 
 
-def _recorded_owners() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-    """The distributions recording each installed file, by path and by module path."""
+@functools.cache
+def _installed_index(
+    search_path: tuple[str, ...],
+) -> tuple[dict[str, set[str]], dict[str, set[str]], Mapping[str, list[str]]]:
+    """Who records each installed file, and who provides each top-level package.
+
+    Files are keyed by path and by module path. Reading every installed-files
+    record takes seconds; the search path decides what is installed, so one
+    index serves every call with the same path.
+    """
     by_path: dict[str, set[str]] = {}
     by_module: dict[str, set[str]] = {}
-    for dist in importlib.metadata.distributions():
+    for dist in importlib.metadata.distributions(path=list(search_path)):
         for file in dist.files or []:
             path = file.as_posix()
             by_path.setdefault(path, set()).add(dist.name)
             by_module.setdefault(_module_key(path), set()).add(dist.name)
-    return by_path, by_module
+    return by_path, by_module, importlib.metadata.packages_distributions()
 
 
 def _named_provider(top: str, providers: Mapping[str, list[str]]) -> list[str]:
@@ -525,7 +534,7 @@ def distributions_for(names: Iterable[str]) -> list[str]:
     records no package files); a package several distributions share and none
     records is credited to none.
     """
-    by_path, by_module = _recorded_owners()
+    by_path, by_module, providers = _installed_index(tuple(sys.path))
     shared: list[set[str]] = []
     found: set[str] = set()
     unrecorded: set[str] = set()
@@ -541,7 +550,6 @@ def distributions_for(names: Iterable[str]) -> list[str]:
             shared.append(owners)
         else:
             unrecorded.add(path.split("/", 1)[0] if "/" in path else path.split(".", 1)[0])
-    providers = importlib.metadata.packages_distributions()
     for top in unrecorded:
         found.update(_named_provider(top, providers))
     for owners in shared:
