@@ -41,7 +41,7 @@ the **source sentence** it was derived from.
 - **Three summary modes** — brief, detailed (key points), and structured (Purpose / Method / Results / Conclusions).
 - **Batch mode** — summarize an entire folder with live per-file status.
 - **Broad format support** — PDF, DOCX, RTF, TXT, Markdown.
-- **GUI and CLI** — a Qt/QML desktop console and a scriptable command line.
+- **GUI and CLI** — a Qt/QML desktop console and a scriptable command line; the command line comes with a source/pip install, not with the portable file.
 - **Single-file portable build** — ship one `.exe`; users install nothing.
 
 ## Architecture
@@ -85,7 +85,7 @@ option — see [Building from source](#building-from-source).
 ### Option A — Download the portable executable (no Python required)
 
 1. Open [Releases](https://github.com/Wintersta7e/Doc-Summarizer/releases/latest).
-2. Download `DocSummarizer.exe` (Windows) or `DocSummarizer` (Linux).
+2. Download `DocSummarizer-vX.Y.Z-windows-x64.exe` (Windows) or `DocSummarizer-vX.Y.Z-linux-x64` (Linux).
 3. Run it. On first launch, download the model (~2.5 GB, one-time).
 
 ### Verify a download
@@ -123,7 +123,7 @@ of the workflow on another branch fails the check.
 git clone https://github.com/Wintersta7e/Doc-Summarizer.git
 cd Doc-Summarizer
 python -m venv .venv && . .venv/bin/activate      # Windows: .venv\Scripts\activate
-pip install -e ".[gui,runtime]"
+pip install -e ".[gui,runtime]" --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu --only-binary=llama-cpp-python
 docsummarizer                                     # launch the GUI
 ```
 
@@ -137,6 +137,9 @@ docsummarizer                                     # launch the GUI
 4. **Copy** or **Save Summary** (`.txt` / `.docx`). Use **Batch** for a whole folder.
 
 ### Command line
+
+The command line needs a source install ([Option B](#option-b--run-from-source)); the portable
+executable runs the desktop app only.
 
 ```bash
 docsummarizer-cli document.pdf                    # detailed summary to stdout
@@ -179,16 +182,23 @@ Summarization is compute-bound; with map-reduce, time scales with document lengt
 
 ## Building from source
 
+In a fresh Python 3.12 virtual environment, from the repository root:
+
 ```bash
-pip install -e ".[gui,runtime]" pyinstaller
-pyinstaller DocSummarizer.spec        # → dist/DocSummarizer[.exe]
+python scripts/stage_native.py --legacy        # fetch, verify and stage the llama.cpp library sets
+python -m pip install --require-hashes -r release-requirements.txt
+python -m pip install --no-deps "$(python scripts/stage_native.py --print-wheel cpu)"
+python -m pip install --no-deps -e .
+pyinstaller --noconfirm DocSummarizer.spec     # → dist/DocSummarizer[.exe]
 ```
 
-The spec bundles the QML tree, fonts, and the llama-cpp libraries into one portable file.
+`--legacy` builds the SSE4.2 set from llama.cpp's source and needs a C/C++ compiler. The installs
+are the release build's own: the hash-locked environment, then the verified CPU wheel and the package
+without dependencies.
 
-**GPU build:** install a CUDA-enabled `llama-cpp-python` (a CUDA wheel, or build with the CUDA backend)
-into the environment *before* running PyInstaller. The result is NVIDIA-only and larger, so it is kept
-separate from the universal CPU release.
+The spec bundles the QML tree, fonts, the three llama.cpp library sets — Vulkan, CPU (AVX2) and
+legacy (SSE4.2) — and a generated `THIRD_PARTY_NOTICES.txt` into one portable file. The app picks
+one set at start: Vulkan when a GPU is usable, otherwise the fastest set the processor supports.
 
 ## Privacy & Security
 
