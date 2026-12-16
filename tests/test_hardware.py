@@ -848,6 +848,59 @@ def test_reason_precedence_follows_table_order() -> None:
     assert [_plan(row).reason for row in rows] == [row.reason for row in rows]
 
 
+_MODEL_FREE_REASONS = frozenset(
+    {
+        "user_off",
+        "guard_suspended",
+        "fallback_load",
+        "fallback_inference",
+        "gpu_runtime_unavailable",
+        "no_discrete_gpu",
+    }
+)
+
+
+@pytest.mark.parametrize("row", _PLAN_ROWS, ids=[row.name for row in _PLAN_ROWS])
+def test_preview_plan_rows(row: _Row) -> None:
+    """Rows that need no model decide before one is read; otherwise the GPU is named.
+
+    Catches a preview that skips a row (a fallback shown as a GPU plan) or
+    disagrees with the plan a load makes.
+    """
+    device, reason = hardware.preview_plan(
+        _plan_report(row),
+        request=row.request,
+        guard_suspended=row.guard,
+        session_fallback=row.fallback,
+    )
+    if row.reason in _MODEL_FREE_REASONS:
+        assert (device, reason) == (None, row.reason)
+    else:
+        assert (device, reason) == (row.gpus[0], None)
+
+
+def test_preview_plan_picks_most_free_discrete_and_gates_fallback() -> None:
+    """The most-free discrete GPU, never an integrated one; a fallback only under auto.
+
+    Catches a preview that takes the first GPU, counts an integrated GPU, or
+    applies a session fallback to an explicit request.
+    """
+    gpus = (
+        _gpu(0, _DISCRETE, 2 * _GIB),
+        _gpu(1, _DISCRETE, 8 * _GIB),
+        _gpu(2, _INTEGRATED, 15 * _GIB),
+    )
+    report = dataclasses.replace(_report(), lib_set="vulkan", gpus=gpus)
+
+    def preview(request: str) -> tuple[GpuDevice | None, hardware.PlanReason | None]:
+        return hardware.preview_plan(
+            report, request=request, guard_suspended=False, session_fallback="fallback_load"
+        )
+
+    assert preview("auto") == (None, "fallback_load")
+    assert preview("require") == (gpus[1], None)
+
+
 def test_cpu_plan_and_flash_attention() -> None:
     assert hardware.LLAMA_SPLIT_MODE_NONE == 0
     for row in _PLAN_ROWS:

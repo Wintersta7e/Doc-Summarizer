@@ -29,6 +29,7 @@ from PySide6.QtCore import QEventLoop, QTimer, QUrl
 from PySide6.QtGui import QGuiApplication, QImage
 from PySide6.QtQuick import QQuickView
 
+from docsummarizer.hardware import HardwareReport
 from docsummarizer.model_manager import ModelRecord, StructuredSummary, SummaryPoint
 from docsummarizer.provenance import SourceSpan
 from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
@@ -44,6 +45,17 @@ SCREENS = ("summary", "extract", "batch", "config", "firstrun")
 THEMES = ("dark", "light")
 # How long a screen runs before it is grabbed: its fades have finished.
 SETTLE_MS = 600
+# The machine every still shows, whatever renders it: 8 CPUs (so 4 threads), no GPU.
+_PREVIEW_MACHINE = HardwareReport(
+    cpu_logical=8,
+    cpu_physical=4,
+    cpu_performance=4,
+    ram_total=16 * 2**30,
+    ram_available=8 * 2**30,
+    lib_set="cpu",
+    lib_reason="preview",
+    gpus=(),
+)
 
 SAMPLE_SOURCE = (
     "Most small farm wells today rely on piston pumps that need a skilled mechanic, "
@@ -100,7 +112,7 @@ def _fake_factory(_record: ModelRecord, _plan: ComputePlan, _n_ctx: int) -> _Fak
 
 @final
 class _PreviewBridge(ConsoleBridge):
-    """A bridge seeded with a ready model, a document and batch rows, for a still image."""
+    """A bridge seeded with a machine, a ready model, a document and batch rows, for a still."""
 
     def seed_document(self, name: str, text: str) -> None:
         self._summarizer = _FakeSummarizer()  # mark model-ready
@@ -110,6 +122,10 @@ class _PreviewBridge(ConsoleBridge):
     def seed_batch_rows(self, rows: list[dict[str, object]]) -> None:
         self._batch_rows = rows
         self.batchRowsChanged.emit()
+
+    def seed_machine(self, report: HardwareReport) -> None:
+        self._cpu_report = report
+        self._report = report
 
 
 class _Args(argparse.Namespace):
@@ -140,7 +156,13 @@ def load_preview(screen: str, theme: str) -> QQuickView:
     view = QQuickView()
     # The view owns the bridge, so the bridge outlives every binding that reads it;
     # a bridge freed first turns each of them into a "Cannot read property of null".
-    bridge = _PreviewBridge(summarizer_factory=_fake_factory, synchronous=True, parent=view)
+    bridge = _PreviewBridge(
+        summarizer_factory=_fake_factory,
+        synchronous=True,
+        hardware_probe=lambda: _PREVIEW_MACHINE,
+        parent=view,
+    )
+    bridge.seed_machine(_PREVIEW_MACHINE)
     bridge.seed_document("spiral-vane-pump.pdf", SAMPLE_SOURCE)
     view.engine().addImportPath(str(_QML_DIR))
     view.setInitialProperties({"bridge": bridge})

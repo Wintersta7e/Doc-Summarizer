@@ -15,15 +15,10 @@ _TYPE_CHECKING = frozenset({"TYPE_CHECKING", "typing.TYPE_CHECKING"})
 _IMPORT_CALLS = frozenset({"importlib.import_module", "import_module", "__import__"})
 
 # Files whose runtime ``llama_cpp`` imports have not moved to ``load_llama_cpp()``
-# yet. Both move in the change that routes the GUI start-up through the selector
-# and replaces ``gpu_offload_supported()``; that change empties this set, and a
-# cleaned file left in it fails the scan as surely as a new offender does.
-_AWAITING_ROUTING = frozenset(
-    {
-        "src/docsummarizer/model_manager.py",
-        "src/docsummarizer/ui/app.py",
-    }
-)
+# yet. The last one moves when ``gpu_offload_supported()`` asks the selector;
+# that change empties this set, and a cleaned file left in it fails the scan as
+# surely as a new offender does.
+_AWAITING_ROUTING = frozenset({"src/docsummarizer/model_manager.py"})
 
 
 def _is_llama_module(name: str | None) -> bool:

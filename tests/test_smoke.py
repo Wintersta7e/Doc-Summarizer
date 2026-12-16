@@ -92,6 +92,10 @@ class _Runtime(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         self.imports += 1
         if self.error is not None:
             raise self.error
+        # What the library-set selector reads of an installed runtime.
+        vars(module).update(
+            __version__="0.0.0", __file__=None, llama_supports_gpu_offload=lambda: False
+        )
 
 
 def _install_runtime(monkeypatch: pytest.MonkeyPatch, runtime: _Runtime) -> None:
@@ -478,7 +482,7 @@ def test_a_new_application_is_named_for_the_app(monkeypatch: pytest.MonkeyPatch)
     ]
 
 
-def test_main_opens_the_window_checks_the_model_and_runs_the_app(
+def test_main_opens_the_window_reads_the_hardware_and_runs_the_app(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app, bridge = _Recorder(), _Recorder()
@@ -503,7 +507,7 @@ def test_main_opens_the_window_checks_the_model_and_runs_the_app(
     assert applications == [["DocSummarizer"]]
     assert engines == [app]
     assert hooked == [bridge]
-    assert bridge.calls == [("checkModel", ())]
+    assert bridge.calls == [("start_up", ())]
     assert app.calls == [("exec", ())]
 
 

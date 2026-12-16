@@ -34,7 +34,8 @@ settings.register_profile("fuzz", deadline=None, max_examples=10_000)
 settings.load_profile("ci")
 
 # Skip the Qt UI tests where PySide6 isn't installed (keeps a minimal env green).
-if importlib.util.find_spec("PySide6") is None:
+_HAS_QT = importlib.util.find_spec("PySide6") is not None
+if not _HAS_QT:
     collect_ignore_glob = [
         "test_ui_*.py",
         "test_qml_screens.py",
@@ -111,6 +112,31 @@ def _fresh_process_state() -> Iterator[None]:
     yield
     native._reset_native_state()
     hardware._reset_process_state()
+
+
+# The machine every bridge reads at start-up unless a test patches its probe:
+# a CPU library set and no GPU.
+_CPU_REPORT = hardware.HardwareReport(
+    cpu_logical=8,
+    cpu_physical=4,
+    cpu_performance=4,
+    ram_total=16 * 2**30,
+    ram_available=8 * 2**30,
+    lib_set="cpu",
+    lib_reason="test",
+    gpus=(),
+)
+
+
+@pytest.fixture(autouse=True)
+def _fixed_hardware_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give every bridge a fixed CPU machine instead of the real library selection.
+
+    The real probe loads the native library and caches a failure for the
+    process; the tests of the probe itself put it back.
+    """
+    if _HAS_QT:
+        monkeypatch.setattr("docsummarizer.ui.bridge._native_report", lambda: _CPU_REPORT)
 
 
 @pytest.fixture

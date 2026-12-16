@@ -184,7 +184,7 @@ notice-rgx = "SPDX-License-Identifier: MIT"
 # Qt overrides and the bridge's QML-facing signals, properties and slots: QML
 # binds these exact camelCase names.
 extend-ignore-names = [
-    "batchComplete", "batchProcess", "batchProgress", "batchRows", "batchRowsChanged", "beginDownload",
+    "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRows", "batchRowsChanged", "beginDownload",
     "busyChanged", "canSummarize", "cancelSummarize", "checkModel", "computeLabel", "contextSize",
     "cpuCount", "createRequest", "currentFileName", "docChanged", "downloadChanged", "downloadPercent",
     "extractedText", "gpuEnabled", "gpuSupported", "hasDoc", "loadComplete", "loadDocument",
@@ -205,10 +205,10 @@ extend-ignore-names = [
     # 457 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 206 hits: an assert compares against the literal the behaviour must
+    # 214 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 224 hits: white-box tests of module-private helpers and bridge state;
+    # 227 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -324,7 +324,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 265 hits: white-box tests of module-private helpers and bridge state; making
+# 270 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false

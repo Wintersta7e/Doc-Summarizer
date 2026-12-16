@@ -231,7 +231,6 @@ LLAMA_SPLIT_MODE_NONE = 0
 
 _ALL_LAYERS = -1
 _MIN_DEFAULT_THREADS = 4
-_FALLBACK_CPU_COUNT = 8
 
 # The graphics modes a load can ask for. The first two are the saved setting's
 # values (settings cannot be imported here: it imports the summarizer, which
@@ -519,6 +518,15 @@ def refresh(report: HardwareReport) -> HardwareReport:
     return replace(report, ram_available=_ram_available(), gpus=gpus)
 
 
+def detect_cpu() -> HardwareReport:
+    """The CPU and RAM half of the machine, read now, with no library and no GPU.
+
+    Not cached and no native call: the GUI reads it before the library set is
+    chosen. Its CPU figures equal ``detect_hardware``'s.
+    """
+    return HardwareReport(**_detect_cpu_ram(), lib_set="", lib_reason="", gpus=())
+
+
 def default_threads(report: HardwareReport) -> int:
     """The thread count a load uses when the user set none.
 
@@ -589,8 +597,8 @@ def plan_from_layers(
 
     Args:
         n_gpu_layers: Layers to offload (``-1`` all, ``0`` CPU only).
-        n_threads: CPU threads; ``None`` = half the cores, at least four;
-            ``0`` = llama.cpp decides.
+        n_threads: CPU threads; ``None`` = ``default_threads`` of this
+            machine; ``0`` = llama.cpp decides.
         request: The graphics mode the user asked for.
         reason: Why the plan has this shape.
 
@@ -598,8 +606,7 @@ def plan_from_layers(
         The plan.
     """
     if n_threads is None:
-        cores = os.cpu_count() or _FALLBACK_CPU_COUNT
-        n_threads = max(_MIN_DEFAULT_THREADS, cores // 2)
+        n_threads = default_threads(detect_cpu())
     return ComputePlan(
         n_gpu_layers=n_gpu_layers,
         main_gpu=-1 if n_gpu_layers == 0 else 0,
@@ -796,6 +803,43 @@ def _is_rated(facts: GgufFacts) -> bool:
     )
 
 
+def preview_plan(
+    report: HardwareReport,
+    *,
+    request: str,
+    guard_suspended: bool,
+    session_fallback: PlanReason | None,
+) -> tuple[GpuDevice | None, PlanReason | None]:
+    """The rows of the plan table that need no model: the device, or why the CPU.
+
+    The user's choice, the crash guard, a session fallback, the runtime, then
+    the device, in that order; ``plan_compute`` reads the model's rows after.
+
+    Args:
+        report: The machine.
+        request: ``"auto"``, ``"off"`` or ``"require"``.
+        guard_suspended: Whether the crash guard turned the GPU off.
+        session_fallback: The fallback this session chose, if any; it counts
+            only under ``"auto"``.
+
+    Returns:
+        ``(None, reason)`` when a row decides the CPU, else the most-free
+        discrete GPU and ``None``.
+    """
+    chosen = max(_default_devices(report.gpus), key=lambda gpu: gpu.vram_free, default=None)
+    fallback = session_fallback if request == REQUEST_AUTO else None
+    rows: tuple[tuple[bool, PlanReason], ...] = (
+        (request == REQUEST_OFF, REASON_USER_OFF),
+        (guard_suspended, REASON_GUARD_SUSPENDED),
+        (fallback == REASON_FALLBACK_LOAD, REASON_FALLBACK_LOAD),
+        (fallback == REASON_FALLBACK_INFERENCE, REASON_FALLBACK_INFERENCE),
+        (not _gpu_runtime_ok(report), REASON_GPU_RUNTIME_UNAVAILABLE),
+        (chosen is None, REASON_NO_DISCRETE_GPU),
+    )
+    reason: PlanReason | None = next((code for holds, code in rows if holds), None)
+    return (None, reason) if reason is not None else (chosen, None)
+
+
 def plan_compute(
     report: HardwareReport,
     facts: GgufFacts,
@@ -828,22 +872,17 @@ def plan_compute(
         GpuUnavailableError: ``request`` is ``"require"`` and the plan would
             run on the CPU.
     """
-    devices = _default_devices(report.gpus)
-    chosen = max(devices, key=lambda gpu: gpu.vram_free, default=None)
+    chosen, early = preview_plan(
+        report, request=request, guard_suspended=guard_suspended, session_fallback=session_fallback
+    )
     rated = _is_rated(facts)
     fit = 0 if chosen is None or not rated else _layers_fit(facts, n_ctx, chosen.vram_free)
-    fallback = session_fallback if request == REQUEST_AUTO else None
-    cpu_rows: tuple[tuple[bool, PlanReason], ...] = (
-        (request == REQUEST_OFF, REASON_USER_OFF),
-        (guard_suspended, REASON_GUARD_SUSPENDED),
-        (fallback == REASON_FALLBACK_LOAD, REASON_FALLBACK_LOAD),
-        (fallback == REASON_FALLBACK_INFERENCE, REASON_FALLBACK_INFERENCE),
-        (not _gpu_runtime_ok(report), REASON_GPU_RUNTIME_UNAVAILABLE),
-        (chosen is None, REASON_NO_DISCRETE_GPU),
+    fact_rows: tuple[tuple[bool, PlanReason], ...] = (
         (not rated, REASON_MODEL_UNRATED),
         (fit == 0, REASON_GPU_TOO_SMALL),
     )
-    cpu_reason: PlanReason | None = next((reason for holds, reason in cpu_rows if holds), None)
+    late: PlanReason | None = next((reason for holds, reason in fact_rows if holds), None)
+    cpu_reason = early or late
     if cpu_reason is not None and request == REQUEST_REQUIRE:
         raise GpuUnavailableError(cpu_reason)
     device = None if cpu_reason is not None else chosen
@@ -855,7 +894,7 @@ def plan_compute(
         n_gpu_layers=_ALL_LAYERS if on_gpu == total else on_gpu,
         layers_on_gpu=on_gpu,
         layers_total=total,
-        main_gpu=-1 if device is None else devices.index(device),
+        main_gpu=-1 if device is None else _default_devices(report.gpus).index(device),
         flash_attn=True,
         n_threads=thread_count,
         n_threads_batch=thread_count,

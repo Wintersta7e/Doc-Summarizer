@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: MIT
 """Qt/QML application entry point.
 
-Boots a ``QQmlApplicationEngine``, wires the ``ConsoleBridge`` in as the ``bridge``
-context object, and loads ``App/Main.qml``. Run with ``python -m docsummarizer.ui.app``
+Boots a ``QQmlApplicationEngine``, hands it the ``ConsoleBridge`` as the root's
+``bridge`` property and loads ``App/Main.qml``; a worker then picks the native
+library set and reads the hardware, and only that report starts the model check.
+Run with ``python -m docsummarizer.ui.app``
 (a console entry point replaces ``run.py`` when the CustomTkinter GUI is retired).
 ``--smoke-test`` starts everything but the model, prints
 ``DocSummarizer <version> smoke ok`` and exits 0, or names what failed and exits 1.
@@ -14,7 +16,6 @@ windowed build gives, since it may have no stdout.
 from __future__ import annotations
 
 import contextlib
-import importlib
 import logging
 import sys
 import tempfile
@@ -38,7 +39,7 @@ from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequ
 from PySide6.QtQml import QQmlApplicationEngine, QQmlNetworkAccessManagerFactory
 from typing_extensions import override
 
-from docsummarizer import __version__
+from docsummarizer import __version__, native
 from docsummarizer.logger import get_logger, log_error, log_info, log_startup
 from docsummarizer.paths import redirected_app_data
 from docsummarizer.settings import load_settings, save_settings, settings_path
@@ -180,6 +181,20 @@ def _install_excepthook(bridge: ConsoleBridge) -> None:
     sys.excepthook = hook
 
 
+def launch(app: QGuiApplication) -> tuple[QQmlApplicationEngine, ConsoleBridge]:
+    """Open the window, log uncaught errors, then read the hardware on a worker.
+
+    The model check waits for the hardware report, so the first load sees it.
+
+    Returns:
+        The engine and its bridge; the caller keeps both alive.
+    """
+    engine, bridge = create_engine(app)
+    _install_excepthook(bridge)
+    bridge.start_up()
+    return engine, bridge
+
+
 class SmokeTestError(RuntimeError):
     """A part of the application the smoke run checks did not start."""
 
@@ -191,18 +206,22 @@ def _spin(ms: int) -> None:
 
 
 def _import_model_runtime() -> bool:
-    """Import ``llama_cpp`` when the runtime extra is installed, without loading a model.
+    """Load ``llama_cpp`` through the library-set selector, without loading a model.
 
     Returns:
         Whether the runtime is installed. A runtime that is installed but fails
-        to import (a missing shared library) raises.
+        to load (a missing shared library) raises.
+
+    Raises:
+        NativeLoadError: The runtime is installed and no library set loads.
     """
     try:
-        _ = importlib.import_module("llama_cpp")
-    except ModuleNotFoundError as exc:
-        if exc.name != "llama_cpp":
-            raise
-        return False
+        _ = native.select_native()
+    except native.NativeLoadError as exc:
+        missing = exc.__cause__
+        if isinstance(missing, ModuleNotFoundError) and missing.name == "llama_cpp":
+            return False
+        raise
     return True
 
 
@@ -342,10 +361,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     log_startup()
     app = _application(args)
     # Keep the engine referenced for the app's lifetime (GC would tear down the
-    # window). bridge is owned by the engine's context but used here too.
-    _engine, bridge = create_engine(app)
-    _install_excepthook(bridge)
-    bridge.checkModel()
+    # window).
+    _engine, _bridge = launch(app)
     return app.exec()
 
 

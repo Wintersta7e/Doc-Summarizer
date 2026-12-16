@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import itertools
 import logging
-import os
 import sys
 from pathlib import Path
 
@@ -43,8 +42,6 @@ _BASELINE_PYSIDE6 = "6.12.0"
 _CHANNEL_TOLERANCE = 8
 # A screen fails when more than this share of its pixels differ.
 _MAX_DIFFERING_SHARE = 0.001
-# The machine every baseline shows: 8 CPUs (so 4 threads), no GPU offload.
-_CPUS = 8
 _FORMAT = QImage.Format.Format_RGBA8888
 _CHANNEL_SHIFTS = (0, 8, 16, 24)
 _CHANNEL_MASK = 0xFF
@@ -61,8 +58,7 @@ def qapp() -> QGuiApplication:
 
 @pytest.fixture
 def same_machine(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pin the CPU count and GPU support the screens show."""
-    monkeypatch.setattr(os, "cpu_count", lambda: _CPUS)
+    """Pin the GPU support the screens show; the preview bridge pins the CPU."""
     monkeypatch.setattr(bridge_module, "gpu_offload_supported", lambda: False)
 
 

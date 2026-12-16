@@ -5,17 +5,18 @@ from __future__ import annotations
 
 import ast
 import logging
-import os
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from docsummarizer import hardware
 from docsummarizer.hardware import (
     ComputePlan,
     plan_from_layers,
     plan_from_request,
 )
+from tests.test_thread_defaults import HYBRID_8P_16E, SMALL_2C_4T
 
 _LOG = logging.getLogger(__name__)
 
@@ -45,13 +46,16 @@ def test_cpu_plan_triple() -> None:
 
 
 def test_threads_default_and_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(os, "cpu_count", lambda: 12)
-    assert plan_from_layers(0, None, request="off", reason="user_off").n_threads == 6
-    monkeypatch.setattr(os, "cpu_count", lambda: 2)
-    assert plan_from_layers(0, None, request="off", reason="user_off").n_threads == 4
-    monkeypatch.setattr(os, "cpu_count", lambda: None)
-    assert plan_from_layers(0, None, request="off", reason="user_off").n_threads == 4
+    """No thread count = ``default_threads``; ``0`` and a number pass through.
+
+    Catches a constructor that keeps its own halving.
+    """
+    monkeypatch.setattr(hardware, "_detect_cpu_ram", lambda: HYBRID_8P_16E)
+    assert plan_from_layers(0, None, request="off", reason="user_off").n_threads == 8
+    monkeypatch.setattr(hardware, "_detect_cpu_ram", lambda: SMALL_2C_4T)
+    assert plan_from_layers(0, None, request="off", reason="user_off").n_threads == 2
     assert plan_from_layers(0, 0, request="off", reason="user_off").n_threads == 0
+    assert plan_from_layers(0, 3, request="off", reason="user_off").n_threads == 3
 
 
 @pytest.mark.parametrize(

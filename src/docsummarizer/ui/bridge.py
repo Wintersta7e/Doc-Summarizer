@@ -14,20 +14,19 @@ plain dict (a ``QVariant`` map) since QML cannot consume a frozen dataclass.
 from __future__ import annotations
 
 import functools
-import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar, cast
 
 from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QUrl, Signal, Slot
 
-from docsummarizer import document_parser
+from docsummarizer import document_parser, hardware, native
 from docsummarizer.acquisition import DownloadInfo, DownloadState, idle_download_info
 from docsummarizer.gguf import IncompatibleModelError
-from docsummarizer.hardware import ComputePlan, plan_from_request
+from docsummarizer.hardware import ComputePlan, HardwareReport, plan_from_request
 from docsummarizer.io_helpers import (
     SKIPPED_EXISTS,
     FolderRunRefusedError,
@@ -39,7 +38,7 @@ from docsummarizer.io_helpers import (
     step_label,
     summarize_item,
 )
-from docsummarizer.logger import get_logger, log_debug, log_error, log_info
+from docsummarizer.logger import get_logger, log_debug, log_error, log_info, log_warning
 from docsummarizer.model_manager import (
     DEFAULT_MODEL,
     DEFAULT_MODEL_ID,
@@ -59,6 +58,7 @@ from docsummarizer.model_manager import (
     normalize_language,
 )
 from docsummarizer.model_manager import summarizer_factory as _summarizer_factory
+from docsummarizer.native import NativeLoadError
 from docsummarizer.settings import (
     GPU_MODE_AUTO,
     GPU_MODE_OFF,
@@ -279,9 +279,14 @@ class ConsoleBridge(QObject):
         *,
         summarizer_factory: SummarizerFactory | None = None,
         synchronous: bool = False,
+        hardware_probe: Callable[[], HardwareReport] | None = None,
         parent: QObject | None = None,
     ) -> None:
-        """Load the settings; ``synchronous`` runs every operation inline (tests)."""
+        """Load the settings and read the CPU.
+
+        ``synchronous`` runs every operation inline (tests); ``hardware_probe``
+        reads the machine at start-up, by default through the chosen library set.
+        """
         super().__init__(parent)
         self._settings: Settings = load_settings()
         self._summarizer: SummaryEngine | None = None
@@ -289,6 +294,10 @@ class ConsoleBridge(QObject):
         self._pool: QThreadPool = QThreadPool.globalInstance()
         self._synchronous: bool = synchronous
         self._factory: SummarizerFactory = summarizer_factory or _summarizer_factory
+        self._probe: Callable[[], HardwareReport] = hardware_probe or _native_report
+        # The CPU half is read now, so the thread figures never wait for the probe.
+        self._cpu_report: HardwareReport = hardware.detect_cpu()
+        self._report: HardwareReport | None = None
 
         self._busy: bool = False
         self._status_text: str = ""
@@ -410,19 +419,25 @@ class ConsoleBridge(QObject):
     contextSize: Property = Property(int, _get_context_size, constant=True)
 
     def _get_compute_label(self) -> str:
-        threads = self._settings.n_threads or _auto_threads()
         gpu = self._settings.gpu_mode == GPU_MODE_AUTO and gpu_offload_supported()
-        return f"{'GPU' if gpu else 'CPU'} · {threads}T"
+        return f"{'GPU' if gpu else 'CPU'} · {self._get_threads()}T"
 
     computeLabel: Property = Property(str, _get_compute_label, notify=settingsChanged)
 
     def _get_threads(self) -> int:
-        return self._settings.n_threads or _auto_threads()
+        return hardware.effective_threads(
+            self._report or self._cpu_report, self._settings.n_threads
+        )
 
     threads: Property = Property(int, _get_threads, notify=settingsChanged)
 
+    def _get_auto_threads(self) -> int:
+        return hardware.default_threads(self._cpu_report)
+
+    autoThreads: Property = Property(int, _get_auto_threads, constant=True)
+
     def _get_cpu_count(self) -> int:
-        return os.cpu_count() or 8
+        return self._cpu_report.cpu_logical
 
     cpuCount: Property = Property(int, _get_cpu_count, constant=True)
 
@@ -573,6 +588,37 @@ class ConsoleBridge(QObject):
             self.reloadArmedChanged.emit()
 
     # -- model lifecycle ---------------------------------------------------- #
+    def start_up(self) -> None:
+        """Read the hardware on a worker, then check the model; the window never waits."""
+
+        def probe() -> HardwareReport | NativeLoadError:
+            try:
+                return self._probe()
+            except NativeLoadError as exc:
+                return exc
+
+        def done(result: HardwareReport | NativeLoadError) -> None:
+            if isinstance(result, NativeLoadError):
+                self._post_issue("engine-unavailable", {"reason": result.reason})
+            else:
+                self._on_hardware_report(result)
+
+        self._run(probe, done)
+
+    def _on_hardware_report(self, report: HardwareReport) -> None:
+        """Keep the start-up report; the first model check sees it."""
+        self._report = report
+        self.settingsChanged.emit()
+        self.checkModel()
+
+    def _post_issue(self, kind: str, detail: Mapping[str, object]) -> None:
+        """Report a problem the user should know about; the log records it.
+
+        ``detail`` holds codes and counts only, never document content.
+        """
+        fields = " ".join(f"{key}={value}" for key, value in sorted(detail.items()))
+        log_warning(f"Issue {kind}: {fields}")
+
     def checkModel(self) -> None:
         """Publish whether the default model is on disk, and request its load when it is."""
 
@@ -1099,6 +1145,18 @@ class ConsoleBridge(QObject):
         self._unload()
 
 
-def _auto_threads() -> int:
-    cpu_count = os.cpu_count() or 8
-    return max(4, cpu_count // 2)
+def _native_report() -> HardwareReport:
+    """Choose this process's library set, then read the machine through it.
+
+    Slow (a library load and a device walk), so it runs on a worker.
+
+    Raises:
+        NativeLoadError: No library set loads.
+    """
+    selection = native.select_native()
+    return hardware.detect_hardware(
+        lib_set=selection.set,
+        lib_reason=selection.reason,
+        lib_dir=selection.lib_dir,
+        gpu_device_count=selection.gpu_device_count,
+    )
