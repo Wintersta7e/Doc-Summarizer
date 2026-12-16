@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -31,6 +32,7 @@ from docsummarizer.ui.bridge import ConsoleBridge, LoadError
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
 from tests.gguf_writer import install_model, write_model_gguf
 from tests.test_ui_bridge import _FakeSummarizer
+from tests.test_ui_startup import _REPORT as _GPU_MACHINE
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -58,6 +60,12 @@ class _Model(_FakeSummarizer):
         self.in_call: bool = False
         self.closed_in_call: bool | None = None
         self.during_call: Callable[[], None] = lambda: None
+        self.warm_error: BaseException | None = None
+
+    @override
+    def warm_up(self) -> None:
+        if self.warm_error is not None:
+            raise self.warm_error
 
     @override
     def summarize_structured(
@@ -91,7 +99,10 @@ class _Model(_FakeSummarizer):
 
 
 class _Factory:
-    """Counts builds and the models alive at each, or raises ``error``."""
+    """Counts builds and the models alive at each, or raises ``error``.
+
+    ``gpu_error`` fails a build on a GPU plan; ``warm_error`` fails its warm-up.
+    """
 
     def __init__(self) -> None:
         self.log: list[str] = []
@@ -99,6 +110,9 @@ class _Factory:
         self.live_at_build: list[int] = []
         self.calls: list[tuple[ComputePlan, int]] = []
         self.error: BaseException | None = None
+        self.gpu_error: BaseException | None = None
+        self.warm_error: BaseException | None = None
+        self.handling_at_build: list[bool] = []
         self.during_build: Callable[[], None] = lambda: None
 
     @property
@@ -108,11 +122,17 @@ class _Factory:
     def __call__(self, _record: ModelRecord, plan: ComputePlan, n_ctx: int) -> _Model:
         self.calls.append((plan, n_ctx))
         self.live_at_build.append(sum(not model.closed for model in self.models))
+        self.handling_at_build.append(sys.exc_info() != (None, None, None))
         self.log.append("build")
         self.during_build()
+        on_gpu = plan.device is not None
         if self.error is not None:
             raise self.error
+        if on_gpu and self.gpu_error is not None:
+            raise self.gpu_error
         model = _Model(self.log)
+        if on_gpu:
+            model.warm_error = self.warm_error
         self.models.append(model)
         return model
 
@@ -180,14 +200,27 @@ def test_startup_without_file_builds_nothing() -> None:
     [
         (RuntimeError("boom"), ("load-failed", "RuntimeError: boom")),
         (RuntimeError(), ("load-failed", "RuntimeError: ")),
+        (ValueError("bad tensor"), ("load-failed", "ValueError: bad tensor")),
         (MemoryError("no room"), ("out-of-memory", "MemoryError: no room")),
-        (IncompatibleModelError("context_too_short"), ("refused", "context_too_short")),
+        (
+            IncompatibleModelError("context_too_short"),
+            (
+                "refused",
+                non_thinking.refusal_message(
+                    "context_too_short", DEFAULT_MODEL.filename, trained_ctx=262_144
+                ),
+            ),
+        ),
     ],
 )
 def test_failed_build_sets_error_before_on_failed(
     error: BaseException, expected: LoadError
 ) -> None:
-    """Catches a failure that reaches its caller before the bridge records it."""
+    """Each failure carries its kind and words, set before the caller hears of it.
+
+    Mutation caught: a failure that reaches its caller before the bridge
+    records it; a refusal shown as its bare code, or without the file's window.
+    """
     factory = _Factory()
     factory.error = error
     bridge = _bridge(factory)
@@ -684,3 +717,133 @@ def test_load_paths_pass_resolved_n_ctx(monkeypatch: pytest.MonkeyPatch, tmp_pat
     bridge.request_load(short, "switch", on_failed=failures.append)
     assert failures == [("refused", "context_too_short")]
     assert factory.builds == 1
+
+
+def _gpu_bridge(
+    monkeypatch: pytest.MonkeyPatch, factory: _Factory
+) -> tuple[ConsoleBridge, list[tuple[str, dict[str, object]]]]:
+    """A bridge on a machine with one usable GPU and plenty of free RAM, and its issues."""
+    monkeypatch.setattr(hardware, "refresh", functools.partial(_with_free_ram, 64 * _GIB))
+    bridge = _bridge(factory, _GPU_MACHINE)
+    issues: list[tuple[str, dict[str, object]]] = []
+
+    def post_issue(kind: str, detail: Mapping[str, object]) -> None:
+        issues.append((kind, dict(detail)))
+
+    monkeypatch.setattr(bridge, "_post_issue", post_issue)
+    return bridge, issues
+
+
+def _devices(factory: _Factory) -> list[str]:
+    """Where each build ran: the GPU's name, or the reason it ran on the CPU."""
+    return [
+        str(plan.reason) if plan.device is None else plan.device.name for plan, _ in factory.calls
+    ]
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("stage", ["build", "warm-up"])
+def test_load_fallback_through_bridge(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stage: str
+) -> None:
+    """A failed GPU build rebuilds on the CPU once, and the session stays there.
+
+    Mutation caught: the CPU built while the GPU failure is being handled;
+    the half-built model left open; the session fallback forgotten, so the
+    next load tries the GPU again; the notice raised on every fallback.
+    """
+    factory = _Factory()
+    failure = RuntimeError("device lost")
+    if stage == "build":
+        factory.gpu_error = failure
+    else:
+        factory.warm_error = failure
+    bridge, issues = _gpu_bridge(monkeypatch, factory)
+    record = _record()
+
+    bridge.request_load(record, "switch")
+    bridge.request_load(record, "switch")
+    bridge.request_load(build_model_record(write_model_gguf(tmp_path / "o.gguf"), None), "switch")
+
+    _LOG.info("devices=%s log=%s", _devices(factory), factory.log)
+    assert _devices(factory) == ["Test GPU A", "fallback_load", "fallback_load"]
+    assert factory.handling_at_build == [False, False, False]
+    half_built = [] if stage == "build" else ["close"]
+    assert factory.log == ["build", *half_built, "build", "close", "build"]
+    assert bridge.load_error is None
+    assert bridge.property("modelReady") is True
+    assert bridge._session_fallback == "fallback_load"
+    loaded_plan = bridge._loaded_plan
+    assert loaded_plan is not None
+    assert loaded_plan.device is None
+    assert loaded_plan.reason == "fallback_load"
+    assert issues == [("gpu-fallback", {"reason": "fallback_load"})]
+
+    # A graphics-mode change clears the session fallback; a second failure raises no notice.
+    bridge._session_fallback = None
+    bridge.request_load(record, "switch")
+
+    assert _devices(factory)[3:] == ["Test GPU A", "fallback_load"]
+    assert issues == [("gpu-fallback", {"reason": "fallback_load"})]
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize(
+    ("stage", "expected"),
+    [
+        ("warm-up", (["building", "warming", "building", "idle"], None)),
+        ("every-build", (["building", "idle"], "out-of-memory")),
+    ],
+)
+def test_entry_point_fallback_phases(
+    monkeypatch: pytest.MonkeyPatch, stage: str, expected: tuple[list[str], str | None]
+) -> None:
+    """The fallback's CPU build shows ``building`` again; a CPU failure ends the load.
+
+    Mutation caught: the fallback built without its ``building`` phase; a
+    failed CPU build that leaves the load running or records no error.
+    """
+    factory = _Factory()
+    if stage == "warm-up":
+        factory.warm_error = RuntimeError("shader compile failed")
+    else:
+        factory.error = MemoryError("no room")
+    bridge, _ = _gpu_bridge(monkeypatch, factory)
+    phases = _phases(bridge)
+
+    bridge.request_load(_record(), "switch")
+
+    _LOG.info("%s: phases=%s error=%s", stage, phases, bridge.load_error)
+    error = bridge.load_error
+    assert (phases, None if error is None else error[0]) == expected
+    assert bridge.load_phase == "idle"
+    assert bridge.busy is False
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (MemoryError("no room"), ("out-of-memory", "MemoryError: no room")),
+        (OSError("sensor gone"), ("load-failed", "OSError: sensor gone")),
+    ],
+)
+def test_failure_before_the_build_keeps_its_kind(
+    monkeypatch: pytest.MonkeyPatch, error: BaseException, expected: LoadError
+) -> None:
+    """A failure while reading the machine, before any build, still carries its kind.
+
+    Mutation caught: running out of memory there reported as a generic load failure.
+    """
+
+    def refresh(_report: HardwareReport) -> HardwareReport:
+        raise error
+
+    monkeypatch.setattr(hardware, "refresh", refresh)
+    factory = _Factory()
+    bridge = _bridge(factory)
+
+    bridge.request_load(_record(), "switch")
+
+    assert bridge.load_error == expected
+    assert factory.builds == 0

@@ -61,6 +61,7 @@ from docsummarizer.model_manager import (
 )
 from docsummarizer.model_manager import summarizer_factory as _summarizer_factory
 from docsummarizer.native import NativeLoadError
+from docsummarizer.non_thinking import refusal_message
 from docsummarizer.settings import (
     GPU_MODE_AUTO,
     GPU_MODE_OFF,
@@ -218,8 +219,15 @@ def _default_record() -> ModelRecord:
     return build_model_record(get_model_path(), DEFAULT_MODEL)
 
 
-def _error_text(exc: BaseException) -> str:
-    return str(exc) or type(exc).__name__
+def _load_failure(exc: BaseException, record: ModelRecord) -> LoadError:
+    """Name what kind of failure stopped a load, with the words the screen shows."""
+    if isinstance(exc, hardware.LoadFailedError):
+        return (exc.kind, exc.message)
+    if isinstance(exc, IncompatibleModelError):
+        trained_ctx = None if record.facts is None else record.facts.trained_ctx
+        return ("refused", refusal_message(exc.reason, record.path.name, trained_ctx=trained_ctx))
+    kind: LoadErrorKind = "out-of-memory" if isinstance(exc, MemoryError) else "load-failed"
+    return (kind, f"{type(exc).__name__}: {exc}")
 
 
 _T = TypeVar("_T")
@@ -359,6 +367,10 @@ class ConsoleBridge(QObject):
         self._report: HardwareReport | None = None
         # A fallback this session chose; the next load plans with it.
         self._session_fallback: PlanReason | None = None
+        # The plan the loaded model was built with.
+        self._loaded_plan: ComputePlan | None = None
+        # The GPU fallback notice is raised once per session.
+        self._gpu_fallback_posted: bool = False
 
         self._busy: bool = False
         self._status_text: str = ""
@@ -801,6 +813,7 @@ class ConsoleBridge(QObject):
 
     def _unload(self) -> None:
         self._loaded = None
+        self._loaded_plan = None
         self._set_summarizer(None)
 
     def _start_load_job(self) -> None:
@@ -831,7 +844,7 @@ class ConsoleBridge(QObject):
 
     def _load_job_worker(
         self, record: ModelRecord, snapshot: _LoadSnapshot, post: Callable[[_LoadPost], None]
-    ) -> SummaryEngine | LoadError:
+    ) -> hardware.Loaded[SummaryEngine] | LoadError:
         """Size the context, plan the device and build, off the GUI thread.
 
         A failure comes back as its ``LoadError``. Each plan built, the CPU
@@ -876,17 +889,11 @@ class ConsoleBridge(QObject):
                 plan_cpu=lambda: plan(hardware.REASON_FALLBACK_LOAD),
                 ceiling=ceiling,
             )
-        except hardware.LoadFailedError as exc:
-            return (exc.kind, exc.message)
-        except MemoryError as exc:
-            return ("out-of-memory", _error_text(exc))
-        except IncompatibleModelError as exc:
-            return ("refused", _error_text(exc))
         except Exception as exc:  # the native loader's errors have no common base
             logger = get_logger()
             logger.debug("Loading the model failed", exc_info=True)
-            return ("load-failed", _error_text(exc))
-        return loaded.summarizer
+            return _load_failure(exc, record)
+        return loaded
 
     def _on_load_post(self, post: object) -> None:
         """Show a phase the running load reached, or report its memory warning."""
@@ -898,22 +905,21 @@ class ConsoleBridge(QObject):
         else:
             self._set_load_phase(cast("LoadPhase", post))
 
-    def _on_load_job_done(self, result: SummaryEngine | LoadError) -> None:
+    def _on_load_job_done(self, result: hardware.Loaded[SummaryEngine] | LoadError) -> None:
         """Publish the model or record why it failed, tell the caller, then free the slot."""
         job = self._inflight
         self._inflight = None
         if job is None:
             return
-        error, model = (result, None) if isinstance(result, tuple) else (None, result)
+        error, loaded = (result, None) if isinstance(result, tuple) else (None, result)
         if self._quitting:
-            if model is not None:
-                model.close()
+            if loaded is not None:
+                loaded.summarizer.close()
             self._set_load_phase("idle")
             self._set_busy(busy=False)
             return
-        if model is not None:
-            self._loaded = job
-            self._set_summarizer(model)
+        if loaded is not None:
+            self._keep_loaded(job, loaded)
         self._set_load_error(error)
         self._set_load_phase("idle")
         request = job.request
@@ -927,6 +933,22 @@ class ConsoleBridge(QObject):
             self._finish("Ready")
         else:
             self._finish(f"Error: {error[1]}", "error")
+
+    def _keep_loaded(self, job: _LoadJob, loaded: hardware.Loaded[SummaryEngine]) -> None:
+        """Publish a built model; one that fell back from the GPU keeps the session on the CPU."""
+        self._loaded_plan = loaded.plan
+        if loaded.fallback_reason is not None:
+            self._session_fallback = hardware.REASON_FALLBACK_LOAD
+            path, n_ctx, identity = job.key
+            # The key the next load computes now, so asking for this model again stays a no-op.
+            fallen_back = replace(identity, session_fallback=self._session_fallback)
+            job = replace(job, key=(path, n_ctx, fallen_back))
+            log_info("GPU off for the rest of the session: the model loaded on the CPU")
+            if not self._gpu_fallback_posted:
+                self._gpu_fallback_posted = True
+                self._post_issue("gpu-fallback", {"reason": self._session_fallback})
+        self._loaded = job
+        self._set_summarizer(loaded.summarizer)
 
     def _set_load_phase(self, phase: LoadPhase) -> None:
         if self.load_phase != phase:
