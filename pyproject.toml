@@ -203,7 +203,7 @@ extend-ignore-names = [
     # 457 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 194 hits: an assert compares against the literal the behaviour must
+    # 197 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
     # 217 hits: white-box tests of module-private helpers and bridge state;
@@ -426,7 +426,7 @@ min_confidence = 80
 # where it stands and is accepted as written, with its measured hit count.
 # --------------------------------------------------------------------------- #
 [tool.typos.default.extend-words]
-# PyInstaller's spec keyword (DocSummarizer.spec): 4.
+# PyInstaller's spec keyword (DocSummarizer.spec): 6.
 datas = "datas"
 # German, Spanish and French sentences in the multilingual test fixtures: 10.
 alle = "alle"

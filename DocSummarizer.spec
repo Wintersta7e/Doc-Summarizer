@@ -8,34 +8,40 @@ Build a single portable executable with:
 Builds for the HOST platform (PyInstaller does not cross-compile): run it on
 Windows to produce the portable .exe. The ~2.5 GB model is NOT bundled — it is
 downloaded into the app-data dir on first run.
+
+Stage the pinned llama.cpp library sets first:
+    python scripts/stage_native.py --out build/native
 """
 
-import importlib.util
+import json
+import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files
-
-
-def _llama_cpp_lib_dir() -> Path | None:
-    """Locate the llama_cpp/lib directory of the active interpreter, if present."""
-    spec = importlib.util.find_spec("llama_cpp")
-    if spec is None or spec.origin is None:
-        return None
-    lib = Path(spec.origin).parent / "lib"
-    return lib if lib.exists() else None
-
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 
 spec_dir = Path(SPECPATH)
 src_dir = spec_dir / "src"
+native_root = spec_dir / "build" / "native"
+notices = spec_dir / "build" / "THIRD_PARTY_NOTICES.txt"
 
-# Collect llama_cpp shared libraries (.dll/.so/.dylib) if the runtime extra is
-# installed in the build environment.
-llama_binaries = []
-llama_cpp_lib = _llama_cpp_lib_dir()
-if llama_cpp_lib is not None:
-    for f in llama_cpp_lib.iterdir():
-        if f.suffix in (".dll", ".so", ".dylib"):
-            llama_binaries.append((str(f), "llama_cpp/lib"))
+sys.path.insert(0, str(spec_dir / "scripts"))
+from stage_native import (
+    HOST_PLATFORM,
+    LLAMA_LICENSE,
+    bundle_binaries,
+    distributions_for,
+    drop_foreign_native,
+    python_license,
+    write_notices,
+)
+
+# The staged sets ship as llama_cpp/{lib,lib_vulkan,lib_legacy}; the app picks
+# one at start-up. The manifest says whether Linux ships the Vulkan set.
+manifest = json.loads((spec_dir / "native-libs.json").read_text(encoding="utf-8"))
+llama_binaries = bundle_binaries(
+    native_root, platform=HOST_PLATFORM, linux_vulkan=bool(manifest["linux_vulkan"])
+)
+staged_names = {Path(source).name for source, _dest in llama_binaries}
 
 # Ship the QML sources as data, preserving the package-relative layout so
 # app.py's ``Path(__file__).parent / "qml"`` resolves inside the bundle.
@@ -52,24 +58,12 @@ a = Analysis(
     pathex=[str(src_dir)],
     binaries=llama_binaries,
     # py3langid loads its model file at run time; PyInstaller does not see it.
-    datas=qml_datas + collect_data_files("py3langid"),
-    hiddenimports=[
-        # Package modules — PyInstaller's static analysis can miss these because
-        # the entry point imports them via relative paths.
-        "docsummarizer",
-        "docsummarizer.ui.app",
-        "docsummarizer.ui.bridge",
-        "docsummarizer.ui.workers",
-        "docsummarizer.cli",
-        "docsummarizer.acquisition",
-        "docsummarizer.document_parser",
-        "docsummarizer.gguf",
-        "docsummarizer.hardware",
-        "docsummarizer.provenance",
-        "docsummarizer.language",
-        "docsummarizer.logger",
-        "docsummarizer.model_manager",
-        "docsummarizer.settings",
+    # The app's own metadata lets importlib.metadata report its version.
+    datas=qml_datas + collect_data_files("py3langid") + copy_metadata("docsummarizer"),
+    # Every package module: some are imported by name at run time, which
+    # PyInstaller's static analysis cannot see.
+    hiddenimports=collect_submodules("docsummarizer")
+    + [
         # Qt modules the QML UI uses. PySide6's bundled PyInstaller hooks collect
         # the matching QML plugins (QtQuick, QtQuick.Controls.Basic, QtQuick.Layouts)
         # for exactly these — no need for a blanket collect_all (which drags in
@@ -113,6 +107,20 @@ a = Analysis(
     ],
     noarchive=False,
 )
+
+# Dependency analysis copies the staged libraries' dependencies to the bundle
+# root, where the loader would find them before the chosen set's own files.
+a.binaries = drop_foreign_native(a.binaries, staged_names)
+
+# Licence notices of every bundled distribution, llama.cpp and the interpreter,
+# at the archive root.
+write_notices(
+    distributions_for(name for name, _source, _kind in [*a.pure, *a.binaries, *a.datas]),
+    native_root / LLAMA_LICENSE,
+    python_license(),
+    notices,
+)
+a.datas.append(("THIRD_PARTY_NOTICES.txt", str(notices), "DATA"))
 
 pyz = PYZ(a.pure, a.zipped_data)
 

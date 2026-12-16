@@ -293,6 +293,10 @@ jobs:
           uv sync --locked --extra gui --extra runtime
           uv pip install pyinstaller==6.22.2
 
+      # The spec bundles the pinned, hash-verified library sets from build/native.
+      - name: Stage the native library sets
+        run: python scripts/stage_native.py --out build/native
+
       - name: Build with PyInstaller
         run: pyinstaller --noconfirm DocSummarizer.spec
 

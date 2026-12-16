@@ -11,6 +11,10 @@ never ``mtmd`` or a Vulkan loader, and writes them to ``<out>/lib`` (CPU) and
 into ``<out>/lib_legacy``. It records the pinned version in
 ``native-version.txt`` and copies llama.cpp's LICENSE out of the sdist.
 
+``DocSummarizer.spec`` imports its bundle helpers: the staged files to ship,
+the filter for the copies dependency analysis hoists to the bundle root, and
+the licence notices of everything bundled.
+
 Standard library only: it runs before the package is installed.
 
 Usage:
@@ -23,6 +27,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -30,15 +35,17 @@ import shutil
 import struct
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from platform import python_version
 from typing import TYPE_CHECKING, BinaryIO, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
 # Mirrors of docsummarizer.native's names: this script cannot import the package.
 SET_DIRS = {"vulkan": "lib_vulkan", "cpu": "lib", "legacy": "lib_legacy"}
@@ -55,6 +62,10 @@ _LICENSE_PATTERN = "*/vendor/llama.cpp/LICENSE"
 _ORIGIN = ("$ORIGIN", "${ORIGIN}")
 _DOWNLOAD_TIMEOUT_S = 300
 _CHUNK = 1 << 20
+# The bundle's set folders, and the names of the libraries only a set folder may hold.
+_SET_FOLDERS = "llama_cpp/lib*"
+_NATIVE_PREFIXES = ("ggml", "llama", "libggml", "libllama")
+_LICENCE_FILES = ("licen[cs]e*", "copying*", "notice*")
 
 # ELF64 little-endian: header fields, section header layout, dynamic tags.
 _ELF_SHOFF = struct.Struct("<Q")
@@ -418,6 +429,146 @@ def stage(
         print(f"{path.parent.name}/{path.name}  {_sha256(path)}  {path.stat().st_size}")
     print(f"staged files: {len(staged)}")
     return staged
+
+
+def bundle_binaries(
+    native_root: Path, *, platform: str, linux_vulkan: bool
+) -> list[tuple[str, str]]:
+    """``(source, bundle dir)`` for every staged library the build ships on ``platform``.
+
+    Raises:
+        SystemExit: the CPU set, or the Vulkan set where it ships, is not staged.
+    """
+    binaries: list[tuple[str, str]] = []
+    for set_name, dir_name in SET_DIRS.items():
+        if set_name == "vulkan" and platform == "linux" and not linux_vulkan:
+            continue
+        set_dir = native_root / dir_name
+        files = (
+            sorted(path for path in set_dir.iterdir() if path.is_file()) if set_dir.is_dir() else []
+        )
+        if not files:
+            if set_name == "legacy":
+                print(f"warning: no legacy set in {set_dir}; the bundle ships without it")
+                continue
+            msg = f"no {set_name} set in {set_dir}; run scripts/stage_native.py first"
+            raise SystemExit(msg)
+        binaries.extend((str(path), f"llama_cpp/{dir_name}") for path in files)
+    return binaries
+
+
+def _foreign(dest: str, staged_names: set[str]) -> bool:
+    folder, _, name = dest.replace("\\", "/").rpartition("/")
+    lower = name.lower()
+    if _is_loader(name) or _stem(lower).startswith("mtmd"):
+        return True
+    if fnmatch.fnmatchcase(folder, _SET_FOLDERS):
+        return False
+    return lower.startswith(_NATIVE_PREFIXES) or name in staged_names
+
+
+def drop_foreign_native(
+    entries: list[tuple[str, str, str]], staged_names: set[str]
+) -> list[tuple[str, str, str]]:
+    """``entries`` without the copies of the native libraries the loader must not find first.
+
+    Drops a llama/ggml library or a copy of a staged file outside ``llama_cpp/lib*/``
+    (where dependency analysis hoists them), every mtmd library and every Vulkan loader.
+    """
+    kept = [entry for entry in entries if not _foreign(entry[0], staged_names)]
+    print(f"dropped: {len(entries) - len(kept)}")
+    return kept
+
+
+def distributions_for(names: Iterable[str]) -> list[str]:
+    """The installed distributions that provide the top-level packages of ``names``.
+
+    ``names`` are bundle entry names: dotted module names or paths with either separator.
+    """
+    providers = importlib.metadata.packages_distributions()
+    found: set[str] = set()
+    for name in names:
+        path = name.replace("\\", "/")
+        top = path.split("/", 1)[0] if "/" in path else name.split(".", 1)[0]
+        found.update(providers.get(top, []))
+    return sorted(found)
+
+
+def python_license() -> Path:
+    """The build interpreter's CPython licence file.
+
+    Raises:
+        SystemExit: neither the Windows nor the POSIX layout holds one.
+    """
+    candidates = (
+        Path(sys.base_prefix) / "LICENSE.txt",
+        Path(sysconfig.get_path("stdlib")) / "LICENSE.txt",
+    )
+    for path in candidates:
+        if path.is_file():
+            return path
+    msg = f"no CPython licence at {candidates[0]} or {candidates[1]}"
+    raise SystemExit(msg)
+
+
+def _licence_texts(dist: importlib.metadata.Distribution) -> list[str]:
+    """The texts of the licence files ``dist`` ships in its ``.dist-info``, each once."""
+    texts: dict[str, str] = {}
+    for entry in cast("list[str]", dist.metadata.get_all("License-File") or []):
+        for key in (f"licenses/{entry}", entry):
+            text = dist.read_text(key)
+            if text is not None:
+                _ = texts.setdefault(key, text)
+                break
+    for file in dist.files or []:
+        key = "/".join(file.parts[1:])
+        if file.parts[0].endswith(".dist-info") and any(
+            fnmatch.fnmatch(file.name.lower(), pattern) for pattern in _LICENCE_FILES
+        ):
+            text = dist.read_text(key)
+            if text is not None:
+                _ = texts.setdefault(key, text)
+    return list(texts.values())
+
+
+def write_notices(
+    dists: Sequence[str], llama_license: Path, python_license: Path, out: Path
+) -> int:
+    """Write the licence notices of ``dists``, llama.cpp and CPython to ``out``.
+
+    Returns:
+        The number of distributions written.
+
+    Raises:
+        SystemExit: a licence file is missing, or ``dists`` is empty.
+    """
+    for path in (llama_license, python_license):
+        if not path.is_file():
+            msg = f"licence file {path} is missing"
+            raise SystemExit(msg)
+    if not dists:
+        msg = "no distributions to write notices for"
+        raise SystemExit(msg)
+    sections: list[str] = []
+    files = 0
+    for name in dists:
+        dist = importlib.metadata.distribution(name)
+        texts = _licence_texts(dist)
+        files += len(texts)
+        sections.append(f"== {dist.name} {dist.version} ==")
+        sections.extend(text.strip() for text in texts)
+        if not texts:
+            sections.append("(no licence file in its metadata)")
+    sections += [
+        "== llama.cpp (bundled native libraries) ==",
+        llama_license.read_text(encoding="utf-8").strip(),
+        f"== CPython {python_version()} (bundled interpreter) ==",
+        python_license.read_text(encoding="utf-8").strip(),
+    ]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _ = out.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
+    print(f"notices: {len(dists)} distributions, {files} licence files")
+    return len(dists)
 
 
 class _Args(argparse.Namespace):

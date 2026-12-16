@@ -12,8 +12,10 @@ import hashlib
 import io
 import json
 import logging
+import platform
 import struct
 import sys
+import sysconfig
 import tarfile
 import zipfile
 from pathlib import Path
@@ -334,3 +336,208 @@ def test_set_dirs_match_native() -> None:
         stage_native.LLAMA_LIB_NAMES["windows" if sys.platform == "win32" else "linux"]
         == native.LLAMA_LIB_NAME
     )
+
+
+def _staged_root(root: Path, sets: tuple[str, ...]) -> Path:
+    for dir_name in sets:
+        (root / dir_name).mkdir(parents=True)
+        _ = (root / dir_name / f"{dir_name}.so").write_bytes(b"\0")
+    _ = (root / stage_native.VERSION_RECORD).write_text(f"{_PIN}\n", encoding="utf-8")
+    _ = (root / stage_native.LLAMA_LICENSE).write_bytes(_LICENSE)
+    return root
+
+
+def test_bundle_binaries_sets(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Catches a set shipped where it must not, a missing set passed over, or a record bundled."""
+    root = _staged_root(tmp_path / "all", ("lib", "lib_vulkan", "lib_legacy"))
+
+    def dirs(platform: str, *, linux_vulkan: bool = False) -> list[str]:
+        pairs = stage_native.bundle_binaries(root, platform=platform, linux_vulkan=linux_vulkan)
+        assert all(Path(src).parent.parent == root for src, _dest in pairs)
+        return sorted(dest for _src, dest in pairs)
+
+    assert dirs("linux") == ["llama_cpp/lib", "llama_cpp/lib_legacy"]
+    assert dirs("linux", linux_vulkan=True) == [
+        "llama_cpp/lib",
+        "llama_cpp/lib_legacy",
+        "llama_cpp/lib_vulkan",
+    ]
+    assert dirs("windows") == ["llama_cpp/lib", "llama_cpp/lib_legacy", "llama_cpp/lib_vulkan"]
+
+    no_cpu = _staged_root(tmp_path / "no-cpu", ("lib_vulkan", "lib_legacy"))
+    with pytest.raises(SystemExit, match="no cpu set"):
+        _ = stage_native.bundle_binaries(no_cpu, platform="linux", linux_vulkan=False)
+    no_vulkan = _staged_root(tmp_path / "no-vulkan", ("lib", "lib_legacy"))
+    with pytest.raises(SystemExit, match="no vulkan set"):
+        _ = stage_native.bundle_binaries(no_vulkan, platform="windows", linux_vulkan=False)
+    _ = capsys.readouterr()
+
+    no_legacy = _staged_root(tmp_path / "no-legacy", ("lib", "lib_vulkan"))
+    pairs = stage_native.bundle_binaries(no_legacy, platform="windows", linux_vulkan=False)
+    printed = capsys.readouterr().out
+    _LOG.info("%s", printed)
+    assert sorted(dest for _src, dest in pairs) == ["llama_cpp/lib", "llama_cpp/lib_vulkan"]
+    assert printed.count("warning: no legacy set") == 1
+
+
+def test_drop_foreign_native(capsys: pytest.CaptureFixture[str]) -> None:
+    """Catches a hoisted copy left where the loader finds it before the chosen set's file."""
+    entries = [
+        ("libggml.so.0", "/stage/lib/libggml.so.0", "BINARY"),
+        ("ggml.dll", "/stage/lib/ggml.dll", "BINARY"),
+        ("llama_cpp/lib/libggml.so.0", "/stage/lib/libggml.so.0", "BINARY"),
+        ("PySide6/plugins/mtmd.dll", "/elsewhere/mtmd.dll", "BINARY"),
+        ("vulkan-1.dll", "/host/vulkan-1.dll", "BINARY"),
+        ("libgomp-x.so.1", "/stage/lib/libgomp-x.so.1", "BINARY"),
+        ("libssl.so.3", "/host/libssl.so.3", "BINARY"),
+    ]
+    kept = stage_native.drop_foreign_native(entries, {"libggml.so.0", "libgomp-x.so.1"})
+    printed = capsys.readouterr().out
+    _LOG.info("%s", printed)
+    assert [entry[0] for entry in kept] == ["llama_cpp/lib/libggml.so.0", "libssl.so.3"]
+    assert "dropped: 5" in printed
+
+
+def _sections(text: str) -> list[tuple[str, str]]:
+    """``(header, body)`` pairs of a notices file."""
+    pairs: list[tuple[str, str]] = []
+    for block in text.removesuffix("\n").split("\n\n"):
+        if block.startswith("== "):
+            pairs.append((block, ""))
+        else:
+            header, body = pairs[-1]
+            pairs[-1] = (header, f"{body}\n\n{block}" if body else block)
+    return pairs
+
+
+def _licences(tmp_path: Path) -> tuple[Path, Path]:
+    llama = tmp_path / "llama-licence.txt"
+    _ = llama.write_text("stand-in llama.cpp licence\n", encoding="utf-8")
+    cpython = tmp_path / "cpython-licence.txt"
+    _ = cpython.write_text("stand-in interpreter licence\n", encoding="utf-8")
+    return llama, cpython
+
+
+def test_third_party_notices(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Catches a bundled distribution, llama.cpp or the interpreter written without its licence."""
+    found = stage_native.distributions_for(
+        ["pytest", "_pytest.main", "pluggy._hooks", "PySide6/QtCore.abi3.so", "libssl.so.3"]
+    )
+    _LOG.info("distributions: %s", found)
+    assert {"pytest", "pluggy"} <= set(found)
+    assert any(name.lower().startswith("pyside6") for name in found)
+    assert found == sorted(set(found))
+    assert stage_native.distributions_for(["libssl.so.3"]) == []
+
+    llama, cpython = _licences(tmp_path)
+    out = tmp_path / "build" / "notices.txt"
+    assert stage_native.write_notices(["pytest", "pluggy"], llama, cpython, out) == 2
+    printed = capsys.readouterr().out
+    _LOG.info("%s", printed)
+    sections = _sections(out.read_text(encoding="utf-8"))
+    headers = [header for header, _body in sections]
+    assert headers[0].startswith("== pytest ")
+    assert headers[1].startswith("== pluggy ")
+    assert all(body and "no licence file" not in body for _header, body in sections[:2])
+    assert sections[2] == (
+        "== llama.cpp (bundled native libraries) ==",
+        "stand-in llama.cpp licence",
+    )
+    assert sections[3] == (
+        f"== CPython {platform.python_version()} (bundled interpreter) ==",
+        "stand-in interpreter licence",
+    )
+    assert len(sections) == 4
+    assert "notices: 2 distributions, " in printed
+
+    missing = tmp_path / "absent.txt"
+    for args in ((missing, cpython), (llama, missing)):
+        with pytest.raises(SystemExit, match=r"absent\.txt"):
+            _ = stage_native.write_notices(["pytest"], *args, out)
+    with pytest.raises(SystemExit, match="no distributions"):
+        _ = stage_native.write_notices([], llama, cpython, out)
+
+
+def _dist_info(
+    site: Path, name: str, files: dict[str, str], *, license_files: tuple[str, ...]
+) -> None:
+    info = site / f"{name}-1.0.dist-info"
+    fields = ["Metadata-Version: 2.4", f"Name: {name}", "Version: 1.0"]
+    fields += [f"License-File: {entry}" for entry in license_files]
+    all_files = {"METADATA": "\n".join(fields) + "\n", **files}
+    for relative, text in all_files.items():
+        (info / relative).parent.mkdir(parents=True, exist_ok=True)
+        _ = (info / relative).write_text(text, encoding="utf-8")
+    record = "".join(f"{info.name}/{relative},,\n" for relative in [*all_files, "RECORD"])
+    _ = (info / "RECORD").write_text(record, encoding="utf-8")
+
+
+def test_notices_read_metadata_and_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Catches a licence named only in the file list missed, one read twice, or none unmarked.
+
+    Mutation: reading ``License-File`` only drops the NOTICE. ``COPYING`` sits
+    where pre-2.4 metadata puts a ``License-File``, beside ``METADATA``.
+    """
+    site = tmp_path / "site"
+    _dist_info(
+        site,
+        "standin_alpha",
+        {
+            "licenses/LICENSE": "alpha licence text\n",
+            "COPYING": "alpha copying text\n",
+            "NOTICE": "alpha notice text\n",
+        },
+        license_files=("LICENSE", "COPYING"),
+    )
+    _dist_info(site, "standin_bare", {}, license_files=())
+    monkeypatch.setattr(sys, "path", [str(site), *sys.path])
+    llama, cpython = _licences(tmp_path)
+    out = tmp_path / "notices.txt"
+    assert stage_native.write_notices(["standin_alpha", "standin_bare"], llama, cpython, out) == 2
+    printed = capsys.readouterr().out
+    _LOG.info("%s", printed)
+    text = out.read_text(encoding="utf-8")
+    assert text.count("alpha licence text") == 1
+    assert text.count("alpha copying text") == 1
+    assert "alpha notice text" in text
+    sections = dict(_sections(text))
+    assert sections["== standin_bare 1.0 =="] == "(no licence file in its metadata)"
+    assert "notices: 2 distributions, 3 licence files" in printed
+
+
+def test_python_license_layouts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches the interpreter's licence looked for in one install layout only.
+
+    Mutation: looking only at ``sys.base_prefix``'s root fails the POSIX case.
+    """
+    windows = tmp_path / "windows"
+    windows.mkdir()
+    _ = (windows / "LICENSE.txt").write_text("root\n", encoding="utf-8")
+    posix = tmp_path / "posix"
+    (posix / "lib" / "python3.12").mkdir(parents=True)
+    _ = (posix / "lib" / "python3.12" / "LICENSE.txt").write_text("stdlib\n", encoding="utf-8")
+    real = stage_native.python_license()
+    _LOG.info("this interpreter's licence: %s", real)
+    assert real.is_file()
+
+    def layout(prefix: Path) -> None:
+        def stdlib(_name: str) -> str:
+            return str(prefix / "lib" / "python3.12")
+
+        monkeypatch.setattr(sys, "base_prefix", str(prefix))
+        monkeypatch.setattr(sysconfig, "get_path", stdlib)
+
+    layout(windows)
+    assert stage_native.python_license() == windows / "LICENSE.txt"
+    layout(posix)
+    assert stage_native.python_license() == posix / "lib" / "python3.12" / "LICENSE.txt"
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    layout(empty)
+    with pytest.raises(SystemExit) as raised:
+        _ = stage_native.python_license()
+    message = str(raised.value)
+    assert str(empty / "LICENSE.txt") in message
+    assert str(empty / "lib" / "python3.12" / "LICENSE.txt") in message
