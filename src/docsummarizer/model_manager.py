@@ -2597,12 +2597,18 @@ class Summarizer:
 
         Safe to call multiple times. After close(), `summarize()` raises;
         instantiate a new Summarizer to reload. Prefer this to relying on
-        `__del__`, which is unreliable during interpreter shutdown.
+        `__del__`, which is unreliable during interpreter shutdown and waits for
+        every other reference to the model (a wrapper, a cycle) to go.
         """
         self._clear_llama_abort_callback()
-        if self.llm is not None:
-            del self.llm
-            self.llm = None
+        llm = self.llm
+        if llm is None:
+            return
+        self.llm = None
+        # ``Llama.close()`` frees the weights and context now; stand-ins may lack it.
+        close = cast("object", getattr(llm, "close", None))
+        if callable(close):
+            _ = close()
 
     def __enter__(self) -> "Summarizer":
         """Return the summarizer; leaving the block closes it."""

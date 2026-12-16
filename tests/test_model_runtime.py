@@ -66,6 +66,11 @@ class _FakeLlama:
         self.ctx: object = object()
         self.on_chunk: Callable[[], None] = lambda: None
         self.fail_with: Exception | None = None
+        self.closes: int = 0
+
+    def close(self) -> None:
+        """Free the native model: the fake counts the calls."""
+        self.closes += 1
 
     def tokenize(self, text: bytes, *, add_bos: bool = True) -> list[int]:
         del add_bos
@@ -258,6 +263,28 @@ def test_a_failure_without_stop_is_raised_as_itself(
         _ = summarizer.summarize(
             "a short document", SUMMARY_TYPE_BRIEF, should_cancel=lambda: False
         )
+
+
+def test_close_frees_the_model_while_something_else_still_holds_it(
+    fake_llama: FakeLlamaPackage, tmp_path: Path
+) -> None:
+    """Catches a close that only drops its reference and leaves the freeing to ``__del__``.
+
+    Any other reference (a wrapper, a reference cycle, a traceback frame) then
+    keeps the model's memory, the graphics card's included, until it goes.
+    """
+    _ = _install_llama_cpp(fake_llama)
+    summarizer = _summarizer(tmp_path)
+    held = _llm(summarizer)
+
+    summarizer.close()
+    summarizer.close()
+
+    assert summarizer.llm is None
+    assert held.closes == 1
+    stand_in = _with_llm(fake_llama, tmp_path, types.SimpleNamespace())
+    stand_in.close()  # a stand-in without ``close`` has nothing native to free
+    assert stand_in.llm is None
 
 
 def test_a_closed_summarizer_refuses_to_summarize(
