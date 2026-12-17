@@ -34,6 +34,7 @@ from docsummarizer.acquisition import (
     DownloadInfo,
     DownloadState,
     TransferProgress,
+    delete_partial,
     disk_need,
     download,
     download_host,
@@ -1460,6 +1461,41 @@ class ConsoleBridge(QObject):
             job, work, functools.partial(self._on_download_done, entry), self._on_transfer_post
         )
 
+    @Slot()
+    def cancelDownload(self) -> None:
+        """Ask the running download to stop; its own end publishes the resumable part.
+
+        Only the flag is set: the transfer polls it, closes its own socket and
+        returns within seconds even from a stalled server. The job keeps the
+        part's lock until then, so no other job is offered meanwhile.
+        """
+        job = self._acq
+        if job is None:
+            return
+        log_info(f"{job.kind} {job.entry.id}: cancel asked")
+        job.cancel.set()
+
+    @Slot()
+    def discardPartialDownload(self) -> None:
+        """Delete the subject's resumable part, unless a job runs or another window holds it."""
+        if self._acq is not None:
+            log_info(f"discard partial: ignored, a {self._acq.kind} job is running")
+            return
+        entry = self._subject().config
+        if entry is None:
+            return
+        try:
+            delete_partial(entry, self._models_dir())
+        except AcquisitionError as exc:
+            text = self._job_error_text(entry, exc)
+            log_warning(f"discard partial {entry.id}: failed ({exc.kind})")
+            self._job_failure = (entry.id, (exc.kind, text))
+            self._set_status(text, "error")
+        else:
+            log_info(f"discard partial {entry.id}: deleted")
+            self._job_failure = None
+        self._refresh_download_info()
+
     def _start_acquisition(
         self,
         job: _AcquisitionJob,
@@ -1940,8 +1976,11 @@ class ConsoleBridge(QObject):
 
     @Slot()
     def shutdown(self) -> None:
-        """Release the model as the app quits; drop every request still waiting."""
+        """Cancel the acquisition job, release the model and drop every request still waiting."""
         log_info("UI shutting down; releasing model")
+        # A transfer stops on its own; nothing waits for its daemon thread.
+        if self._acq is not None:
+            self._acq.cancel.set()
         self._quitting = True
         self._pending = None
         self._resume_after_reload = None

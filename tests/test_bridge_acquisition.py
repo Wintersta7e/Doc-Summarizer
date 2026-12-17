@@ -15,6 +15,7 @@ import logging
 import re
 import shutil
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -31,12 +32,21 @@ from docsummarizer.acquisition import (
     AcquisitionError,
     TransferProgress,
     file_status,
+    partial_path,
     read_sidecar,
 )
 from docsummarizer.model_manager import DEFAULT_MODEL_ID
 from docsummarizer.settings import settings_path
 from docsummarizer.ui import bridge as bridge_mod
-from tests.acquisition_fakes import FakeHub, count_connections, refuse_connections, snapshot
+from tests.acquisition_fakes import (
+    FakeHub,
+    count_connections,
+    entry_for,
+    payload,
+    refuse_connections,
+    run_child,
+    snapshot,
+)
 from tests.acquisition_support import (
     ModelsRoot,
     default_twin,
@@ -732,10 +742,7 @@ def test_acquired_trigger(
     _ = bridge.modelReadyChanged.connect(lambda: phases.append(bridge.load_phase))
 
     with FakeHub({f"{entry.repo_id}/{entry.filename}": model_bytes()}) as hub:
-        monkeypatch.setenv("HF_ENDPOINT", hub.url)
-        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
-            monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv("all_proxy", raising=False)
+        _use_hub(monkeypatch, hub)
         try:
             bridge.beginDownload(entry.id)
             _settle(bridge, functools.partial(_listed_and_ready, bridge, entry))
@@ -779,6 +786,104 @@ def test_one_acquisition_job_at_a_time(
     _LOG.info("transfers %s, offered while running %s", calls, offered)
     assert calls == [entry.id]
     assert offered == [False]
+
+
+# One unit of the hub's body, and a model four units long: a stall after the
+# first unit leaves a resumable part behind.
+_UNIT = 64 * 1024
+_BIG_DATA = payload(4 * _UNIT)
+_BIG = entry_for(_BIG_DATA, id="big-model", repo_id="owner/big-model", filename="big-model.gguf")
+
+
+def _use_hub(monkeypatch: pytest.MonkeyPatch, hub: FakeHub) -> None:
+    """Point every download at ``hub``, past any proxy the machine names."""
+    monkeypatch.setenv("HF_ENDPOINT", hub.url)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("all_proxy", raising=False)
+
+
+def _wait_for_part(bridge: ConsoleBridge, part: Path, size: int) -> None:
+    """Join the running job in short steps until ``part`` holds ``size`` bytes.
+
+    A join, not a signal wait: a ``QSignalSpy`` wait holds the GIL the job's
+    thread needs.
+    """
+    job = bridge._acq
+    assert job is not None
+    assert job.worker is not None
+    deadline = time.monotonic() + _JOB_WAIT_S
+    while not (part.is_file() and part.stat().st_size >= size):
+        assert time.monotonic() < deadline, f"no part of {size} bytes; map {_info(bridge)}"
+        job.worker.thread.join(0.01)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_cancel_then_discard_partial(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancel keeps the part to resume from; Discard deletes it, never under a running job.
+
+    Against a hub stalled after one unit. Mutations caught: a discard that
+    ignores the running job (the part goes), a cancel that never reaches the
+    transfer (the job outlives the join).
+    """
+    models_root.use_catalog(_BIG)
+    bridge = make_bridge(_Factory(), synchronous=False)
+    _settle(bridge, lambda: _info(bridge)["state"] == "missing")
+    part = partial_path(_BIG, models_root.path)
+
+    with FakeHub({f"{_BIG.repo_id}/{_BIG.filename}": _BIG_DATA}) as hub:
+        hub.stall_at = _UNIT
+        _use_hub(monkeypatch, hub)
+        try:
+            bridge.beginDownload(_BIG.id)
+            _wait_for_part(bridge, part, _UNIT)
+            bridge.discardPartialDownload()
+            during = (part.stat().st_size, _info(bridge)["state"], _info(bridge)["allowed"])
+            started = time.monotonic()
+            bridge.cancelDownload()
+            _settle(bridge, lambda: _info(bridge)["state"] == "partial")
+            cancelled_in = time.monotonic() - started
+        finally:
+            _end_job(bridge)
+    after_cancel = (part.stat().st_size, _info(bridge)["allowed"], _state(bridge))
+
+    bridge.discardPartialDownload()
+
+    _LOG.info("during %s, cancelled in %.2f s, after %s", during, cancelled_in, after_cancel)
+    assert during == (_UNIT, "downloading", False)
+    assert after_cancel == (_UNIT, True, "missing")  # a part is not a model yet
+    assert not part.exists()
+    assert (_info(bridge)["state"], _info(bridge)["errorKind"]) == ("missing", "")
+
+
+@pytest.mark.usefixtures("qapp")
+def test_discard_partial_held_elsewhere_is_locked(models_root: ModelsRoot) -> None:
+    """A part another window is downloading stays, and the map says why; freed, it goes."""
+    models_root.use_catalog(_BIG)
+    part = partial_path(_BIG, models_root.path)
+    part.parent.mkdir(parents=True)
+    _ = part.write_bytes(_BIG_DATA[:_UNIT])
+    bridge = make_bridge(_Factory())
+
+    with run_child("hold-lock", str(models_root.path), _BIG.sha256) as child:
+        try:
+            assert child.stdout is not None
+            assert child.stdout.readline() == "held\n"
+            bridge.discardPartialDownload()
+        finally:
+            child.kill()
+            _ = child.wait()
+    held, kept = _info(bridge), part.stat().st_size
+
+    bridge.discardPartialDownload()
+
+    _LOG.info("while held: %s/%s, part kept %d bytes", held["state"], held["errorKind"], kept)
+    assert (held["state"], held["errorKind"], kept) == ("failed", "locked", _UNIT)
+    assert held["error"] == bridge_mod._error_text("locked")
+    assert not part.exists()
+    assert (_info(bridge)["state"], _info(bridge)["errorKind"]) == ("missing", "")
 
 
 def test_bridge_has_no_legacy_acquisition_calls() -> None:

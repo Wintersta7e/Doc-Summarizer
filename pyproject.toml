@@ -186,7 +186,8 @@ notice-rgx = "SPDX-License-Identifier: MIT"
 extend-ignore-names = [
     "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRows", "batchRowsChanged", "beginDownload",
     "busyChanged", "canSummarize", "cancelSummarize", "checkModel", "computeChanged", "computeLabel", "contextSize",
-    "cpuCount", "createRequest", "currentFileName", "docChanged", "downloadChanged", "downloadPercent",
+    "cancelDownload", "cpuCount", "createRequest", "currentFileName", "discardPartialDownload", "docChanged",
+    "downloadChanged", "downloadPercent",
     "extractedText", "gpuMode", "hasDoc", "loadComplete", "loadDocument",
     "downloadInfo", "modelDownloaded", "modelName", "modelQuant", "modelReady", "modelReadyChanged",
     "modelSizeGb", "modelState", "outgoingData", "outputLanguage", "outputLanguages", "resumeGpu",
@@ -208,7 +209,7 @@ extend-ignore-names = [
     # 219 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 280 hits: white-box tests of module-private helpers and bridge state;
+    # 282 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -227,6 +228,7 @@ extend-ignore-names = [
 "scripts/stage_native.py" = ["S310", "S603"]
 "scripts/release_gate.py" = ["S603"]  # 5 hits: objdump, pip freeze, the built binary, taskkill, gh
 "tests/test_eval_runner.py" = ["S603"]  # 1 hit
+"tests/test_acquisition_close.py" = ["S603"]  # 1 hit: the app's engine in a child interpreter
 "tests/test_check_commits.py" = ["S603"]  # 1 hit: git in a throwaway repository
 "tests/test_mutation_script.py" = ["S603"]  # 1 hit: git in a throwaway repository
 "tests/test_release_claims.py" = ["S603"]  # 2 hits: git ls-files in _tracked_files and in test_shebang_files_are_executable_in_git
@@ -326,7 +328,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 347 hits: white-box tests of module-private helpers and bridge state; making
+# 349 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
