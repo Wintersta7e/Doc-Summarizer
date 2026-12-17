@@ -62,12 +62,17 @@ _SUMMARY = "summary of some text"
 
 @dataclass(frozen=True)
 class _Setup:
-    """The catalog's default entry, its file's bytes, the models folder and the factory."""
+    """The catalog's default entry, its file's bytes, the models folder, the factory, the document.
+
+    The document's path is absolute: the working folder stays where it is,
+    because the render check's child process starts there.
+    """
 
     entry: ModelConfig
     data: bytes
     models: Path
     factory: FakeFactory
+    doc: str
 
     @property
     def path(self) -> Path:
@@ -91,9 +96,9 @@ def _setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Setup:
     monkeypatch.setattr(model_manager, "CATALOG", (_OTHER, entry))
     _ = fake_native(monkeypatch, fake_report(gpu=False), chat_format=render_fakes)
     factory = FakeFactory().install(monkeypatch)
-    _ = (tmp_path / _DOC).write_text("some text", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
-    return _Setup(entry, data, model_files.resolve_models_dir(None), factory)
+    doc = tmp_path / _DOC
+    _ = doc.write_text("some text", encoding="utf-8")
+    return _Setup(entry, data, model_files.resolve_models_dir(None), factory, str(doc))
 
 
 def _no_network(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -142,7 +147,7 @@ def test_missing_model_off_tty_exits_3(tmp_path: Path, monkeypatch: pytest.Monke
     setup = _setup(tmp_path, monkeypatch)
     attempts = _no_network(monkeypatch)
 
-    result = run_cli([_DOC])
+    result = run_cli([setup.doc])
 
     _LOG.info("stderr=%r attempts=%s", result.stderr, attempts)
     assert result.code == cli.EXIT_UNAVAILABLE
@@ -157,7 +162,7 @@ def test_tty_answer_n_exits_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     setup = _setup(tmp_path, monkeypatch)
     attempts = _no_network(monkeypatch)
 
-    result = run_cli([_DOC], stdin_lines=["n\n"], tty=True)
+    result = run_cli([setup.doc], stdin_lines=["n\n"], tty=True)
 
     assert result.code == cli.EXIT_UNAVAILABLE
     assert attempts == []
@@ -176,7 +181,7 @@ def test_tty_answer_y_downloads_then_summarizes(
     setup = _setup(tmp_path, monkeypatch)
     _ = count_connections(monkeypatch)
     with _hub(setup, monkeypatch) as hub:
-        result = run_cli([_DOC], stdin_lines=["Yes\n"], tty=True)
+        result = run_cli([setup.doc], stdin_lines=["Yes\n"], tty=True)
 
     prompt = next(line for line in result.stderr.splitlines() if _PROMPT_END in line)
     _LOG.info("prompt=%r requests=%s", prompt, _paths(hub))
@@ -238,7 +243,7 @@ def test_transfer_failure_after_consent_exits_3(
     """A transfer that fails after a yes is a model the run cannot have: exit 3."""
     setup = _setup(tmp_path, monkeypatch)
     with _hub(setup, monkeypatch, 403):
-        result = run_cli([_DOC], stdin_lines=_YES, tty=True)
+        result = run_cli([setup.doc], stdin_lines=_YES, tty=True)
 
     assert result.code == cli.EXIT_UNAVAILABLE
     assert setup.factory.calls == []
@@ -277,7 +282,7 @@ def test_connection_failure_wording(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(acquisition, "download", fail)
-            run = run_cli([_DOC], stdin_lines=_YES, tty=True)
+            run = run_cli([setup.doc], stdin_lines=_YES, tty=True)
             only = run_cli(["--download-only"])
         line = "Error: " + cli._TRANSFER_LINES[kind, reason].format(**fields)
         shown[kind, reason] = line
@@ -316,11 +321,11 @@ def test_every_transfer_failure_has_its_own_line() -> None:
 
 def test_offline_mode_never_prompts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Offline mode on a console says why and exits 3 without asking."""
-    _ = _setup(tmp_path, monkeypatch)
+    setup = _setup(tmp_path, monkeypatch)
     attempts = _no_network(monkeypatch)
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
 
-    result = run_cli([_DOC], stdin_lines=_YES, tty=True)
+    result = run_cli([setup.doc], stdin_lines=_YES, tty=True)
 
     assert result.code == cli.EXIT_UNAVAILABLE
     assert _PROMPT_END not in result.stderr
@@ -337,7 +342,7 @@ def test_damaged_file_is_repaired_after_consent(
     swaps = _count(monkeypatch, "swap_in", acquisition.swap_in)
     _ = count_connections(monkeypatch)
     with _hub(setup, monkeypatch):
-        result = run_cli([_DOC], stdin_lines=_YES, tty=True)
+        result = run_cli([setup.doc], stdin_lines=_YES, tty=True)
 
     lines = result.stderr.splitlines()
     checking = [i for i, line in enumerate(lines) if line.startswith("Checking ")]
@@ -359,7 +364,7 @@ def test_fresh_machine_targets_default_model(
     setup = _setup(tmp_path, monkeypatch)
     with pytest.MonkeyPatch.context() as mp:
         attempts = _no_network(mp)
-        plain = run_cli([_DOC])
+        plain = run_cli([setup.doc])
     with _hub(setup, monkeypatch) as hub:
         fetched = run_cli(["--download-only"])
 
@@ -384,9 +389,9 @@ def test_saved_model_is_never_substituted(tmp_path: Path, monkeypatch: pytest.Mo
     results: dict[str, CliResult] = {}
     for saved in (gone, "no-such-model", _OTHER.id):
         _save(active_model=saved)
-        results[saved] = run_cli([_DOC])
+        results[saved] = run_cli([setup.doc])
     _save(active_model=None)
-    unset = run_cli([_DOC])
+    unset = run_cli([setup.doc])
 
     _LOG.info("stderr per saved model: %s", {k: r.stderr for k, r in results.items()})
     for saved, result in results.items():
@@ -418,10 +423,10 @@ def test_unchecked_catalog_file_is_backfilled_once(
     attempts = _no_network(monkeypatch)
     verifies = _count(monkeypatch, "verify", acquisition.verify)
 
-    first = run_cli([_DOC])
+    first = run_cli([setup.doc])
     sidecar = acquisition.read_sidecar(setup.path)
     first_hashes = len(verifies)
-    second = run_cli([_DOC])
+    second = run_cli([setup.doc])
 
     acquisition.sidecar_path(setup.path).unlink()
     blocks = 0
@@ -434,7 +439,7 @@ def test_unchecked_catalog_file_is_backfilled_once(
 
     monkeypatch.setattr(acquisition, "_HASH_BLOCK", _SMALL_BLOCK)
     monkeypatch.setattr(acquisition._ProgressThrottle, "report", report)
-    interrupted = run_cli([_DOC])
+    interrupted = run_cli([setup.doc])
 
     checking = [line for line in first.stderr.splitlines() if line.startswith("Checking ")]
     _LOG.info(

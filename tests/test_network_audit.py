@@ -47,8 +47,8 @@ def test_no_click_flows_open_no_socket(tmp_path: Path, monkeypatch: pytest.Monke
     entry, data = synthetic_catalog(monkeypatch, tmp_path)
     _ = fake_native(monkeypatch, fake_report(gpu=False), chat_format=render_fakes)
     _ = FakeFactory().install(monkeypatch)
-    _ = (tmp_path / _DOC).write_text("some text", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
+    doc = tmp_path / _DOC
+    _ = doc.write_text("some text", encoding="utf-8")
     for name, value in _NETWORK_ENV:
         monkeypatch.setenv(name, value)
     attempts = refuse_connections(monkeypatch)
@@ -56,7 +56,7 @@ def test_no_click_flows_open_no_socket(tmp_path: Path, monkeypatch: pytest.Monke
 
     def flow(name: str, answers: list[str] | None) -> None:
         before = len(attempts)
-        result = run_cli([_DOC], stdin_lines=answers, tty=answers is not None)
+        result = run_cli([str(doc)], stdin_lines=answers, tty=answers is not None)
         flows[name] = (result.code, len(attempts) - before)
         _LOG.info("%s: exit %s, %d connections", name, *flows[name])
 

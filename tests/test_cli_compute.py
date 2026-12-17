@@ -53,26 +53,28 @@ _SCARCE_RAM = 1
 _UNWORDED = native.ERROR_STAGED_VERSION_MISMATCH
 
 
-def _ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **changes: object) -> None:
-    """The synthetic model present and verified, a document to summarize, the folder entered.
+def _ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **changes: object) -> str:
+    """The synthetic model present and verified; the absolute path of a document to summarize.
 
-    Every connection is refused: no run here may download a model.
+    Every connection is refused: no run here may download a model. The working
+    folder stays where it is: the render check's child process starts there.
     """
     _ = refuse_connections(monkeypatch)
     entry, data = synthetic_catalog(monkeypatch, tmp_path, **changes)
     _ = present_verified(entry, data)
-    _ = (tmp_path / _DOC).write_text("some text", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
+    doc = tmp_path / _DOC
+    _ = doc.write_text("some text", encoding="utf-8")
+    return str(doc)
 
 
 def _run_on(
-    report: HardwareReport, *argv: str, factory: FakeFactory | None = None
+    doc: str, report: HardwareReport, *argv: str, factory: FakeFactory | None = None
 ) -> tuple[int | str | None, str, str, FakeFactory]:
-    """Summarize the document on `report`; return the code, stdout, stderr and the factory."""
+    """Summarize `doc` on `report`; return the code, stdout, stderr and the factory."""
     with pytest.MonkeyPatch.context() as mp:
         _ = fake_native(mp, report, chat_format=render_fakes)
         built = (factory or FakeFactory()).install(mp)
-        result = run_cli([_DOC, *argv])
+        result = run_cli([doc, *argv])
     return result.code, result.stdout, result.stderr, built
 
 
@@ -89,21 +91,21 @@ def test_cli_plan_line_names_loaded_plan(
     offload was asked for), "GPU" printed on a CPU plan, and a reason line
     that prints the plan's raw code or the library's reason.
     """
-    _ready(tmp_path, monkeypatch)
+    doc = _ready(tmp_path, monkeypatch)
     cases = [fake_report(gpu=False, lib_reason=reason) for reason in native.LIB_REASONS]
     cases.append(fake_report(gpu=False, lib_set=native.SET_VULKAN, lib_reason=native.REASON_VULKAN))
     expected = [hardware.REASON_GPU_RUNTIME_UNAVAILABLE] * len(native.LIB_REASONS)
     expected.append(hardware.REASON_NO_DISCRETE_GPU)
     with caplog.at_level(logging.INFO, logger="DocSummarizer"):
         for report, reason in zip(cases, expected, strict=True):
-            code, out, err, built = _run_on(report)
+            code, out, err, built = _run_on(doc, report)
             ((_key, plan, _n_ctx),) = built.calls
             assert code == cli.EXIT_OK, err
             assert (plan.device, plan.reason) == (None, reason)
             assert _CPU_LINE in err.splitlines(), err
             assert not _mentions_the_card(out + err), (report.lib_reason, err)
 
-        code, out, err, built = _run_on(fake_report(gpu=True))
+        code, out, err, built = _run_on(doc, fake_report(gpu=True))
     ((_key, plan, _n_ctx),) = built.calls
     line = f"Model plan: Example Card 1234, {plan.layers_on_gpu}/{plan.layers_total} layers"
     _ = sys.stdout.write(f"cases={len(cases)} gpu line={line!r}\n")
@@ -138,9 +140,9 @@ def test_gpu_flag_fails_without_a_gpu_plan(tmp_path: Path, monkeypatch: pytest.M
 
     Catches `--gpu` falling back to the CPU, or failing after a build.
     """
-    _ready(tmp_path, monkeypatch)
+    doc = _ready(tmp_path, monkeypatch)
 
-    code, out, err, built = _run_on(fake_report(gpu=False), "--gpu")
+    code, out, err, built = _run_on(doc, fake_report(gpu=False), "--gpu")
 
     naming = [line for line in err.splitlines() if "accelerated runtime is not available" in line]
     _ = sys.stdout.write(f"stderr={err!r}\n")
@@ -153,9 +155,9 @@ def test_gpu_flag_fails_without_a_gpu_plan(tmp_path: Path, monkeypatch: pytest.M
 
 def test_no_gpu_flag_plans_the_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`--no-gpu` on a machine with a card builds on the CPU, with no reason line."""
-    _ready(tmp_path, monkeypatch)
+    doc = _ready(tmp_path, monkeypatch)
 
-    code, _out, err, built = _run_on(fake_report(gpu=True), "--no-gpu")
+    code, _out, err, built = _run_on(doc, fake_report(gpu=True), "--no-gpu")
 
     ((_key, plan, _n_ctx),) = built.calls
     assert code == cli.EXIT_OK, err
@@ -172,9 +174,11 @@ def test_failed_gpu_build_says_why_before_the_cpu_plan(
     Catches the failure's own text printed as the reason (it names the card's
     error, not the plan), and the plan line of the failed GPU plan left last.
     """
-    _ready(tmp_path, monkeypatch)
+    doc = _ready(tmp_path, monkeypatch)
 
-    code, _out, err, built = _run_on(fake_report(gpu=True), factory=FakeFactory(fail_on_gpu=True))
+    code, _out, err, built = _run_on(
+        doc, fake_report(gpu=True), factory=FakeFactory(fail_on_gpu=True)
+    )
 
     lines = err.splitlines()
     _ = sys.stdout.write(f"stderr={err!r}\n")
@@ -202,12 +206,12 @@ def test_cli_under_suspended_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     Catches the CLI building on the card while the guard holds it off, and a
     run that rewrites the guard's record.
     """
-    _ready(tmp_path, monkeypatch)
+    doc = _ready(tmp_path, monkeypatch)
     guard = _suspend_guard()
     before = guard.read_bytes()
 
-    required = _run_on(fake_report(gpu=True), "--gpu")
-    automatic = _run_on(fake_report(gpu=True))
+    required = _run_on(doc, fake_report(gpu=True), "--gpu")
+    automatic = _run_on(doc, fake_report(gpu=True))
 
     naming = [
         line
@@ -234,11 +238,11 @@ def test_cli_selects_native_before_any_load(
     Catches a selection made after the build (the order reads otherwise), and
     an engine that fails to load reported with a traceback or after a build.
     """
-    _ready(tmp_path, monkeypatch)
+    doc = _ready(tmp_path, monkeypatch)
     with pytest.MonkeyPatch.context() as mp:
         order = fake_native(mp, fake_report(gpu=False), chat_format=render_fakes)
         built = FakeFactory(order=order).install(mp)
-        result = run_cli([_DOC])
+        result = run_cli([doc])
     _ = sys.stdout.write(f"order={order}\n")
     assert result.code == cli.EXIT_OK, result.stderr
     assert order == ["select_native", "detect_hardware", "factory"]
@@ -249,7 +253,7 @@ def test_cli_selects_native_before_any_load(
 
     counters = Counters.install(monkeypatch)
     monkeypatch.setattr(native, "select_native", no_engine)
-    failed = run_cli([_DOC])
+    failed = run_cli([doc])
 
     naming = [line for line in failed.stderr.splitlines() if "could not be loaded" in line]
     assert failed.code == cli.EXIT_FAILED
@@ -267,7 +271,7 @@ def test_engine_load_failure_is_said_in_words(
     (import-failed)"), one generic line for every reason, and a reason the
     table lacks printed as its code instead of the generic sentence.
     """
-    _ready(tmp_path, monkeypatch)
+    doc = _ready(tmp_path, monkeypatch)
     reasons: tuple[native.NativeLoadReason, ...] = typing.get_args(native.NativeLoadReason)
     codes = (*reasons, *native.LIB_REASONS)
     lines: dict[str, str] = {}
@@ -278,7 +282,7 @@ def test_engine_load_failure_is_said_in_words(
 
         counters = Counters.install(monkeypatch)
         monkeypatch.setattr(native, "select_native", no_engine)
-        failed = run_cli([_DOC])
+        failed = run_cli([doc])
         (line,) = [line for line in failed.stderr.splitlines() if "could not be loaded" in line]
         lines[reason] = line
         assert failed.code == cli.EXIT_FAILED, failed.stderr
@@ -299,7 +303,7 @@ def test_cli_load_path_passes_resolved_n_ctx(
 
     Catches an n_ctx taken from the catalog alone: 16384 where the ceiling is 6144.
     """
-    _ready(tmp_path, monkeypatch, n_ctx=_MODEL_CTX)
+    doc = _ready(tmp_path, monkeypatch, n_ctx=_MODEL_CTX)
     seen: list[int] = []
     built_lines: list[str] = []
     for ceiling in (_CEILING, None):
@@ -310,7 +314,7 @@ def test_cli_load_path_passes_resolved_n_ctx(
                 return cap
 
             mp.setattr(hardware, "max_ctx", capped)
-            code, _out, err, built = _run_on(fake_report(gpu=False))
+            code, _out, err, built = _run_on(doc, fake_report(gpu=False))
         assert code == cli.EXIT_OK, err
         seen += [n_ctx for _key, _plan, n_ctx in built.calls]
         built_lines += [r.getMessage() for r in caplog.records if "Model built" in r.getMessage()]
@@ -327,7 +331,7 @@ def test_model_flag_reaches_factory(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     Catches `-m` ignored for the saved or default model, and a file whose
     template opens a reasoning block reaching the build.
     """
-    _ready(tmp_path, monkeypatch)
+    doc = _ready(tmp_path, monkeypatch)
     entry = model_manager.CATALOG[0]
     local = write_model_gguf(tmp_path / "local.gguf", chat_template="shape:ok")
     opens = write_model_gguf(tmp_path / "opens.gguf", chat_template="shape:open-after-kwarg")
@@ -336,11 +340,11 @@ def test_model_flag_reaches_factory(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     keys: list[str] = []
     for value in (entry.id, str(local.absolute())):
-        code, _out, err, built = _run_on(fake_report(gpu=False), "-m", value)
+        code, _out, err, built = _run_on(doc, fake_report(gpu=False), "-m", value)
         assert code == cli.EXIT_OK, err
         keys += [key for key, _plan, _n_ctx in built.calls]
         assert settings_bytes() == saved
-    refused = _run_on(fake_report(gpu=False), "-m", str(opens))
+    refused = _run_on(doc, fake_report(gpu=False), "-m", str(opens))
     _ = sys.stdout.write(f"records={keys} refused={refused[2]!r}\n")
     assert keys == [entry.id, str(local.absolute())]
     assert refused[0] == cli.EXIT_USAGE
@@ -353,10 +357,10 @@ def test_ram_warning_never_refuses_cli(tmp_path: Path, monkeypatch: pytest.Monke
 
     Catches a RAM shortfall that refuses the run, or one that prints nothing.
     """
-    _ready(tmp_path, monkeypatch)
+    doc = _ready(tmp_path, monkeypatch)
     scarce = replace(fake_report(gpu=False), ram_available=_SCARCE_RAM)
 
-    code, _out, err, built = _run_on(scarce, "-o", "out.txt")
+    code, _out, err, built = _run_on(doc, scarce, "-o", str(tmp_path / "out.txt"))
 
     ((_key, plan, _n_ctx),) = built.calls
     need = f"{plan.ram_need:,}"
@@ -378,10 +382,10 @@ def test_inference_gpu_failure_falls_back_once(
     a later input started after --gpu's failure, a rebuild for a decode code
     that is not a device loss, and the reason line printed after the plan line.
     """
-    _ready(tmp_path, monkeypatch)
+    doc = _ready(tmp_path, monkeypatch)
     card = fake_report(gpu=True)
 
-    code, out, err, auto = _run_on(card, factory=FakeFactory(decode_code=-3))
+    code, out, err, auto = _run_on(doc, card, factory=FakeFactory(decode_code=-3))
     lines = err.splitlines()
     plans = [plan for _key, plan, _n_ctx in auto.calls]
     _ = sys.stdout.write(f"auto stderr={err!r}\n")
@@ -407,6 +411,6 @@ def test_inference_gpu_failure_falls_back_once(
     assert len(required.requests) == 1
 
     for decode_code in (2, 1, -1):
-        code, _out, err, other = _run_on(card, factory=FakeFactory(decode_code=decode_code))
+        code, _out, err, other = _run_on(doc, card, factory=FakeFactory(decode_code=decode_code))
         assert code == cli.EXIT_FAILED, (decode_code, err)
         assert len(other.calls) == 1, decode_code

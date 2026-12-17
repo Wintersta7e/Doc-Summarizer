@@ -78,15 +78,15 @@ def recorder() -> Iterator[_Recorder]:
 
 
 def _ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """The synthetic model present and verified, a document, the folder entered.
+    """The synthetic model present and verified, a document at ``tmp_path / _DOC``.
 
-    Returns the connection attempts, every one refused.
+    The working folder stays where it is: the render check's child process
+    starts there. Returns the connection attempts, every one refused.
     """
     attempts = refuse_connections(monkeypatch)
     entry, data = synthetic_catalog(monkeypatch, tmp_path)
     _ = present_verified(entry, data)
     _ = (tmp_path / _DOC).write_text("some text", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
     return attempts
 
 
@@ -138,7 +138,7 @@ def test_first_ctrl_c_stops_the_summary(
     with pytest.MonkeyPatch.context() as mp:
         _ = fake_native(mp, fake_report(gpu=False), chat_format=render_fakes)
         _ = factory.install(mp)
-        result = run_cli([_DOC, "-o", str(target)])
+        result = run_cli([str(tmp_path / _DOC), "-o", str(target)])
 
     _LOG.info("stderr=%r", result.stderr)
     assert result.code == cli.EXIT_INTERRUPTED, result.stderr
@@ -283,7 +283,8 @@ def test_main_on_a_worker_thread_installs_no_handler(
     with pytest.MonkeyPatch.context() as mp:
         _ = fake_native(mp, fake_report(gpu=False), chat_format=render_fakes)
         _ = FakeFactory().install(mp)
-        worker = threading.Thread(target=lambda: results.append(run_cli([_DOC])), name="cli")
+        doc = str(tmp_path / _DOC)
+        worker = threading.Thread(target=lambda: results.append(run_cli([doc])), name="cli")
         worker.start()
         worker.join(timeout=60)
 

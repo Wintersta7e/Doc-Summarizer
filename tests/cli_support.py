@@ -437,7 +437,8 @@ def start_driver(
     """Start a child interpreter running ``_drive(mode, workdir)``; its stderr is piped.
 
     The child imports this checkout's sources, so a mutated copy runs its own
-    tree; it inherits the test's app-data folders.
+    tree; it inherits the test's app-data folders. It starts in the checkout's
+    root, where the project's configuration is, never in ``workdir``.
     """
     root = Path(__file__).resolve().parents[1]
     child_env = {
@@ -447,7 +448,7 @@ def start_driver(
     }
     return subprocess.Popen(
         [sys.executable, "-m", "tests.cli_support", mode, str(workdir)],
-        cwd=workdir,
+        cwd=root,
         env=child_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,

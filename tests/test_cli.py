@@ -439,11 +439,14 @@ _SENTINEL = "sentinel-quartz-lantern"
 
 
 def _model_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The synthetic model present and verified, every connection refused, the folder entered."""
+    """The synthetic model present and verified, every connection refused.
+
+    The working folder stays where it is: the render check's child process
+    starts there, and every path a run here names is absolute.
+    """
     _ = refuse_connections(monkeypatch)
     entry, data = synthetic_catalog(monkeypatch, tmp_path)
     _ = present_verified(entry, data)
-    monkeypatch.chdir(tmp_path)
 
 
 def _documents(folder: Path, *names: str, text: str = "some text") -> Path:
@@ -486,10 +489,10 @@ def test_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     failure = RuntimeError("model step failed")
     codes: dict[str, int | str | None] = {}
 
-    codes["all written"] = _summarize([str(docs), "-o", "written"])[0].code
+    codes["all written"] = _summarize([str(docs), "-o", str(tmp_path / "written")])[0].code
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(cli, "export_summary", _appeared)
-        codes["all skipped"] = _summarize([str(docs), "-o", "skipped"])[0].code
+        codes["all skipped"] = _summarize([str(docs), "-o", str(tmp_path / "skipped")])[0].code
     one = FakeFactory(raise_on_call={2: failure})
     codes["one of three fails"] = _summarize([str(docs)], one)[0].code
     every = FakeFactory(raise_on_call=dict.fromkeys((1, 2, 3), failure))
@@ -540,7 +543,7 @@ def test_stdout_is_summaries_only_utf8(tmp_path: Path, monkeypatch: pytest.Monke
     extra: dict[str, int] = {}
     for fmt, flags in (("txt", []), ("md", ["--format", "md"])):
         factory = FakeFactory(result_fields={"lead": lead, "text": lead})
-        result, _ = _summarize([name, *flags], factory)
+        result, _ = _summarize([str(tmp_path / name), *flags], factory)
         rendering = render_summary(_fixed(lead), source_name=name, fmt=fmt)
         extra[fmt] = len(result.stdout.splitlines()) - len(rendering.splitlines())
         assert result.code == EXIT_OK, result.stderr
@@ -563,7 +566,8 @@ def test_progress_and_notes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     gaps: dict[str, object] = {"parts_failed": 2, "parts_total": 14, "cut_short": True}
     factory = FakeFactory(progress_steps=4, result_fields=gaps)
 
-    result, _ = _summarize(["doc.txt", "-o", "out.txt"], factory)
+    doc = str(tmp_path / "doc.txt")
+    result, _ = _summarize([doc, "-o", str(tmp_path / "out.txt")], factory)
     lines = result.stderr.splitlines()
     steps = [line.strip() for line in lines if line.strip().startswith("step ")]
     written = (tmp_path / "out.txt").read_text(encoding="utf-8")
@@ -582,7 +586,8 @@ def test_progress_and_notes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert callable(request["on_progress"])
     assert "should_cancel" in request
 
-    console, _ = _summarize(["doc.txt", "-o", "again.txt"], FakeFactory(progress_steps=4), tty=True)
+    again = str(tmp_path / "again.txt")
+    console, _ = _summarize([doc, "-o", again], FakeFactory(progress_steps=4), tty=True)
     assert console.code == EXIT_OK, console.stderr
     assert "\r  step 1/4\r  step 2/4\r  step 3/4\r  step 4/4\n" in console.stderr
 
@@ -627,7 +632,7 @@ def test_cli_format_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     runs: dict[str, list[str]] = {"x.docx": [], "Y.DOCX": [], "x.md": [], "x.txt": []}
     runs["out"] = ["--format", "md"]
     for target, flags in runs.items():
-        result, _ = _summarize(["doc.txt", "-o", target, *flags])
+        result, _ = _summarize([str(tmp_path / "doc.txt"), "-o", str(tmp_path / target), *flags])
         assert result.code == EXIT_OK, (target, result.stderr)
 
     paragraphs = [len(Document(str(tmp_path / name)).paragraphs) for name in ("x.docx", "Y.DOCX")]
