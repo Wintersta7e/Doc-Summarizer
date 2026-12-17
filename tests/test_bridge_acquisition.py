@@ -1175,6 +1175,42 @@ def test_verify_is_network_free(models_root: ModelsRoot, monkeypatch: pytest.Mon
 
 
 @pytest.mark.usefixtures("qapp")
+def test_verify_never_requests_a_load(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify of a good file and of a damaged one asks for no load at all.
+
+    The build count cannot show it: a request for the model already loaded is
+    absorbed before anything builds. Mutation caught: a Verify that asks to
+    load the file it just checked.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    path = models_root.write_verified(entry)
+    factory = _Factory()
+    bridge = make_bridge(factory)
+    calls: list[tuple[object, ...]] = []
+    real: Callable[..., None] = bridge.request_load
+
+    def request_load(*args: object, **kwargs: object) -> None:
+        calls.append(args[1:])
+        real(*args, **kwargs)
+
+    monkeypatch.setattr(bridge, "request_load", request_load)
+
+    bridge.verifyModel()
+    good = (_info(bridge)["state"], list(calls))
+    _ = _corrupt(path)
+    bridge.verifyModel()
+    bad = (_info(bridge)["state"], list(calls))
+
+    _LOG.info("good %s, damaged %s, builds %d", good, bad, factory.builds)
+    assert good == ("verified", [])
+    assert bad == ("damaged", [])
+    assert (factory.builds, _loaded_key(bridge)) == (1, entry.id)
+
+
+@pytest.mark.usefixtures("qapp")
 def test_verify_skips_a_local_model(models_root: ModelsRoot) -> None:
     """A model with no published hash has nothing to verify against: the click changes nothing."""
     _local(models_root, default_twin())
