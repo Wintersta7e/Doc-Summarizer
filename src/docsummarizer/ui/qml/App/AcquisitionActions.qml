@@ -27,6 +27,9 @@ GridLayout {
     readonly property string phase: root.info.state
     readonly property bool fileFirst: root.phase === "failed" && ["tls", "unreachable", "offline"].indexOf(root.info.errorKind) !== -1
     readonly property bool retrying: typeof root.info.retryInSeconds === "number" && root.info.retryInSeconds > 0
+    // The wait before attempt 2 may be an unreachable host's only retry, so
+    // the total is named only from attempt 3, which only a dropped transfer reaches.
+    readonly property string attemptTotal: root.info.attempt > 2 ? " of " + root.bridge.downloadAttempts : ""
     // The items shown in this state, top to bottom.
     readonly property var order: {
         const dismiss = root.inPanel ? ["acqNotNow"] : [];
@@ -186,7 +189,7 @@ GridLayout {
         Layout.row: root.rowOf("acqRetrying")
         Layout.fillWidth: true
         visible: root.offers("acqRetrying")
-        text: root.retrying ? "Retrying in " + Math.ceil(root.info.retryInSeconds) + " s (attempt " + root.info.attempt + " of 5)" : ""
+        text: root.retrying ? "Retrying in " + Math.ceil(root.info.retryInSeconds) + " s (attempt " + root.info.attempt + root.attemptTotal + ")" : ""
         color: Theme.brass
         font.family: Theme.mono
         font.pixelSize: 11

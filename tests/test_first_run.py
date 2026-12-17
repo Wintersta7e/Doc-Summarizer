@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import logging
+import re
 import socket
 import threading
 from pathlib import Path
@@ -31,7 +32,7 @@ from docsummarizer.acquisition import AcquisitionError
 from docsummarizer.settings import load_settings, save_settings
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.bridge import ConsoleBridge
-from tests.acquisition_fakes import count_connections
+from tests.acquisition_fakes import FakeHub, count_connections
 from tests.acquisition_support import (
     ModelsRoot,
     fake_report,
@@ -504,7 +505,7 @@ def test_backoff_line_shows_attempt_and_wait() -> None:
     bridge = make_bridge(_Factory())
     with _panel_view(bridge) as view:
         _state(bridge, "downloading")
-        _seed(bridge, attempt=2, retryInSeconds=3.0)
+        _seed(bridge, attempt=3, retryInSeconds=4.0)
         line = _item(view, "acqRetrying")
         waiting = (line.isVisible(), cast("str", line.property("text")))
         _seed(bridge, attempt=1, retryInSeconds=None)
@@ -513,11 +514,72 @@ def test_backoff_line_shows_attempt_and_wait() -> None:
     _LOG.info("waiting: %s; idle: %s", waiting, idle)
     shown, text = waiting
     assert shown
-    assert all(fact in text for fact in ("3", "2", "5"))
+    assert all(fact in text for fact in ("4", "3", str(acquisition.MAX_ATTEMPTS)))
     hidden, texts = idle
     assert not hidden
     blanks = ("null", "undefined", "NaN")
     assert [text for text in texts if any(word in text for word in blanks)] == []
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("kind", ["unreachable", "network"])
+def test_backoff_line_names_only_a_true_total(
+    kind: str, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retry wait names a total of attempts only when that many will run.
+
+    The transfer is the real one on a fake clock, against a port nothing
+    listens on (an unreachable host) or a hub answering every request 503 (a
+    network failure). Every wait the bridge published is shown in the panel,
+    and a total it names is held to the attempts the transfer then made. The
+    unfixed line told a host that gets 2 attempts it had 5.
+    """
+    entry = model_entry("T-S")
+    models_root.use_catalog(entry)
+    clock = [0.0]
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(acquisition, "_now", lambda: clock[0])
+    monkeypatch.setattr(acquisition, "_sleep", advance)
+    bridge = make_bridge(_Factory())
+    published: list[dict[str, object]] = []
+    _ = bridge.downloadChanged.connect(lambda: published.append(dict(_info(bridge))))
+    with contextlib.ExitStack() as stack:
+        if kind == "network":
+            hub = stack.enter_context(FakeHub({f"{entry.repo_id}/{entry.filename}": model_bytes()}))
+            hub.script = [503] * acquisition.MAX_ATTEMPTS
+            monkeypatch.setenv("HF_ENDPOINT", hub.url)
+        else:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = cast("tuple[str, int]", probe.getsockname())[1]
+            monkeypatch.setenv("HF_ENDPOINT", f"http://127.0.0.1:{port}")
+        bridge.beginDownload(entry.id)
+        _settle(bridge, lambda: _info(bridge)["state"] == "failed")
+    failure = _info(bridge)["errorKind"]
+    made = max(cast("int", info["attempt"]) for info in published)
+    waits = [info for info in published if info["retryInSeconds"] is not None]
+    lines: list[str] = []
+    with _panel_view(bridge) as view:
+        for info in waits:
+            _seed(bridge, **info)
+            lines.append(cast("str", _item(view, "acqRetrying").property("text")))
+    # The total each wait's line names, by the attempt it waits for.
+    totals: dict[int, int | None] = {}
+    for info, line in zip(waits, lines, strict=True):
+        found = re.search(r"of (\d+)", line)
+        totals[cast("int", info["attempt"])] = None if found is None else int(found[1])
+
+    _LOG.info("%s: %d attempts; lines %s", kind, made, sorted(set(lines)))
+    assert failure == kind
+    assert waits
+    assert all(line.startswith("Retrying") for line in lines)
+    assert set(totals.values()) <= {None, made}
+    if kind == "network":
+        assert made == acquisition.MAX_ATTEMPTS
+        assert {attempt for attempt, total in totals.items() if total} == set(range(3, made + 1))
 
 
 @pytest.mark.usefixtures("qapp")

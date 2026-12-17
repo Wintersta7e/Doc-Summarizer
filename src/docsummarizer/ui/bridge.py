@@ -837,6 +837,12 @@ class ConsoleBridge(QObject):
 
     contextSize: Property = Property(int, _get_context_size, constant=True)
 
+    def _get_download_attempts(self) -> int:
+        return MAX_ATTEMPTS
+
+    # The attempts a dropped transfer gets; an unreachable host stops at its second.
+    downloadAttempts: Property = Property(int, _get_download_attempts, constant=True)
+
     def _compute_placement(self, *, guard: bool) -> tuple[str, int, int, str]:
         """Device, layers on it, layers in all and why: from what loaded, else a preview."""
         plan = self._loaded_plan
