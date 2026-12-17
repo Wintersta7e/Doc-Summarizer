@@ -506,13 +506,26 @@ _REASON_LINES: dict[str, str] = {
 
 _LOAD_FAILED = "Error loading model"
 
+# Why the inference engine did not load, by failure reason; the log keeps the code.
+# A staged root's version mismatch is absent: the CLI never names a staged root.
+_ENGINE_LINES: dict[str, str] = {
+    native.ERROR_CPU_LACKS_SSE42: "this processor lacks the SSE4.2 instructions it needs",
+    native.ERROR_VULKAN_IMPORT_FAILED: "its accelerated version failed to start; "
+    "run the command again to use the processor-only version",
+    native.ERROR_AUDIT_FOREIGN_MODULE: "another copy of its libraries was already loaded "
+    "into this process",
+    native.ERROR_IMPORT_FAILED: "it is not installed or is damaged; reinstall the application",
+}
+ENGINE_FAILED_LINE = "the log file in the application's logs folder says why"
+
 
 def _read_machine() -> HardwareReport:
     """Load the inference engine, then read the machine through it; exits 1 when none loads."""
     try:
         chosen = native.select_native()
     except native.NativeLoadError as failed:
-        _stop(EXIT_FAILED, f"the inference engine could not be loaded ({failed.reason})")
+        why = _ENGINE_LINES.get(failed.reason, ENGINE_FAILED_LINE)
+        _stop(EXIT_FAILED, f"the inference engine could not be loaded: {why}")
     return hardware.detect_hardware(
         gpu_device_count=chosen.gpu_device_count,
         lib_dir=chosen.lib_dir,

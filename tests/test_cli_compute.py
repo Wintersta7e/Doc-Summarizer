@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+import typing
 from dataclasses import replace
 from typing import TYPE_CHECKING, NoReturn
 
@@ -48,6 +49,8 @@ _MODEL_CTX = 16384
 _CEILING = 6144
 # Free RAM below any model's estimate.
 _SCARCE_RAM = 1
+# The one load failure the CLI cannot meet (it never names a staged root): the generic sentence.
+_UNWORDED = native.ERROR_STAGED_VERSION_MISMATCH
 
 
 def _ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **changes: object) -> None:
@@ -248,11 +251,45 @@ def test_cli_selects_native_before_any_load(
     monkeypatch.setattr(native, "select_native", no_engine)
     failed = run_cli([_DOC])
 
-    naming = [line for line in failed.stderr.splitlines() if native.ERROR_IMPORT_FAILED in line]
+    naming = [line for line in failed.stderr.splitlines() if "could not be loaded" in line]
     assert failed.code == cli.EXIT_FAILED
     assert len(naming) == 1, failed.stderr
     assert counters.constructions == 0
     assert "Traceback" not in failed.stderr
+
+
+def test_engine_load_failure_is_said_in_words(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An engine that fails to load is explained in a sentence, never by its reason code.
+
+    Catches the raw `NativeLoadError.reason` printed ("could not be loaded
+    (import-failed)"), one generic line for every reason, and a reason the
+    table lacks printed as its code instead of the generic sentence.
+    """
+    _ready(tmp_path, monkeypatch)
+    reasons: tuple[native.NativeLoadReason, ...] = typing.get_args(native.NativeLoadReason)
+    codes = (*reasons, *native.LIB_REASONS)
+    lines: dict[str, str] = {}
+    for reason in reasons:
+
+        def no_engine(reason: native.NativeLoadReason = reason) -> NoReturn:
+            raise native.NativeLoadError(reason)
+
+        counters = Counters.install(monkeypatch)
+        monkeypatch.setattr(native, "select_native", no_engine)
+        failed = run_cli([_DOC])
+        (line,) = [line for line in failed.stderr.splitlines() if "could not be loaded" in line]
+        lines[reason] = line
+        assert failed.code == cli.EXIT_FAILED, failed.stderr
+        assert counters.constructions == 0
+        assert not [code for code in codes if code in failed.stderr], failed.stderr
+    _ = sys.stdout.write(f"lines={lines}\n")
+    assert "SSE4.2" in lines[native.ERROR_CPU_LACKS_SSE42]
+    assert "not installed or is damaged" in lines[native.ERROR_IMPORT_FAILED]
+    assert "accelerated" in lines[native.ERROR_VULKAN_IMPORT_FAILED]
+    assert len(set(lines.values())) == len(lines), lines
+    assert cli.ENGINE_FAILED_LINE in lines[_UNWORDED]
 
 
 def test_cli_load_path_passes_resolved_n_ctx(
