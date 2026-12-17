@@ -21,6 +21,7 @@ import os
 import platform
 import random
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -68,7 +69,7 @@ if TYPE_CHECKING:
     from docsummarizer.native import NativeSelection
     from docsummarizer.non_thinking import ChatFormatModule
     from eval.cases import Case
-    from eval.metrics import CaseScore, Target
+    from eval.metrics import CaseScore, M11Run, Target
 
     # A step builder the budget check drives on its shell, with one request.
     _BudgetStep = Callable[[Summarizer, _Request], object]
@@ -299,6 +300,7 @@ class CaseMetrics(TypedDict):
     M7: M7Score | None
     M8: M8Score | None
     M10: M10Score | None
+    M11: dict[str, object] | None  # metrics.M11Run's fields
     M12a: M12aScore | None
 
 
@@ -339,6 +341,9 @@ class CaseRunLine(TypedDict):
     tokenized: dict[str, int]
     contention: dict[str, object]
     contended: bool
+    load_seconds: float | None
+    peak_rss_bytes: int | None
+    vram_used: int | None
     error: str | None
     metrics: CaseMetrics
 
@@ -898,6 +903,13 @@ class CapturingLlama(_ChatModel):
         self._snapshot: Callable[[], object] = snapshot
         self.calls: list[CallRecord] = []
         self.tokenized: dict[str, int] = {}
+        # Run after each completion ends, on the thread that decoded it.
+        self.after_call: Callable[[], None] | None = None
+
+    def _ended(self, record: CallRecord, before: object) -> None:
+        record.perf = self._perf_since(before)
+        if self.after_call is not None:
+            self.after_call()
 
     def __getattr__(self, name: str) -> object:
         """Any attribute not wrapped here is the wrapped model's."""
@@ -940,7 +952,7 @@ class CapturingLlama(_ChatModel):
             record.error = f"{type(exc).__name__}: {exc}"
             raise
         finally:
-            record.perf = self._perf_since(before)
+            self._ended(record, before)
         return response
 
     def _stream(
@@ -962,7 +974,7 @@ class CapturingLlama(_ChatModel):
             raise
         finally:
             # An aborted stream is recorded too: this runs when the consumer stops.
-            record.perf = self._perf_since(before)
+            self._ended(record, before)
 
     def tokenize(self, text: bytes, *, add_bos: bool = True) -> list[int]:
         """Tokenize through the model and record the token count by text hash."""
@@ -1074,11 +1086,14 @@ class RunnerModel:
         loaded: The summarizer and the plan it was built with, a fallback's included.
         load_seconds: Wall time around the app's builder.
         overrides: The options that replaced the app's choice for this build.
+        report: The hardware report the plan was made from; ``None`` where no
+            card can be read again.
     """
 
     loaded: Loaded[Summarizer]
     load_seconds: float
     overrides: tuple[str, ...]
+    report: HardwareReport | None = None
 
 
 def app_context(record: ModelRecord, facts: GgufFacts, ram_total: int) -> tuple[int, int | None]:
@@ -1201,7 +1216,7 @@ def build_summarizer(build: ModelBuild, *, n_ctx: int | None = None) -> RunnerMo
         plan_cpu=lambda: planner.plan(hardware.REQUEST_AUTO, hardware.REASON_FALLBACK_LOAD),
         ceiling=ceiling,
     )
-    model = RunnerModel(loaded, time.perf_counter() - start, overrides)
+    model = RunnerModel(loaded, time.perf_counter() - start, overrides, report)
     _print_build(model, ceiling, layers_set=build.n_gpu_layers not in {None, 0})
     return model
 
@@ -1256,6 +1271,9 @@ class CaseRun:
     tokenized: dict[str, int]
     contention: dict[str, object]
     contended: bool
+    load_seconds: float | None
+    peak_rss_bytes: int | None
+    vram_used: int | None
     error: str | None
     metrics: CaseMetrics
 
@@ -1486,6 +1504,7 @@ def score_case_run(
         "M7": m7,
         "M8": _m8(result, len(text)) if path == "json" and parts > 1 else None,
         "M10": _m10(result, result_units, asked.document_tokens),
+        "M11": None,
         "M12a": None,
     }
 
@@ -1562,8 +1581,54 @@ def _run_one(
     return result, error, (parts, tokens), count_contention(start, end)
 
 
+def _vram_free(report: HardwareReport, index: int) -> int:
+    from docsummarizer import hardware
+
+    return next(gpu.vram_free for gpu in hardware.refresh(report).gpus if gpu.index == index)
+
+
+@dataclass
+class _VramProbe:
+    """Free memory on the plan's card, read between completions, never from a second thread.
+
+    llama.cpp reserves its cache and buffers when the context is made, so reads
+    after the load and after each completion see the steady state. ``used`` is
+    the card's free memory before the load minus the lowest read since the
+    case run started, the after-load read included.
+    """
+
+    report: HardwareReport
+    index: int
+    before: int
+    after_load: int
+    low: int
+
+    @classmethod
+    def after(cls, model: RunnerModel) -> _VramProbe | None:
+        """A probe read once now, after ``model``'s load; ``None`` on a CPU plan."""
+        device = model.loaded.plan.device
+        if device is None or model.report is None:
+            return None
+        free = _vram_free(model.report, device.index)
+        return cls(model.report, device.index, device.vram_free, free, free)
+
+    def sample(self) -> None:
+        self.low = min(self.low, _vram_free(self.report, self.index))
+
+    @property
+    def used(self) -> int:
+        return self.before - self.low
+
+
+def _m11(case_run: CaseRun) -> dict[str, object] | None:
+    from eval import metrics
+
+    measured = metrics.m11(vars(case_run))
+    return None if measured is None else asdict(measured)
+
+
 def run_cases(
-    summarizer: Summarizer,
+    source: Summarizer | RunnerModel,
     runs: Sequence[RunSpec],
     texts: Mapping[str, str],
     targets: Mapping[str, Target],
@@ -1573,13 +1638,23 @@ def run_cases(
 
     ``texts`` is keyed by document id and ``targets`` by case id. A case flagged
     ``m12a`` is compared with repetition 0 of the same case without the flag.
-    ``on_run`` sees each case run as soon as it is scored.
+    ``on_run`` sees each case run as soon as it is scored. A runner build as
+    ``source`` also gives each case run its load time and, on a GPU plan, the
+    card memory it used; a bare summarizer leaves both ``None``.
     """
+    model = source if isinstance(source, RunnerModel) else None
+    summarizer = source.loaded.summarizer if isinstance(source, RunnerModel) else source
     capture = capture_calls(summarizer)
+    probe = _VramProbe.after(model) if model is not None else None
+    capture.after_call = probe.sample if probe is not None else None
     done: list[CaseRun] = []
     for spec in runs:
         case, text = spec.case, texts[spec.case.doc]
+        if probe is not None:
+            probe.low = probe.after_load
         result, error, (parts, tokens), contention = _run_one(summarizer, capture, spec, text)
+        if probe is not None:
+            probe.sample()
         stats = result.run_stats if result is not None else None
         asked = ScoringInput(case, text, targets[case.id], parts, tokens)
         case_run = CaseRun(
@@ -1596,9 +1671,14 @@ def run_cases(
             tokenized=capture.tokenized,
             contention={**_record(contention), "contended": contention.contended},
             contended=contention.contended,
+            load_seconds=model.load_seconds if model is not None else None,
+            peak_rss_bytes=_peak_rss_bytes(),
+            vram_used=probe.used if probe is not None else None,
             error=error,
             metrics=score_case_run(asked, result, capture.calls),
         )
+        # From the stored figures, as a rescore reads them: a replay's own stats are not the run's.
+        case_run.metrics["M11"] = _m11(case_run)
         if case.m12a:
             case_run.metrics["M12a"] = _m12a(_first_run_of(case, spec.seed, done), case_run)
         done.append(case_run)
@@ -1927,13 +2007,53 @@ def _print_json_counts(cells: Mapping[str, Sequence[CaseRunLine]]) -> None:
             )
 
 
+def _figure(value: float | None, unit: str) -> str:
+    return "n/a" if value is None else f"{value:.2f} {unit}"
+
+
+def _m11_text(m11: M11Run) -> str:
+    def size(value: int | None) -> str:
+        return "n/a" if value is None else f"{value} B"
+
+    return (
+        f"wall {m11.wall_seconds:.2f} s, calls {m11.calls}, parts {m11.parts}, "
+        f"prompt {m11.prompt_evaluated} tok / {_figure(m11.prompt_seconds, 's')} = "
+        f"{_figure(m11.prompt_rate, 'tok/s')}, generation {m11.generated_tokens} tok / "
+        f"{_figure(m11.generation_seconds, 's')} = {_figure(m11.generation_rate, 'tok/s')}, "
+        f"load {_figure(m11.load_seconds, 's')}, peak_rss {size(m11.peak_rss_bytes)}, "
+        f"vram {size(m11.vram_used)}"
+    )
+
+
+def _print_m11(case_runs: Sequence[CaseRunLine]) -> None:
+    """Every case run's M11, repetitions included: cold runs first, then warm ones.
+
+    Read from each line's stored figures, as ``--compare`` reads them. Each line
+    carries its contention as recorded; only the ``contended`` flag ever
+    decides whether ``--compare`` times a run.
+    """
+    from eval import metrics
+
+    for phase, cold in (("cold", True), ("warm", False)):
+        for run in case_runs:
+            m11 = metrics.m11(run)
+            if m11 is None or m11.cold != cold:
+                continue
+            print(
+                f"M11 {phase} {run['case']} seed {run['seed']} rep {run.get('repetition', 0)}: "
+                f"{_m11_text(m11)}; contended={run['contended']} "
+                f"contention={json.dumps(run['contention'], sort_keys=True)}"
+            )
+
+
 def print_table(case_runs: Sequence[CaseRunLine]) -> None:
     """One row per cell and an aggregate row, read from repetition 0; then the counts.
 
     M3a and M3b read hits / case runs scored; M6 reads json-path runs not
     degraded; M10t reads Brief runs inside their sentence range and Detailed runs
     at their count; the other columns read passes. Each json cell's M5 failure
-    counts and M6 degraded runs follow the table, then each case run's M8 and M10.
+    counts and M6 degraded runs follow the table, then each case run's M8 and M10,
+    then M11 over every repetition.
     """
     first = [run for run in case_runs if run.get("repetition", 0) == 0]
     cells: dict[str, list[CaseRunLine]] = {}
@@ -1966,6 +2086,7 @@ def print_table(case_runs: Sequence[CaseRunLine]) -> None:
             print(f"M12a first difference: {run['case']} at char {m12a['first_diff']}")
         if run.get("error"):
             print(f"error: {run['case']}: {run['error']}")
+    _print_m11(case_runs)
     calls = sum(run["calls"] for run in case_runs)
     scored = sum(run["metrics"]["M2"]["scored"] for run in case_runs)
     unique = len({run["case"] for run in case_runs})
@@ -2114,6 +2235,9 @@ def _case_run_line(index: int, case_run: CaseRun) -> CaseRunLine:
         "tokenized": case_run.tokenized,
         "contention": case_run.contention,
         "contended": case_run.contended,
+        "load_seconds": case_run.load_seconds,
+        "peak_rss_bytes": case_run.peak_rss_bytes,
+        "vram_used": case_run.vram_used,
         "error": case_run.error,
         "metrics": case_run.metrics,
     }
@@ -2155,7 +2279,7 @@ def _run_passes(
         summarizer = model.loaded.summarizer
         try:
             # Each case run reaches the results file through ``stream`` as it ends.
-            _ = run_cases(summarizer, specs, texts, targets, on_run=stream)
+            _ = run_cases(model, specs, texts, targets, on_run=stream)
         finally:
             summarizer.close()
     return lines, builds
@@ -2575,9 +2699,14 @@ def _rescore_one(
         tokenized=line["tokenized"],
         contention=line["contention"],
         contended=line["contended"],
+        # A file written before these were recorded holds none.
+        load_seconds=line.get("load_seconds"),
+        peak_rss_bytes=line.get("peak_rss_bytes"),
+        vram_used=line.get("vram_used"),
         error=error,
         metrics=score_case_run(asked, result, records),
     )
+    case_run.metrics["M11"] = _m11(case_run)
     if case.m12a:
         case_run.metrics["M12a"] = _m12a(_first_run_of(case, case_run.seed, done), case_run)
     return case_run, coverage_m7
@@ -2758,8 +2887,46 @@ def _share_text(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.3f}"
 
 
+def _median_text(values: Iterable[float | None], unit: str) -> str:
+    known = [value for value in values if value is not None]
+    return _figure(statistics.median(known) if known else None, unit)
+
+
+def _speed(base: Results, candidate: Results) -> bool:
+    """M11's speed rule per (case, ``n_ctx``) over uncontended cold runs; whether one regressed.
+
+    Prompt and generation rates are printed apart, never merged, and decide
+    nothing. CPU arms run on different thread counts decide nothing at all.
+    """
+    from eval import metrics
+
+    threads = (base.header.get("threads"), candidate.header.get("threads"))
+    if base.header["backend"] == "cpu" and threads[0] != threads[1]:
+        print(f"M11 threads differ: B {threads[0]}, C {threads[1]}; speed decides nothing")
+        return False
+    b_runs, c_runs = metrics.cold_runs(base.case_runs), metrics.cold_runs(candidate.case_runs)
+    regressed = False
+    for key in sorted(b_runs.keys() | c_runs.keys()):
+        b, c = b_runs.get(key, []), c_runs.get(key, [])
+        outcome = metrics.speed_regression([r.wall_seconds for r in b], [r.wall_seconds for r in c])
+        status = "insufficient" if outcome is None else "regression" if outcome else "ok"
+        regressed = regressed or outcome is True
+        print(
+            f"M11 {key[0]} n_ctx {key[1]}: cold wall B "
+            f"{_median_text((r.wall_seconds for r in b), 's')} n={len(b)}, C "
+            f"{_median_text((r.wall_seconds for r in c), 's')} n={len(c)}; prompt B "
+            f"{_median_text((r.prompt_rate for r in b), 'tok/s')}, C "
+            f"{_median_text((r.prompt_rate for r in c), 'tok/s')}; generation B "
+            f"{_median_text((r.generation_rate for r in b), 'tok/s')}, C "
+            f"{_median_text((r.generation_rate for r in c), 'tok/s')}  {status}"
+        )
+    return regressed
+
+
 def compare(eval_dir: Path | None, b: Path, c: Path) -> int:
     """Compare candidate ``c`` with baseline ``b``: 2 when not comparable, 1 on a regression.
+
+    A regression is a quality verdict's or M11's speed rule's.
 
     A bare file name that does not exist as given is read from ``<eval-dir>/results/``.
     """
@@ -2819,7 +2986,8 @@ def compare(eval_dir: Path | None, b: Path, c: Path) -> int:
     for flip in outcome.improvements:
         print(f"improvement: {flip.case} {flip.metric} (every seed)")
     print("A hard flip blocks a merge unless a recorded reader marks it spurious.")
-    return 1 if outcome.regressed else 0
+    slower = _speed(base, candidate)
+    return 1 if outcome.regressed or slower else 0
 
 
 # --------------------------------------------------------------------------- #

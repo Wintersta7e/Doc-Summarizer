@@ -241,7 +241,7 @@ extend-ignore-names = [
 "tests/acquisition_fakes.py" = ["S603"]  # 1 hit: run_child starts this file's child modes with sys.executable
 "scripts/eval/run.py" = [
     "S603",  # 3 hits: fixed tool argv lists, never a shell
-    # 49 hits: bootstrap() must pin sys.path and app data before any first-party
+    # 53 hits: bootstrap() must pin sys.path and app data before any first-party
     # import (test_bootstrap_points_app_data_at_the_eval_dir).
     "PLC0415",
     # 8 hits: the budget check drives the Summarizer's private step builders

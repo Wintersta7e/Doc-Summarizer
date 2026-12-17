@@ -818,6 +818,120 @@ def test_m10_structured_over_cap_is_hard() -> None:
     assert {"M10range", "M10target"} <= set(metrics.PROPORTION_METRICS)
 
 
+_TIMED_CASE = "en-lit-s/brief/auto"
+
+
+def _timed(
+    wall: float,
+    *,
+    seed: int = 0,
+    contended: bool = False,
+    contention: dict[str, object] | None = None,
+    stats: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """A stored case-run line carrying what M11 reads."""
+    run_stats: dict[str, object] = {
+        "calls": 2,
+        "prompt_tokens": 900,
+        "prompt_evaluated": 600,
+        "prompt_seconds": 3.0,
+        "generated_tokens": 120,
+        "generation_seconds": 4.0,
+        "wall_seconds": wall,
+        **(stats or {}),
+    }
+    idle: dict[str, object] = {"count": 0, "unknown": 0, "busy": [], "idle": []}
+    return {
+        "case": _TIMED_CASE,
+        "seed": seed,
+        "n_ctx": 4096,
+        "parts": 1,
+        "run_stats": run_stats,
+        "contention": contention or {"local": idle, "host": None, "contended": contended},
+        "contended": contended,
+        "load_seconds": 2.5,
+        "peak_rss_bytes": 4096,
+        "vram_used": None,
+    }
+
+
+def _walls(lines: list[dict[str, object]]) -> list[float]:
+    return [measured.wall_seconds for measured in metrics.cold_runs(lines)[(_TIMED_CASE, 4096)]]
+
+
+def test_m11_speed_regression_rule() -> None:
+    """C regresses only when its median clears 1.10 x B's and three spreads, over three runs each.
+
+    Catches a rule on one timed run, on the ratio alone (noise reads as a
+    regression) or on the spread alone (a 1 % shift on a quiet machine does).
+    """
+    b = [10.0, 10.2, 10.1]
+    outcomes = {
+        "slower": metrics.speed_regression(b, [11.4, 11.5, 11.6]),
+        "noisy": metrics.speed_regression(b, [10.0, 11.5, 11.6]),
+        "within ratio": metrics.speed_regression(b, [11.0, 11.1, 11.05]),
+        "two runs": metrics.speed_regression(b[:2], [11.4, 11.5]),
+    }
+    _LOG.info("speed rule: %s", outcomes)
+    assert outcomes == {"slower": True, "noisy": False, "within ratio": False, "two runs": None}
+
+
+def test_m11_excludes_contended_runs() -> None:
+    """A repetition flagged contended leaves the rule; one that only met unreadable processes stays.
+
+    Catches timing a run another model process was loading the machine
+    through, or dropping a run because some processes could not be read.
+    """
+    unreadable: dict[str, object] = {
+        "local": {"count": None, "unknown": 3, "busy": [], "idle": ["quiet-helper"]},
+        "host": {"count": None, "unknown": 2, "busy": [], "idle": []},
+        "contended": False,
+    }
+    busy: dict[str, object] = {
+        "local": {"count": 1, "unknown": 0, "busy": ["other-model-runner"], "idle": []},
+        "host": None,
+        "contended": True,
+    }
+    b = [_timed(10.0), _timed(10.2), _timed(10.1)]
+    c = [_timed(11.4), _timed(11.5, contended=True, contention=busy), _timed(11.6)]
+    kept = [_timed(11.4), _timed(11.5, contention=unreadable), _timed(11.6)]
+    _LOG.info("C walls kept: %s; with unreadable processes: %s", _walls(c), _walls(kept))
+    assert _walls(c) == [11.4, 11.6]
+    assert metrics.speed_regression(_walls(b), _walls(c)) is None
+    assert _walls(kept) == [11.4, 11.5, 11.6]
+    assert metrics.speed_regression(_walls(b), _walls(kept)) is True
+    warm = [_timed(9.0, seed=1), _timed(9.0, seed=2)]
+    assert _walls([*b, *warm]) == [10.0, 10.2, 10.1]
+
+
+def test_m11_prompt_rate_reads_evaluated_tokens() -> None:
+    """Prompt speed divides the tokens evaluated, not the prompt's length.
+
+    Catches a rate over ``prompt_tokens``: on this cached-prefix call it reads
+    3,119 tok/s against a true 50.
+    """
+    line = _timed(
+        5.0, stats={"prompt_tokens": 2433, "prompt_evaluated": 39, "prompt_seconds": 0.78}
+    )
+    measured = metrics.m11(line)
+    _LOG.info("M11: %s", measured)
+    assert measured is not None
+    assert measured.prompt_rate == pytest.approx(50.0)
+    assert measured.generation_rate == pytest.approx(30.0)
+    assert (measured.cold, measured.wall_seconds, measured.calls, measured.parts) == (
+        True,
+        5.0,
+        2,
+        1,
+    )
+    assert (measured.load_seconds, measured.peak_rss_bytes, measured.vram_used) == (2.5, 4096, None)
+    no_counters: dict[str, object] = {"prompt_evaluated": None, "prompt_seconds": None}
+    without = metrics.m11(_timed(5.0, stats=no_counters))
+    assert without is not None
+    assert without.prompt_rate is None
+    assert metrics.m11({**line, "run_stats": None}) is None
+
+
 _CELL = ("de", "json", "single")
 
 

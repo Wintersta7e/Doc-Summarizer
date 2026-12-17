@@ -1357,6 +1357,73 @@ def test_repeat_scopes_to_cold_auto_runs(
     assert parse_error.value.code == 2
 
 
+def _one_case_file(
+    tmp_path: Path, name: str, capsys: pytest.CaptureFixture[str], *flags: str
+) -> tuple[Path, list[run.CaseRunLine]]:
+    """One smoke case run into its own eval dir; the results file and its case runs."""
+    eval_dir = _corpus(tmp_path / name, ("en-lit-s",))
+    argv = ["--eval-dir", str(eval_dir), "--model", str(_gguf(tmp_path)), "--tier", "smoke"]
+    code = run.main([*argv, "--case", _M11_CASE, *flags])
+    out = capsys.readouterr().out
+    _LOG.info("%s %s -> %s\n%s", name, flags, code, out)
+    assert code == 0
+    [path] = (eval_dir / "results").iterdir()
+    return path, _case_runs(_results(eval_dir))
+
+
+_M11_CASE = "en-lit-s/brief/auto"
+
+
+def test_m11_reads_cold_repetitions_and_samples_vram(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """M11 times every cold repetition while the verdict reads repetition 0 alone.
+
+    On a GPU plan each case run's card memory is the plan's free figure minus
+    the lowest read after the load, after each completion and at the case's
+    end. Catches M11 reading only repetition 0, the verdict pooling
+    repetitions, and memory read only once, after the load.
+    """
+    _ = _app_load(monkeypatch, _machine(), _WarmingLLM())
+    repeated, three = _one_case_file(tmp_path, "three", capsys, "--repeat", "3")
+    single, one = _one_case_file(tmp_path, "one", capsys)
+    assert [line["repetition"] for line in three] == [0, 1, 2]
+    cold = metrics.cold_runs(three)
+    _LOG.info("cold runs: %s", cold)
+    assert [len(runs) for runs in cold.values()] == [3]
+    assert all(line["metrics"]["M11"] is not None for line in three)
+    assert {line["vram_used"] for line in three} == {None}  # a CPU plan
+
+    code = run.main(["--compare", str(repeated), str(single)])
+    out = capsys.readouterr().out
+    _LOG.info("--compare -> %s\n%s", code, out)
+    assert code == 0
+    assert "verdict: B 1 case runs, C 1 case runs (repetition 0)" in out
+    assert f"M11 {_M11_CASE} n_ctx {one[0]['n_ctx']}:" in out
+    assert "n=3, C" in out
+    assert "insufficient" in out
+
+    fake = _WarmingLLM()
+    _ = _app_load(monkeypatch, _machine(_CARD), fake)
+    base = _CARD.vram_free - 1000
+    # The plan's read, the after-load read, the first completion's; then 800 on.
+    frees = iter((1000, 1000, 700))
+    reads: list[int] = []
+
+    def refresh(report: hardware.HardwareReport) -> hardware.HardwareReport:
+        reads.append(base + next(frees, 800))
+        card = dataclasses.replace(_CARD, vram_free=reads[-1])
+        return dataclasses.replace(report, gpus=(card,))
+
+    monkeypatch.setattr(hardware, "refresh", refresh)
+    _, gpu = _one_case_file(tmp_path, "gpu", capsys, "--repeat", "2")
+    used = [(line["vram_used"], (line["metrics"]["M11"] or {}).get("vram_used")) for line in gpu]
+    _LOG.info("vram used (line, M11): %s; reads %s, completions %s", used, reads, fake.completions)
+    assert used == [(300, 300), (200, 200)]
+    # Before the plan, after the load, after every completion, at each case run's end.
+    assert len(reads) == 2 + fake.completions + len(gpu)
+
+
 @pytest.mark.usefixtures("eval_llm")
 def test_cli_seeds_run_each_seed_at_its_own_seed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -1818,6 +1885,73 @@ def _compared(
     out = capsys.readouterr().out
     _LOG.info("--compare %s %s -> %s\n%s", b.name, c.name, code, out)
     return code, out
+
+
+def _speed_file(
+    path: Path, walls: Sequence[float], *, threads: int = 4, contended: int | None = None
+) -> Path:
+    """A compare file of one case's cold runs, one per wall; run ``contended`` was contended."""
+    _ = _compare_file(path, cases_=(), fields={"threads": threads})
+    with path.open("a", encoding="utf-8") as fh:
+        for repetition, wall in enumerate(walls):
+            stats = {
+                "calls": 1,
+                "prompt_evaluated": 39,
+                "prompt_seconds": 0.78,
+                "generated_tokens": 60,
+                "generation_seconds": 2.0,
+                "wall_seconds": wall,
+            }
+            run.write_line(
+                fh,
+                {
+                    **_scored_line(_COMPARE_CASES[0], 0, repetition),
+                    "n_ctx": 4096,
+                    "run_stats": stats,
+                    "contention": {"local": None, "host": None},
+                    "contended": repetition == contended,
+                },
+            )
+    return path
+
+
+def test_compare_exits_1_when_the_candidate_runs_slower(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Three uncontended cold runs a side, clearly slower in C, fail the compare.
+
+    Catches a speed rule ``--compare`` never applies, and one that counts a
+    contended run toward the three it needs.
+    """
+    b = _speed_file(tmp_path / "b.jsonl", [10.0, 10.2, 10.1])
+    code, out = _compared(
+        tmp_path, b, _speed_file(tmp_path / "c.jsonl", [11.4, 11.5, 11.6]), capsys
+    )
+    assert code == 1
+    assert f"M11 {_COMPARE_CASES[0]} n_ctx 4096: cold wall B 10.10 s n=3" in out
+    assert "prompt B 50.00 tok/s, C 50.00 tok/s; generation B 30.00 tok/s" in out
+    assert out.rstrip().endswith("regression")
+
+    busy = _speed_file(tmp_path / "busy.jsonl", [11.4, 11.5, 11.6], contended=1)
+    code, out = _compared(tmp_path, b, busy, capsys)
+    assert code == 0
+    assert "C 11.50 s n=2" in out
+    assert out.rstrip().endswith("insufficient")
+
+
+def test_m11_threads_differ_decides_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CPU arms on different thread counts print that and leave speed out of the outcome.
+
+    Catches a thread change read as a speed regression of the code under test.
+    """
+    b = _speed_file(tmp_path / "b.jsonl", [10.0, 10.2, 10.1], threads=8)
+    c = _speed_file(tmp_path / "c.jsonl", [11.4, 11.5, 11.6], threads=4)
+    code, out = _compared(tmp_path, b, c, capsys)
+    assert code == 0
+    assert "M11 threads differ: B 8, C 4; speed decides nothing" in out
+    assert "cold wall" not in out
 
 
 def _with_call_line(path: Path, *, kwargs: bool) -> Path:

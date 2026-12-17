@@ -4,7 +4,8 @@
 M1 output presence, M2 language compliance (per call and on the result), M3a
 conversational framing, M3b task-echo titles, M4 truncation, M5 JSON-call
 success, M6 degradation, M7 citation hit rate, M8 coverage across parts, M10 length
-against target and M12a reproducibility, plus the verdict between two runs. Every
+against target, M11 speed and resources and M12a reproducibility, plus the verdict
+between two runs and the speed rule between their cold repetitions. Every
 metric keeps what it counted, so a report can print numerator, denominator and each
 failing unit.
 """
@@ -14,6 +15,7 @@ from __future__ import annotations
 import functools
 import math
 import re
+import statistics
 import sys
 import unicodedata
 from dataclasses import dataclass, field
@@ -26,7 +28,7 @@ if TYPE_CHECKING:
 
     from py3langid.langid import LanguageIdentifier
 
-METRIC_VERSION: int = 4
+METRIC_VERSION: int = 5
 
 # Each output language a run can name, mapped to the classifier's code. The
 # names are the GUI picker's, plus Traditional Chinese.
@@ -859,6 +861,107 @@ def m10_structured(section_counts: Mapping[str, int]) -> bool:
         count > (conclusions if name == _CONCLUSIONS else section)
         for name, count in section_counts.items()
     )
+
+
+@dataclass(frozen=True)
+class M11Run:
+    """One case run's speed and resources, read from its stored line.
+
+    The prompt rate divides the prompt tokens actually evaluated, never the
+    prompt's length: a cached prefix is not evaluated again, and dividing its
+    length by the time would read a cache hit as speed.
+    """
+
+    cold: bool  # seed 0: the run started from a reset context
+    wall_seconds: float
+    calls: int
+    parts: int
+    prompt_evaluated: int | None
+    prompt_seconds: float | None
+    prompt_rate: float | None
+    generated_tokens: int
+    generation_seconds: float | None
+    generation_rate: float | None
+    load_seconds: float | None
+    peak_rss_bytes: int | None
+    vram_used: int | None  # None on a CPU plan
+
+
+def _rate(tokens: int | None, seconds: float | None) -> float | None:
+    return tokens / seconds if tokens is not None and seconds else None
+
+
+def _float(value: object) -> float | None:
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def _int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def m11(case_run: Mapping[str, object]) -> M11Run | None:
+    """M11 over one case run's stored fields; ``None`` when the run kept no stats."""
+    stats = _object(case_run.get("run_stats"))
+    wall = _float(stats.get("wall_seconds")) if stats is not None else None
+    if stats is None or wall is None:
+        return None
+    evaluated, prompt_s = _int(stats.get("prompt_evaluated")), _float(stats.get("prompt_seconds"))
+    generated = _count(stats.get("generated_tokens"))
+    generation_s = _float(stats.get("generation_seconds"))
+    return M11Run(
+        cold=case_run.get("seed") == 0,
+        wall_seconds=wall,
+        calls=_count(stats.get("calls")),
+        parts=_count(case_run.get("parts")),
+        prompt_evaluated=evaluated,
+        prompt_seconds=prompt_s,
+        prompt_rate=_rate(evaluated, prompt_s),
+        generated_tokens=generated,
+        generation_seconds=generation_s,
+        generation_rate=_rate(generated, generation_s),
+        load_seconds=_float(case_run.get("load_seconds")),
+        peak_rss_bytes=_int(case_run.get("peak_rss_bytes")),
+        vram_used=_int(case_run.get("vram_used")),
+    )
+
+
+# A key's walls must be this many, in each arm, before the speed rule decides.
+SPEED_MIN_RUNS = 3
+SPEED_RATIO = 1.10  # C's median over B's that may be a regression
+SPEED_SPREAD = 3  # how many spreads the medians must differ by
+
+
+def _spread(walls: Sequence[float]) -> float:
+    return max(walls) - min(walls)
+
+
+def speed_regression(b_walls: Sequence[float], c_walls: Sequence[float]) -> bool | None:
+    """Whether C's cold walls regress on B's; ``None`` with fewer than three in either arm.
+
+    A regression needs both: C's median above 1.10 times B's, and the medians
+    apart by more than three times the larger spread (max - min) of the two arms.
+    """
+    if min(len(b_walls), len(c_walls)) < SPEED_MIN_RUNS:
+        return None
+    median_b, median_c = statistics.median(b_walls), statistics.median(c_walls)
+    noise = SPEED_SPREAD * max(_spread(b_walls), _spread(c_walls))
+    return median_c > SPEED_RATIO * median_b and median_c - median_b > noise
+
+
+def cold_runs(case_runs: Sequence[Mapping[str, object]]) -> dict[tuple[str, int], list[M11Run]]:
+    """Each (case, ``n_ctx``) key's cold runs, uncontended ones only, in file order.
+
+    The case id names the document, type and language. A run is dropped when
+    its own ``contended`` flag is set; a run whose contention found only
+    processes it could not read is kept.
+    """
+    runs: dict[tuple[str, int], list[M11Run]] = {}
+    for line in case_runs:
+        measured = m11(line)
+        if measured is None or not measured.cold or line.get("contended") is True:
+            continue
+        runs.setdefault((str(line.get("case")), _count(line.get("n_ctx"))), []).append(measured)
+    return runs
 
 
 # The noise band's floors: on the corpus aggregate and per cell.
