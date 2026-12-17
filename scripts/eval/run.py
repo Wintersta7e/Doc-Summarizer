@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from docsummarizer.native import NativeSelection
     from docsummarizer.non_thinking import ChatFormatModule, ChatPrompt, Formatter
     from eval.cases import Case
+    from eval.judge import Claim, Evidence
     from eval.metrics import CaseScore, M11Run, Target
 
     # A step builder the budget check drives on its shell, with one request.
@@ -1854,6 +1855,7 @@ class EvalArgs(argparse.Namespace):
     checks: str | None = None
     self_test: list[str] | None = None
     contention: float | None = None
+    judge: Path | None = None
     eval_dir: Path | None = None
     model: Path | None = None
     threads: int | None = None
@@ -1871,6 +1873,7 @@ class EvalArgs(argparse.Namespace):
         self.doc: list[Path] = []
         self.label: list[str] = []
         self.script: list[str] = []
+        self.judge_model: list[Path] = []
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1911,7 +1914,21 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="count busy model processes over a window (default 10 s)",
     )
+    _ = mode.add_argument(
+        "--judge",
+        type=Path,
+        metavar="R",
+        help="judge the claims of results file R with each --judge-model",
+    )
     _ = parser.add_argument("--eval-dir", type=Path, help="holds corpus/, results/ and appdata/")
+    _ = parser.add_argument(
+        "--judge-model",
+        action="append",
+        type=Path,
+        default=[],
+        metavar="GGUF",
+        help="a judge model listed in <eval-dir>/judges/judges.json; once or twice",
+    )
     _ = parser.add_argument("--model", type=Path, help="the GGUF model file")
     _ = parser.add_argument("--threads", type=int, help="CPU threads (default: the app's plan)")
     _ = parser.add_argument(
@@ -2924,20 +2941,24 @@ def _rescore_one(
     return case_run, coverage_m7
 
 
-def _rescore_header(source: Path, header: Mapping[str, object], git: GitState) -> dict[str, object]:
-    """The generating run's header, plus the tree (``git``) that scored it again."""
-    from eval import metrics
-
+def _scored_by(git: GitState) -> dict[str, object]:
+    """The tree (``git``) that scored or judged a stored run."""
     package = _REPO / "src" / _PACKAGE
-    scored_by = {
+    return {
         "commit": git.commit,
         "dirty": git.dirty,
         "gated_hash": gated_hash(package, derive_gated(package).files),
     }
+
+
+def _rescore_header(source: Path, header: Mapping[str, object], git: GitState) -> dict[str, object]:
+    """The generating run's header, plus the tree (``git``) that scored it again."""
+    from eval import metrics
+
     return {
         **header,
         "metric_version": metrics.METRIC_VERSION,
-        "scored_by": scored_by,
+        "scored_by": _scored_by(git),
         "rescored_from": str(source),
         "arms": list(RESCORE_ARMS),
     }
@@ -3349,14 +3370,20 @@ def _runstats_leg(
 
 
 @contextmanager
-def _check_summarizer(args: EvalArgs, model: Path) -> Generator[Summarizer, None, None]:
+def _check_summarizer(
+    args: EvalArgs, model: Path, *, n_ctx: int | None = None, sha256: str | None = None
+) -> Generator[Summarizer, None, None]:
     """A check's model, built by the app's load sequence and closed when the check ends.
+
+    ``n_ctx`` replaces the context the app would give it; ``sha256`` is the
+    file's, when the caller has already hashed it.
 
     Yields:
         The summarizer, after a library set is selected (``_llama``).
     """
-    build = ModelBuild(model, _file_sha256(model), args.n_ctx, args.threads, args.n_gpu_layers)
-    summarizer = build_summarizer(build).loaded.summarizer
+    digest = sha256 or _file_sha256(model)
+    build = ModelBuild(model, digest, args.n_ctx, args.threads, args.n_gpu_layers)
+    summarizer = build_summarizer(build, n_ctx=n_ctx).loaded.summarizer
     try:
         yield summarizer
     finally:
@@ -4462,6 +4489,253 @@ def contention_report(seconds: float) -> int:
     return 1 if outcome.contended else 0
 
 
+# --------------------------------------------------------------------------- #
+# Judge: a stored run's claims, judged by local judge models one at a time
+# --------------------------------------------------------------------------- #
+
+_JUDGES_FILE = Path("judges", "judges.json")
+_MAX_JUDGES = 2
+_UNJUDGED = "unjudged"
+_UNPARSED = "unparsed"
+_CONTEXT_ERROR = "context window"  # llama-cpp-python's over-window message
+
+
+@dataclass(frozen=True)
+class _Judge:
+    """A judge model file and the ``judges.json`` entry its sha256 matched."""
+
+    path: Path
+    sha256: str
+    family: str
+
+
+@dataclass(frozen=True)
+class _JudgedRun:
+    """One case run's claims, each with its evidence, in judging order."""
+
+    line: CaseRunLine
+    pairs: list[tuple[Claim, Evidence]]
+
+
+def _listed_judges(eval_dir: Path, models: Sequence[Path]) -> list[_Judge]:
+    """The judge files asked for, each listed in ``judges.json`` by its file's sha256."""
+    distinct = list(dict.fromkeys(path.resolve() for path in models))
+    if not 1 <= len(models) <= _MAX_JUDGES or len(distinct) != len(models):
+        msg = "--judge needs one or two distinct --judge-model files"
+        raise _RefusedError(msg)
+    listing = eval_dir / _JUDGES_FILE
+    try:
+        data = _object_dict(cast("object", json.loads(listing.read_text(encoding="utf-8"))))
+    except (OSError, ValueError) as exc:
+        msg = f"{_JUDGES_FILE}: {exc}"
+        raise _RefusedError(msg) from exc
+    items = (data or {}).get("judges")
+    if not isinstance(items, list):
+        msg = f'{_JUDGES_FILE}: no "judges" list'
+        raise _RefusedError(msg)
+    entries = [entry for item in cast("list[object]", items) if (entry := _object_dict(item))]
+    by_sha = {str(entry.get("sha256", "")).casefold(): entry for entry in entries}
+    judges: list[_Judge] = []
+    for path in distinct:
+        if not path.is_file():
+            msg = f"--judge-model {path.name}: no such file"
+            raise _RefusedError(msg)
+        digest = _file_sha256(path)
+        entry = by_sha.get(digest)
+        if entry is None:
+            msg = f"--judge-model {path.name}: its sha256 is not listed in {_JUDGES_FILE}"
+            raise _RefusedError(msg)
+        judges.append(_Judge(path, digest, str(entry.get("family", ""))))
+    return judges
+
+
+def _judged_runs(eval_dir: Path, results: Results) -> list[_JudgedRun]:
+    """Each repetition-0 case run's claims and evidence; repetitions exist for timing only."""
+    from eval import judge, metrics
+
+    documents = _rescore_documents(eval_dir, results.header)
+    texts = {doc_id: doc.path.read_text(encoding="utf-8") for doc_id, doc in documents.items()}
+    runs: list[_JudgedRun] = []
+    for line in results.case_runs:
+        if line.get("repetition", 0) != 0:
+            continue
+        case = _case_of(line["case"])
+        doc, text = documents[case.doc], texts[case.doc]
+        try:
+            target = metrics.target_for(case.language, doc.label, doc.script)
+        except ValueError as exc:
+            msg = f"{case.id}: {exc}"
+            raise _RefusedError(msg) from exc
+        crossed = target.code != doc.label
+        pairs = [
+            (
+                claim,
+                judge.evidence_for(
+                    claim.text,
+                    text,
+                    citation=claim.citation,
+                    whole=judge.needs_whole(claim.text, doc.label, cross_language=crossed),
+                ),
+            )
+            for claim in judge.claims_for(line, metrics.split_units)
+        ]
+        runs.append(_JudgedRun(line, judge.order_claims(pairs)))
+    return runs
+
+
+def _ask_judge(
+    summarizer: Summarizer, req: _Request, messages: list[dict[str, str]]
+) -> tuple[str, str | None]:
+    """One claim's verdict and the judge's answer; unjudged when it cannot fit the window."""
+    from eval import judge
+
+    prompt = sum(summarizer._count_tokens(message["content"]) for message in messages)
+    if prompt + judge.JUDGE_TEMPLATE_ALLOWANCE + judge.JUDGE_MAX_TOKENS > judge.JUDGE_N_CTX:
+        return _UNJUDGED, None
+    try:
+        answer = summarizer._complete(req, "B1", messages, max_tokens=judge.JUDGE_MAX_TOKENS).text
+    except ValueError as exc:
+        if _CONTEXT_ERROR not in str(exc):
+            raise
+        return _UNJUDGED, None
+    return judge.parse_verdict(answer) or _UNPARSED, answer
+
+
+def _judge_with(
+    args: EvalArgs, model: _Judge, runs: Sequence[_JudgedRun]
+) -> dict[tuple[int, int], tuple[str, str | None]]:
+    """Every claim's verdict by one judge, built at the judge window and closed after.
+
+    Calls go through the completion choke point as a prose step, greedy, inside
+    the GPU call guard an entry point would enter; the model is never reset
+    between claims, so claims sharing evidence reuse its cached prefix.
+    """
+    from docsummarizer import hardware, model_manager
+    from eval import judge
+
+    verdicts: dict[tuple[int, int], tuple[str, str | None]] = {}
+    greedy = {"temperature": 0.0}
+    with (
+        _check_summarizer(args, model.path, n_ctx=judge.JUDGE_N_CTX, sha256=model.sha256) as s,
+        hardware.gpu_call_guard(s.plan),
+        patch.dict(model_manager._PROSE_SAMPLING, greedy),
+    ):
+        req = model_manager._Request(model_manager.LANGUAGE_AUTO)
+        for judged in runs:
+            for claim, evidence in judged.pairs:
+                messages = judge.judge_messages(evidence.text, claim.text)
+                verdicts[judged.line["run"], claim.index] = _ask_judge(s, req, messages)
+    return verdicts
+
+
+def _judge_lines(
+    judges: Sequence[_Judge],
+    runs: Sequence[_JudgedRun],
+    verdicts: Mapping[str, Mapping[tuple[int, int], tuple[str, str | None]]],
+) -> list[dict[str, object]]:
+    """One line per claim with every judge's verdict, then M9 per case run per judge."""
+    from eval import metrics
+
+    lines: list[dict[str, object]] = []
+    scores: list[dict[str, object]] = []
+    for judged in runs:
+        line = judged.line
+        where = {"run": line["run"], "case": line["case"], "seed": line["seed"]}
+        for claim, evidence in sorted(judged.pairs, key=lambda pair: pair[0].index):
+            said = {j.sha256: verdicts[j.sha256][line["run"], claim.index][0] for j in judges}
+            lines.append(
+                {
+                    "kind": "claim",
+                    **where,
+                    "claim": claim.index,
+                    "text": claim.text,
+                    "evidence": evidence.source,
+                    "verdicts": said,
+                }
+            )
+        for j in judges:
+            said = [verdicts[j.sha256][line["run"], claim.index][0] for claim, _ in judged.pairs]
+            score = metrics.m9(
+                [None if v == _UNPARSED else v for v in said if v != _UNJUDGED],
+                unjudged=said.count(_UNJUDGED),
+            )
+            scores.append({"kind": "m9", **where, "judge": j.sha256, **asdict(score)})
+    return lines + scores
+
+
+def judge_results(args: EvalArgs) -> int:
+    """Judge a stored run's claims with one or two local judge models, one at a time.
+
+    Writes ``<eval-dir>/results/<UTC>-judge-<sha>.jsonl``: the run's header with a
+    ``judged`` block, its lines unchanged, a line per claim and M9 per case run
+    per judge. 2 when nothing can be judged.
+    """
+    from eval import judge
+
+    if args.eval_dir is None or args.judge is None:
+        msg = "--judge needs --eval-dir"
+        raise _RefusedError(msg)
+    eval_dir = args.eval_dir
+    judges = _listed_judges(eval_dir, args.judge_model)
+    source = args.judge
+    if not source.exists() and source.name == str(source):
+        source = eval_dir / "results" / source
+    try:
+        results = read_results(source)
+    except (OSError, ValueError) as exc:
+        msg = f"--judge {source}: {exc}"
+        raise _RefusedError(msg) from exc
+    runs = _judged_runs(eval_dir, results)
+    claims = sum(len(judged.pairs) for judged in runs)
+    print(f"judge: {len(runs)} case runs, {claims} claims, {len(judges)} judges")
+    if not claims:
+        print("judge: zero claims")
+        return 2
+    _ = _llama(args)
+    verdicts = {model.sha256: _judge_with(args, model, runs) for model in judges}
+
+    git = git_state(_REPO)
+    header = {
+        **results.header,
+        "judged": {
+            "judges": [{"sha256": model.sha256, "family": model.family} for model in judges],
+            "prompt_hash": judge.judge_prompt_hash(),
+            "n_ctx": judge.JUDGE_N_CTX,
+            **_scored_by(git),
+        },
+    }
+    final = results_path(eval_dir, "judge", (git.commit or "unknown")[:12], datetime.now(UTC))
+    final.parent.mkdir(parents=True, exist_ok=True)
+    stored = source.read_text(encoding="utf-8").splitlines()[1:]
+    with final.open("x", encoding="utf-8") as out:
+        write_line(out, header)
+        for text in stored:
+            if text:
+                _ = out.write(text + "\n")
+        for record in _judge_lines(judges, runs, verdicts):
+            write_line(out, record)
+    print(f"results: {final}")
+    idle = [model for model in judges if not _print_judge(model, verdicts[model.sha256])]
+    for model in idle:
+        print(f"judge {model.sha256[:12]}: judged zero claims")
+    return 2 if idle else 0
+
+
+def _print_judge(model: _Judge, verdicts: Mapping[tuple[int, int], tuple[str, str | None]]) -> int:
+    """Print one judge's counts and every answer it gave that did not parse; its judged count."""
+    kinds = [verdict for verdict, _ in verdicts.values()]
+    unjudged, unparsed = kinds.count(_UNJUDGED), kinds.count(_UNPARSED)
+    judged = len(kinds) - unjudged - unparsed
+    print(
+        f"judge {model.sha256[:12]} ({model.family}): claims {len(kinds)}, judged {judged}, "
+        f"unjudged {unjudged}, unparsed {unparsed}"
+    )
+    for (run_index, claim_index), (verdict, answer) in verdicts.items():
+        if verdict == _UNPARSED:
+            print(f"unparsed: run {run_index} claim {claim_index}: {answer!r}")
+    return judged
+
+
 def _run_mode(args: EvalArgs) -> int:
     """The one mode the command line chose; a tier run when no other is."""
     if args.rescore is not None and args.eval_dir is not None:
@@ -4475,7 +4749,7 @@ def _run_mode(args: EvalArgs) -> int:
         return run_self_test(args.self_test, args)
     if args.contention is not None:
         return contention_report(args.contention)
-    return _run_tier(args)
+    return judge_results(args) if args.judge is not None else _run_tier(args)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
