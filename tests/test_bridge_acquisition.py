@@ -664,6 +664,39 @@ def _fail(error: Exception) -> Callable[[Callable[[TransferProgress], None]], Pa
 
 
 @pytest.mark.usefixtures("qapp")
+def test_acquisition_bridge_members(models_root: ModelsRoot) -> None:
+    """The members the screens call, found by name: the first-run map and the six slots.
+
+    ``beginDownload`` takes the model's id; no argument-less overload remains.
+    """
+    models_root.use_catalog(model_entry("new-model"))
+    meta = make_bridge(_Factory()).metaObject()
+    first_run = meta.property(meta.indexOfProperty("firstRun"))
+    signatures = {
+        meta.method(index).methodSignature().toStdString()
+        for index in range(meta.methodOffset(), meta.methodCount())
+    }
+    wanted = {
+        "beginDownload(QString)",
+        "cancelDownload()",
+        "discardPartialDownload()",
+        "importModelFile(QString)",
+        "verifyModel()",
+        "dismissFirstRun()",
+    }
+    _LOG.info(
+        "firstRun %s notify %s; slots %s",
+        first_run.typeName(),
+        first_run.notifySignal().name(),
+        sorted(signatures & wanted),
+    )
+    assert first_run.notifySignal().name() == b"firstRunChanged"
+    assert first_run.typeName() == "QVariantMap"
+    assert wanted <= signatures
+    assert "beginDownload()" not in signatures
+
+
+@pytest.mark.usefixtures("qapp")
 def test_begin_download_refuses_unknown_or_retired(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
 ) -> None:

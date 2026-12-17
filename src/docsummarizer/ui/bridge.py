@@ -53,7 +53,14 @@ from docsummarizer.acquisition import (
     verify,
 )
 from docsummarizer.gguf import IncompatibleModelError, inspect_gguf
-from docsummarizer.hardware import ComputePlan, HardwareReport, PlanReason, plan_from_request
+from docsummarizer.hardware import (
+    ComputePlan,
+    HardwareReport,
+    PlanReason,
+    TierRecommendation,
+    plan_from_request,
+    recommend_tier,
+)
 from docsummarizer.io_helpers import (
     SKIPPED_EXISTS,
     FolderRunRefusedError,
@@ -423,6 +430,18 @@ class _AcquisitionJob:
 
 
 @dataclass
+class _FirstRun:
+    """What decides whether the first-run panel shows, beside the saved model and the jobs."""
+
+    # The last listing resolved to no saved model and nothing present.
+    unset: bool = False
+    # Not now was pressed this session.
+    dismissed: bool = False
+    # The map the screens were last told about.
+    published: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass
 class _ImportJob:
     """An import's copy: the user's file as the map shows it, and its Cancel flag.
 
@@ -480,6 +499,19 @@ def _inspect_model(
         _ = check_render(facts, chat_format=chat_format)
     if cancel.is_set():
         raise AcquisitionCancelledError
+
+
+def _tier_card(tier: TierRecommendation, report: HardwareReport) -> str:
+    """The card a graphics-card pick runs on, by its own name; ``""`` for a processor pick.
+
+    The pick names the largest card whatever stops the graphics card from
+    being used, so a processor pick names none.
+    """
+    entry = next((entry for entry in CATALOG if entry.id == tier.entry_id), None)
+    if entry is None or entry.min_vram_gb is None:
+        return ""
+    card = next((gpu for gpu in report.gpus if gpu.name == tier.device), None)
+    return "" if card is None else card.description or card.name
 
 
 def _load_failure(exc: BaseException, record: ModelRecord) -> LoadError:
@@ -610,6 +642,7 @@ class ConsoleBridge(QObject):
     settingsChanged: Signal = Signal()
     summaryTypeChanged: Signal = Signal()
     downloadChanged: Signal = Signal()
+    firstRunChanged: Signal = Signal()
     computeChanged: Signal = Signal()
 
     # One-shot events.
@@ -672,6 +705,9 @@ class ConsoleBridge(QObject):
         self._network_active: bool = False
         # A download or import finished this session.
         self._acquisition_succeeded: bool = False
+        # The catalog model this machine fits, once the start-up report is read.
+        self._tier: TierRecommendation | None = None
+        self._first_run: _FirstRun = _FirstRun()
         # The last acquisition job failed: its model's id, error kind and words.
         self._job_failure: tuple[str, tuple[str, str]] | None = None
         # Whether the map's subject is a catalog model a download may fetch.
@@ -938,6 +974,54 @@ class ConsoleBridge(QObject):
 
     downloadInfo: Property = Property(dict, _get_download_info, notify=downloadChanged)
 
+    def _get_first_run(self) -> dict[str, object]:
+        return self._first_run_info()
+
+    firstRun: Property = Property(dict, _get_first_run, notify=firstRunChanged)
+
+    def _first_run_info(self) -> dict[str, object]:
+        """The first-run panel's map: whether it shows, and the model this machine fits.
+
+        It shows only on a first launch: no saved model and nothing in the
+        folder, never after Not now or a finished download or import this
+        session. The pick is empty until the start-up report is read.
+        """
+        visible = (
+            self._settings.active_model is None
+            and self._first_run.unset
+            and not self._first_run.dismissed
+            and not self._acquisition_succeeded
+        )
+        tier, report = self._tier, self._report
+        if tier is None or report is None:
+            return {
+                "visible": visible,
+                "recommendedId": "",
+                "device": "",
+                "ramTotalBytes": 0.0,
+                "belowMinimum": False,
+            }
+        return {
+            "visible": visible,
+            "recommendedId": tier.entry_id,
+            "device": _tier_card(tier, report),
+            "ramTotalBytes": float(report.ram_total),
+            "belowMinimum": tier.below_minimum,
+        }
+
+    def _publish_first_run(self) -> None:
+        """Re-read the first-run map; tell the screens when it changed."""
+        info = self._first_run_info()
+        if info != self._first_run.published:
+            self._first_run.published = info
+            self.firstRunChanged.emit()
+
+    @Slot()
+    def dismissFirstRun(self) -> None:
+        """Not now: hide the first-run panel for this session; a running job goes on."""
+        self._first_run.dismissed = True
+        self._publish_first_run()
+
     def _get_batch_rows(self) -> list[dict[str, object]]:
         return self._batch_rows
 
@@ -1021,8 +1105,16 @@ class ConsoleBridge(QObject):
         self._run(probe, done)
 
     def _on_hardware_report(self, report: HardwareReport) -> None:
-        """Keep the start-up report; the first model check sees it."""
+        """Keep the start-up report and pick the model this machine fits; then check the model.
+
+        The pick comes first, so the first map the check publishes already
+        names the recommended model.
+        """
         self._keep_report(report)
+        self._tier = recommend_tier(
+            report, CATALOG, self._settings.gpu_mode, guard_suspended=self._guard_suspended()
+        )
+        self._publish_first_run()
         self.checkModel()
 
     def _keep_report(self, report: HardwareReport | None) -> None:
@@ -1052,6 +1144,7 @@ class ConsoleBridge(QObject):
         """Resolve the saved model: load it, or keep it missing with nothing substituted."""
         self._active = None
         self._active_missing = None
+        self._first_run.unset = False
         models_dir = self._models_dir()
         folder_error = ("folder", _error_text("folder", folder=str(models_dir)))
         if isinstance(listing, OSError):
@@ -1059,11 +1152,14 @@ class ConsoleBridge(QObject):
             self._records = []
             self._failure = folder_error
             self._refresh_download_info()
+            self._publish_first_run()
             return
         # A chosen folder that is gone lists every model absent; say why.
         self._failure = None if models_dir.is_dir() else folder_error
         self._records = listing
-        match resolve_active_model(self._settings.active_model, listing):
+        resolution = resolve_active_model(self._settings.active_model, listing)
+        self._first_run.unset = isinstance(resolution, Unset)
+        match resolution:
             case Resolved(record):
                 self._active = record
                 self._set_status(f"{record.name} ready", "ok")
@@ -1074,6 +1170,7 @@ class ConsoleBridge(QObject):
             case Unset():
                 self._set_status(f"{self._subject().name} not downloaded", "warn")
         self._refresh_download_info()
+        self._publish_first_run()
 
     def _subject(self) -> _Subject:
         """The model the download map describes.
@@ -1094,7 +1191,8 @@ class ConsoleBridge(QObject):
             if config is None:
                 return _Subject(key, Path(key).name, None, None, 0)
             return self._entry_subject(config)
-        return self._entry_subject(next(entry for entry in CATALOG if entry.id == DEFAULT_MODEL_ID))
+        wanted = DEFAULT_MODEL_ID if self._tier is None else self._tier.entry_id
+        return self._entry_subject(next(entry for entry in CATALOG if entry.id == wanted))
 
     def _entry_subject(self, entry: ModelConfig) -> _Subject:
         path = self._models_dir() / entry.filename
@@ -1178,6 +1276,7 @@ class ConsoleBridge(QObject):
         self._settings.active_model = record.key
         if not save_settings(self._settings, "active_model"):
             self._post_issue("settings-save-failed", {"field": "active_model"})
+        self._publish_first_run()
 
     def request_load(
         self,
@@ -1994,6 +2093,7 @@ class ConsoleBridge(QObject):
     ) -> None:
         """A job placed row ``key``'s file: list the folder off the GUI thread, then ``then``."""
         self._acquisition_succeeded = True
+        self._publish_first_run()
         self._set_status(status, "ok")
         self._run(functools.partial(_list_folder, self._models_dir()), functools.partial(then, key))
 

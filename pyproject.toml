@@ -186,7 +186,8 @@ notice-rgx = "SPDX-License-Identifier: MIT"
 extend-ignore-names = [
     "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRows", "batchRowsChanged", "beginDownload",
     "busyChanged", "canSummarize", "cancelSummarize", "checkModel", "computeChanged", "computeLabel", "contextSize",
-    "cancelDownload", "cpuCount", "createRequest", "currentFileName", "discardPartialDownload", "docChanged",
+    "cancelDownload", "cpuCount", "createRequest", "currentFileName", "discardPartialDownload", "dismissFirstRun",
+    "docChanged", "firstRun", "firstRunChanged",
     "downloadChanged", "downloadPercent",
     "extractedText", "gpuMode", "hasDoc", "importModelFile", "loadComplete", "loadDocument",
     "downloadInfo", "modelDownloaded", "modelName", "modelQuant", "modelReady", "modelReadyChanged",
