@@ -624,14 +624,14 @@ def _say_ram(plan: ComputePlan, machine: HardwareReport) -> None:
         )
 
 
-def _gpu_refusal(reason: str) -> str:
-    """Why `--gpu` cannot run, with the plan's reason code."""
+def _gpu_refusal(reason: PlanReason) -> str:
+    """Why `--gpu` cannot run, in words: never the plan's reason code."""
     if reason == hardware.REASON_GUARD_SUSPENDED:
         return (
             "the graphics card is off after an unexpected exit; it is turned back on "
-            f"from the app's Config screen ({reason})"
+            "from the app's Config screen"
         )
-    return f"--gpu needs a usable graphics card ({reason})"
+    return "--gpu cannot run: " + _REASON_LINES[reason].removeprefix("CPU plan: ")
 
 
 def _load_summarizer(

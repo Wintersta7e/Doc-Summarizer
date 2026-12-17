@@ -131,7 +131,7 @@ def test_reason_lines_never_name_the_card() -> None:
 
 
 def test_gpu_flag_fails_without_a_gpu_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`--gpu` on a machine that cannot offload exits 1 naming the reason, and builds nothing.
+    """`--gpu` on a machine that cannot offload exits 1 saying why in words, and builds nothing.
 
     Catches `--gpu` falling back to the CPU, or failing after a build.
     """
@@ -139,10 +139,11 @@ def test_gpu_flag_fails_without_a_gpu_plan(tmp_path: Path, monkeypatch: pytest.M
 
     code, out, err, built = _run_on(fake_report(gpu=False), "--gpu")
 
-    naming = [line for line in err.splitlines() if hardware.REASON_GPU_RUNTIME_UNAVAILABLE in line]
+    naming = [line for line in err.splitlines() if "accelerated runtime is not available" in line]
     _ = sys.stdout.write(f"stderr={err!r}\n")
     assert code == cli.EXIT_FAILED
     assert len(naming) == 1, err
+    assert hardware.REASON_GPU_RUNTIME_UNAVAILABLE not in err
     assert built.calls == []
     assert out == ""
 
@@ -205,10 +206,15 @@ def test_cli_under_suspended_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     required = _run_on(fake_report(gpu=True), "--gpu")
     automatic = _run_on(fake_report(gpu=True))
 
-    naming = [line for line in required[2].splitlines() if "guard_suspended" in line]
+    naming = [
+        line
+        for line in required[2].splitlines()
+        if "after an unexpected exit" in line and "Config screen" in line
+    ]
     _ = sys.stdout.write(f"--gpu stderr={required[2]!r}\nauto stderr={automatic[2]!r}\n")
     assert required[0] == cli.EXIT_FAILED
-    assert len(naming) == 1
+    assert len(naming) == 1, required[2]
+    assert hardware.REASON_GUARD_SUSPENDED not in required[2] + automatic[2]
     assert required[3].calls == []
     assert automatic[0] == cli.EXIT_OK, automatic[2]
     ((_key, plan, _n_ctx),) = automatic[3].calls
