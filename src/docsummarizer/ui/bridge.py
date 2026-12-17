@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import functools
 import re
+import shutil
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -24,9 +26,41 @@ from typing import Literal, Protocol, TypeVar, cast
 from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QUrl, Signal, Slot
 
 from docsummarizer import __version__, document_parser, hardware, native
-from docsummarizer.acquisition import DownloadInfo, DownloadState, idle_download_info
-from docsummarizer.gguf import IncompatibleModelError
-from docsummarizer.hardware import ComputePlan, HardwareReport, PlanReason, plan_from_request
+from docsummarizer.acquisition import (
+    DISK_HEADROOM_BYTES,
+    LOADABLE_STATUSES,
+    MAX_ATTEMPTS,
+    AcquisitionCancelledError,
+    AcquisitionError,
+    DownloadInfo,
+    DownloadState,
+    FileStatus,
+    TransferProgress,
+    adopt_interrupted,
+    delete_partial,
+    disk_need,
+    download,
+    download_host,
+    download_url,
+    downloadable_entry,
+    file_status,
+    idle_download_info,
+    import_file,
+    is_offline,
+    load_gate,
+    read_sidecar,
+    swap_in,
+    verify,
+)
+from docsummarizer.gguf import IncompatibleModelError, inspect_gguf
+from docsummarizer.hardware import (
+    ComputePlan,
+    HardwareReport,
+    PlanReason,
+    TierRecommendation,
+    plan_from_request,
+    recommend_tier,
+)
 from docsummarizer.io_helpers import (
     SKIPPED_EXISTS,
     FolderRunRefusedError,
@@ -40,28 +74,34 @@ from docsummarizer.io_helpers import (
     summarize_item,
 )
 from docsummarizer.logger import get_logger, log_debug, log_error, log_info, log_warning
+from docsummarizer.model_files import (
+    Missing,
+    Resolved,
+    Unset,
+    list_models,
+    resolve_active_model,
+    resolve_models_dir,
+)
 from docsummarizer.model_manager import (
+    CATALOG,
     DEFAULT_MODEL,
     DEFAULT_MODEL_ID,
     OUTPUT_LANGUAGES,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPES,
+    ModelConfig,
     ModelRecord,
     StructuredSummary,
     SummarizationCancelledError,
     SummaryPoint,
     SummaryProgress,
-    build_model_record,
-    download_model,
-    get_model_path,
-    is_model_downloaded,
     local_n_ctx,
     normalize_language,
     resolve_n_ctx,
 )
 from docsummarizer.model_manager import summarizer_factory as _summarizer_factory
 from docsummarizer.native import NativeLoadError
-from docsummarizer.non_thinking import refusal_message
+from docsummarizer.non_thinking import ChatFormatModule, check_render, refusal_message
 from docsummarizer.settings import (
     GPU_MODE_AUTO,
     GPU_MODES,
@@ -69,7 +109,7 @@ from docsummarizer.settings import (
     load_settings,
     save_settings,
 )
-from docsummarizer.ui.workers import Worker
+from docsummarizer.ui.workers import DaemonWorker, Worker
 
 
 class SummaryEngine(ItemSummarizer, Protocol):
@@ -112,6 +152,72 @@ _AT_REST_DOWNLOAD_STATES: dict[DownloadState, ModelState] = {
     "failed": "missing",
 }
 
+# What a failed job says, one text per error kind. ``incompatible`` has none:
+# it shows the inspection's own refusal. No text offers a way past a check.
+_ERROR_COPY: dict[str, str] = {
+    "network": (
+        f"Could not reach the download server after {MAX_ATTEMPTS} attempts. "
+        "Retry, or use a model file you already have."
+    ),
+    "http": "The server refused the download.",
+    "size": (
+        "The server offered a file that does not match the published model. Nothing was kept."
+    ),
+    "hash": (
+        "The download did not match the published model and was deleted. "
+        "Retry starts from the beginning."
+    ),
+    "offline": (
+        "Downloads are turned off on this computer (HF_HUB_OFFLINE). "
+        "Use a model file you already have."
+    ),
+    "disk": "Not enough free space: {needed} needed, {free} free.",
+    "folder": "The models folder is missing or cannot be read: {folder}",
+    "locked": "Another DocSummarizer window is downloading this model.",
+    "in_use": (
+        "The repaired copy is ready, but another program is using the old file. Repair again later."
+    ),
+    "source": (
+        "The file could not be read, or it changed while it was copied. Choose another file."
+    ),
+    "exists": "That model is already in the models folder.",
+    "tls": (
+        "The secure connection to {host} could not be verified. "
+        "Get the model file another way, then use it here."
+    ),
+    "unreachable": (
+        "The download server cannot be reached from this computer. "
+        "Use a model file you already have."
+    ),
+    "busy": (
+        "The model is about to reload. Repair works once the current summary "
+        "finishes or is stopped."
+    ),
+}
+# Where a kind's cause changes what the user should do next.
+_ERROR_COPY_BY_REASON: dict[tuple[str, str], str] = {
+    ("tls", "clock"): "This computer's date or time looks wrong. Correct it, then Retry.",
+    ("source", "gate"): (
+        "The model file could not be read, or it changed while it was checked. "
+        "Close any program using it, then start DocSummarizer again."
+    ),
+    ("busy", "import"): (
+        "The model is about to reload. Import the file again once the current "
+        "summary finishes or is stopped."
+    ),
+}
+
+
+def _error_text(kind: str, reason: str = "", **facts: str) -> str:
+    """The words a failure of ``kind`` (and ``reason``) shows, with ``facts`` filled in.
+
+    Raises:
+        KeyError: ``kind`` has no text (``incompatible``), or a fact the text names is absent.
+    """
+    template = _ERROR_COPY_BY_REASON.get((kind, reason)) or _ERROR_COPY[kind]
+    return template.format(**facts)
+
+
 # A new download or another model stops the running call; a graphics reload waits.
 _STOPPING_TRIGGERS: frozenset[LoadTrigger] = frozenset({"acquired", "switch"})
 # The initial load still reports through loadComplete.
@@ -148,6 +254,7 @@ class _LoadSnapshot:
     session_fallback: PlanReason | None
     report: HardwareReport | None
     ram_total: int
+    models_dir: Path
 
 
 @dataclass(frozen=True)
@@ -158,8 +265,15 @@ class _RamLow:
     available_bytes: int
 
 
-# What a load job reports while it runs: a new phase, or a memory warning.
-_LoadPost = LoadPhase | _RamLow
+@dataclass(frozen=True)
+class _GateHash:
+    """The load gate hashes the file: started (``progress`` ``None``), or this far along."""
+
+    progress: TransferProgress | None = None
+
+
+# What a load job reports while it runs: a new phase, a memory warning, or the gate's hash.
+_LoadPost = LoadPhase | _RamLow | _GateHash
 
 
 @dataclass(frozen=True)
@@ -168,6 +282,19 @@ class _JobResult:
 
     outcome: hardware.Loaded[SummaryEngine] | LoadError
     read: HardwareReport | None
+    # The gate's hash ended without a verdict: the file could not be read, or it changed.
+    unhashed: bool = False
+
+
+@dataclass(frozen=True)
+class _Subject:
+    """The model the download map describes; ``path`` is ``None`` for a missing local file."""
+
+    model_id: str
+    name: str
+    config: ModelConfig | None
+    path: Path | None
+    size_bytes: int
 
 
 @dataclass(frozen=True)
@@ -258,9 +385,133 @@ def _ignore_post(_post: object) -> None:
     """Drop a post: the work behind ``_run`` reports only through its result."""
 
 
-def _default_record() -> ModelRecord:
-    """The default model's record; it reads the file's header, so not on the GUI thread."""
-    return build_model_record(get_model_path(), DEFAULT_MODEL)
+def _list_folder(models_dir: Path) -> list[ModelRecord] | OSError:
+    """The models folder's records, or why it could not be read; not on the GUI thread."""
+    try:
+        return list_models(models_dir, CATALOG, chat_format=_chat_format())
+    except OSError as exc:  # the folder exists but cannot be read
+        return exc
+
+
+def _with_progress(info: DownloadInfo, progress: TransferProgress) -> DownloadInfo:
+    """``info`` with ``progress``'s counts, rate, time left, attempt and retry wait."""
+    info["bytesDone"] = float(progress.bytes_done)
+    info["bytesTotal"] = float(progress.bytes_total)
+    info["rate"] = progress.rate
+    info["etaSeconds"] = -1.0 if progress.eta_seconds is None else progress.eta_seconds
+    info["attempt"] = progress.attempt
+    info["retryInSeconds"] = progress.retry_in_seconds
+    return info
+
+
+def _gb(size: int) -> str:
+    """A byte count as the copy shows it."""
+    return f"{size / 1e9:.1f} GB"
+
+
+@dataclass
+class _AcquisitionJob:
+    """The one acquisition job: its kind, the catalog model it is for, and its Cancel flag.
+
+    ``cancel`` is an event because the transfer polls it from its own helper
+    thread. ``worker`` holds the running worker, so its signals outlive the call.
+    A Repair is one job through all its steps: ``kind`` is ``download`` while
+    it transfers and ``repair`` while it moves the file. An import's copy that
+    must replace an unverified file is ``import`` while it is swapped in.
+    ``restore`` is the map from before a Repair's click while its first move
+    still waits for the slot: Cancel drops the job and shows that map again.
+    """
+
+    kind: Literal["download", "verify", "repair", "import"]
+    entry: ModelConfig
+    cancel: threading.Event = field(default_factory=threading.Event)
+    worker: DaemonWorker | None = None
+    restore: DownloadInfo | None = None
+
+
+@dataclass
+class _FirstRun:
+    """What decides whether the first-run panel shows, beside the saved model and the jobs."""
+
+    # The last listing resolved to no saved model and nothing present.
+    unset: bool = False
+    # Not now was pressed this session.
+    dismissed: bool = False
+    # The map the screens were last told about.
+    published: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass
+class _ImportJob:
+    """An import's copy: the user's file as the map shows it, and its Cancel flag.
+
+    Which catalog model the file is, if any, is known only once its copy is hashed.
+    """
+
+    subject: _Subject
+    kind: Literal["import"] = "import"
+    cancel: threading.Event = field(default_factory=threading.Event)
+    worker: DaemonWorker | None = None
+
+
+# Where an import's copy landed and the catalog model it is, or why it stopped.
+_ImportResult = tuple[Path, ModelConfig | None] | AcquisitionError | AcquisitionCancelledError
+
+
+class _LlamaRuntime(Protocol):
+    """The member of the ``llama_cpp`` package the listing reads."""
+
+    @property
+    def llama_chat_format(self) -> ChatFormatModule:
+        """The chat-format library that checks a template's render."""
+        ...
+
+
+def _chat_format() -> ChatFormatModule | None:
+    """The runtime's chat-format library; ``None`` without a runtime (templates unchecked).
+
+    It may import the runtime, so it is called on a worker.
+    """
+    try:
+        # Through ``object``: a module and a protocol share no declared members.
+        runtime = cast("_LlamaRuntime", cast("object", native.load_llama_cpp()))
+    except NativeLoadError:
+        return None
+    return runtime.llama_chat_format
+
+
+def _inspect_model(
+    path: Path, chat_format: ChatFormatModule | None, cancel: threading.Event
+) -> None:
+    """Refuse a file the app cannot load: its header, then its template's render.
+
+    Without a runtime (``chat_format`` ``None``) the template is not checked,
+    as in the listing. The render starts a capped child process, so this runs
+    on the import's worker. The copy is inspected after the copy stopped
+    polling ``cancel``, so a Cancel pressed meanwhile is honoured here.
+
+    Raises:
+        IncompatibleModelError: The file cannot be loaded, with the reason.
+        AcquisitionCancelledError: ``cancel`` was set before the inspection returned.
+    """
+    facts = inspect_gguf(path)
+    if chat_format is not None:
+        _ = check_render(facts, chat_format=chat_format)
+    if cancel.is_set():
+        raise AcquisitionCancelledError
+
+
+def _tier_card(tier: TierRecommendation, report: HardwareReport) -> str:
+    """The card a graphics-card pick runs on, by its own name; ``""`` for a processor pick.
+
+    The pick names the largest card whatever stops the graphics card from
+    being used, so a processor pick names none.
+    """
+    entry = next((entry for entry in CATALOG if entry.id == tier.entry_id), None)
+    if entry is None or entry.min_vram_gb is None:
+        return ""
+    card = next((gpu for gpu in report.gpus if gpu.name == tier.device), None)
+    return "" if card is None else card.description or card.name
 
 
 def _load_failure(exc: BaseException, record: ModelRecord) -> LoadError:
@@ -275,6 +526,26 @@ def _load_failure(exc: BaseException, record: ModelRecord) -> LoadError:
 
 
 _T = TypeVar("_T")
+
+
+def _caught(op: Callable[[], _T]) -> _T | AcquisitionError:
+    """``op``'s result, or the acquisition failure it raised; runs on a worker."""
+    try:
+        return op()
+    except AcquisitionError as exc:
+        return exc
+
+
+def _adopt(entry: ModelConfig, models_dir: Path, path: Path) -> AcquisitionError | None:
+    """Move the app's own interrupted download back into the part, if that is what ``path`` is.
+
+    Returns why it could not, or ``None``; runs on a worker.
+    """
+    try:
+        _ = adopt_interrupted(entry, models_dir, path)
+    except AcquisitionError as exc:
+        return exc
+    return None
 
 
 def _quant_label(filename: str) -> str:
@@ -371,10 +642,10 @@ class ConsoleBridge(QObject):
     settingsChanged: Signal = Signal()
     summaryTypeChanged: Signal = Signal()
     downloadChanged: Signal = Signal()
+    firstRunChanged: Signal = Signal()
     computeChanged: Signal = Signal()
 
     # One-shot events.
-    progress: Signal = Signal(float, str)
     # "QVariant" so the marshalled dict reaches QML as a property-accessible map.
     summaryReady: Signal = Signal(_QVARIANT)
     summaryError: Signal = Signal(str)
@@ -428,14 +699,35 @@ class ConsoleBridge(QObject):
         self._current_file: str = ""
         self._extracted_text: str = ""
         self._summary_type: str = SUMMARY_TYPE_DETAILED
-        self._download_pct: float = 0.0
-        self._downloading: bool = False
+        # The one acquisition job (download, import, hash) running, if any.
+        self._acq: _AcquisitionJob | _ImportJob | None = None
+        # A transfer may be on the network: from its start until its worker returns.
+        self._network_active: bool = False
+        # A download or import finished this session.
+        self._acquisition_succeeded: bool = False
+        # The catalog model this machine fits, once the start-up report is read.
+        self._tier: TierRecommendation | None = None
+        self._first_run: _FirstRun = _FirstRun()
+        # The last acquisition job failed: its model's id, error kind and words.
+        self._job_failure: tuple[str, tuple[str, str]] | None = None
+        # Whether the map's subject is a catalog model a download may fetch.
+        self._downloadable: bool = False
+        # Nothing is known until the start-up listing publishes the real state;
+        # until then the screens show the model as loading.
         self._download_info: DownloadInfo = idle_download_info(
-            state="imported" if get_model_path().is_file() else "missing",
-            model_id=DEFAULT_MODEL_ID,
-            name=DEFAULT_MODEL.name,
-            bytes_total=float(DEFAULT_MODEL.size_bytes),
+            state="verifying", model_id="", name="", bytes_total=0.0
         )
+        self._download_info["allowed"] = False
+        # The models folder's listing at the last check, and what it resolved to.
+        self._records: list[ModelRecord] = []
+        self._active: ModelRecord | None = None
+        self._active_missing: Missing | None = None
+        # The listing's failure: its error kind and the words the screen shows.
+        self._failure: tuple[str, str] | None = None
+        # The last load's gate hash ended without a verdict: no hash is coming for that file.
+        self._gate_failure: tuple[str, str] | None = None
+        # The model whose last load failed.
+        self._failed_key: str | None = None
         self._batch_rows: list[dict[str, object]] = []
         self._last_summary: StructuredSummary | None = None
         self._cancel_requested: bool = False
@@ -501,9 +793,6 @@ class ConsoleBridge(QObject):
         self._pool.start(worker)
 
     def _on_worker_failed(self, message: str) -> None:
-        if self._downloading:
-            self._downloading = False
-            self._set_download_state("failed", error=message)
         self._finish(f"Error: {message}", "error")
         self.summaryError.emit(message)
 
@@ -528,11 +817,6 @@ class ConsoleBridge(QObject):
 
     modelReady: Property = Property(bool, _get_model_ready, notify=modelReadyChanged)
 
-    def _get_model_downloaded(self) -> bool:
-        return is_model_downloaded()
-
-    modelDownloaded: Property = Property(bool, _get_model_downloaded, notify=modelReadyChanged)
-
     def _get_model_name(self) -> str:
         return DEFAULT_MODEL.name
 
@@ -552,6 +836,19 @@ class ConsoleBridge(QObject):
         return DEFAULT_MODEL.n_ctx
 
     contextSize: Property = Property(int, _get_context_size, constant=True)
+
+    def _get_download_attempts(self) -> int:
+        return MAX_ATTEMPTS
+
+    # The attempts a dropped transfer gets; an unreachable host stops at its second.
+    downloadAttempts: Property = Property(int, _get_download_attempts, constant=True)
+
+    def _get_model_downloadable(self) -> bool:
+        return self._downloadable
+
+    # Whether a download may fetch the download map's model: a catalog model that
+    # is not retired. A damaged retired file can be verified, never repaired.
+    modelDownloadable: Property = Property(bool, _get_model_downloadable, notify=downloadChanged)
 
     def _compute_placement(self, *, guard: bool) -> tuple[str, int, int, str]:
         """Device, layers on it, layers in all and why: from what loaded, else a preview."""
@@ -675,11 +972,6 @@ class ConsoleBridge(QObject):
 
     summaryTypes: Property = Property(list, _get_summary_types, constant=True)
 
-    def _get_download_pct(self) -> float:
-        return self._download_pct
-
-    downloadPercent: Property = Property(float, _get_download_pct, notify=downloadChanged)
-
     def _get_model_state(self) -> str:
         return model_state(
             loaded=self._get_summarizer() is not None,
@@ -695,6 +987,54 @@ class ConsoleBridge(QObject):
 
     downloadInfo: Property = Property(dict, _get_download_info, notify=downloadChanged)
 
+    def _get_first_run(self) -> dict[str, object]:
+        return self._first_run_info()
+
+    firstRun: Property = Property(dict, _get_first_run, notify=firstRunChanged)
+
+    def _first_run_info(self) -> dict[str, object]:
+        """The first-run panel's map: whether it shows, and the model this machine fits.
+
+        It shows only on a first launch: no saved model and nothing in the
+        folder, never after Not now or a finished download or import this
+        session. The pick is empty until the start-up report is read.
+        """
+        visible = (
+            self._settings.active_model is None
+            and self._first_run.unset
+            and not self._first_run.dismissed
+            and not self._acquisition_succeeded
+        )
+        tier, report = self._tier, self._report
+        if tier is None or report is None:
+            return {
+                "visible": visible,
+                "recommendedId": "",
+                "device": "",
+                "ramTotalBytes": 0.0,
+                "belowMinimum": False,
+            }
+        return {
+            "visible": visible,
+            "recommendedId": tier.entry_id,
+            "device": _tier_card(tier, report),
+            "ramTotalBytes": float(report.ram_total),
+            "belowMinimum": tier.below_minimum,
+        }
+
+    def _publish_first_run(self) -> None:
+        """Re-read the first-run map; tell the screens when it changed."""
+        info = self._first_run_info()
+        if info != self._first_run.published:
+            self._first_run.published = info
+            self.firstRunChanged.emit()
+
+    @Slot()
+    def dismissFirstRun(self) -> None:
+        """Not now: hide the first-run panel for this session; a running job goes on."""
+        self._first_run.dismissed = True
+        self._publish_first_run()
+
     def _get_batch_rows(self) -> list[dict[str, object]]:
         return self._batch_rows
 
@@ -705,7 +1045,6 @@ class ConsoleBridge(QObject):
         if self._busy != busy:
             self._busy = busy
             self.busyChanged.emit()
-            self._set_download_info(self._download_info.copy())  # re-derives "allowed"
         if not busy:
             self._drain()  # the slot is free: run what waited for it
 
@@ -722,9 +1061,19 @@ class ConsoleBridge(QObject):
     def _set_download_info(self, info: DownloadInfo) -> None:
         """Store the download map; the model state re-derives when its state moved.
 
-        ``allowed`` is derived here: no download running and the slot free.
+        ``allowed`` is derived here: a download click would start now. The
+        subject is a catalog model a download may fetch, no acquisition job or
+        hash runs, downloads are not turned off, and the folder exists with the
+        space. A summary or a load holding the slot does not block it.
         """
-        info["allowed"] = info["state"] != "downloading" and not self._busy
+        info["allowed"] = (
+            self._downloadable
+            and self._acq is None
+            and info["state"] != "verifying"
+            and not is_offline()
+            and self._models_dir().is_dir()
+            and info["diskFree"] >= info["diskNeeded"]
+        )
         if info == self._download_info:
             return
         moved = info["state"] != self._download_info["state"]
@@ -732,12 +1081,6 @@ class ConsoleBridge(QObject):
         self.downloadChanged.emit()
         if moved:
             self.modelReadyChanged.emit()
-
-    def _set_download_state(self, state: DownloadState, *, error: str = "") -> None:
-        info = self._download_info.copy()
-        info["state"] = state
-        info["error"] = error
-        self._set_download_info(info)
 
     def _get_summarizer(self) -> SummaryEngine | None:
         self._mutex.lock()
@@ -775,8 +1118,16 @@ class ConsoleBridge(QObject):
         self._run(probe, done)
 
     def _on_hardware_report(self, report: HardwareReport) -> None:
-        """Keep the start-up report; the first model check sees it."""
+        """Keep the start-up report and pick the model this machine fits; then check the model.
+
+        The pick comes first, so the first map the check publishes already
+        names the recommended model.
+        """
         self._keep_report(report)
+        self._tier = recommend_tier(
+            report, CATALOG, self._settings.gpu_mode, guard_suspended=self._guard_suspended()
+        )
+        self._publish_first_run()
         self.checkModel()
 
     def _keep_report(self, report: HardwareReport | None) -> None:
@@ -795,19 +1146,150 @@ class ConsoleBridge(QObject):
         fields = " ".join(f"{key}={value}" for key, value in sorted(detail.items()))
         log_warning(f"Issue {kind}: {fields}")
 
+    def _models_dir(self) -> Path:
+        return resolve_models_dir(self._settings.models_dir)
+
     def checkModel(self) -> None:
-        """Publish whether the default model is on disk, and request its load when it is."""
+        """List the models folder off the GUI thread, then load the saved model or say why not."""
+        self._run(functools.partial(_list_folder, self._models_dir()), self._on_listing)
 
-        def done(record: ModelRecord) -> None:
-            self._set_download_state("imported" if record.present else "missing")
-            if record.present:
-                self._set_status(f"{DEFAULT_MODEL.name} ready", "ok")
-            else:
-                self._set_status(f"{DEFAULT_MODEL.name} not downloaded", "warn")
-            self.request_load(record if record.present else None, "startup")
-            self.modelReadyChanged.emit()
+    def _on_listing(self, listing: list[ModelRecord] | OSError) -> None:
+        """Resolve the saved model: load it, or keep it missing with nothing substituted."""
+        self._active = None
+        self._active_missing = None
+        self._first_run.unset = False
+        models_dir = self._models_dir()
+        folder_error = ("folder", _error_text("folder", folder=str(models_dir)))
+        if isinstance(listing, OSError):
+            log_warning(f"models folder unreadable ({type(listing).__name__})")
+            self._records = []
+            self._failure = folder_error
+            self._refresh_download_info()
+            self._publish_first_run()
+            return
+        # A chosen folder that is gone lists every model absent; say why.
+        self._failure = None if models_dir.is_dir() else folder_error
+        self._records = listing
+        resolution = resolve_active_model(self._settings.active_model, listing)
+        self._first_run.unset = isinstance(resolution, Unset)
+        match resolution:
+            case Resolved(record):
+                self._active = record
+                self._set_status(f"{record.name} ready", "ok")
+                self.request_load(record, "startup")
+            case Missing() as missing:
+                self._active_missing = missing
+                self._set_status(f"{self._subject().name} not downloaded", "warn")
+            case Unset():
+                self._set_status(f"{self._subject().name} not downloaded", "warn")
+        self._refresh_download_info()
+        self._publish_first_run()
 
-        self._run(_default_record, done)
+    def _subject(self) -> _Subject:
+        """The model the download map describes.
+
+        The running job's model, else the resolved one, else the missing one,
+        else the default; a missing local path has no file to look at.
+        """
+        job = self._acq
+        if isinstance(job, _ImportJob):
+            return job.subject
+        if job is not None:
+            return self._entry_subject(job.entry)
+        if self._active is not None:
+            record = self._active
+            return _Subject(record.key, record.name, record.config, record.path, record.size_bytes)
+        if self._active_missing is not None:
+            key, config = self._active_missing.key, self._active_missing.config
+            if config is None:
+                return _Subject(key, Path(key).name, None, None, 0)
+            return self._entry_subject(config)
+        wanted = DEFAULT_MODEL_ID if self._tier is None else self._tier.entry_id
+        return self._entry_subject(next(entry for entry in CATALOG if entry.id == wanted))
+
+    def _entry_subject(self, entry: ModelConfig) -> _Subject:
+        path = self._models_dir() / entry.filename
+        return _Subject(entry.id, entry.name, entry, path, entry.size_bytes)
+
+    def _refresh_download_info(self) -> None:
+        """Publish the download map for the current subject; a running job publishes its own."""
+        if self._acq is None:
+            self._set_download_info(self._rest_info())
+
+    def _rest_info(self, subject: _Subject | None = None) -> DownloadInfo:
+        """The download map for ``subject`` (by default the current one), read from its files."""
+        subject = subject or self._subject()
+        models_dir = self._models_dir()
+        entry = subject.config
+        info = self._download_info.copy()
+        info["state"] = self._at_rest_state(subject, models_dir)
+        info["modelId"] = subject.model_id
+        info["name"] = subject.name
+        info["bytesTotal"] = float(subject.size_bytes)
+        info["rate"] = 0.0
+        info["etaSeconds"] = -1.0
+        info["attempt"] = 1
+        info["retryInSeconds"] = None
+        info["host"] = download_host()
+        info["url"] = "" if entry is None else download_url(entry)
+        info["sha256"] = "" if entry is None else entry.sha256
+        sidecar = None if subject.path is None else read_sidecar(subject.path)
+        info["hashedAt"] = "" if sidecar is None else sidecar.hashed_at
+        needed = free = done = 0
+        if entry is not None and models_dir.is_dir():
+            needed, free = disk_need(entry, models_dir)
+            # The part a download would resume from: what the need leaves out.
+            done = entry.size_bytes + DISK_HEADROOM_BYTES - needed
+        info["bytesDone"] = float(done)
+        info["diskNeeded"] = float(needed)
+        info["diskFree"] = float(free)
+        failed = info["state"] == "failed"
+        failure = self._failure or self._job_failure_of(subject)
+        failure = failure or (self._gate_failure if failed else None)
+        info["errorKind"], info["error"] = failure or ("", "")
+        if self._acq is None:  # a job's own subject is never the one a click would fetch
+            self._downloadable = entry is not None and not entry.retired
+        return info
+
+    def _at_rest_state(self, subject: _Subject, models_dir: Path) -> DownloadState:
+        """The subject's state with no job running: its last failure, else its file's status.
+
+        An unchecked file reads as ``verifying``: its load hashes it before
+        anything calls it good or bad, so ``unchecked`` never reaches the
+        screens. One the gate's hash could not finish reads as ``failed``.
+        """
+        if self._failure is not None or self._job_failure_of(subject) is not None:
+            return "failed"
+        if subject.path is None:
+            return "missing"
+        status = file_status(models_dir, subject.config, subject.path)
+        if status == "unchecked":
+            return "verifying" if self._gate_failure is None else "failed"
+        return status
+
+    def _job_failure_of(self, subject: _Subject) -> tuple[str, str] | None:
+        """How the last acquisition job for ``subject`` failed, if it did."""
+        if self._job_failure is None or self._job_failure[0] != subject.model_id:
+            return None
+        return self._job_failure[1]
+
+    def fallback_candidate(self) -> str | None:
+        """After a failed load: the model the unset rule picks, when it is another, present one."""
+        if self._failed_key is None:
+            return None
+        resolution = resolve_active_model(None, self._records)
+        if isinstance(resolution, Resolved) and resolution.record.key != self._failed_key:
+            return resolution.record.key
+        return None
+
+    def _persist_active_model(self, record: ModelRecord) -> None:
+        """Save the first model that loaded as the one to start with; a saved one stays."""
+        if self._settings.active_model is not None:
+            return
+        self._settings.active_model = record.key
+        if not save_settings(self._settings, "active_model"):
+            self._post_issue("settings-save-failed", {"field": "active_model"})
+        self._publish_first_run()
 
     def request_load(
         self,
@@ -851,13 +1333,22 @@ class ConsoleBridge(QObject):
         """Free the loaded model as soon as no call holds it."""
         self._enqueue(self._unload)
 
-    def run_model_file_op(self, path: Path, op: Callable[[], None]) -> bool:
+    def run_model_file_op(
+        self,
+        path: Path,
+        op: Callable[[], _T],
+        *,
+        on_done: Callable[[_T], None] | None = None,
+        should_run: Callable[[], bool] | None = None,
+    ) -> bool:
         """Run ``op`` on a model file once nothing uses it; ``False`` = refused.
 
         While ``path`` is being loaded or waits to be, nothing runs or queues
         and nothing is emitted. The loaded file is unloaded first: a running
         call is stopped and ends before that. ``op`` runs off the GUI thread,
-        holding the slot.
+        holding the slot; ``on_done`` gets its result here once the slot is free.
+        ``should_run`` is asked here when the slot frees: ``False`` drops the
+        operation, and nothing unloads, runs or reports.
         """
         target = path.resolve()
         loading = (self._pending, self._inflight.request if self._inflight else None)
@@ -866,18 +1357,30 @@ class ConsoleBridge(QObject):
         ):
             log_debug("model file operation refused: the file is being loaded")
             return False
-        unload = self._loaded is not None and self._loaded.request.record.path.resolve() == target
+        unload = self._is_loaded(path)
         if unload:
             self.cancelSummarize()
 
+        def finished(result: _T) -> None:
+            self._set_busy(busy=False)
+            if on_done is not None:
+                on_done(result)
+
         def run() -> None:
+            if should_run is not None and not should_run():
+                return
             if unload:
                 self._unload()
             self._set_busy(busy=True)
-            self._run(op, lambda _: self._set_busy(busy=False))
+            self._run(op, finished)
 
         self._enqueue(run)
         return True
+
+    def _is_loaded(self, path: Path) -> bool:
+        """Whether the loaded model runs from ``path``."""
+        loaded = self._loaded
+        return loaded is not None and loaded.request.record.path.resolve() == path.resolve()
 
     def _guard_suspended(self) -> bool:
         """Whether a crash inside a GPU call turned the GPU off for this version."""
@@ -891,6 +1394,7 @@ class ConsoleBridge(QObject):
             session_fallback=self._session_fallback,
             report=self._report,
             ram_total=(self._report or self._cpu_report).ram_total,
+            models_dir=self._models_dir(),
         )
 
     def _enqueue(self, action: Callable[[], None]) -> None:
@@ -934,6 +1438,7 @@ class ConsoleBridge(QObject):
             return
         self._set_busy(busy=True)
         self._inflight = _LoadJob(request, key)
+        self._gate_failure = None  # this load's gate hashes again
         self._set_load_phase("building")
         self._unload()  # two models never coexist (a reload would run out of VRAM)
         self._set_status("Reloading…" if request.trigger == "graphics" else "Loading model…", "ok")
@@ -946,13 +1451,27 @@ class ConsoleBridge(QObject):
     def _load_job_worker(
         self, record: ModelRecord, snapshot: _LoadSnapshot, post: Callable[[_LoadPost], None]
     ) -> _JobResult:
-        """Size the context, plan the device and build, off the GUI thread.
+        """Gate the file, size the context, plan the device and build, off the GUI thread.
 
-        A failure comes back as its ``LoadError``. Each plan built, the CPU
-        fallback's too, posts ``building`` and checks the free memory first.
-        A machine report the job had to read itself comes back with the result,
-        so the bridge shows the counts the plan was made from.
+        The gate hashes a catalog file that was never checked, once, and lets
+        only a verified catalog file or a local one through. A failure comes
+        back as its ``LoadError``. Each plan built, the CPU fallback's too,
+        posts ``building`` and checks the free memory first. A machine report
+        the job had to read itself comes back with the result, so the bridge
+        shows the counts the plan was made from.
         """
+        try:
+            status = load_gate(
+                record.config,
+                record.path,
+                snapshot.models_dir,
+                on_verifying=lambda: post(_GateHash()),
+                on_progress=lambda progress: post(_GateHash(progress)),
+            )
+        except OSError as exc:  # no sidecar was written; the file stays unchecked
+            return _JobResult(("load-failed", str(exc)), None, unhashed=True)
+        if status not in LOADABLE_STATUSES:
+            return _JobResult(("load-failed", status), None, unhashed=status == "unchecked")
         facts = record.facts
         if facts is None:
             return _JobResult(("refused", record.refusal or "model file missing"), None)
@@ -1001,12 +1520,17 @@ class ConsoleBridge(QObject):
         return _JobResult(loaded, read)
 
     def _on_load_post(self, post: object) -> None:
-        """Show a phase the running load reached, or report its memory warning."""
+        """Show a phase the running load reached, its gate's hash, or its memory warning."""
         if isinstance(post, _RamLow):
             self._post_issue(
                 "ram-low",
                 {"need_bytes": post.need_bytes, "available_bytes": post.available_bytes},
             )
+        elif isinstance(post, _GateHash):
+            info = self._download_info.copy()
+            info["state"] = "verifying"
+            progress = post.progress or TransferProgress(0, int(info["bytesTotal"]), 0.0, None)
+            self._set_download_info(_with_progress(info, progress))
         else:
             self._set_load_phase(cast("LoadPhase", post))
 
@@ -1027,7 +1551,11 @@ class ConsoleBridge(QObject):
             return
         if loaded is not None:
             self._keep_loaded(job, loaded)
+            self._persist_active_model(job.request.record)
+        self._failed_key = None if error is None else job.request.record.key
         self._set_load_error(error)
+        self._gate_failure = ("source", _error_text("source", "gate")) if done.unhashed else None
+        self._refresh_download_info()  # the gate may have hashed the file
         self._set_load_phase("idle")
         self.computeChanged.emit()
         request = job.request
@@ -1101,48 +1629,518 @@ class ConsoleBridge(QObject):
             self.load_error = error
             self.modelReadyChanged.emit()
 
-    @Slot()
-    def beginDownload(self) -> None:
-        """Download the model off-thread, reporting progress, then request its load."""
-        if self._downloading:
+    @Slot(str)
+    def beginDownload(self, model_id: str) -> None:
+        """Download, resume, retry or repair ``model_id`` (``""`` = the subject) on a daemon job.
+
+        An id outside the catalog, or retired, is refused before any check and
+        changes nothing. One acquisition job runs at a time: a click while one
+        runs is ignored. A damaged file is repaired; a good file, or one its
+        load will check, is left alone. A downloaded file loads only when no
+        model is loaded, loading or waiting.
+        """
+        entry = downloadable_entry(model_id or self._subject().model_id, CATALOG)
+        if entry is None:
             return
-        self._downloading = True
-        self._download_pct = 0.0
+        if self._acq is not None:
+            log_info(f"download {entry.id}: ignored, a {self._acq.kind} job is running")
+            return
+        models_dir = self._models_dir()
+        status = file_status(models_dir, entry, models_dir / entry.filename)
+        if status == "damaged":
+            self._repair(entry)
+            return
+        if status not in {"missing", "partial"}:
+            log_info(f"download {entry.id}: the file is {status}; nothing to download")
+            return
+        self._job_failure = None
         self._set_status("Downloading model…", "ok")
-        info = self._download_info.copy()
-        info["state"] = "downloading"
-        info["bytesDone"] = 0.0
-        info["error"] = ""
+        job = _AcquisitionJob("download", entry)
+        self._start_transfer(job, functools.partial(self._on_download_done, entry))
+
+    def _start_transfer(
+        self,
+        job: _AcquisitionJob,
+        on_done: Callable[[Path | AcquisitionError | AcquisitionCancelledError], None],
+    ) -> None:
+        """Run ``job``'s pinned transfer; ``on_done`` gets where the bytes are, or why not."""
+        entry, models_dir = job.entry, self._models_dir()
+        job.kind = "download"
+
+        def work(
+            post: Callable[[object], None],
+        ) -> Path | AcquisitionError | AcquisitionCancelledError:
+            try:
+                return download(
+                    entry, models_dir, on_progress=post, should_cancel=job.cancel.is_set
+                )
+            except (AcquisitionError, AcquisitionCancelledError) as exc:
+                return exc
+
+        self._set_network_active(active=True)
+        self._start_acquisition(job, work, on_done, self._on_transfer_post)
+
+    def _repair(self, entry: ModelConfig) -> None:
+        """Replace a damaged catalog file with a fresh copy; the old one stays until it verifies.
+
+        First the app's own interrupted download, if that is what the file is,
+        moves back into the part; then the transfer fetches or finishes the
+        part; then the verified part is swapped in. Both moves go through
+        ``run_model_file_op``, so nothing reads the file while it moves. A
+        model running from the file keeps running through the transfer: it
+        passed the size check when it loaded, so there is no interrupted
+        download to move back.
+        """
+        before = self._download_info.copy()
+        models_dir = self._models_dir()
+        path = models_dir / entry.filename
+        job = _AcquisitionJob("repair", entry)
+        self._job_failure = None
+        self._set_status("Repairing model…", "ok")
+        self._show_job(job, "downloading")
+        if self._is_loaded(path):
+            self._start_transfer(job, functools.partial(self._on_repair_transfer_done, job, before))
+            return
+        job.restore = before
+        self._repair_file_op(
+            job,
+            before,
+            path,
+            functools.partial(_adopt, entry, models_dir, path),
+            functools.partial(self._on_adopted, job, before),
+        )
+
+    def _first_move_starts(self, job: _AcquisitionJob) -> bool:
+        """Whether Repair's first move may run now; Cancel dropped it while it waited if not."""
+        if self._acq is not job:
+            return False
+        job.restore = None  # from here the moves run to the end
+        return True
+
+    def _repair_file_op(
+        self,
+        job: _AcquisitionJob,
+        before: DownloadInfo,
+        path: Path,
+        op: Callable[[], _T],
+        on_done: Callable[[_T], None],
+    ) -> None:
+        """Run a Repair's or an import's move through the load entry point, or say why not now.
+
+        A refusal means the file is about to load: nothing ran and nothing will
+        report, so the map ``before`` the click comes back, marked ``busy`` in
+        the job kind's words, and the next click starts over.
+        """
+        self._acq = job
+        # A job that Cancel may still drop asks, when the slot frees, whether it was.
+        waits = None if job.restore is None else functools.partial(self._first_move_starts, job)
+        if self.run_model_file_op(path, op, on_done=on_done, should_run=waits):
+            return
+        self._acq = None
+        text = _error_text("busy", "import" if job.kind == "import" else "")
+        log_warning(f"{job.kind} {job.entry.id}: refused, the file is about to load")
+        self._job_failure = (job.entry.id, ("busy", text))
+        info = before.copy()
+        info["state"] = "failed"
+        info["errorKind"] = "busy"
+        info["error"] = text
+        self._set_status(text, "error")
         self._set_download_info(info)
 
-        def on_progress(pct: float, message: str) -> None:
-            self._download_pct = pct
-            progress = self._download_info.copy()
-            progress["bytesDone"] = pct * progress["bytesTotal"] / 100
-            self._set_download_info(progress)
-            self.progress.emit(pct, message)
+    def _on_adopted(
+        self, job: _AcquisitionJob, before: DownloadInfo, error: AcquisitionError | None
+    ) -> None:
+        """Repair's first move ended: fetch the fresh copy, or say why the file could not move."""
+        if error is not None:
+            self._acq = None
+            self._fail_job(job.entry, error, "repair")
+            return
+        self._start_transfer(job, functools.partial(self._on_repair_transfer_done, job, before))
 
-        def work() -> tuple[Path, str | None]:
-            return download_model(progress_callback=on_progress)
+    def _on_repair_transfer_done(
+        self,
+        job: _AcquisitionJob,
+        before: DownloadInfo,
+        result: Path | AcquisitionError | AcquisitionCancelledError,
+    ) -> None:
+        """Swap in the verified part; a copy placed where no old file was needs no swap."""
+        entry = job.entry
+        if not isinstance(result, Path):
+            self._on_download_done(entry, result)  # the old file stays as it was
+            return
+        self._set_network_active(active=False)
+        models_dir = self._models_dir()
+        dest = models_dir / entry.filename
+        if result == dest:
+            self._relist_after(entry.id, "Model repaired", self._on_repaired)
+            return
+        job.kind = "repair"
+        self._repair_file_op(
+            job,
+            before,
+            dest,
+            lambda: _caught(lambda: swap_in(entry, models_dir, source="download")),
+            functools.partial(self._on_swapped, entry),
+        )
 
-        def acquired(record: ModelRecord) -> None:
-            self.request_load(record if record.present else None, "acquired")
+    def _on_swapped(self, entry: ModelConfig, result: Path | AcquisitionError) -> None:
+        """Repair's swap ended: list the fresh file, or say why the old one stays."""
+        self._acq = None
+        if isinstance(result, AcquisitionError):
+            self._fail_job(entry, result, "repair")
+            return
+        self._relist_after(entry.id, "Model repaired", self._on_repaired)
 
-        def done(result: tuple[Path, str | None]) -> None:
-            _path, error = result
-            self._downloading = False
-            self._set_download_state("failed" if error else "imported", error=error or "")
-            if error:
-                self._set_status(error, "error")
-                self.toast.emit("Download failed")
-                return
-            self._set_status("Model downloaded", "ok")
-            self.modelReadyChanged.emit()
-            nothing_loaded = self._get_summarizer() is None
-            if nothing_loaded and self._inflight is None and self._pending is None:
-                self._run(_default_record, acquired)
+    def _on_repaired(self, key: str, listing: list[ModelRecord] | OSError) -> None:
+        """Publish the repaired file; load it when it is the active model and nothing is loaded.
 
-        self._run(work, done)
+        A model that ran from the old file was unloaded for the swap, so it loads again.
+        """
+        if isinstance(listing, OSError):
+            self._on_listing(listing)
+            return
+        self._records = listing
+        record = next((row for row in listing if row.key == key and row.present), None)
+        if record is None or self._active is None or self._active.key != key:
+            self._refresh_download_info()
+            return
+        self._active = record
+        self._refresh_download_info()
+        if self._loaded is None:
+            self.request_load(record, "acquired")
+
+    @Slot()
+    def verifyModel(self) -> None:
+        """Hash the active catalog model's file in full on a daemon job: no connection, no load.
+
+        A local model has no published hash to check it against, and one job
+        runs at a time: either way the click is logged and starts nothing.
+        """
+        record = self._active
+        entry = None if record is None else record.config
+        if record is None or entry is None:
+            log_info("verify: no catalog model is active")
+            return
+        if self._acq is not None:
+            log_info(f"verify {entry.id}: ignored, a {self._acq.kind} job is running")
+            return
+        path, models_dir = record.path, self._models_dir()
+        self._job_failure = None
+        self._set_status("Verifying model…", "ok")
+
+        def work(post: Callable[[object], None]) -> FileStatus | OSError:
+            try:
+                return verify(entry, path, models_dir, on_progress=post)
+            except OSError as exc:
+                return exc
+
+        self._start_acquisition(
+            _AcquisitionJob("verify", entry),
+            work,
+            functools.partial(self._on_verified, entry),
+            self._on_transfer_post,
+            state="verifying",
+        )
+
+    def _on_verified(self, entry: ModelConfig, result: FileStatus | OSError) -> None:
+        """Say what the hash found; a hash with no verdict fails with the file's reason."""
+        outcome = type(result).__name__ if isinstance(result, OSError) else result
+        log_info(f"verify {entry.id}: {outcome}")
+        if result == "verified":
+            self._set_status("Model verified", "ok")
+            self.toast.emit("Model verified")
+        elif result == "damaged":
+            self._set_status("The model file is damaged. Repair downloads a fresh copy.", "error")
+        elif isinstance(result, OSError) or result == "unchecked":
+            # Unreadable, or changed while it was hashed: nothing was recorded.
+            text = _error_text("source", "gate")
+            self._job_failure = (entry.id, ("source", text))
+            self._set_status(text, "error")
+        self._set_download_info(self._rest_info(self._entry_subject(entry)))
+
+    @Slot(str)
+    def importModelFile(self, url: str) -> None:
+        """Copy the user's model file at ``url`` into the models folder on a daemon job.
+
+        The file is inspected before a byte is copied, and its copy again
+        before it can be listed; with the runtime that renders its template in
+        a capped child process, never here. A copy equal to a catalog model's
+        pin is that model, verified, and replaces an unverified file of that
+        name only through the load entry point. A placed file loads as a
+        download's does. One acquisition job runs at a time: a click while one
+        runs is ignored. The source is only read.
+        """
+        if self._acq is not None:
+            log_info(f"import: ignored, a {self._acq.kind} job is running")
+            return
+        source = Path(_url_to_path(url))
+        try:
+            size = source.stat().st_size
+        except OSError:
+            size = 0  # the copy says why it cannot read the file
+        before = self._download_info.copy()
+        models_dir = self._models_dir()
+        job = _ImportJob(_Subject(source.name, source.name, None, None, size))
+        self._set_status("Importing model…", "ok")
+
+        def work(post: Callable[[object], None]) -> _ImportResult:
+            # Read on the worker: it may import the runtime.
+            inspect = functools.partial(
+                _inspect_model, chat_format=_chat_format(), cancel=job.cancel
+            )
+            try:
+                return import_file(
+                    source,
+                    models_dir,
+                    CATALOG,
+                    inspect=inspect,
+                    on_progress=post,
+                    should_cancel=job.cancel.is_set,
+                )
+            except (AcquisitionError, AcquisitionCancelledError) as exc:
+                return exc
+
+        self._start_acquisition(
+            job,
+            work,
+            functools.partial(self._on_import_copied, job, before),
+            self._on_transfer_post,
+            state="importing",
+        )
+
+    def _on_import_copied(
+        self, job: _ImportJob, before: DownloadInfo, result: _ImportResult
+    ) -> None:
+        """Place what the copy became: list it, swap it in over an unverified file, or say why not.
+
+        A cancelled copy is gone and changed nothing: the map from before it comes back.
+        """
+        if isinstance(result, AcquisitionCancelledError):
+            log_info("import: cancelled")
+            self._set_status("Import cancelled", "ok")
+            self._refresh_download_info()
+            return
+        self._job_failure = None
+        if isinstance(result, AcquisitionError):
+            self._fail_import(job, result)
+            return
+        placed, entry = result
+        if entry is None:
+            self._relist_after(str(placed.absolute()), "Model imported", self._on_acquired)
+            return
+        models_dir = self._models_dir()
+        dest = models_dir / entry.filename
+        if placed == dest:
+            self._relist_after(entry.id, "Model imported", self._on_acquired)
+            return
+        # The verified copy waits as the part; the next import or Repair finds it complete.
+        self._repair_file_op(
+            _AcquisitionJob("import", entry),
+            before,
+            dest,
+            lambda: _caught(lambda: swap_in(entry, models_dir, source="import")),
+            functools.partial(self._on_import_swapped, entry),
+        )
+
+    def _on_import_swapped(self, entry: ModelConfig, result: Path | AcquisitionError) -> None:
+        """The copy replaced the unverified file: load it as a download's, or say why not."""
+        self._acq = None
+        if isinstance(result, AcquisitionError):
+            self._fail_job(entry, result, "import")
+            return
+        self._relist_after(entry.id, "Model imported", self._on_acquired)
+
+    def _fail_import(self, job: _ImportJob, error: AcquisitionError) -> None:
+        """Show why the copy failed on the map it replaced, until the next job starts."""
+        if error.kind == "incompatible":
+            text = refusal_message(error.reason, job.subject.name)
+        else:
+            models_dir = self._models_dir()
+            free = shutil.disk_usage(models_dir).free if models_dir.is_dir() else 0
+            text = self._error_words(error, job.subject.size_bytes + DISK_HEADROOM_BYTES, free)
+        log_warning(f"import: failed ({error.kind})")
+        self._job_failure = (self._subject().model_id, (error.kind, text))
+        self._set_status(text, "error")
+        self.toast.emit("Import failed")
+        self._refresh_download_info()
+
+    @Slot()
+    def cancelDownload(self) -> None:
+        """Ask the running download to stop; its own end publishes the resumable part.
+
+        Only the flag is set: the transfer polls it, closes its own socket and
+        returns within seconds even from a stalled server. The job keeps the
+        part's lock until then, so no other job is offered meanwhile. A Verify,
+        or a Repair while it moves the file, is not a download and goes on;
+        Repair's transfer stops like any download, keeping the old file. A
+        Repair still waiting for its first move has done nothing yet: it is
+        dropped, and the map from before its click comes back. An import's
+        copy stops like a download and is deleted; its swap, a move, goes on.
+        """
+        job = self._acq
+        if job is None:
+            return
+        if isinstance(job, _ImportJob):
+            log_info("import: cancel asked")
+            job.cancel.set()
+            return
+        if job.restore is not None:
+            log_info(f"repair {job.entry.id}: cancelled before its first move")
+            self._acq = None
+            self._set_status("Repair cancelled", "ok")
+            self._set_download_info(job.restore)
+            return
+        if job.kind != "download":
+            log_info(f"{job.kind} {job.entry.id}: not a download; cancel ignored")
+            return
+        log_info(f"{job.kind} {job.entry.id}: cancel asked")
+        job.cancel.set()
+
+    @Slot()
+    def discardPartialDownload(self) -> None:
+        """Delete the subject's resumable part, unless a job runs or another window holds it."""
+        if self._acq is not None:
+            log_info(f"discard partial: ignored, a {self._acq.kind} job is running")
+            return
+        entry = self._subject().config
+        if entry is None:
+            return
+        try:
+            delete_partial(entry, self._models_dir())
+        except AcquisitionError as exc:
+            text = self._job_error_text(entry, exc)
+            log_warning(f"discard partial {entry.id}: failed ({exc.kind})")
+            self._job_failure = (entry.id, (exc.kind, text))
+            self._set_status(text, "error")
+        else:
+            log_info(f"discard partial {entry.id}: deleted")
+            self._job_failure = None
+        self._refresh_download_info()
+
+    def _show_job(self, job: _AcquisitionJob | _ImportJob, state: DownloadState) -> None:
+        """Make ``job`` the running one; the map shows its model in ``state``."""
+        self._acq = job
+        info = self._rest_info()
+        info["state"] = state
+        info["errorKind"] = info["error"] = ""
+        self._set_download_info(info)
+
+    def _start_acquisition(
+        self,
+        job: _AcquisitionJob | _ImportJob,
+        work: Callable[[Callable[[object], None]], _T],
+        on_done: Callable[[_T], None],
+        on_post: Callable[[object], None],
+        *,
+        state: DownloadState = "downloading",
+    ) -> None:
+        """Run ``job``'s ``work`` on a daemon thread (inline when synchronous).
+
+        The job never holds the slot a load or a summary takes, and quitting
+        never waits for it. The map shows the job's model in ``state`` while
+        it runs; ``on_done`` runs here once the job no longer counts as running.
+        """
+        self._show_job(job, state)
+
+        def finish(result: _T) -> None:
+            self._acq = None
+            on_done(result)
+
+        def done(result: object) -> None:
+            finish(cast("_T", result))  # the signal carries work()'s own result
+
+        def crashed(message: str) -> None:
+            self._acq = None
+            self._set_network_active(active=False)
+            self._set_status(f"Error: {message}", "error")
+            self._refresh_download_info()
+
+        if self._synchronous:
+            finish(work(on_post))
+            return
+        worker = DaemonWorker(work)
+        job.worker = worker
+        _ = worker.signals.post.connect(on_post)
+        _ = worker.signals.done.connect(done)
+        _ = worker.signals.failed.connect(crashed)
+        worker.start()
+
+    def _on_transfer_post(self, post: object) -> None:
+        """Show a job's progress: its counts, rate, attempt and retry wait."""
+        self._set_download_info(
+            _with_progress(self._download_info.copy(), cast("TransferProgress", post))
+        )
+
+    def _set_network_active(self, *, active: bool) -> None:
+        """Whether a transfer may be on the network: from its start until its worker returns."""
+        self._network_active = active
+
+    def _on_download_done(
+        self, entry: ModelConfig, result: Path | AcquisitionError | AcquisitionCancelledError
+    ) -> None:
+        """Say why the download stopped, or list the folder again and load what arrived."""
+        self._set_network_active(active=False)
+        if isinstance(result, AcquisitionCancelledError):
+            log_info(f"download {entry.id}: cancelled")
+            self._set_status("Download cancelled", "ok")
+            self._set_download_info(self._rest_info(self._entry_subject(entry)))
+        elif isinstance(result, AcquisitionError):
+            self._fail_job(entry, result, "download")
+        else:
+            self._relist_after(entry.id, "Model downloaded", self._on_acquired)
+
+    def _fail_job(self, entry: ModelConfig, error: AcquisitionError, what: str) -> None:
+        """Show why ``what`` (a download, repair or import) failed until the next job starts."""
+        text = self._job_error_text(entry, error)
+        log_warning(f"{what} {entry.id}: failed ({error.kind})")
+        self._job_failure = (entry.id, (error.kind, text))
+        self._set_status(text, "error")
+        self.toast.emit(f"{what.capitalize()} failed")
+        self._set_download_info(self._rest_info(self._entry_subject(entry)))
+
+    def _relist_after(
+        self,
+        key: str,
+        status: str,
+        then: Callable[[str, list[ModelRecord] | OSError], None],
+    ) -> None:
+        """A job placed row ``key``'s file: list the folder off the GUI thread, then ``then``."""
+        self._acquisition_succeeded = True
+        self._publish_first_run()
+        self._set_status(status, "ok")
+        self._run(functools.partial(_list_folder, self._models_dir()), functools.partial(then, key))
+
+    def _job_error_text(self, entry: ModelConfig, error: AcquisitionError) -> str:
+        """The words ``error`` shows for ``entry``'s file."""
+        models_dir = self._models_dir()
+        needed, free = disk_need(entry, models_dir) if models_dir.is_dir() else (0, 0)
+        return self._error_words(error, needed, free)
+
+    def _error_words(self, error: AcquisitionError, needed: int, free: int) -> str:
+        """The words ``error`` shows, with the host, folder and space it may name."""
+        return _error_text(
+            error.kind,
+            error.reason,
+            host=download_host(),
+            folder=str(self._models_dir()),
+            needed=_gb(needed),
+            free=_gb(free),
+        )
+
+    def _on_acquired(self, key: str, listing: list[ModelRecord] | OSError) -> None:
+        """Publish the new file's state; load it when nothing is loaded, loading or waiting."""
+        if isinstance(listing, OSError):
+            self._on_listing(listing)
+            return
+        self._records = listing
+        record = next((row for row in listing if row.key == key and row.present), None)
+        idle = self._loaded is None and self._inflight is None and self._pending is None
+        if record is None or not idle:
+            self._refresh_download_info()
+            return
+        self._active, self._active_missing = record, None
+        self._refresh_download_info()
+        self.request_load(record, "acquired")
 
     # -- document + summary ------------------------------------------------- #
     @Slot(str, result=str)
@@ -1519,8 +2517,11 @@ class ConsoleBridge(QObject):
 
     @Slot()
     def shutdown(self) -> None:
-        """Release the model as the app quits; drop every request still waiting."""
+        """Cancel the acquisition job, release the model and drop every request still waiting."""
         log_info("UI shutting down; releasing model")
+        # A transfer stops on its own; nothing waits for its daemon thread.
+        if self._acq is not None:
+            self._acq.cancel.set()
         self._quitting = True
         self._pending = None
         self._resume_after_reload = None

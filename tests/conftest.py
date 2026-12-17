@@ -22,6 +22,7 @@ from hypothesis import settings
 from docsummarizer import hardware, native
 from tests import render_fakes
 from tests.fake_llama import FakeLlamaPackage, chat_handler_from
+from tests.network_guard import block_network
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -52,10 +53,26 @@ else:
 
     use_bundled_font_dir()
 
+    # The bridge's model-folder fixtures; they need the bridge, so Qt.
+    pytest_plugins = ["tests.acquisition_support"]
+
 # Qt UI tests run headless: offscreen platform + software Qt Quick backend so no
 # display or GPU/GL is required.
 _ = os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 _ = os.environ.setdefault("QT_QUICK_BACKEND", "software")
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_outside_network() -> Iterator[None]:
+    """Refuse every connection that would leave this machine, for the whole session.
+
+    Session-wide, not per test: a download thread a test leaves running
+    outlives that test's own patches, and once sent a real request to the
+    model hub that way. Loopback stays open for the local test servers.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        block_network(patch)
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -147,6 +164,18 @@ def _fixed_hardware_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     if _HAS_QT:
         monkeypatch.setattr("docsummarizer.ui.bridge._native_report", lambda: _CPU_REPORT)
+
+
+@pytest.fixture(autouse=True)
+def _no_render_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check no chat template at a bridge's model check unless a test asks for it.
+
+    The real seam loads the ``llama_cpp`` runtime: the real library selection,
+    which caches its outcome for the process, or a real library where one is
+    installed.
+    """
+    if _HAS_QT:
+        monkeypatch.setattr("docsummarizer.ui.bridge._chat_format", lambda: None)
 
 
 @pytest.fixture

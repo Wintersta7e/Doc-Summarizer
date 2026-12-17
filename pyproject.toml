@@ -186,13 +186,16 @@ notice-rgx = "SPDX-License-Identifier: MIT"
 extend-ignore-names = [
     "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRows", "batchRowsChanged", "beginDownload",
     "busyChanged", "canSummarize", "cancelSummarize", "checkModel", "computeChanged", "computeLabel", "contextSize",
-    "cpuCount", "createRequest", "currentFileName", "docChanged", "downloadChanged", "downloadPercent",
-    "extractedText", "gpuMode", "hasDoc", "loadComplete", "loadDocument",
-    "downloadInfo", "modelDownloaded", "modelName", "modelQuant", "modelReady", "modelReadyChanged",
+    "cancelDownload", "cpuCount", "createRequest", "currentFileName", "discardPartialDownload", "dismissFirstRun",
+    "docChanged", "firstRun", "firstRunChanged",
+    "downloadAttempts", "downloadChanged", "downloadPercent",
+    "extractedText", "gpuMode", "hasDoc", "importModelFile", "loadComplete", "loadDocument",
+    "downloadInfo", "modelDownloadable", "modelDownloaded", "modelName", "modelQuant", "modelReady", "modelReadyChanged",
     "modelSizeGb", "modelState", "outgoingData", "outputLanguage", "outputLanguages", "resumeGpu",
     "saveSummary", "savedFlash", "setAppearance", "setGpuMode", "setOutputLanguage", "setSummaryType", "setThreads",
     "settingsChanged", "statusChanged", "statusColor", "statusText", "summaryError", "summaryReady",
     "summaryType", "summaryTypeChanged", "summaryTypes", "threadsAuto", "unloadDocument", "urlToPath",
+    "verifyModel",
     # 2 hits: the chat-format protocol's read-only member and its test stand-in
     # carry the library's own attribute name.
     "Jinja2ChatFormatter",
@@ -202,13 +205,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 455 hits: a test's name states the behaviour it checks; a docstring that
+    # 463 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 217 hits: an assert compares against the literal the behaviour must
+    # 223 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 240 hits: white-box tests of module-private helpers and bridge state;
+    # 329 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -227,6 +230,7 @@ extend-ignore-names = [
 "scripts/stage_native.py" = ["S310", "S603"]
 "scripts/release_gate.py" = ["S603"]  # 5 hits: objdump, pip freeze, the built binary, taskkill, gh
 "tests/test_eval_runner.py" = ["S603"]  # 1 hit
+"tests/test_acquisition_close.py" = ["S603"]  # 1 hit: the app's engine in a child interpreter
 "tests/test_check_commits.py" = ["S603"]  # 1 hit: git in a throwaway repository
 "tests/test_mutation_script.py" = ["S603"]  # 1 hit: git in a throwaway repository
 "tests/test_release_claims.py" = ["S603"]  # 2 hits: git ls-files in _tracked_files and in test_shebang_files_are_executable_in_git
@@ -326,7 +330,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 296 hits: white-box tests of module-private helpers and bridge state; making
+# 408 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
@@ -519,6 +523,7 @@ pytest_add_cli_args = [
     "--deselect=tests/test_summarizer_factory.py::test_no_summarizer_construction_outside_factory",
     "--deselect=tests/test_summarizer_llama.py::test_one_llama_scan",
     "--deselect=tests/test_thread_defaults.py::test_no_halved_cpu_count_in_src",
+    "--deselect=tests/test_bridge_acquisition.py::test_bridge_has_no_legacy_acquisition_calls",
     "--ignore=tests/test_release_claims.py",
 ]
 

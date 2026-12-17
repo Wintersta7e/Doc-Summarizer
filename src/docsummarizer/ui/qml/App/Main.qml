@@ -6,7 +6,7 @@ import QtQuick.Shapes
 import App
 
 // Application shell: persistent top bar + LCARS rail + a screen Loader, with the
-// first-run download overlay on top. The 1240px design width is the minimum;
+// first-run panel on top. The 1240px design width is the minimum;
 // the window is resizable.
 ApplicationWindow {
     id: win
@@ -23,7 +23,6 @@ ApplicationWindow {
     required property var bridge
 
     property string activeScreen: "summary"
-    property bool forceFirstRun: false
 
     // Restore the persisted appearance on launch (was previously always dark).
     Component.onCompleted: Theme.applyMode(win.bridge.appearance)
@@ -128,6 +127,7 @@ ApplicationWindow {
             // navigation — switching tabs no longer discards the generated
             // summary, search state, or scroll position.
             StackLayout {
+                id: stack
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 currentIndex: {
@@ -153,22 +153,20 @@ ApplicationWindow {
                 }
                 ConfigScreen {
                     bridge: win.bridge
-                    onReinitialize: win.forceFirstRun = true
                 }
             }
         }
     }
 
-    // One-time model download, shown on first run or when re-initialized.
+    // The first-run panel: shown once, on a first launch with no model.
     FirstRunOverlay {
         id: firstRun
+        objectName: "firstRunOverlay"
         anchors.fill: parent
         bridge: win.bridge
-        shown: !win.bridge.modelDownloaded || win.forceFirstRun
+        shown: win.bridge.firstRun.visible
         visible: shown
-        onEnter: {
-            win.forceFirstRun = false;
-        }
+        fallbackFocus: stack.children[stack.currentIndex]
     }
 
     Toast {

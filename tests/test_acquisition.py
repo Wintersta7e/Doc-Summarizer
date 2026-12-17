@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, NamedTuple, NoReturn, Self, cast
 
 import pytest
+from PySide6.QtGui import QGuiApplication
 
 from docsummarizer import acquisition
 from docsummarizer.acquisition import (
@@ -81,6 +82,16 @@ from tests.acquisition_fakes import (
     run_child,
     snapshot,
 )
+from tests.acquisition_support import (
+    ModelsRoot,
+    items_of,
+    make_bridge,
+    model_bytes,
+    model_entry,
+    screen_view,
+    shown_texts,
+)
+from tests.test_load_entry import _Factory
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -1078,3 +1089,40 @@ def test_writes_stay_in_app_data_and_models_dir(
     assert counts["appdata"] > 0
     assert not (roots["home"] / ".cache" / "huggingface").exists()
     assert snapshot(models) == models_before
+
+
+# A catalog file of the wrong size: too short to parse, or one byte short of the pin.
+_TRUNCATIONS = {"17-byte": 17, "one-byte-short": len(model_bytes()) - 1}
+
+
+@pytest.mark.parametrize("name", list(_TRUNCATIONS))
+def test_truncated_file_is_damaged(
+    name: str, models_root: ModelsRoot, download_state_spy: list[str]
+) -> None:
+    """A catalog file whose size is not the pin's is damaged, and start-up never builds it.
+
+    Config's model section says damaged, never VERIFIED. Fails if the gate
+    builds from a file whose size differs from the pin, ``file_status`` treats
+    presence as verified, or Config calls every present file verified.
+    """
+    _ = QGuiApplication.instance() or QGuiApplication([])
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    path = models_root.file(entry)
+    _ = path.write_bytes(model_bytes()[: _TRUNCATIONS[name]])
+    factory = _Factory()
+
+    bridge = make_bridge(factory)
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        (section,) = [item for item in items_of(view) if item.objectName() == "configModel"]
+        texts = shown_texts(view, section)
+
+    _LOG.info("%s: builds %d, states %s", name, factory.builds, download_state_spy)
+    _LOG.info("%s: Config's model section reads %s", name, texts)
+    assert texts
+    assert [text for text in texts if "VERIFIED" in text] == []
+    assert any("DAMAGED" in text for text in texts)
+    assert file_status(models_root.path, entry, path) == "damaged"
+    assert factory.builds == 0
+    assert bridge.property("modelState") == "failed"
+    assert "verified" not in download_state_spy

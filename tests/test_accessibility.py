@@ -37,10 +37,11 @@ from PySide6.QtGui import QAccessible, QColor, QGuiApplication, QKeyEvent
 from PySide6.QtQml import QJSValue, QQmlEngine, QQmlExpression
 from PySide6.QtQuick import QQuickWindow
 
-from docsummarizer.model_manager import StructuredSummary, SummaryPoint, get_model_path
+from docsummarizer.model_manager import StructuredSummary, SummaryPoint
 from docsummarizer.ui.app import create_engine
 from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
 from render_qml import SCREENS, THEMES, load_preview
+from tests.acquisition_support import fake_report
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator
@@ -52,6 +53,9 @@ _LOG = logging.getLogger(__name__)
 # How long a screen runs before it is inspected: its first bindings and
 # timers have fired.
 _SETTLE_MS = 200
+# How often, and how many times, a window waits for the model check's result.
+_SETTLE_STEP_MS = 10
+_MAX_SETTLE_SPINS = 500
 # A Tab walk longer than this has left the screen's focus cycle.
 _MAX_TABS = 200
 _CONTROL_CLASSES = frozenset(
@@ -494,19 +498,23 @@ def _main_window(qapp: QGuiApplication, *, model: bool) -> Generator[QQuickWindo
 
     Args:
         qapp: The running application.
-        model: Whether the model file is on disk; without it the first-run
-            overlay opens with the window.
+        model: Whether a model may be present. Without one the start-up
+            report picks a model and the model check finds the folder empty,
+            so the first-run overlay opens; with one no check runs, so the
+            overlay stays closed.
 
     Yields:
         The shown window.
     """
     QAccessible.setActive(True)
-    if model:
-        _ = get_model_path().write_bytes(b"")  # the app only checks that the file exists
     engine, bridge = create_engine(qapp)
     window = engine.rootObjects()[0]
     assert isinstance(window, QQuickWindow)
     try:
+        if not model:
+            # The machine as start-up reads it, so Download is not held for the pick.
+            bridge._on_hardware_report(fake_report(16 * 2**30))
+            _await_first_run(bridge)
         _spin(_SETTLE_MS)
         yield window
     finally:
@@ -518,41 +526,86 @@ def _main_window(qapp: QGuiApplication, *, model: bool) -> Generator[QQuickWindo
         QAccessible.setActive(False)
 
 
+def _await_first_run(bridge: ConsoleBridge) -> None:
+    """Let the model check list the folder on its worker; its result arrives as an event."""
+    for _ in range(_MAX_SETTLE_SPINS):
+        if cast("dict[str, object]", bridge.property("firstRun"))["visible"] is True:
+            return
+        _spin(_SETTLE_STEP_MS)
+    pytest.fail("the first-run panel never opened")
+
+
 def _focus_name(view: QQuickWindow) -> str | None:
     # The stubs promise an item; a window with nothing focused has none.
     focused = cast("QQuickItem | None", view.activeFocusItem())
     return None if focused is None else _name(focused)
 
 
+@pytest.mark.usefixtures("models_root")
 def test_the_first_run_overlay_keeps_tab_and_shift_tab_on_its_controls(
     qapp: QGuiApplication,
 ) -> None:
+    """The overlay opens on its primary action, and Tab and Shift+Tab never leave it."""
     with _main_window(qapp, model=False) as window:
+        overlay = _overlay(window)
         opened_on = _focus_name(window)
         visited: list[str | None] = []
+        inside: list[bool] = []
         for key in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
             for _ in range(_TRAP_PRESSES):
                 press(window, key)
                 visited.append(_focus_name(window))
+                focused = cast("QQuickItem | None", window.activeFocusItem())
+                inside.append(focused is not None and overlay.isAncestorOf(focused))
 
-    assert opened_on == "Begin Download"
-    assert visited == ["Begin Download"] * (2 * _TRAP_PRESSES)
+    _LOG.info("opened on %r, visited %s", opened_on, visited)
+    assert opened_on == "Download"
+    assert set(visited) == {"Download", "Use a model file I already have…", "Not now"}
+    assert all(inside)
+
+
+def _overlay(window: QQuickWindow) -> QQuickItem:
+    stack = [window.contentItem()]
+    while stack:
+        item = stack.pop()
+        if item.objectName() == "firstRunOverlay":
+            return item
+        stack.extend(item.childItems())
+    pytest.fail("no first-run overlay")
+
+
+@pytest.mark.usefixtures("models_root")
+def test_closing_the_first_run_overlay_with_no_opener_focuses_the_screen(
+    qapp: QGuiApplication,
+) -> None:
+    """Opened at start-up, when nothing had focus, Not now hands focus to the screen."""
+    with _main_window(qapp, model=False) as window:
+        _named(window, "Not now").forceActiveFocus(Qt.FocusReason.TabFocusReason)
+
+        press(window, Qt.Key.Key_Space)
+        _spin(_SETTLE_MS)
+
+        assert _overlay(window).isVisible() is False
+        assert _focus_name(window) == "Select File"
 
 
 def test_closing_the_first_run_overlay_returns_focus_to_its_opener(qapp: QGuiApplication) -> None:
     with _main_window(qapp, model=True) as window:
-        assert window.setProperty("activeScreen", "config")
-        opener = _named(window, "Re-initialize")
+        bridge = cast("object", window.property("bridge"))
+        assert isinstance(bridge, ConsoleBridge)
+        # Not the screen's first stop, where focus goes when nothing opened the panel.
+        (opener,) = [item for item in _controls(window) if _name(item).startswith("Switch to the")]
         opener.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+        bridge.checkModel()
+        _await_first_run(bridge)
+        _spin(_SETTLE_MS)
+        opened_on = _focus_name(window)
+        _named(window, "Not now").forceActiveFocus(Qt.FocusReason.TabFocusReason)
 
         press(window, Qt.Key.Key_Space)
-        opened_on = _focus_name(window)
-        # What the overlay's Enter Console button does.
-        reopen_requested = False
-        assert window.setProperty("forceFirstRun", reopen_requested)
         closed_on = window.activeFocusItem()
 
-        assert opened_on == "Begin Download"
+        assert opened_on in {"Download", "Use a model file I already have…"}
         assert closed_on == opener
 
 

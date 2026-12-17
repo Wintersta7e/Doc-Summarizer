@@ -34,13 +34,14 @@ from docsummarizer.ui.bridge import (
     _quant_label,
     summary_to_variant,
 )
-from tests.gguf_writer import install_model
 
 _LOG = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    from tests.acquisition_support import ModelsRoot
 
 
 class _PointVariant(TypedDict):
@@ -173,16 +174,16 @@ def test_summary_to_variant_shapes_points_and_sections() -> None:
 # Model lifecycle + summarize flow
 # --------------------------------------------------------------------------- #
 @pytest.mark.usefixtures("qapp")
-def test_check_model_loads_when_present() -> None:
-    _ = install_model()
+def test_check_model_loads_when_present(models_root: ModelsRoot) -> None:
+    _ = models_root.install_verified()
     bridge = _bridge()
     bridge.checkModel()
     assert _qt(bridge, "modelReady") is True
 
 
 @pytest.mark.usefixtures("qapp")
-def test_summarize_emits_marshalled_summary(tmp_path: Path) -> None:
-    _ = install_model()
+def test_summarize_emits_marshalled_summary(tmp_path: Path, models_root: ModelsRoot) -> None:
+    _ = models_root.install_verified()
     bridge = _bridge()
     bridge.checkModel()
 
@@ -203,8 +204,8 @@ def test_summarize_emits_marshalled_summary(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_load_document_error_blocks_summarize() -> None:
-    _ = install_model()
+def test_load_document_error_blocks_summarize(models_root: ModelsRoot) -> None:
+    _ = models_root.install_verified()
     bridge = _bridge()
     bridge.checkModel()
     bridge.loadDocument("/nonexistent/file.txt")
@@ -242,9 +243,9 @@ class _CountingFake(_FakeSummarizer):
 
 
 def _loaded_bridge(
-    tmp_path: Path, *, fake: _FakeSummarizer | None = None
+    tmp_path: Path, models_root: ModelsRoot, *, fake: _FakeSummarizer | None = None
 ) -> tuple[ConsoleBridge, _FakeSummarizer]:
-    _ = install_model()
+    _ = models_root.install_verified()
     summarizer = fake or _FakeSummarizer()
     bridge = ConsoleBridge(
         summarizer_factory=lambda _record, _plan, _n_ctx: summarizer, synchronous=True
@@ -257,9 +258,11 @@ def _loaded_bridge(
 
 
 @pytest.mark.usefixtures("qapp")
-def test_save_summary_writes_displayed_summary_without_rerunning(tmp_path: Path) -> None:
+def test_save_summary_writes_displayed_summary_without_rerunning(
+    tmp_path: Path, models_root: ModelsRoot
+) -> None:
     fake = _CountingFake()
-    bridge, _ = _loaded_bridge(tmp_path, fake=fake)
+    bridge, _ = _loaded_bridge(tmp_path, models_root, fake=fake)
     bridge.summarize()
     assert fake.calls == 1
     out = tmp_path / "out.txt"
@@ -269,8 +272,10 @@ def test_save_summary_writes_displayed_summary_without_rerunning(tmp_path: Path)
 
 
 @pytest.mark.usefixtures("qapp")
-def test_save_summary_without_a_summary_is_a_noop_with_toast(tmp_path: Path) -> None:
-    bridge, _ = _loaded_bridge(tmp_path)
+def test_save_summary_without_a_summary_is_a_noop_with_toast(
+    tmp_path: Path, models_root: ModelsRoot
+) -> None:
+    bridge, _ = _loaded_bridge(tmp_path, models_root)
     spy = QSignalSpy(bridge.toast)
     out = tmp_path / "out.txt"
     bridge.saveSummary(out.as_uri())
@@ -279,8 +284,10 @@ def test_save_summary_without_a_summary_is_a_noop_with_toast(tmp_path: Path) -> 
 
 
 @pytest.mark.usefixtures("qapp")
-def test_can_summarize_notifies_when_model_becomes_ready(tmp_path: Path) -> None:
-    _ = install_model()
+def test_can_summarize_notifies_when_model_becomes_ready(
+    tmp_path: Path, models_root: ModelsRoot
+) -> None:
+    _ = models_root.install_verified()
     fake = _FakeSummarizer()
     bridge = ConsoleBridge(summarizer_factory=lambda _record, _plan, _n_ctx: fake, synchronous=True)
     doc = tmp_path / "d.txt"
@@ -300,8 +307,10 @@ def test_url_to_path_slot_exposed_to_qml() -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_batch_bad_folder_toasts_instead_of_crashing(tmp_path: Path) -> None:
-    _ = install_model()
+def test_batch_bad_folder_toasts_instead_of_crashing(
+    tmp_path: Path, models_root: ModelsRoot
+) -> None:
+    _ = models_root.install_verified()
     bridge = _bridge()
     bridge.checkModel()
     spy = QSignalSpy(bridge.toast)
@@ -311,8 +320,8 @@ def test_batch_bad_folder_toasts_instead_of_crashing(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_batch_creates_missing_output_dir(tmp_path: Path) -> None:
-    _ = install_model()
+def test_batch_creates_missing_output_dir(tmp_path: Path, models_root: ModelsRoot) -> None:
+    _ = models_root.install_verified()
     bridge = _bridge()
     bridge.checkModel()
     src = tmp_path / "src"
@@ -325,7 +334,7 @@ def test_batch_creates_missing_output_dir(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_async_load_document_completes_off_thread(tmp_path: Path) -> None:
+def test_async_load_document_completes_off_thread(tmp_path: Path, models_root: ModelsRoot) -> None:
     """The real off-thread worker path must finish.
 
     Regression guard for the Worker being garbage-collected before run()
@@ -333,7 +342,7 @@ def test_async_load_document_completes_off_thread(tmp_path: Path) -> None:
     the result and hung every async op. Uses synchronous=False on purpose — the
     sync test seam cannot catch this.
     """
-    _ = install_model()
+    _ = models_root.install_verified()
     bridge = ConsoleBridge(synchronous=False)
     doc = tmp_path / "d.txt"
     _ = doc.write_text("Hello world. Real off-thread extraction here.", encoding="utf-8")
@@ -376,8 +385,8 @@ class _CancelledFake(_FakeSummarizer):
 
 
 @pytest.mark.usefixtures("qapp")
-def test_summarize_handles_cancellation(tmp_path: Path) -> None:
-    bridge, _ = _loaded_bridge(tmp_path, fake=_CancelledFake())
+def test_summarize_handles_cancellation(tmp_path: Path, models_root: ModelsRoot) -> None:
+    bridge, _ = _loaded_bridge(tmp_path, models_root, fake=_CancelledFake())
     spy = QSignalSpy(bridge.summaryReady)
     bridge.summarize()
     assert spy.count() == 0  # no summary emitted on a clean stop
@@ -416,8 +425,8 @@ def test_excepthook_logs_and_toasts(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_batch_same_stem_inputs_do_not_overwrite(tmp_path: Path) -> None:
-    _ = install_model()
+def test_batch_same_stem_inputs_do_not_overwrite(tmp_path: Path, models_root: ModelsRoot) -> None:
+    _ = models_root.install_verified()
     bridge = _bridge()
     bridge.checkModel()
     src = tmp_path / "src"
@@ -443,8 +452,8 @@ def test_url_to_path_handles_windows_and_posix_urls() -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_load_document_from_file_url(tmp_path: Path) -> None:
-    _ = install_model()
+def test_load_document_from_file_url(tmp_path: Path, models_root: ModelsRoot) -> None:
+    _ = models_root.install_verified()
     bridge = _bridge()
     bridge.checkModel()
     doc = tmp_path / "sample.txt"
@@ -458,12 +467,14 @@ def test_load_document_from_file_url(tmp_path: Path) -> None:
 # Settings: every setter persists immediately; threads apply without reload
 # --------------------------------------------------------------------------- #
 @pytest.mark.usefixtures("qapp")
-def test_threads_reach_the_loaded_model_without_reload(tmp_path: Path) -> None:
+def test_threads_reach_the_loaded_model_without_reload(
+    tmp_path: Path, models_root: ModelsRoot
+) -> None:
     """A thread change is saved at once and handed to the loaded model; nothing reloads.
 
     Catches a change kept in memory until a reload.
     """
-    bridge, fake = _loaded_bridge(tmp_path)
+    bridge, fake = _loaded_bridge(tmp_path, models_root)
     before = len(fake.threads)
 
     bridge.setThreads(3)
@@ -494,17 +505,17 @@ def test_set_output_language_persists_without_arming_reload() -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_output_language_reaches_summarize(tmp_path: Path) -> None:
+def test_output_language_reaches_summarize(tmp_path: Path, models_root: ModelsRoot) -> None:
     fake = _FakeSummarizer()
-    bridge, _ = _loaded_bridge(tmp_path, fake=fake)
+    bridge, _ = _loaded_bridge(tmp_path, models_root, fake=fake)
     bridge.setOutputLanguage("Japanese")
     bridge.summarize()
     assert fake.language == "Japanese"
 
 
 @pytest.mark.usefixtures("qapp")
-def test_output_language_reaches_batch(tmp_path: Path) -> None:
-    _ = install_model()
+def test_output_language_reaches_batch(tmp_path: Path, models_root: ModelsRoot) -> None:
+    _ = models_root.install_verified()
     fake = _FakeSummarizer()
     bridge = ConsoleBridge(summarizer_factory=lambda _record, _plan, _n_ctx: fake, synchronous=True)
     bridge.checkModel()
@@ -519,9 +530,11 @@ def test_output_language_reaches_batch(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_output_language_defaults_to_auto_at_summarize(tmp_path: Path) -> None:
+def test_output_language_defaults_to_auto_at_summarize(
+    tmp_path: Path, models_root: ModelsRoot
+) -> None:
     fake = _FakeSummarizer()
-    bridge, _ = _loaded_bridge(tmp_path, fake=fake)
+    bridge, _ = _loaded_bridge(tmp_path, models_root, fake=fake)
     bridge.summarize()
     assert fake.language == LANGUAGE_AUTO
 
@@ -530,8 +543,8 @@ def test_output_language_defaults_to_auto_at_summarize(tmp_path: Path) -> None:
 # Batch
 # --------------------------------------------------------------------------- #
 @pytest.mark.usefixtures("qapp")
-def test_batch_process_summarizes_folder(tmp_path: Path) -> None:
-    _ = install_model()
+def test_batch_process_summarizes_folder(tmp_path: Path, models_root: ModelsRoot) -> None:
+    _ = models_root.install_verified()
     bridge = _bridge()
     bridge.checkModel()
 
@@ -554,8 +567,8 @@ def test_batch_process_summarizes_folder(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_batch_process_no_documents_emits_toast(tmp_path: Path) -> None:
-    _ = install_model()
+def test_batch_process_no_documents_emits_toast(tmp_path: Path, models_root: ModelsRoot) -> None:
+    _ = models_root.install_verified()
     bridge = _bridge()
     bridge.checkModel()
     out = tmp_path / "out"
@@ -602,8 +615,8 @@ class _CountingSummarizer(_FakeSummarizer):
         )
 
 
-def _batch_bridge(fake: _FakeSummarizer) -> ConsoleBridge:
-    _ = install_model()
+def _batch_bridge(fake: _FakeSummarizer, models_root: ModelsRoot) -> ConsoleBridge:
+    _ = models_root.install_verified()
     bridge = ConsoleBridge(summarizer_factory=lambda _record, _plan, _n_ctx: fake, synchronous=True)
     bridge.checkModel()
     return bridge
@@ -622,10 +635,10 @@ def _rows_by_name(bridge: ConsoleBridge) -> dict[str, dict[str, object]]:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_batch_never_replaces_unchecked_files(tmp_path: Path) -> None:
+def test_batch_never_replaces_unchecked_files(tmp_path: Path, models_root: ModelsRoot) -> None:
     """Catches Batch without the existence check: it replaces the planned output."""
     fake = _CountingSummarizer()
-    bridge = _batch_bridge(fake)
+    bridge = _batch_bridge(fake, models_root)
     src = _batch_inputs(tmp_path / "in", "a.txt", "b.md", "c.txt")
     out = tmp_path / "out"
     out.mkdir()
@@ -651,10 +664,10 @@ def test_batch_never_replaces_unchecked_files(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_batch_outputs_are_distinct_and_unscanned(tmp_path: Path) -> None:
+def test_batch_outputs_are_distinct_and_unscanned(tmp_path: Path, models_root: ModelsRoot) -> None:
     """Catches stem-based names (a.txt and a.md collide) and a rescan of the outputs."""
     fake = _CountingSummarizer()
-    bridge = _batch_bridge(fake)
+    bridge = _batch_bridge(fake, models_root)
     src = _batch_inputs(tmp_path / "in", "a.txt", "a.md")
     out = src / "summaries"
 
@@ -672,10 +685,10 @@ def test_batch_outputs_are_distinct_and_unscanned(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_batch_output_equal_to_input_is_refused(tmp_path: Path) -> None:
+def test_batch_output_equal_to_input_is_refused(tmp_path: Path, models_root: ModelsRoot) -> None:
     """Catches Batch without the output-equals-input check: it writes into the input."""
     fake = _CountingSummarizer()
-    bridge = _batch_bridge(fake)
+    bridge = _batch_bridge(fake, models_root)
     src = _batch_inputs(tmp_path / "in", "a.txt", "b.md")
     (src / "sub").mkdir()
     before = sorted(src.rglob("*"))
@@ -693,10 +706,10 @@ def test_batch_output_equal_to_input_is_refused(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_batch_refusals_toast_the_planner_reason(tmp_path: Path) -> None:
+def test_batch_refusals_toast_the_planner_reason(tmp_path: Path, models_root: ModelsRoot) -> None:
     """Catches Batch dropping a planner refusal, or creating the output folder first."""
     fake = _CountingSummarizer()
-    bridge = _batch_bridge(fake)
+    bridge = _batch_bridge(fake, models_root)
     empty = _batch_inputs(tmp_path / "empty", "notes.bin")
     src = _batch_inputs(tmp_path / "in", "a.txt")
     a_file = tmp_path / "file.txt"
@@ -722,7 +735,7 @@ def test_batch_refusals_toast_the_planner_reason(tmp_path: Path) -> None:
 
 @pytest.mark.windows
 @pytest.mark.usefixtures("qapp")
-def test_batch_two_writers_appeared_during_run(tmp_path: Path) -> None:
+def test_batch_two_writers_appeared_during_run(tmp_path: Path, models_root: ModelsRoot) -> None:
     """Catches Batch publishing over a file that appeared after its check."""
     out = tmp_path / "out"
     target = out / "b.md.detailed.txt"
@@ -731,7 +744,7 @@ def test_batch_two_writers_appeared_during_run(tmp_path: Path) -> None:
         if text == "content of b.md":
             _ = target.write_bytes(_SENTINEL)
 
-    bridge = _batch_bridge(_CountingSummarizer(other_writer))
+    bridge = _batch_bridge(_CountingSummarizer(other_writer), models_root)
     src = _batch_inputs(tmp_path / "in", "a.txt", "b.md")
 
     bridge.batchProcess(str(src), str(out))

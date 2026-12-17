@@ -29,17 +29,16 @@ from docsummarizer.model_manager import (
     SUMMARY_TYPE_BRIEF,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPE_STRUCTURED,
-    get_model_path,
 )
 from docsummarizer.ui.app import create_engine
 from tests.fake_llama import LOAD_WAIT_MS
-from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from docsummarizer.ui.bridge import ConsoleBridge
+    from tests.acquisition_support import ModelsRoot
     from tests.fake_llama import FakeLlamaPackage
 
 _TIMEOUT_MS = 10_000
@@ -208,7 +207,9 @@ def qapp() -> QGuiApplication:
 
 
 @pytest.fixture
-def app(qapp: QGuiApplication, fake_llama: FakeLlamaPackage) -> Iterator[_App]:
+def app(
+    qapp: QGuiApplication, fake_llama: FakeLlamaPackage, models_root: ModelsRoot
+) -> Iterator[_App]:
     """The production window and bridge with a downloaded fake model loaded.
 
     Yields:
@@ -216,8 +217,9 @@ def app(qapp: QGuiApplication, fake_llama: FakeLlamaPackage) -> Iterator[_App]:
     """
     prompts: list[str] = []
     fake_llama.Llama = functools.partial(_FakeLlama, prompts)
-    # The app reads the header before it loads; the stand-in library renders its template.
-    _ = write_model_gguf(get_model_path(), chat_template="shape:closed")
+    # The app reads the header and checks the bytes before it loads; the
+    # stand-in library renders the twin's template.
+    _ = models_root.install_verified()
     engine, bridge = create_engine(qapp)
     window = engine.rootObjects()[0]
     assert isinstance(window, QQuickWindow)

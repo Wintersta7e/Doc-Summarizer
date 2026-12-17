@@ -31,11 +31,14 @@ from PySide6.QtTest import QTest
 from docsummarizer import hardware, native
 from docsummarizer.settings import Settings, load_settings, save_settings
 from docsummarizer.ui.bridge import ConsoleBridge
-from tests.gguf_writer import install_model
+from tests.acquisition_support import install_verified
 from tests.test_ui_bridge import _FakeSummarizer
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
+
+# The screen's model loads through the gate: the default model is a verified few-byte twin.
+pytestmark = pytest.mark.usefixtures("models_root")
 
 _LOG = logging.getLogger(__name__)
 _QML_DIR = Path(__file__).resolve().parents[1] / "src" / "docsummarizer" / "ui" / "qml"
@@ -78,7 +81,7 @@ def _config(
     Yields:
         The window, its bridge and every QML warning logged while it was open.
     """
-    _ = install_model()  # no first-run overlay over the screen
+    _ = install_verified()  # no first-run overlay over the screen
     warnings: list[str] = []
 
     def collect(kind: QtMsgType, _context: QMessageLogContext, message: str) -> None:
