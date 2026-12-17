@@ -944,6 +944,57 @@ def test_config_after_verify_without_verdict(
 
 
 @pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("retired", [True, False], ids=["retired", "catalog"])
+def test_damaged_file_offers_repair_only_where_one_can_happen(
+    *, retired: bool, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A damaged retired file offers Verify and no Repair; a damaged catalog file Repair.
+
+    No download may fetch a retired model again, so a Repair there, even a
+    greyed one, promises what can never happen. Its Verify hashes the file
+    and downloads nothing. Mutation caught: Config offering Repair for every
+    damaged file.
+    """
+    monkeypatch.setenv("HF_ENDPOINT", "http://127.0.0.1:9")
+    entry = model_entry("old-model", retired=retired, seed=1)
+    models_root.use_catalog(entry, model_entry("new-model", seed=2))
+    _ = models_root.write_damaged(entry, smaller=False)  # full size: Verify must hash it
+    calls = _stub_download(monkeypatch, _fail(AcquisitionError("network")))
+    hashed: list[Path] = []
+    real_hash = acquisition._hash_file
+
+    def counted(
+        path: Path, *, total: int, on_progress: Callable[[TransferProgress], None] | None
+    ) -> str:
+        hashed.append(path)
+        return real_hash(path, total=total, on_progress=on_progress)
+
+    monkeypatch.setattr(acquisition, "_hash_file", counted)
+    bridge = make_bridge(_Factory())
+    before = _info(bridge)
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        _status, shown, texts = _config_model(view)
+        note = cast("str", _item(view, "configModelNote").property("text"))
+        if shown == "Verify":
+            assert _click(view, _item(view, "configModelAction"))
+            _settle(bridge, lambda: bridge._acq is None and bool(hashed))
+
+    _LOG.info("retired %s: control %r, note %r, hashed %d", retired, shown, note, len(hashed))
+    assert (before["modelId"], before["state"]) == (entry.id, "damaged")
+    assert bridge.property("modelDownloadable") == (not retired)
+    if retired:
+        assert shown == "Verify"
+        assert not [text for text in texts if "Repair" in text]
+        assert note == ""
+        assert hashed == [models_root.file(entry)]
+        assert _info(bridge)["state"] == "damaged"
+    else:
+        assert shown == "Repair"
+        assert not hashed
+    assert calls == []
+
+
+@pytest.mark.usefixtures("qapp")
 def test_strip_matches_panel_after_not_now(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

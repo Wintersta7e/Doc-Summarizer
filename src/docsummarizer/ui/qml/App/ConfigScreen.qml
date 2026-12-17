@@ -19,12 +19,13 @@ Item {
     readonly property var modelInfo: screen.bridge.downloadInfo
     // The one control the model file's status allows: Verify, Repair, Resume or none.
     // A Verify or copy that found no verdict ("source") offers Verify again.
+    // A damaged model no download may fetch (a retired one) can only be verified.
     readonly property string modelAction: {
         switch (screen.modelInfo.state) {
         case "verified":
             return "Verify";
         case "damaged":
-            return "Repair";
+            return screen.bridge.modelDownloadable ? "Repair" : "Verify";
         case "partial":
             return "Resume";
         case "failed":
