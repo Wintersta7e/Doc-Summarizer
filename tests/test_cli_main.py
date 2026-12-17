@@ -16,8 +16,10 @@ from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
-from docsummarizer import cli
+from docsummarizer import cli, model_manager
 from docsummarizer.model_manager import StructuredSummary, get_model_path
+from docsummarizer.non_thinking import refusal_message
+from tests.cli_support import fake_native, fake_report
 from tests.gguf_writer import install_model
 
 if TYPE_CHECKING:
@@ -56,14 +58,15 @@ def _run_cli(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str | None:
 
 
 def _load_as(monkeypatch: pytest.MonkeyPatch, fake: _FakeSummarizer) -> None:
-    """The model is downloaded with a valid header and loads as ``fake``."""
+    """The model is downloaded with a valid header and loads as ``fake`` on a CPU machine."""
     monkeypatch.setattr(cli, "ensure_model", lambda: True)
     _ = install_model()
+    _ = fake_native(monkeypatch, fake_report(gpu=False))
 
     def load(*_args: object, **_kwargs: object) -> _FakeSummarizer:
         return fake
 
-    monkeypatch.setattr(cli, "summarizer_factory", load)
+    monkeypatch.setattr(model_manager, "summarizer_factory", load)
 
 
 @pytest.fixture
@@ -132,6 +135,7 @@ def test_main_exits_1_when_the_model_cannot_be_had(
     doc = tmp_path / "doc.txt"
     _ = doc.write_text("some text", encoding="utf-8")
     monkeypatch.setattr(cli, "ensure_model", lambda: False)
+    _ = fake_native(monkeypatch, fake_report(gpu=False))
 
     assert _run_cli(monkeypatch, str(doc)) == 1
 
@@ -176,14 +180,16 @@ def test_main_exits_1_when_the_model_fails_to_load(
     _ = doc.write_text("some text", encoding="utf-8")
     monkeypatch.setattr(cli, "ensure_model", lambda: True)
     _ = install_model()
-    monkeypatch.setattr(cli, "summarizer_factory", broken)
+    _ = fake_native(monkeypatch, fake_report(gpu=False))
+    monkeypatch.setattr(model_manager, "summarizer_factory", broken)
 
     assert _run_cli(monkeypatch, str(doc)) == 1
-    assert "Error loading model: bad model file" in capsys.readouterr().err
+    assert "Error loading model: RuntimeError: bad model file" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
-    ("content", "reason"), [(None, "model file missing"), (b"not a model", "not_gguf")]
+    ("content", "reason"),
+    [(None, "model file missing"), (b"not a model", refusal_message("not_gguf", "{name}"))],
 )
 def test_main_exits_1_before_building_a_model_without_header_facts(
     tmp_path: Path,
@@ -198,14 +204,16 @@ def test_main_exits_1_before_building_a_model_without_header_facts(
     if content is not None:
         _ = get_model_path().write_bytes(content)
     monkeypatch.setattr(cli, "ensure_model", lambda: True)
+    _ = fake_native(monkeypatch, fake_report(gpu=False))
 
     def never(*_args: object, **_kwargs: object) -> NoReturn:
         pytest.fail("a model without header facts was built")
 
-    monkeypatch.setattr(cli, "summarizer_factory", never)
+    monkeypatch.setattr(model_manager, "summarizer_factory", never)
 
     assert _run_cli(monkeypatch, str(doc)) == 1
-    assert f"Error loading model: {reason}" in capsys.readouterr().err
+    shown = reason.replace("{name}", get_model_path().name)
+    assert f"Error loading model: {shown}" in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures("model_ready")

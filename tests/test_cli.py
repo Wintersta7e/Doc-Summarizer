@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Tests for the CLI's parser, its refusals and its runtime resolution.
+"""Tests for the CLI's parser, its refusals, its model listing and its language resolution.
 
 These drive ``main(argv)`` in-process through ``tests.cli_support.run_cli``,
 on strict cp1252 streams, and check the parser and the resolution helpers
@@ -29,7 +29,6 @@ from docsummarizer.cli import (
     _build_parser,
     _is_model_path,
     _resolve_language,
-    _resolve_runtime,
 )
 from docsummarizer.settings import Settings, settings_path
 from tests import render_fakes
@@ -356,22 +355,6 @@ def test_parser_threads_and_type() -> None:
     args = _build_parser().parse_args(["d", "--threads", "6", "-t", "brief"], namespace=CliArgs())
     assert args.threads == 6
     assert args.type == "brief"
-
-
-def test_resolve_runtime_uses_settings_without_flags() -> None:
-    args = _build_parser().parse_args(["d"], namespace=CliArgs())
-    assert _resolve_runtime(args, Settings(n_threads=4, gpu_mode="off")) == (4, "off")
-    assert _resolve_runtime(args, Settings()) == (None, "auto")
-
-
-def test_resolve_runtime_flags_override_settings() -> None:
-    args = _build_parser().parse_args(["d", "--gpu", "--threads", "8"], namespace=CliArgs())
-    assert _resolve_runtime(args, Settings(n_threads=4, gpu_mode="off")) == (8, "require")
-
-
-def test_resolve_runtime_no_gpu_forces_cpu() -> None:
-    args = _build_parser().parse_args(["d", "--no-gpu"], namespace=CliArgs())
-    assert _resolve_runtime(args, Settings(gpu_mode="auto")) == (None, "off")
 
 
 def test_parser_language_defaults_to_none() -> None:

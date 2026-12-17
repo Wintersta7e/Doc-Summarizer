@@ -12,18 +12,18 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, NoReturn, Protocol, cast
 
-from docsummarizer import __version__, acquisition, model_files, model_manager, native
+from docsummarizer import __version__, acquisition, hardware, model_files, model_manager, native
 from docsummarizer.document_parser import (
     SUPPORTED_EXTENSION_SET,
     find_documents,
     get_document_info,
 )
 from docsummarizer.gguf import IncompatibleModelError, inspect_gguf
-from docsummarizer.hardware import plan_from_request
+from docsummarizer.hardware import ComputePlan, GuardState, HardwareReport, PlanReason
 from docsummarizer.io_helpers import (
     EXPORT_FORMATS,
     SKIPPED_EXISTS,
@@ -51,14 +51,13 @@ from docsummarizer.model_manager import (
     SummaryProgress,
     build_model_record,
     download_model,
-    get_model_path,
-    gpu_offload_supported,
     is_model_downloaded,
+    local_n_ctx,
     normalize_language,
-    summarizer_factory,
+    resolve_n_ctx,
 )
-from docsummarizer.non_thinking import ChatFormatModule, refusal_message
-from docsummarizer.settings import Settings, load_settings
+from docsummarizer.non_thinking import ChatFormatModule, check_render, refusal_message
+from docsummarizer.settings import GPU_MODE_AUTO, GPU_MODE_OFF, Settings, load_settings
 
 # The process exit codes: every input summarized; an input or the model failed;
 # a usage error, refused before any model or network step; no model to run;
@@ -97,8 +96,8 @@ class _StopError(Exception):
         self.code: int = code
 
 
-def _stop(code: int, message: str) -> NoReturn:
-    _status(f"Error: {message}")
+def _stop(code: int, message: str, *, label: str = "Error") -> NoReturn:
+    _status(f"{label}: {message}")
     raise _StopError(code)
 
 
@@ -271,7 +270,7 @@ Examples:
   %(prog)s document.pdf -t structured       Use structured summary format
   %(prog)s ./documents/ -o ./summaries/     Batch process a folder
   %(prog)s report.docx -o summary.txt       Save to specific file
-  %(prog)s document.pdf --gpu               Offload to the GPU for this run
+  %(prog)s document.pdf --gpu               Require the GPU for this run
   %(prog)s document.pdf -l English          Force the summary's language
         """,
     )
@@ -336,8 +335,8 @@ Examples:
         "--gpu",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Offload the model to the GPU (--no-gpu forces CPU). "
-        "Overrides the saved setting for this run.",
+        help="--gpu requires a usable GPU and fails rather than running on the CPU; "
+        "--no-gpu runs on the CPU. Overrides the saved setting for this run.",
     )
     _ = parser.add_argument(
         "--threads",
@@ -387,18 +386,6 @@ def _check_combinations(parser: argparse.ArgumentParser, args: CliArgs) -> None:
         parser.error(f"{', '.join(given)} cannot be used with {action}")
     if args.model is not None and (args.list_models or _is_model_path(args.model)):
         parser.error(f"-m {_terminal_safe(args.model)} cannot be used with {action}")
-
-
-def _resolve_runtime(args: CliArgs, settings: Settings) -> tuple[int | None, str]:
-    """Resolve ``(n_threads, graphics request)`` — CLI flags override saved settings.
-
-    ``--gpu`` requires offload, ``--no-gpu`` turns it off, neither defers to
-    the saved graphics mode.
-    """
-    n_threads = settings.n_threads if args.threads is None else args.threads
-    if args.gpu is None:
-        return n_threads, settings.gpu_mode
-    return n_threads, ("require" if args.gpu else "off")
 
 
 def _resolve_language(args: CliArgs, settings: Settings) -> str:
@@ -536,22 +523,184 @@ def _check_run(args: CliArgs, input_path: Path, summary_type: str) -> _CheckedRu
     return _CheckedRun(plan, fmt, replace)
 
 
-def _load_summarizer(args: CliArgs, settings: Settings) -> Summarizer:
-    """Build the model this run summarizes with; exits 1 when it cannot load."""
-    n_threads, request = _resolve_runtime(args, settings)
-    compute = plan_from_request(request, n_threads, offload_supported=gpu_offload_supported())
-    _status(f"Loading model ({'GPU' if compute.n_gpu_layers else 'CPU'})...")
-    record = build_model_record(get_model_path(), DEFAULT_MODEL)
-    if record.facts is None:
-        _status(f"Error loading model: {record.refusal or 'model file missing'}")
-        raise _StopError(EXIT_FAILED)
+# Why a load under the automatic graphics mode runs on the CPU, by plan reason.
+# None names the graphics hardware or claims an offload: a build that cannot
+# offload must never read as an accelerated one.
+_REASON_LINES: dict[str, str] = {
+    hardware.REASON_GUARD_SUSPENDED: "CPU plan: acceleration is paused after an unexpected "
+    "exit; turn it back on from the app's Config screen",
+    hardware.REASON_FALLBACK_LOAD: "CPU plan: the accelerated load failed, so this run "
+    "uses the processor",
+    hardware.REASON_FALLBACK_INFERENCE: "CPU plan: accelerated summarizing failed earlier, "
+    "so this run uses the processor",
+    hardware.REASON_GPU_RUNTIME_UNAVAILABLE: "CPU plan: this build's accelerated runtime "
+    "is not available",
+    hardware.REASON_NO_DISCRETE_GPU: "CPU plan: no dedicated video adapter was found",
+    hardware.REASON_MODEL_UNRATED: "CPU plan: this model file does not give the sizes "
+    "an accelerated plan needs",
+    hardware.REASON_GPU_TOO_SMALL: "CPU plan: the video adapter's free memory cannot hold "
+    "one layer of this model",
+}
+
+
+_LOAD_FAILED = "Error loading model"
+
+
+def _read_machine() -> HardwareReport:
+    """Load the inference engine, then read the machine through it; exits 1 when none loads."""
     try:
-        return summarizer_factory(record, compute, DEFAULT_MODEL.n_ctx)
+        chosen = native.select_native()
+    except native.NativeLoadError as failed:
+        _stop(EXIT_FAILED, f"the inference engine could not be loaded ({failed.reason})")
+    return hardware.detect_hardware(
+        gpu_device_count=chosen.gpu_device_count,
+        lib_dir=chosen.lib_dir,
+        lib_reason=chosen.reason,
+        lib_set=chosen.set,
+    )
+
+
+def _model_file(value: str) -> ModelRecord:
+    """The record of the file `-m` names, its template checked; exits 2 when it is refused."""
+    path = Path(value).absolute()
+    record = build_model_record(path, None)
+    chat_format = _chat_format()
+    if record.facts is None or chat_format is None:
+        return record
+    try:
+        verdict = check_render(record.facts, chat_format=chat_format)
+    except IncompatibleModelError as refused:
+        _refuse(refusal_message(refused.reason, path.name))
+    return replace(record, render=verdict)
+
+
+def _listed_model(key: str | None, active: str | None, models_dir: Path) -> ModelRecord | None:
+    """The listed row keyed `key`, else the saved model's row; None when neither has one."""
+    records = model_files.list_models(models_dir, model_manager.CATALOG, chat_format=_chat_format())
+    if key is not None:
+        return next((record for record in records if record.key == key), None)
+    resolution = model_files.resolve_active_model(active, records)
+    return resolution.record if isinstance(resolution, model_files.Resolved) else None
+
+
+def _choose_model(args: CliArgs, settings: Settings) -> ModelRecord:
+    """The model this run loads: `-m`'s, else the saved one; fetched when it is absent."""
+    if args.model is not None and _is_model_path(args.model):
+        return _model_file(args.model)
+    models_dir = model_files.resolve_models_dir(settings.models_dir)
+    record = _listed_model(args.model, settings.active_model, models_dir)
+    if record is None or not record.present:
+        if not ensure_model():
+            raise _StopError(EXIT_FAILED)
+        key = args.model or model_manager.DEFAULT_MODEL_ID
+        record = _listed_model(key, None, models_dir)
+    if record is None:
+        _stop(EXIT_FAILED, "no model to load")
+    return record
+
+
+def _plan_line(plan: ComputePlan) -> str:
+    """The plan a load was built with: the card and its layers, or the CPU and its threads."""
+    if plan.device is None:
+        return f"Model plan: CPU, {plan.n_threads} threads"
+    card = plan.device.description or plan.device.name
+    line = f"Model plan: {card}, {plan.layers_on_gpu}/{plan.layers_total} layers"
+    return line + ("; the rest on the CPU" if plan.layers_on_gpu < plan.layers_total else "")
+
+
+def _say_plan(plan: ComputePlan, *, automatic: bool) -> None:
+    """Print why an automatic plan runs on the CPU, then the plan."""
+    if automatic and plan.device is None:
+        _status(_REASON_LINES[plan.reason])
+    _status(_plan_line(plan))
+
+
+def _say_ram(plan: ComputePlan, machine: HardwareReport) -> None:
+    """Warn, never refuse, when the plan may need more memory than the machine has free."""
+    if hardware.ram_is_low(plan, machine):
+        _status(
+            f"Warning: the model may need {plan.ram_need:,} bytes of memory and "
+            f"{machine.ram_available:,} bytes are free; the run goes on, maybe slowly"
+        )
+
+
+def _gpu_refusal(reason: str) -> str:
+    """Why `--gpu` cannot run, with the plan's reason code."""
+    if reason == hardware.REASON_GUARD_SUSPENDED:
+        return (
+            "the graphics card is off after an unexpected exit; it is turned back on "
+            f"from the app's Config screen ({reason})"
+        )
+    return f"--gpu needs a usable graphics card ({reason})"
+
+
+def _load_summarizer(
+    args: CliArgs,
+    settings: Settings,
+    report: HardwareReport,
+    guard: GuardState,
+    record: ModelRecord,
+) -> Summarizer:
+    """Plan the load on this machine, say which plan it is, and build the model.
+
+    Exits 1 when the file cannot be loaded, `--gpu` has no GPU plan, or the build fails.
+    """
+    facts = record.facts
+    if facts is None:
+        why = record.refusal
+        shown = "model file missing" if why is None else refusal_message(why, record.path.name)
+        _stop(EXIT_FAILED, shown, label=_LOAD_FAILED)
+    ceiling = hardware.max_ctx(facts, report.ram_total)
+    own_ctx = record.config.n_ctx if record.config is not None else local_n_ctx(facts.trained_ctx)
+    n_ctx = resolve_n_ctx(own_ctx, ceiling)
+    if args.gpu is None:
+        request = settings.gpu_mode
+    else:
+        request = hardware.REQUEST_REQUIRE if args.gpu else GPU_MODE_OFF
+    threads = settings.n_threads if args.threads is None else args.threads
+    automatic = request == GPU_MODE_AUTO
+
+    def planned(machine: HardwareReport, fallback: PlanReason | None) -> ComputePlan:
+        return hardware.plan_compute(
+            machine,
+            facts,
+            guard_suspended=guard.suspended,
+            n_ctx=n_ctx,
+            request=request,
+            session_fallback=fallback,
+            threads=threads,
+        )
+
+    fresh = hardware.refresh(report)
+    try:
+        plan = planned(fresh, None)
+    except hardware.GpuUnavailableError as unavailable:
+        _stop(EXIT_FAILED, _gpu_refusal(unavailable.reason))
+    _say_ram(plan, fresh)
+    _say_plan(plan, automatic=automatic)
+    try:
+        loaded = hardware.build_summarizer(
+            model_manager.summarizer_factory,
+            record,
+            allow_fallback=automatic,
+            ceiling=ceiling,
+            n_ctx=n_ctx,
+            on_preparing=lambda: _status(
+                "Preparing the graphics card; the first time can take up to about a minute"
+            ),
+            plan=plan,
+            plan_cpu=lambda: planned(hardware.refresh(report), hardware.REASON_FALLBACK_LOAD),
+        )
+    except IncompatibleModelError as refused:
+        _stop(EXIT_FAILED, refusal_message(refused.reason, record.path.name), label=_LOAD_FAILED)
     except Exception as e:  # the native loader's errors have no common base
         logger = get_logger()
         logger.exception("Loading the model failed")
-        _status(f"Error loading model: {e}")
-        raise _StopError(EXIT_FAILED) from None
+        _stop(EXIT_FAILED, str(e), label=_LOAD_FAILED)
+    if loaded.fallback_reason is not None:
+        _say_plan(loaded.plan, automatic=True)
+        _say_ram(loaded.plan, hardware.refresh(report))
+    return loaded.summarizer
 
 
 def _run_plan(
@@ -630,12 +779,12 @@ def _run(args: CliArgs) -> int:
     summary_type = args.type or SUMMARY_TYPE_DETAILED
     checked = _check_run(args, Path(args.input), summary_type)
 
-    if not ensure_model():
-        return EXIT_FAILED
-
     settings = load_settings()
     language = _resolve_language(args, settings)
-    summarizer = _load_summarizer(args, settings)
+    report = _read_machine()
+    guard = hardware.gpu_guard_check(__version__)
+    record = _choose_model(args, settings)
+    summarizer = _load_summarizer(args, settings, report, guard, record)
 
     _status(f"Model loaded. Processing {len(checked.plan)} file(s)...")
     _status(

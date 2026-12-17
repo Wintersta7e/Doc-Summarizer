@@ -9,22 +9,26 @@ character that code page cannot encode.
 from __future__ import annotations
 
 import io
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, NoReturn
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, NoReturn, cast
 
 import pytest
 from typing_extensions import override
 
-from docsummarizer import acquisition, cli, model_manager, native
+from docsummarizer import acquisition, cli, hardware, model_files, model_manager, native
+from docsummarizer.model_manager import StructuredSummary
 from docsummarizer.settings import settings_path
 from tests.acquisition_fakes import entry_for
 from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from pathlib import Path
 
-    from docsummarizer.model_manager import ModelConfig
+    from docsummarizer.hardware import ComputePlan, HardwareReport
+    from docsummarizer.model_manager import ModelConfig, ModelRecord
+    from docsummarizer.native import LibReason, LibSet
+    from docsummarizer.non_thinking import ChatFormatModule
 
 
 @dataclass(frozen=True)
@@ -116,12 +120,12 @@ class Counters:
         monkeypatch.setattr(acquisition, "download", reached("transfers"))
         monkeypatch.setattr(model_manager, "summarizer_factory", reached("constructions"))
         # The CLI's own bindings of a download and a build, for as long as it has them.
-        for name, field in (
+        for name, counter in (
             ("download_model", "transfers"),
             ("summarizer_factory", "constructions"),
         ):
             if hasattr(cli, name):
-                monkeypatch.setattr(cli, name, reached(field))
+                monkeypatch.setattr(cli, name, reached(counter))
         return counters
 
 
@@ -131,11 +135,13 @@ def settings_bytes() -> bytes | None:
     return path.read_bytes() if path.exists() else None
 
 
-def synthetic_catalog(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[ModelConfig, bytes]:
+def synthetic_catalog(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **changes: object
+) -> tuple[ModelConfig, bytes]:
     """Make the catalog one test entry, also the default; return it and its file's bytes.
 
     The bytes are a model header whose chat template renders cleanly with
-    ``tests.render_fakes``; the entry is pinned to them.
+    ``tests.render_fakes``; the entry is pinned to them, with ``changes`` applied.
     """
     source = write_model_gguf(tmp_path / "synthetic-model.gguf", chat_template="shape:ok")
     data = source.read_bytes()
@@ -146,7 +152,157 @@ def synthetic_catalog(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[
         name="Tiny test model",
         repo_id="example/tiny",
         filename="tiny-test-model.gguf",
+        **changes,
     )
     monkeypatch.setattr(model_manager, "CATALOG", (entry,))
     monkeypatch.setattr(model_manager, "DEFAULT_MODEL_ID", entry.id)
     return entry, data
+
+
+def present_verified(entry: ModelConfig, data: bytes) -> Path:
+    """Put the entry's file in the default models folder and record its verified hash."""
+    models_dir = model_files.resolve_models_dir(None)
+    path = models_dir / entry.filename
+    _ = path.write_bytes(data)
+    status = acquisition.verify(entry, path, models_dir)
+    assert status == "verified", status
+    return path
+
+
+# A card with room for every layer of a test model.
+_CARD_VRAM = 8 * 2**30
+
+
+def fake_report(
+    *,
+    gpu: bool,
+    vram_free: int = _CARD_VRAM,
+    lib_set: str | None = None,
+    lib_reason: str = "source",
+) -> HardwareReport:
+    """A machine of 8 logical CPUs and 16 GiB of RAM, with one discrete card when ``gpu``.
+
+    The library set is Vulkan with a card and the CPU set without one, unless
+    ``lib_set`` says otherwise.
+    """
+    card = hardware.GpuDevice(
+        index=0,
+        name="Vulkan0",
+        description="Example Card 1234",
+        kind=hardware.KIND_DISCRETE,
+        vram_total=_CARD_VRAM,
+        vram_free=vram_free,
+        device_id=None,
+    )
+    return hardware.HardwareReport(
+        cpu_logical=8,
+        cpu_physical=4,
+        cpu_performance=4,
+        ram_total=16 * 2**30,
+        ram_available=8 * 2**30,
+        lib_set=lib_set or (native.SET_VULKAN if gpu else native.SET_CPU),
+        lib_reason=lib_reason,
+        gpus=(card,) if gpu else (),
+    )
+
+
+def fake_native(
+    monkeypatch: pytest.MonkeyPatch,
+    report: HardwareReport,
+    *,
+    chat_format: ChatFormatModule | None = None,
+) -> list[str]:
+    """Make the library selection and the machine ``report``; return the calls, in order.
+
+    The selection hands ``detect_hardware`` its set, reason and card count; a
+    refresh changes nothing, so no host figure reaches a plan. The runtime's
+    chat-template library is ``chat_format``.
+    """
+    calls: list[str] = []
+    selection = native.NativeSelection(
+        set=cast("LibSet", report.lib_set),
+        reason=cast("LibReason", report.lib_reason),
+        lib_dir=Path("lib"),
+        version="0.0.0",
+        modules=(),
+        gpu_device_count=len(report.gpus),
+        env_set=(),
+        gpu_offload=bool(report.gpus),
+    )
+
+    def select_native() -> native.NativeSelection:
+        calls.append("select_native")
+        return selection
+
+    def detect_hardware(**read: object) -> HardwareReport:
+        calls.append("detect_hardware")
+        assert read["lib_set"] == selection.set, read
+        assert read["lib_reason"] == selection.reason, read
+        assert read["gpu_device_count"] == selection.gpu_device_count, read
+        return report
+
+    monkeypatch.setattr(native, "select_native", select_native)
+    monkeypatch.setattr(hardware, "detect_hardware", detect_hardware)
+    monkeypatch.setattr(hardware, "refresh", _unchanged)
+    monkeypatch.setattr(cli, "_chat_format", lambda: chat_format)
+    return calls
+
+
+def _unchanged(machine: HardwareReport) -> HardwareReport:
+    """A refresh that reads nothing from the host."""
+    return machine
+
+
+class FakeEngine:
+    """A built model: every document gets a fixed summary."""
+
+    def __init__(self, factory: FakeFactory) -> None:
+        """Count closes on ``factory``."""
+        self._factory: FakeFactory = factory
+
+    def warm_up(self) -> None:
+        """Nothing to warm."""
+
+    def summarize_structured(
+        self, text: str, summary_type: str, /, **_options: object
+    ) -> StructuredSummary:
+        """The fixed summary of ``text``."""
+        lead = f"summary of {text}"
+        return StructuredSummary(
+            summary_type, lead, [], None, lead, 1, 0, cut_short=False, degraded_reason=None
+        )
+
+    def close(self) -> None:
+        """Count the close."""
+        self._factory.closed += 1
+
+
+@dataclass
+class FakeFactory:
+    """Stands in for ``model_manager.summarizer_factory``; records each build.
+
+    Attributes:
+        calls: ``(record.key, plan, n_ctx)`` per build, in order.
+        closed: The built models closed so far.
+        fail_on_gpu: Whether a build on a GPU plan raises.
+        order: A shared call log the build appends ``"factory"`` to.
+    """
+
+    calls: list[tuple[str, ComputePlan, int]] = field(default_factory=list)
+    closed: int = 0
+    fail_on_gpu: bool = False
+    order: list[str] = field(default_factory=list)
+
+    def __call__(self, record: ModelRecord, plan: ComputePlan, n_ctx: int) -> FakeEngine:
+        """Build, or raise on a GPU plan when told to."""
+        self.calls.append((record.key, plan, n_ctx))
+        self.order.append("factory")
+        if self.fail_on_gpu and plan.device is not None:
+            msg = "device lost"
+            raise RuntimeError(msg)
+        return FakeEngine(self)
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> FakeFactory:
+        """Make this the factory every build calls; return it."""
+        monkeypatch.setattr(model_manager, "summarizer_factory", self)
+        return self

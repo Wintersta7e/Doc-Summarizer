@@ -408,28 +408,23 @@ def _scanned_calls(tree: ast.Module) -> list[tuple[str, int, tuple[str, ...], bo
 def test_one_llama_scan() -> None:
     """One ``Llama(`` call, in ``Summarizer.__init__``; no factory call outside the build.
 
-    Exempt: hardware's build sequence itself, a nested def handed to
-    ``build_summarizer`` as its factory, and the CLI's own load path, which
-    is reported as pending. Mutation caught: a second construction site; a
-    bridge path calling the factory directly.
+    Exempt: hardware's build sequence itself, and a nested def handed to
+    ``build_summarizer`` as its factory. Mutation caught: a second
+    construction site; a bridge or CLI path calling the factory directly.
     """
     files = sorted(_SRC.rglob("*.py"))
     _LOG.info("files scanned: %d", len(files))
     assert files, "no source files found to scan"
     llamas: list[tuple[str, str]] = []
     offenders: list[str] = []
-    pending = 0
     for path in files:
         rel = path.relative_to(_SRC).as_posix()
         for name, line, owners, wrapped in _scanned_calls(ast.parse(path.read_text("utf-8"))):
             if name == "Llama":
                 llamas.append((f"{rel}:{line}", ".".join(owners)))
-            elif rel == "cli.py":
-                pending += 1
             elif not wrapped and not (rel == "hardware.py" and _BUILD_SEQUENCE & set(owners)):
                 offenders.append(f"{rel}:{line}")
     _LOG.info("Llama calls: %s", llamas)
-    _LOG.info("pending (CLI load path): %d hits", pending)
     _LOG.info("factory calls outside the build: %s", offenders)
     assert [owner for _, owner in llamas] == ["Summarizer.__init__"]
     assert offenders == []

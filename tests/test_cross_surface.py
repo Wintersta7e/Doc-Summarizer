@@ -19,7 +19,7 @@ import pytest
 from PySide6.QtGui import QGuiApplication
 from typing_extensions import Unpack
 
-from docsummarizer import cli, io_helpers
+from docsummarizer import cli, io_helpers, model_manager
 from docsummarizer.model_manager import (
     LANGUAGE_AUTO,
     SUMMARY_TYPE_BRIEF,
@@ -35,6 +35,7 @@ from docsummarizer.model_manager import (
 from docsummarizer.provenance import SourceSpan
 from docsummarizer.ui.bridge import ConsoleBridge
 from tests.acquisition_support import install_verified
+from tests.cli_support import fake_native, fake_report
 from tests.gguf_writer import install_model
 from tests.pipeline_fakes import (
     DETAILED_CT_REPLY,
@@ -185,11 +186,12 @@ def _bridge(engine: object) -> ConsoleBridge:
 def _cli(monkeypatch: pytest.MonkeyPatch, make: Callable[[], object], *argv: str) -> None:
     monkeypatch.setattr(cli, "ensure_model", lambda: True)
     _ = install_model()
+    _ = fake_native(monkeypatch, fake_report(gpu=False))
 
     def factory(*_args: object, **_kwargs: object) -> object:
         return make()
 
-    monkeypatch.setattr(cli, "summarizer_factory", factory)
+    monkeypatch.setattr(model_manager, "summarizer_factory", factory)
     monkeypatch.setattr(sys, "argv", ["docsummarizer-cli", *argv])
     assert cli.main() == cli.EXIT_OK
 

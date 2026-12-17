@@ -27,7 +27,7 @@ import pytest
 from markdown_it import MarkdownIt
 from markdown_it.renderer import RendererHTML
 
-from docsummarizer import cli, io_helpers
+from docsummarizer import cli, io_helpers, model_manager
 from docsummarizer.document_parser import find_documents
 from docsummarizer.io_helpers import (
     EXPORT_FORMATS,
@@ -45,6 +45,7 @@ from docsummarizer.model_manager import (
     SummaryPoint,
 )
 from docsummarizer.provenance import SourceSpan
+from tests.cli_support import fake_native, fake_report
 from tests.gguf_writer import install_model
 
 _LOG = logging.getLogger(__name__)
@@ -575,7 +576,8 @@ def cli_harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CliHarness]:
 
     monkeypatch.setattr(cli, "ensure_model", lambda: True)
     _ = install_model()
-    monkeypatch.setattr(cli, "summarizer_factory", FakeSummarizer)
+    _ = fake_native(monkeypatch, fake_report(gpu=False))
+    monkeypatch.setattr(model_manager, "summarizer_factory", FakeSummarizer)
     monkeypatch.setattr(socket.socket, "connect", no_network)
     monkeypatch.setattr(socket, "create_connection", no_network)
     yield harness
