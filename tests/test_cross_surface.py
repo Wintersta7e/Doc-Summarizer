@@ -191,7 +191,7 @@ def _cli(monkeypatch: pytest.MonkeyPatch, make: Callable[[], object], *argv: str
 
     monkeypatch.setattr(cli, "summarizer_factory", factory)
     monkeypatch.setattr(sys, "argv", ["docsummarizer-cli", *argv])
-    cli.main()
+    assert cli.main() == cli.EXIT_OK
 
 
 def _source(tmp_path: Path, text: str) -> Path:

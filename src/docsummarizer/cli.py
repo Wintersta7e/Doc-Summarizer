@@ -6,6 +6,7 @@ line goes to stderr, so a summary can be piped or redirected on its own.
 """
 
 import argparse
+import io
 import os
 import sys
 from collections import Counter
@@ -18,6 +19,7 @@ from docsummarizer import __version__
 from docsummarizer.document_parser import find_documents, get_document_info
 from docsummarizer.hardware import plan_from_request
 from docsummarizer.io_helpers import (
+    EXPORT_FORMATS,
     SKIPPED_EXISTS,
     FolderRunRefusedError,
     export_summary,
@@ -49,6 +51,15 @@ from docsummarizer.model_manager import (
 )
 from docsummarizer.settings import Settings, load_settings
 
+# The process exit codes: every input summarized; an input or the model failed;
+# a usage error, refused before any model or network step; no model to run;
+# stopped by Ctrl-C.
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_USAGE = 2
+EXIT_UNAVAILABLE = 3
+EXIT_INTERRUPTED = 130
+
 # A progress percentage at or past this has finished.
 _COMPLETE_PERCENT = 100
 
@@ -56,6 +67,30 @@ _COMPLETE_PERCENT = 100
 def _status(line: str = "") -> None:
     """Print a line that is not a summary: to stderr."""
     print(line, file=sys.stderr)
+
+
+class _StopError(Exception):
+    """Ends the run early with an exit code; its line is already on stderr."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code: int = code
+
+
+def _stop(code: int, message: str) -> NoReturn:
+    _status(f"Error: {message}")
+    raise _StopError(code)
+
+
+def _utf8_streams() -> None:
+    """Write both streams as UTF-8, so a non-Latin name can always be printed.
+
+    A Windows console or pipe defaults to a legacy code page, which cannot
+    encode most of the world's scripts.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 def print_progress(percent: float, message: str) -> None:
@@ -175,13 +210,30 @@ class CliArgs(argparse.Namespace):
     """The parsed command line, one typed attribute per flag; defaults match the parser's."""
 
     input: str | None = None
-    type: str = SUMMARY_TYPE_DETAILED
+    list_models: bool = False
+    download_only: bool = False
+    type: str | None = None
     output: str | None = None
+    format: str | None = None
+    overwrite: bool = False
+    recursive: bool = False
     language: str | None = None
     gpu: bool | None = None
     threads: int | None = None
-    overwrite: bool = False
-    download_only: bool = False
+    model: str | None = None
+
+
+def _positive_int(value: str) -> int:
+    """An argparse type: a whole number of at least 1."""
+    try:
+        number = int(value)
+    except ValueError:
+        msg = f"not a whole number: {value!r}"
+        raise argparse.ArgumentTypeError(msg) from None
+    if number < 1:
+        msg = f"must be 1 or more, not {number}"
+        raise argparse.ArgumentTypeError(msg)
+    return number
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -200,16 +252,26 @@ Examples:
         """,
     )
 
-    _ = parser.add_argument(
+    # Exactly one thing to do: summarize an input, list the models, or download one.
+    action = parser.add_mutually_exclusive_group(required=True)
+    _ = action.add_argument(
         "input",
         nargs="?",
         help="Input file or directory to process",
+    )
+    _ = action.add_argument(
+        "--list-models",
+        action="store_true",
+        help="List the models this machine has or can download, then exit",
+    )
+    _ = action.add_argument(
+        "--download-only", action="store_true", help="Only download the model, do not process files"
     )
     _ = parser.add_argument(
         "-t",
         "--type",
         choices=list(SUMMARY_TYPES),
-        default=SUMMARY_TYPE_DETAILED,
+        default=None,
         help=f"Summary type (default: {SUMMARY_TYPE_DETAILED})",
     )
     _ = parser.add_argument(
@@ -217,6 +279,24 @@ Examples:
         "--output",
         help="Output file or directory (default: print to console). A file's extension "
         "(.txt, .md, .docx) picks its format; any other is written as text.",
+    )
+    _ = parser.add_argument(
+        "--format",
+        choices=list(EXPORT_FORMATS),
+        default=None,
+        help="Format of the written summaries (default: the output file's extension, else txt)",
+    )
+    _ = parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace summaries that already exist in the output folder "
+        "(folder runs; by default they are skipped)",
+    )
+    _ = parser.add_argument(
+        "-r",
+        "--recursive",
+        action="store_true",
+        help="Also summarize the documents in a folder input's subfolders",
     )
     # Free-form rather than `choices=`: the model handles far more languages
     # than the list the GUI offers, so any name is passed straight through.
@@ -237,22 +317,52 @@ Examples:
     )
     _ = parser.add_argument(
         "--threads",
-        type=int,
+        type=_positive_int,
         default=None,
         metavar="N",
-        help="CPU threads for inference (overrides the saved setting).",
+        help="CPU threads for inference, 1 or more (overrides the saved setting).",
     )
     _ = parser.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="Replace summaries that already exist in the output folder "
-        "(folder runs; by default they are skipped)",
-    )
-    _ = parser.add_argument(
-        "--download-only", action="store_true", help="Only download the model, do not process files"
+        "-m",
+        "--model",
+        default=None,
+        metavar="ID|PATH",
+        help="The model for this run: a catalog id or a .gguf file (default: the saved model)",
     )
     _ = parser.add_argument("--version", action="version", version=f"DocSummarizer {__version__}")
     return parser
+
+
+# The flags that shape a summary run, by attribute: those whose default is
+# None, then the switches whose default is False.
+_RUN_VALUES = (
+    ("type", "-t"),
+    ("output", "-o"),
+    ("language", "-l"),
+    ("format", "--format"),
+    ("gpu", "--gpu/--no-gpu"),
+    ("threads", "--threads"),
+)
+_RUN_SWITCHES = (("overwrite", "--overwrite"), ("recursive", "-r"))
+
+
+def _is_model_path(value: str) -> bool:
+    """`-m` names a file, not a catalog id: it has a path separator or a .gguf suffix."""
+    separators = [sep for sep in ("/", os.sep, os.altsep) if sep]
+    return any(sep in value for sep in separators) or value.lower().endswith(".gguf")
+
+
+def _check_combinations(parser: argparse.ArgumentParser, args: CliArgs) -> None:
+    """Refuse the flags `--list-models` and `--download-only` cannot take (exit 2)."""
+    if not (args.list_models or args.download_only):
+        return
+    action = "--list-models" if args.list_models else "--download-only"
+    given = [flag for name, flag in _RUN_VALUES if getattr(args, name) is not None]
+    given += [flag for name, flag in _RUN_SWITCHES if getattr(args, name)]
+    if given:
+        parser.error(f"{', '.join(given)} cannot be used with {action}")
+    if args.model is not None and (args.list_models or _is_model_path(args.model)):
+        parser.error(f"-m {args.model} cannot be used with {action}")
 
 
 def _resolve_runtime(args: CliArgs, settings: Settings) -> tuple[int | None, str]:
@@ -273,8 +383,7 @@ def _resolve_language(args: CliArgs, settings: Settings) -> str:
 
 
 def _refuse(message: str) -> NoReturn:
-    print(f"Error: {message}", file=sys.stderr)
-    sys.exit(2)
+    _stop(EXIT_USAGE, message)
 
 
 def _names_a_directory(value: str) -> bool:
@@ -305,41 +414,62 @@ def _single_file_target(input_path: Path, output: str, summary_type: str) -> Pat
     return target
 
 
-def _plan_folder_run(args: CliArgs, input_dir: Path, output: str) -> list[PlannedInput]:
+def _plan_folder_run(
+    args: CliArgs, input_dir: Path, output: str, summary_type: str
+) -> list[PlannedInput]:
     """A folder run's plan; exits 1 with no document to read, 2 on an unsafe `-o`."""
     out = Path(output)
     try:
         planned = plan_folder_run(
             input_dir,
             out,
-            summary_type=args.type,
+            summary_type=summary_type,
             fmt="txt",
             recursive=False,
         )
     except FolderRunRefusedError as refused:
         if refused.kind == "no_documents":
-            print(f"Error: {refused.reason}", file=sys.stderr)
-            sys.exit(1)
+            _stop(EXIT_FAILED, refused.reason)
         _refuse(refused.reason)
     _make_output_dir(out)
     return [(p.source, p.target, p.exists and not args.overwrite) for p in planned]
 
 
-def _plan_run(args: CliArgs, input_path: Path) -> tuple[list[PlannedInput], bool]:
+def _plan_run(
+    args: CliArgs, input_path: Path, summary_type: str
+) -> tuple[list[PlannedInput], bool]:
     """Resolve every output before the model loads; returns the plan and `replace`.
 
     A folder run leaves an existing output alone unless `--overwrite`; a named
     single input always writes its output, and a console run writes no file.
     """
     if input_path.is_dir() and args.output is not None:
-        return _plan_folder_run(args, input_path, args.output), args.overwrite
+        return _plan_folder_run(args, input_path, args.output, summary_type), args.overwrite
     files = find_documents(input_path)
     if not files:
-        _status(f"Error: No supported documents found in: {args.input}")
-        sys.exit(1)
+        _stop(EXIT_FAILED, f"No supported documents found in: {args.input}")
     if args.output is None:
         return [(f, None, False) for f in files], True
-    return [(input_path, _single_file_target(input_path, args.output, args.type), False)], True
+    target = _single_file_target(input_path, args.output, summary_type)
+    return [(input_path, target, False)], True
+
+
+def _load_summarizer(args: CliArgs, settings: Settings) -> Summarizer:
+    """Build the model this run summarizes with; exits 1 when it cannot load."""
+    n_threads, request = _resolve_runtime(args, settings)
+    compute = plan_from_request(request, n_threads, offload_supported=gpu_offload_supported())
+    _status(f"Loading model ({'GPU' if compute.n_gpu_layers else 'CPU'})...")
+    record = build_model_record(get_model_path(), DEFAULT_MODEL)
+    if record.facts is None:
+        _status(f"Error loading model: {record.refusal or 'model file missing'}")
+        raise _StopError(EXIT_FAILED)
+    try:
+        return summarizer_factory(record, compute, DEFAULT_MODEL.n_ctx)
+    except Exception as e:  # the native loader's errors have no common base
+        logger = get_logger()
+        logger.exception("Loading the model failed")
+        _status(f"Error loading model: {e}")
+        raise _StopError(EXIT_FAILED) from None
 
 
 def _run_plan(
@@ -359,45 +489,30 @@ def _run_plan(
     return counts
 
 
-def main() -> None:
-    """Run the command line interface; exits non-zero on a usage or setup error."""
-    parser = _build_parser()
-    args = parser.parse_args(namespace=CliArgs())
+def _run(args: CliArgs) -> int:
+    """Carry out a parsed command line; returns the exit code."""
+    if args.list_models:
+        _status("Error: --list-models is not available in this version")
+        return EXIT_USAGE
 
     if not ensure_model():
-        sys.exit(1)
+        return EXIT_FAILED
 
-    if args.download_only:
+    if args.input is None:  # --download-only: the model was all it asked for
         _status("Model is ready.")
-        sys.exit(0)
-
-    if args.input is None:
-        parser.error("the following arguments are required: input")
+        return EXIT_OK
 
     input_path = Path(args.input)
     if not input_path.exists():
         _status(f"Error: Path does not exist: {args.input}")
-        sys.exit(1)
+        return EXIT_FAILED
 
-    plan, replace = _plan_run(args, input_path)
+    summary_type = args.type or SUMMARY_TYPE_DETAILED
+    plan, replace = _plan_run(args, input_path, summary_type)
 
     settings = load_settings()
-    n_threads, request = _resolve_runtime(args, settings)
-    compute = plan_from_request(request, n_threads, offload_supported=gpu_offload_supported())
     language = _resolve_language(args, settings)
-
-    _status(f"Loading model ({'GPU' if compute.n_gpu_layers else 'CPU'})...")
-    record = build_model_record(get_model_path(), DEFAULT_MODEL)
-    if record.facts is None:
-        _status(f"Error loading model: {record.refusal or 'model file missing'}")
-        sys.exit(1)
-    try:
-        summarizer = summarizer_factory(record, compute, DEFAULT_MODEL.n_ctx)
-    except Exception as e:  # the native loader's errors have no common base
-        logger = get_logger()
-        logger.exception("Loading the model failed")
-        _status(f"Error loading model: {e}")
-        sys.exit(1)
+    summarizer = _load_summarizer(args, settings)
 
     _status(f"Model loaded. Processing {len(plan)} file(s)...")
     _status(
@@ -407,7 +522,7 @@ def main() -> None:
     )
 
     try:
-        counts = _run_plan(plan, summarizer, RunOptions(args.type, language, replace))
+        counts = _run_plan(plan, summarizer, RunOptions(summary_type, language, replace))
     finally:
         summarizer.close()
 
@@ -415,7 +530,23 @@ def main() -> None:
         f"Done. {counts['written']} written, {counts['skipped']} skipped, "
         f"{counts['failed']} failed."
     )
+    return EXIT_OK
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the command line on `argv` (default: the process's); returns the exit code.
+
+    A usage error exits 2 through argparse, before any model or network step.
+    """
+    _utf8_streams()
+    parser = _build_parser()
+    args = parser.parse_args(argv, namespace=CliArgs())
+    _check_combinations(parser, args)
+    try:
+        return _run(args)
+    except _StopError as stop:
+        return stop.code
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

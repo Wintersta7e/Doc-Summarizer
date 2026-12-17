@@ -49,10 +49,9 @@ class _FakeSummarizer:
 def _run_cli(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str | None:
     monkeypatch.setattr(sys, "argv", ["docsummarizer-cli", *argv])
     try:
-        cli.main()
+        return cli.main()
     except SystemExit as exc:
         return exc.code
-    return 0
 
 
 def _load_as(monkeypatch: pytest.MonkeyPatch, fake: _FakeSummarizer) -> None:

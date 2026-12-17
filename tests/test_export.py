@@ -585,10 +585,9 @@ def cli_harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CliHarness]:
 def _run_cli(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str | None:
     monkeypatch.setattr(sys, "argv", ["docsummarizer-cli", *argv])
     try:
-        cli.main()
+        return cli.main()
     except SystemExit as exc:
         return exc.code
-    return 0
 
 
 def _make_inputs(folder: Path, *names: str) -> Path:
