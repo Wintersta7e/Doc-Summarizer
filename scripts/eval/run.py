@@ -17,6 +17,7 @@ import importlib.metadata
 import importlib.util
 import io
 import json
+import logging
 import os
 import platform
 import random
@@ -321,6 +322,7 @@ class CallLine(TypedDict):
     usage: CompletionUsage | None
     perf: dict[str, float] | None
     error: str | None
+    step: NotRequired[str | None]
 
 
 class CaseRunLine(TypedDict):
@@ -344,6 +346,7 @@ class CaseRunLine(TypedDict):
     load_seconds: float | None
     peak_rss_bytes: int | None
     vram_used: int | None
+    pipeline: dict[str, str] | None
     error: str | None
     metrics: CaseMetrics
 
@@ -841,6 +844,7 @@ class CallRecord:
     usage: CompletionUsage | None
     perf: dict[str, float] | None  # the call's counter deltas; None without counters
     error: str | None
+    step: str | None = None  # the pipeline step that asked; None in files written before it
 
 
 def _jsonable(value: object) -> object:
@@ -903,6 +907,8 @@ class CapturingLlama(_ChatModel):
         self._snapshot: Callable[[], object] = snapshot
         self.calls: list[CallRecord] = []
         self.tokenized: dict[str, int] = {}
+        # Each step the pipeline entered, in order; the last one is asking now.
+        self.steps: list[str] = []
         # Run after each completion ends, on the thread that decoded it.
         self.after_call: Callable[[], None] | None = None
 
@@ -937,6 +943,7 @@ class CapturingLlama(_ChatModel):
             usage=None,
             perf=None,
             error=None,
+            step=self.steps[-1] if self.steps else None,
         )
         self.calls.append(record)
         if stream:
@@ -1274,6 +1281,8 @@ class CaseRun:
     load_seconds: float | None
     peak_rss_bytes: int | None
     vram_used: int | None
+    # The pipeline's one ``pipeline type=`` line, its fields as logged.
+    pipeline: dict[str, str] | None
     error: str | None
     metrics: CaseMetrics
 
@@ -1548,12 +1557,82 @@ def _counting_parts(
     return counting
 
 
+@contextmanager
+def stepping(summarizer: Summarizer, steps: list[str]) -> Generator[None, None, None]:
+    """Append each step ``summarizer`` asks the model for to ``steps``, then restore.
+
+    Every completion goes through the pipeline's one ``_complete``, so the step
+    it was entered with is the step of the call it makes.
+    """
+    original = cast("Callable[..., object]", summarizer._complete)
+
+    def complete(req: object, step: str, *args: object, **kwargs: object) -> object:
+        steps.append(step)
+        return original(req, step, *args, **kwargs)
+
+    # An instance attribute shadows the method; the del below drops it.
+    vars(summarizer)["_complete"] = complete
+    try:
+        yield
+    finally:
+        del vars(summarizer)["_complete"]
+
+
+_PIPELINE_PREFIX = "pipeline "
+
+
+class PipelineLines(logging.Handler):
+    """Collects the pipeline's per-request summary lines while attached."""
+
+    def __init__(self) -> None:
+        """An empty collector at INFO, the level the line is logged at."""
+        super().__init__(logging.INFO)
+        self.lines: list[str] = []
+
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
+        """Keep the record when it is a ``pipeline type=`` line."""
+        message = record.getMessage()
+        if message.startswith(_PIPELINE_PREFIX + "type="):
+            self.lines.append(message)
+
+
+@contextmanager
+def pipeline_lines() -> Generator[PipelineLines, None, None]:
+    """The app logger's ``pipeline type=`` lines while the block runs."""
+    from docsummarizer.logger import get_logger
+
+    # Set up first: a logger that already has a handler is never set up again.
+    logger = get_logger()
+    handler = PipelineLines()
+    logger.addHandler(handler)
+    try:
+        yield handler
+    finally:
+        logger.removeHandler(handler)
+
+
+def pipeline_block(lines: Sequence[str]) -> tuple[dict[str, str] | None, str | None]:
+    """The one line's ``key=value`` fields as logged, or the error naming a missing or extra one."""
+    if len(lines) != 1:
+        return None, f"pipeline record: {len(lines)} lines, expected 1"
+    fields = lines[0].removeprefix(_PIPELINE_PREFIX).split()
+    return dict(field.split("=", 1) for field in fields), None
+
+
+def _with_error(error: str | None, more: str | None) -> str | None:
+    return error if more is None else more if error is None else f"{error}; {more}"
+
+
 def _run_one(
     summarizer: Summarizer, capture: CapturingLlama, spec: RunSpec, text: str
-) -> tuple[StructuredSummary | None, str | None, tuple[int, int | None], Contention]:
-    """One case run: its result or error, ``(parts, document tokens)`` and its contention."""
+) -> tuple[
+    StructuredSummary | None, str | None, tuple[int, int | None], Contention, dict[str, str] | None
+]:
+    """One case run: its result or error, ``(parts, tokens)``, contention and pipeline record."""
     capture.calls = []
     capture.tokenized = {}
+    capture.steps = []
     capture.reset()
     capture.set_seed(spec.seed)
     observed: list[tuple[int, int]] = []
@@ -1562,23 +1641,26 @@ def _run_one(
     result: StructuredSummary | None = None
     error: str | None = None
     start = snapshot_now()
-    try:
-        with detection(spec.detect):
-            result = summarizer.summarize_structured(
-                text,
-                spec.case.summary_type,
-                should_cancel=lambda: False,
-                language=spec.case.language,
-                seed=spec.seed,
-            )
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"  # recorded in the results file, never logged
-    finally:
-        end = snapshot_now()
-        del vars(summarizer)["_cut"]
+    with pipeline_lines() as logged, stepping(summarizer, capture.steps):
+        try:
+            with detection(spec.detect):
+                result = summarizer.summarize_structured(
+                    text,
+                    spec.case.summary_type,
+                    should_cancel=lambda: False,
+                    language=spec.case.language,
+                    seed=spec.seed,
+                )
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"  # recorded in the results file, never logged
+        finally:
+            end = snapshot_now()
+            del vars(summarizer)["_cut"]
+    pipeline, missing = pipeline_block(logged.lines)
     parts = getattr(result, "parts_total", None) or (observed[0][0] if observed else 0)
     tokens = observed[0][1] if observed else None
-    return result, error, (parts, tokens), count_contention(start, end)
+    contention = count_contention(start, end)
+    return result, _with_error(error, missing), (parts, tokens), contention, pipeline
 
 
 def _vram_free(report: HardwareReport, index: int) -> int:
@@ -1652,7 +1734,9 @@ def run_cases(
         case, text = spec.case, texts[spec.case.doc]
         if probe is not None:
             probe.low = probe.after_load
-        result, error, (parts, tokens), contention = _run_one(summarizer, capture, spec, text)
+        result, error, (parts, tokens), contention, pipeline = _run_one(
+            summarizer, capture, spec, text
+        )
         if probe is not None:
             probe.sample()
         stats = result.run_stats if result is not None else None
@@ -1674,6 +1758,7 @@ def run_cases(
             load_seconds=model.load_seconds if model is not None else None,
             peak_rss_bytes=_peak_rss_bytes(),
             vram_used=probe.used if probe is not None else None,
+            pipeline=pipeline,
             error=error,
             metrics=score_case_run(asked, result, capture.calls),
         )
@@ -1691,7 +1776,7 @@ def run_cases(
 # The tier CLI and the results file
 # --------------------------------------------------------------------------- #
 
-RUNNABLE_TIERS = ("smoke", "lang")
+RUNNABLE_TIERS = ("smoke", "lang", "full")
 REPEAT_SCOPE = "seed-0 auto runs"
 HEADER_FIELDS: tuple[str, ...] = (
     "kind",
@@ -2093,6 +2178,90 @@ def print_table(case_runs: Sequence[CaseRunLine]) -> None:
     print(f"cases={unique} case_runs={len(case_runs)} calls={calls} scored_units={scored}")
 
 
+def _stat(run: CaseRunLine, name: str) -> object:
+    stats = run["run_stats"]
+    return None if stats is None else stats.get(name)
+
+
+def _print_truncation(case_runs: Sequence[CaseRunLine], calls: Sequence[CallLine]) -> None:
+    """Calls and cut calls in all, then per (step, summary type).
+
+    The total cut count is each request's own ``truncated_calls``; a row counts
+    its calls that ended ``length``. A consolidation row with no call prints
+    ``not exercised``, so a run that never reached it reads as no measurement.
+    """
+    from docsummarizer.model_manager import SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED
+
+    truncated = sum(n for run in case_runs if isinstance(n := _stat(run, "truncated_calls"), int))
+    print(f"truncation: calls={sum(run['calls'] for run in case_runs)} truncated={truncated}")
+    rows = {
+        (step, kind): [0, 0]
+        for step in ("CG", "CT")
+        for kind in (SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED)
+    }
+    for call in calls:
+        key = (call.get("step") or "?", _case_of(call["case"]).summary_type)
+        row = rows.setdefault(key, [0, 0])
+        row[0] += 1
+        row[1] += call["finish_reason"] == "length"
+    for (step, kind), (n, cut) in sorted(rows.items()):
+        counted = f"calls={n} truncated={cut}" if n else "not exercised"
+        print(f"truncation {step} {kind}: {counted}")
+
+
+def _point_texts(content: str) -> set[str]:
+    from docsummarizer.model_manager import parse_structured_json
+
+    parsed = parse_structured_json(content)
+    return set() if parsed is None else {text for text, _ in _json_points(parsed)}
+
+
+def _print_parts(case_runs: Sequence[CaseRunLine], calls: Sequence[CallLine]) -> None:
+    """Each multi-part case run's parts, pool, cited share and the part of each chosen point.
+
+    A point's part is the position, among its run's map calls in order, of the
+    call whose parsed points hold its text exactly; ``?`` when none does. The
+    pool is the pipeline's own logged count, never recounted here.
+    """
+    maps: dict[int, list[set[str]]] = {}
+    for call in calls:
+        if call.get("step") == "JM":
+            maps.setdefault(call["run"], []).append(_point_texts(call["content"]))
+    for run in case_runs:
+        if run["parts"] < _SPLIT_MIN_PARTS:
+            continue
+        result = run["result"]
+        points = [] if result is None else _line_points(result)
+        found = maps.get(run["run"], [])
+        indices = [
+            next((str(i) for i, texts in enumerate(found) if point["text"] in texts), "?")
+            for point in points
+        ]
+        pipeline = run.get("pipeline") or {}
+        k = run["parts"] if result is None else result.get("parts_total", run["parts"])
+        failed = "?" if result is None else result.get("parts_failed", "?")
+        degraded = (
+            pipeline.get("degraded", "?")
+            if result is None
+            else result.get("degraded_reason") or "none"
+        )
+        cited = sum(1 for point in points if point["citation"] is not None)
+        wall = _stat(run, "wall_seconds")
+        print(
+            f"parts {run['case']} seed {run['seed']} rep {run.get('repetition', 0)}: k={k} "
+            f"parts_failed={failed} pool={pipeline.get('pool', '?')} "
+            f"cited={cited}/{len(points)} part_indices={', '.join(indices) or '-'} "
+            f"degraded={degraded} "
+            f"wall={_figure(wall if isinstance(wall, int | float) else None, 's')}"
+        )
+
+
+def print_pipeline(case_runs: Sequence[CaseRunLine], calls: Sequence[CallLine]) -> None:
+    """The run's cut calls per step, then each multi-part case run's pipeline record."""
+    _print_truncation(case_runs, calls)
+    _print_parts(case_runs, calls)
+
+
 def _select_cases(args: EvalArgs, tier_name: str) -> list[Case]:
     from eval import cases
 
@@ -2213,6 +2382,7 @@ def _call_lines(index: int, case_run: CaseRun) -> list[CallLine]:
             "usage": call.usage,
             "perf": call.perf,
             "error": call.error,
+            "step": call.step,
         }
         for call in case_run.calls
     ]
@@ -2238,6 +2408,7 @@ def _case_run_line(index: int, case_run: CaseRun) -> CaseRunLine:
         "load_seconds": case_run.load_seconds,
         "peak_rss_bytes": case_run.peak_rss_bytes,
         "vram_used": case_run.vram_used,
+        "pipeline": case_run.pipeline,
         "error": case_run.error,
         "metrics": case_run.metrics,
     }
@@ -2250,18 +2421,19 @@ def _run_passes(
     targets: Mapping[str, Target],
     sink: IO[str],
 ) -> tuple[list[CaseRunLine], list[tuple[RunnerModel, bool]]]:
-    """Run every pass, a split pass on its own model build; stream each case run's lines.
+    """Run the main pass, then the split pass on its own model build; stream each case run's lines.
 
-    Returns the case-run lines and each pass's model with whether it was the split pass.
+    Each pass keeps the runs' order, so the full tier's split cases, listed
+    between its other cases, still share one build and its re-runs stay last
+    on the build their first runs used. Returns the case-run lines and each
+    pass's model with whether it was the split pass.
     """
     from eval import cases
 
-    passes: list[tuple[bool, list[RunSpec]]] = []
-    for spec in runs:
-        if passes and passes[-1][0] == spec.case.split:
-            passes[-1][1].append(spec)
-        else:
-            passes.append((spec.case.split, [spec]))
+    grouped = [
+        (split, [spec for spec in runs if spec.case.split == split]) for split in (False, True)
+    ]
+    passes = [(split, specs) for split, specs in grouped if specs]
     lines: list[CaseRunLine] = []
     builds: list[tuple[RunnerModel, bool]] = []
 
@@ -2299,9 +2471,15 @@ def _run_tier(args: EvalArgs) -> int:
         raise _RefusedError(msg)
     expanded = expand_runs(_select_cases(args, args.tier), args.seeds, args.repeat)
     runs = [replace(spec, detect=args.detect) for spec in expanded]
+    if not runs:
+        msg = f"tier {args.tier}: zero case runs planned"
+        raise _RefusedError(msg)
     documents = {doc.id: doc for doc in _documents_for(args, args.eval_dir, runs)}
     targets = _targets(runs, documents)
     texts = {doc_id: doc.path.read_text(encoding="utf-8") for doc_id, doc in documents.items()}
+    for spec in runs:
+        print(f"planned: {spec.case.id} seed {spec.seed} rep {spec.repetition}")
+    print(f"planned case_runs={len(runs)}")
     model_sha = _file_sha256(args.model)
     git = git_state(_REPO)
     package = _REPO / "src" / _PACKAGE
@@ -2380,6 +2558,7 @@ def _run_tier(args: EvalArgs) -> int:
     partial.unlink()
     print(f"results: {final}")
     print_table(lines)
+    print_pipeline(lines, read_results(final).calls)
     calls = sum(line["calls"] for line in lines)
     return 2 if not lines or calls == 0 else 0
 
@@ -2508,13 +2687,17 @@ def accept_every_match() -> Generator[None, None, None]:
         provenance.is_verified_match = original
 
 
+def _line_points(result: ResultRecord) -> list[PointLine]:
+    """A result line's points: the Detailed points, then each section's."""
+    sections = result["sections"] or {}
+    return [*result["points"], *(p for s in sections.values() for p in s)]
+
+
 def _cited_points(result: ResultRecord) -> list[tuple[int, PointLine, SpanRecord]]:
     """``(index, point, span)`` for each cited point: the Detailed points, then each section."""
-    sections = result["sections"] or {}
-    points = [*result["points"], *(p for s in sections.values() for p in s)]
     return [
         (i, point, span)
-        for i, point in enumerate(points)
+        for i, point in enumerate(_line_points(result))
         if (span := point["citation"]) is not None
     ]
 
@@ -2558,13 +2741,24 @@ def _call_record(line: CallLine) -> CallRecord:
         usage=line["usage"],
         perf=line["perf"],
         error=line["error"],
+        step=line.get("step"),
     )
+
+
+@dataclass(frozen=True)
+class _Replayed:
+    """One arm's replay: its result or error, its pipeline record and each call's step."""
+
+    result: StructuredSummary | None
+    error: str | None
+    pipeline: dict[str, str] | None
+    steps: list[str]
 
 
 def _replay(
     case: Case, text: str, n_ctx: int, line: CaseRunLine, calls: Sequence[CallLine]
-) -> tuple[StructuredSummary | None, str | None]:
-    """One arm's replay of a case run: its result or the error it raised.
+) -> _Replayed:
+    """One arm's replay of a case run, through the same step and record capture as a run.
 
     Raises ``ReplayMismatchError`` when this tree asks anything the stored run did
     not, or fewer calls than it made.
@@ -2573,17 +2767,20 @@ def _replay(
     summarizer = replay_summarizer(llm, n_ctx)
     result: StructuredSummary | None = None
     error: str | None = None
-    try:
-        result = summarizer.summarize_structured(
-            text, case.summary_type, language=case.language, seed=line["seed"]
-        )
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
+    steps: list[str] = []
+    with pipeline_lines() as logged, stepping(summarizer, steps):
+        try:
+            result = summarizer.summarize_structured(
+                text, case.summary_type, language=case.language, seed=line["seed"]
+            )
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
     if llm.mismatch is not None:
         raise llm.mismatch
     if llm.consumed != len(calls):
         raise ReplayMismatchError(llm.consumed, "call count")
-    return result, error
+    pipeline, missing = pipeline_block(logged.lines)
+    return _Replayed(result, _with_error(error, missing), pipeline, steps)
 
 
 def _rescore_documents(eval_dir: Path, header: Mapping[str, object]) -> dict[str, ManifestDocument]:
@@ -2676,11 +2873,15 @@ def _rescore_one(
     # Read from the line, never recounted: a file written before it holds none.
     tokens = line.get("document_tokens")
     asked = ScoringInput(case, text, target, line["parts"], tokens)
-    result, error = _replay(case, text, line["n_ctx"], line, stored)
+    replayed = _replay(case, text, line["n_ctx"], line, stored)
+    result = replayed.result
+    # This tree's steps, as a run of it records them: a file written before steps holds none.
+    for record, step in zip(records, replayed.steps, strict=True):
+        record.step = step
     coverage_m7: M7Score | None = None
     try:
         with accept_every_match():
-            covered, _ = _replay(case, text, line["n_ctx"], line, stored)
+            covered = _replay(case, text, line["n_ctx"], line, stored).result
     except ReplayMismatchError as exc:
         print(f"coverage-only arm: replay mismatch: {exc} ({case.id})")
     else:
@@ -2703,7 +2904,8 @@ def _rescore_one(
         load_seconds=line.get("load_seconds"),
         peak_rss_bytes=line.get("peak_rss_bytes"),
         vram_used=line.get("vram_used"),
-        error=error,
+        pipeline=replayed.pipeline,
+        error=replayed.error,
         metrics=score_case_run(asked, result, records),
     )
     case_run.metrics["M11"] = _m11(case_run)
@@ -2731,6 +2933,22 @@ def _rescore_header(source: Path, header: Mapping[str, object], git: GitState) -
     }
 
 
+def _write_rescored(
+    path: Path,
+    header: Mapping[str, object],
+    lines: Sequence[RescoredLine],
+    calls_of: Mapping[int, Sequence[CallLine]],
+) -> None:
+    """The header, then each case run's replayed calls, which carry this tree's steps, and line."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as out:
+        write_line(out, header)
+        for line in lines:
+            for call in calls_of[line["run"]]:
+                write_line(out, call)
+            write_line(out, line)
+
+
 def rescore(eval_dir: Path, source: Path) -> int:
     """Replay ``source``'s completions through this tree in both arms and score them again.
 
@@ -2755,13 +2973,14 @@ def rescore(eval_dir: Path, source: Path) -> int:
 
     done: list[CaseRun] = []
     lines: list[RescoredLine] = []
+    replayed_of: dict[int, list[CallLine]] = {}
     citations = 0
     failures: list[str] = []
     for line in results.case_runs:
         doc_id = _case_of(line["case"]).doc
         stored, text = calls_of.get(line["run"], []), texts[doc_id]
         try:
-            # Replayed as it ran: a --detect none run's prompts carry the fallback
+            # _Replayed as it ran: a --detect none run's prompts carry the fallback
             # directive. Scoring never calls the detector, so it is unaffected.
             with detection(detect):
                 case_run, coverage_m7 = _rescore_one(line, stored, documents[doc_id], text, done)
@@ -2774,21 +2993,17 @@ def rescore(eval_dir: Path, source: Path) -> int:
             audit = audit_citations(case_run.result, _model_quotes(case_run.calls), text)
             failures += [f"{case_run.case} {failure}" for failure in audit]
         lines.append({**_case_run_line(line["run"], case_run), "m7_coverage_only": coverage_m7})
+        replayed_of[line["run"]] = _call_lines(line["run"], case_run)
 
     git = git_state(_REPO)
     header = _rescore_header(source, results.header, git)
     commit = git.commit or "unknown"
     plain = results_path(eval_dir, str(header["tier"]), commit[:12], datetime.now(UTC))
     final = plain.with_name(f"{plain.stem}-rescore.jsonl")
-    final.parent.mkdir(parents=True, exist_ok=True)
-    with final.open("x", encoding="utf-8") as out:
-        write_line(out, header)
-        for line in lines:
-            for call in calls_of.get(line["run"], []):
-                write_line(out, call)
-            write_line(out, line)
+    _write_rescored(final, header, lines, replayed_of)
     print(f"results: {final}")
     print_table(lines)
+    print_pipeline(lines, [call for calls in replayed_of.values() for call in calls])
     print_arms(lines)
     print(f"replayed case_runs={len(lines)} calls={len(results.calls)}")
     for failure in failures:

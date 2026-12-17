@@ -596,10 +596,14 @@ def _default_respond(messages: Sequence[Mapping[str, str]], kwargs: Mapping[str,
     return _PROSE
 
 
-def _completion(text: str) -> CreateChatCompletionResponse:
+def _completion(text: str, finish: str = "stop") -> CreateChatCompletionResponse:
     return {
-        "choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]
+        "choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": finish}]
     }
+
+
+def _stopped(_messages: Sequence[Mapping[str, str]], _kwargs: Mapping[str, object]) -> str:
+    return "stop"
 
 
 class _EvalLLM:
@@ -609,6 +613,7 @@ class _EvalLLM:
         self.events: list[tuple[str] | tuple[str, int]] = []
         self.completions: int = 0
         self.respond: _Respond = respond or _default_respond
+        self.finish: _Respond = _stopped  # each completion's finish_reason
         self.built: list[int] = []  # the n_ctx of each summarizer built around this fake
 
     def tokenize(self, text: bytes, **_options: bool) -> list[int]:
@@ -626,15 +631,16 @@ class _EvalLLM:
         self.completions += 1
         self.events.append(("call",))
         text = self.respond(messages, kwargs)
+        finish = self.finish(messages, kwargs)
         if stream:
-            return self._stream(text)
-        return _completion(text)
+            return self._stream(text, finish)
+        return _completion(text, finish)
 
-    def _stream(self, text: str) -> Iterator[CreateChatCompletionStreamResponse]:
+    def _stream(self, text: str, finish: str) -> Iterator[CreateChatCompletionStreamResponse]:
         half = len(text) // 2
         for piece in (text[:half], text[half:]):
             yield {"choices": [{"delta": {"content": piece}, "finish_reason": None}]}
-        yield {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+        yield {"choices": [{"delta": {}, "finish_reason": finish}]}
 
 
 def _shell(fake: object, n_ctx: int, llama: object | None = None) -> Summarizer:
@@ -1237,9 +1243,9 @@ def test_cli_refuses_zero_and_bad_selectors(
     assert "nope" in refused([*base, "--tier", "smoke", "--case", "nope"])
 
     with pytest.raises(SystemExit) as parse_error:
-        _ = run.main([*base, "--tier", "full"])
+        _ = run.main([*base, "--tier", "nightly"])
     err = capsys.readouterr().err
-    _LOG.info("--tier full -> %s: %s", parse_error.value.code, err.strip())
+    _LOG.info("--tier nightly -> %s: %s", parse_error.value.code, err.strip())
     assert parse_error.value.code == 2
     assert all(tier in err for tier in run.RUNNABLE_TIERS)
 
@@ -1483,6 +1489,191 @@ def test_lang_tier_runs_the_split_pass(
     for case_id in expected:
         assert f"not split: {case_id}" in out
     assert all(line["parts"] > 1 for line in split_runs if line["case"].startswith("de-cred-s"))
+
+
+def _full_corpus(eval_dir: Path, *, drop: str | None = None) -> Path:
+    """Two project-written sentences per document the full tier reads; ``drop`` left out."""
+    entries: list[dict[str, object]] = []
+    for doc_id, shape in cases.DOCUMENTS.items():
+        if doc_id == drop:
+            continue
+        fields: dict[str, object] = (
+            {"script": shape.script or "Simplified"} if shape.label == "zh" else {}
+        )
+        entries.append(_manifest_entry(eval_dir, doc_id, _SENTENCES[shape.label] * 2, **fields))
+    _ = _write_manifest(eval_dir, entries)
+    return eval_dir
+
+
+def test_tier_full_runs_smoke_lang_and_the_document_matrix(
+    eval_llm: _EvalLLM, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The full tier runs smoke, lang and every corpus document in all three types, each once.
+
+    Catches a full tier missing a type or re-running shared cases.
+    """
+    eval_dir = _full_corpus(tmp_path / "eval")
+    argv = ["--eval-dir", str(eval_dir), "--tier", "full", "--model", str(_gguf(tmp_path))]
+    assert run.main([*argv, "--n-ctx", "8192"]) == 0
+    out = capsys.readouterr().out
+    _LOG.info("%s", out)
+
+    keys = [(line["case"], line["n_ctx"], line["seed"]) for line in _case_runs(_results(eval_dir))]
+    assert len(keys) == len(set(keys))
+    ids = {case_id for case_id, _, _ in keys}
+    assert {case.id for case in (*cases.TIERS["smoke"], *cases.TIERS["lang"])} <= ids
+    matrix = {cases.Case(doc, t, "auto").id for doc in cases.CORPUS_IDS for t in SUMMARY_TYPES}
+    assert len(matrix) == 33
+    assert matrix <= ids
+    assert f"planned case_runs={len(keys)}" in out
+    # One main build and one split build: the re-runs share their first runs' build.
+    assert eval_llm.built == [8192, cases.SPLIT_N_CTX]
+
+
+def test_tier_full_refuses_a_missing_manifest_entry(
+    eval_llm: _EvalLLM, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A full-tier document without a manifest entry is refused by id before any build."""
+    eval_dir = _full_corpus(tmp_path / "eval", drop="en-tech-l")
+    argv = ["--eval-dir", str(eval_dir), "--tier", "full", "--model", str(_gguf(tmp_path))]
+    code = run.main(argv)
+    out = capsys.readouterr().out
+    _LOG.info("%s -> %s", out.strip(), code)
+    assert code == 2
+    assert "en-tech-l" in out
+    assert "planned" not in out
+    assert eval_llm.built == []
+
+
+def _cut_first_map() -> _Respond:
+    """A finish rule ending the first map call ``length`` and every other call ``stop``."""
+    maps = 0
+
+    def finish(messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]) -> str:
+        nonlocal maps
+        if "response_format" in kwargs and _POOL_MARKER not in messages[-1]["content"]:
+            maps += 1
+            return "length" if maps == 1 else "stop"
+        return "stop"
+
+    return finish
+
+
+def test_tier_full_prints_truncation_per_step(
+    eval_llm: _EvalLLM, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Calls and cut calls print in all and per (step, type); an unreached row says so.
+
+    Catches a total read from the calls' finish_reason text instead of each
+    request's run_stats.truncated_calls, and a silent zero row.
+    """
+    eval_llm.finish = _cut_first_map()
+    eval_dir = _corpus(tmp_path / "eval", ("zh-lit-m",))
+    argv = ["--eval-dir", str(eval_dir), "--model", str(_gguf(tmp_path)), "--tier", "full"]
+    assert run.main([*argv, "--case", "zh-lit-m/detailed/auto", "--n-ctx", "4096"]) == 0
+    out = capsys.readouterr().out
+    _LOG.info("%s", out)
+    [source] = (eval_dir / "results").iterdir()
+    [line] = _case_runs(_json_lines(source))
+    assert line["parts"] > 1
+    assert f"truncation: calls={line['calls']} truncated=1" in out
+    assert re.search(r"^truncation JM detailed: calls=[2-9]\d* truncated=1$", out, re.MULTILINE)
+    assert "truncation CG structured: not exercised" in out
+
+    # The total is the request's own count: a stored count the calls do not show still prints.
+    tampered = tmp_path / "tampered.jsonl"
+    stored = _json_lines(source)
+    for record in stored:
+        if record["kind"] == "case_run":
+            cast("dict[str, object]", record["run_stats"])["truncated_calls"] = 2
+    _ = tampered.write_text("".join(json.dumps(r) + "\n" for r in stored), encoding="utf-8")
+    code, rescored = _rescore(eval_dir, tampered, capsys)
+    assert code == 0
+    assert f"truncation: calls={line['calls']} truncated=2" in rescored
+    assert re.search(r"^truncation JM detailed: calls=\d+ truncated=1$", rescored, re.MULTILINE)
+
+
+_PART_WEEKS = 170  # three parts at --n-ctx 4096
+_PART_SENTENCE = "In week {} the school garden grew beans, carrots and tall yellow sunflowers. "
+
+
+def _parts_respond() -> _Respond:
+    """Map calls answer one point tagged with their part; part 1's answer is unusable.
+
+    Consolidation keeps the pool's two points, from parts 0 and 2.
+    """
+    maps = 0
+
+    def respond(messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]) -> str:
+        nonlocal maps
+        if "response_format" not in kwargs:
+            return _PROSE
+        if _POOL_MARKER in messages[-1]["content"]:
+            lead = "A school garden grows vegetables and flowers every week."
+            return json.dumps({"lead": lead, "select": [0, 1]})
+        part = maps
+        maps += 1
+        if part == 1:
+            return "not json"
+        doc = _document_of(messages)
+        first = provenance.split_sentences(doc)[0]
+        point = {"text": f"Part {part} tells of the garden.", "quote": doc[first[0] : first[1]]}
+        return json.dumps({"lead": "A garden grows.", "points": [point]})
+
+    return respond
+
+
+def test_pipeline_record_prints_part_indices(
+    eval_llm: _EvalLLM, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A multi-part run prints k, the logged pool, cited share and each chosen point's part.
+
+    Catches part indices taken from point order (prints ``0, 1``) and a pool
+    recomputed by the runner.
+    """
+    eval_llm.respond = _parts_respond()
+    eval_dir = tmp_path / "eval"
+    text = "".join(_PART_SENTENCE.format(i) for i in range(_PART_WEEKS))
+    _ = _write_manifest(eval_dir, [_manifest_entry(eval_dir, "en-tech-m", text)])
+    argv = ["--eval-dir", str(eval_dir), "--model", str(_gguf(tmp_path)), "--tier", "full"]
+    assert run.main([*argv, "--case", "en-tech-m/detailed/auto", "--n-ctx", "4096"]) == 0
+    out = capsys.readouterr().out
+    _LOG.info("%s", out)
+    [source] = (eval_dir / "results").iterdir()
+    [line] = _case_runs(_json_lines(source))
+    pipeline = line["pipeline"]
+    assert pipeline is not None
+    assert pipeline["parts"] == "3"
+    printed = re.findall(r"^parts en-tech-m/detailed/auto .*$", out, re.MULTILINE)
+    _LOG.info("printed: %s", printed)
+    wall = cast("float", cast("dict[str, object]", line["run_stats"])["wall_seconds"])
+    expected = (
+        "parts en-tech-m/detailed/auto seed 0 rep 0: k=3 parts_failed=1 "
+        f"pool={pipeline['pool']} cited=2/2 part_indices=0, 2 degraded=none wall={wall:.2f} s"
+    )
+    assert printed == [expected]
+
+    code, rescored = _rescore(eval_dir, source, capsys)
+    assert code == 0
+    assert re.findall(r"^parts en-tech-m/detailed/auto .*$", rescored, re.MULTILINE) == printed
+
+
+def _unlogged(_message: str) -> None:
+    """``log_info`` that logs nothing."""
+
+
+@pytest.mark.usefixtures("eval_llm")
+def test_a_missing_pipeline_record_is_the_case_runs_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A case run whose pipeline logs no summary line records that as its error, never a blank."""
+    monkeypatch.setattr(model_manager, "log_info", _unlogged)
+    path, [line] = _one_case_file(tmp_path, "unlogged", capsys)
+    _LOG.info("%s: %s", path.name, line["error"])
+    assert line["pipeline"] is None
+    assert line["error"] == "pipeline record: 0 lines, expected 1"
 
 
 def test_read_results_refuses_a_line_that_is_not_an_object(tmp_path: Path) -> None:
