@@ -3,6 +3,7 @@
 
 import ctypes
 import json
+import re
 import time
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -745,21 +746,88 @@ def _fill_counts(template: str, points: int, conclusions: int = CONCLUSIONS_MAX)
     )
 
 
-def _point_items(*, quoted: bool) -> dict[str, object]:
-    """One point object of a JSON schema: its text, and its quote when ``quoted``."""
-    fields = ("text", "quote") if quoted else ("text",)
-    return {
-        "type": "object",
-        "properties": {name: {"type": "string"} for name in fields},
-        "required": list(fields),
-    }
+class _FieldCaps(NamedTuple):
+    """The most characters each string of a Structured answer may hold."""
+
+    text: int  # a PURPOSE, METHOD or RESULTS point's text
+    quote: int
+    conclusion: int  # a CONCLUSIONS point's text
 
 
-def _json_schema(summary_type: str, points: int, conclusions: int) -> dict[str, object]:
+# By script. Each cap is at least the 99th percentile its field reached in
+# Structured answers that finished, on a corpus of CJK and other-script
+# documents. A model looping inside one string otherwise writes it until the
+# step's output budget runs out, and the cut answer no longer parses. A field
+# ended at its cap stops mid-sentence; a capped quote is a verbatim prefix,
+# which still locates its sentence. One cap sits lower: llama-cpp-python writes
+# maxLength n as n nested optional groups, and llama.cpp's grammar parser takes
+# at most GRAMMAR_MAX_STRING of them. Above it the parser refuses the grammar and
+# the call segfaults on Linux and dies on an access violation on Windows
+# (measured on llama-cpp-python 0.3.35 at 1,500, 2,000 and 3,000). So an
+# other-script conclusion, whose 99th percentile is about 4,700, stops at it.
+GRAMMAR_MAX_STRING = 1000
+_FIELD_CAPS = {
+    "cjk": _FieldCaps(text=200, quote=200, conclusion=500),
+    "other": _FieldCaps(text=650, quote=700, conclusion=GRAMMAR_MAX_STRING),
+}
+# Han, kana and Hangul (escaped, so Unicode normalization of this file cannot
+# fold a range endpoint).
+_CJK_LETTER = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]")
+# Output languages written in those scripts, casefolded.
+_CJK_LANGUAGES = frozenset({"chinese", "traditional chinese", "japanese", "korean"})
+
+
+def _script(text: str) -> str:
+    """``"cjk"`` when half or more of ``text``'s letters match ``_CJK_LETTER``, else ``"other"``."""
+    letters = sum(c.isalpha() for c in text)
+    return "cjk" if 2 * len(_CJK_LETTER.findall(text)) >= max(letters, 1) else "other"
+
+
+def _field_caps(language: str, text: str) -> _FieldCaps:
+    """A Structured step's caps over ``text``, told to write in ``language``.
+
+    A quote is copied from ``text``, so its cap follows that text's script. Point
+    and conclusion text follow the named language's script, or the document's
+    when no language is named.
+    """
+    document = _script(text)
+    if language == LANGUAGE_AUTO:
+        output = document
+    else:
+        output = "cjk" if language.casefold() in _CJK_LANGUAGES else "other"
+    written = _FIELD_CAPS[output]
+    return written._replace(quote=_FIELD_CAPS[document].quote)
+
+
+def _string(max_chars: int | None) -> dict[str, object]:
+    """A JSON schema string, at most ``max_chars`` characters unless that is ``None``."""
+    if max_chars is None:
+        return {"type": "string"}
+    return {"type": "string", "maxLength": max_chars}
+
+
+def _point_items(
+    *, quoted: bool, text_max: int | None = None, quote_max: int | None = None
+) -> dict[str, object]:
+    """One point object of a JSON schema: its text, and its quote when ``quoted``.
+
+    ``text_max`` and ``quote_max`` bound those strings' characters; ``None``
+    leaves one open.
+    """
+    properties = {"text": _string(text_max)}
+    if quoted:
+        properties["quote"] = _string(quote_max)
+    return {"type": "object", "properties": properties, "required": list(properties)}
+
+
+def _json_schema(
+    summary_type: str, points: int, conclusions: int, caps: _FieldCaps
+) -> dict[str, object]:
     """A JSON step's ``response_format`` schema: every key required, arrays bounded.
 
     Detailed: at most ``points`` points. Structured: at most ``SECTION_POINT_MAX``
-    per quoted section and ``conclusions`` conclusions.
+    per quoted section and ``conclusions`` conclusions, every string within
+    ``caps``.
     """
     if summary_type == SUMMARY_TYPE_DETAILED:
         properties: dict[str, object] = {
@@ -767,14 +835,15 @@ def _json_schema(summary_type: str, points: int, conclusions: int) -> dict[str, 
             "points": {"type": "array", "maxItems": points, "items": _point_items(quoted=True)},
         }
         return {"type": "object", "properties": properties, "required": ["lead", "points"]}
+    point = _point_items(quoted=True, text_max=caps.text, quote_max=caps.quote)
     sections: dict[str, object] = {
-        name: {"type": "array", "maxItems": SECTION_POINT_MAX, "items": _point_items(quoted=True)}
+        name: {"type": "array", "maxItems": SECTION_POINT_MAX, "items": point}
         for name in _STRUCTURED_SECTIONS[:-1]
     }
     sections["CONCLUSIONS"] = {
         "type": "array",
         "maxItems": conclusions,
-        "items": _point_items(quoted=False),
+        "items": _point_items(quoted=False, text_max=caps.conclusion),
     }
     section_object = {
         "type": "object",
@@ -2325,7 +2394,8 @@ class Summarizer:
         text = parts[0][0]
         n = req.point_count
         prompt = f"{_fill_counts(_json_instruction(summary_type), n)}\n\nDocument:\n{text}"
-        schema = _json_schema(summary_type, n, CONCLUSIONS_MAX)
+        caps = _field_caps(req.language, text)
+        schema = _json_schema(summary_type, n, CONCLUSIONS_MAX, caps)
         answer = self._chat_json(req, "J1", prompt, summary_type, schema)
         built = _usable(answer, summary_type, text, req.offset, n)
         if isinstance(built, _Unusable):
@@ -2344,11 +2414,12 @@ class Summarizer:
         instruction = _fill_counts(
             _json_instruction(summary_type), MAP_POINT_COUNT, MAP_CONCLUSIONS
         )
-        schema = _json_schema(summary_type, MAP_POINT_COUNT, MAP_CONCLUSIONS)
         brief = _SUMMARY_INSTRUCTIONS[SUMMARY_TYPE_BRIEF]
         mapped: list[StructuredSummary | str] = []
         for i, (text, base) in enumerate(parts, 1):
             prompt = f"{instruction}\n\nDocument:\n{text}"
+            caps = _field_caps(req.language, text)
+            schema = _json_schema(summary_type, MAP_POINT_COUNT, MAP_CONCLUSIONS, caps)
             answer = self._chat_json(req, "JM", prompt, summary_type, schema)
             built = _usable(answer, summary_type, text, base + req.offset, MAP_POINT_COUNT)
             if isinstance(built, _Unusable):
