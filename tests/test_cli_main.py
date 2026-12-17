@@ -153,7 +153,7 @@ def test_a_console_run_prints_the_summary_and_the_language(
     out, err = capsys.readouterr()
     assert "Summary language: French" in err
     assert "summary of some text" in out
-    assert "Done. 1 written, 0 skipped, 0 failed." in err
+    assert "Done: 1 written · 0 skipped · 0 failed of 1 in " in err
 
 
 @pytest.mark.usefixtures("model_ready")
@@ -199,10 +199,10 @@ def test_a_run_reports_an_extraction_error(
     doc = tmp_path / "empty.txt"
     _ = doc.write_text("   ", encoding="utf-8")
 
-    assert _run_cli(monkeypatch, str(doc)) == 0
+    assert _run_cli(monkeypatch, str(doc)) == cli.EXIT_FAILED
     err = capsys.readouterr().err
-    assert "Done. 0 written, 0 skipped, 1 failed." in err
-    assert "Error: No text could be extracted" in err
+    assert "Done: 0 written · 0 skipped · 1 failed of 1 in " in err
+    assert "FAILED: No text could be extracted" in err
 
 
 def test_a_run_reports_a_failed_summary(
@@ -212,10 +212,10 @@ def test_a_run_reports_a_failed_summary(
     _ = doc.write_text("some text", encoding="utf-8")
     _load_as(monkeypatch, tmp_path, _FakeSummarizer(RuntimeError("out of memory")))
 
-    assert _run_cli(monkeypatch, str(doc)) == 0
+    assert _run_cli(monkeypatch, str(doc)) == cli.EXIT_FAILED
     err = capsys.readouterr().err
-    assert "Done. 0 written, 0 skipped, 1 failed." in err
-    assert "Error: out of memory" in err
+    assert "Done: 0 written · 0 skipped · 1 failed of 1 in " in err
+    assert "FAILED: out of memory" in err
 
 
 @pytest.mark.usefixtures("model_ready")
@@ -231,10 +231,10 @@ def test_a_run_reports_an_unwritable_target(
 
     monkeypatch.setattr(cli, "export_summary", disk_full)
 
-    assert _run_cli(monkeypatch, str(doc), "-o", str(target)) == 0
+    assert _run_cli(monkeypatch, str(doc), "-o", str(target)) == cli.EXIT_FAILED
     err = capsys.readouterr().err
-    assert "Done. 0 written, 0 skipped, 1 failed." in err
-    assert f"Error: could not write {target}" in err
+    assert "Done: 0 written · 0 skipped · 1 failed of 1 in " in err
+    assert f"FAILED: could not write {target}" in err
 
 
 @pytest.mark.usefixtures("model_ready")

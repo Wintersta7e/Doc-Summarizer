@@ -367,3 +367,46 @@ def test_ram_warning_never_refuses_cli(tmp_path: Path, monkeypatch: pytest.Monke
     assert f" {_SCARCE_RAM:,} bytes" in warned[0]
     assert (tmp_path / "out.txt").is_file()
     assert code == cli.EXIT_OK
+
+
+def test_inference_gpu_failure_falls_back_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A device lost while summarizing reruns that input on the CPU under auto, never under --gpu.
+
+    Catches the retry dropped (auto's input fails), a CPU build under --gpu,
+    a later input started after --gpu's failure, a rebuild for a decode code
+    that is not a device loss, and the reason line printed after the plan line.
+    """
+    _ready(tmp_path, monkeypatch)
+    card = fake_report(gpu=True)
+
+    code, out, err, auto = _run_on(card, factory=FakeFactory(decode_code=-3))
+    lines = err.splitlines()
+    plans = [plan for _key, plan, _n_ctx in auto.calls]
+    _ = sys.stdout.write(f"auto stderr={err!r}\n")
+    assert code == cli.EXIT_OK, err
+    assert [plan.device is None for plan in plans] == [False, True]
+    assert plans[1].reason == hardware.REASON_FALLBACK_INFERENCE
+    assert "summary of some text" in out
+    assert lines.index(cli._REASON_LINES[hardware.REASON_FALLBACK_INFERENCE]) < lines.index(
+        _CPU_LINE
+    )
+    assert auto.closed == len(plans)
+
+    folder = tmp_path / "in"
+    folder.mkdir()
+    for name in ("a.txt", "b.txt"):
+        _ = (folder / name).write_text("some text", encoding="utf-8")
+    with pytest.MonkeyPatch.context() as mp:
+        _ = fake_native(mp, card, chat_format=render_fakes)
+        required = FakeFactory(decode_code=-3).install(mp)
+        result = run_cli([str(folder), "--gpu"])
+    assert result.code == cli.EXIT_FAILED, result.stderr
+    assert [plan.device is None for _key, plan, _n_ctx in required.calls] == [False]
+    assert len(required.requests) == 1
+
+    for decode_code in (2, 1, -1):
+        code, _out, err, other = _run_on(card, factory=FakeFactory(decode_code=decode_code))
+        assert code == cli.EXIT_FAILED, (decode_code, err)
+        assert len(other.calls) == 1, decode_code

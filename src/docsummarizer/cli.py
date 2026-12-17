@@ -10,24 +10,22 @@ import io
 import os
 import re
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, NoReturn, Protocol, cast
 
 from docsummarizer import __version__, acquisition, hardware, model_files, model_manager, native
-from docsummarizer.document_parser import (
-    SUPPORTED_EXTENSION_SET,
-    find_documents,
-    get_document_info,
-)
+from docsummarizer.document_parser import SUPPORTED_EXTENSION_SET, find_documents
 from docsummarizer.gguf import IncompatibleModelError, inspect_gguf
 from docsummarizer.hardware import ComputePlan, GuardState, HardwareReport, PlanReason
 from docsummarizer.io_helpers import (
     EXPORT_FORMATS,
     SKIPPED_EXISTS,
     FolderRunRefusedError,
+    ItemOutcome,
     export_summary,
     format_for_path,
     plan_folder_run,
@@ -38,7 +36,7 @@ from docsummarizer.io_helpers import (
     summarize_item,
     summary_filename,
 )
-from docsummarizer.logger import get_logger
+from docsummarizer.logger import get_logger, log_warning
 from docsummarizer.model_manager import (
     LANGUAGE_AUTO,
     OUTPUT_LANGUAGES,
@@ -127,12 +125,12 @@ PlannedInput = tuple[Path, Path | None, bool]
 def _publisher(
     source: Path, target: Path | None, options: RunOptions, *, separate: bool
 ) -> Callable[[StructuredSummary], bool]:
-    """Write a result to `target` in the format its extension names, or print it."""
+    """Write a result to `target`, or print it, in the run's format."""
 
     def publish(result: StructuredSummary) -> bool:
         if target is None:
             name = _terminal_safe(source.name)
-            rendering = render_summary(result, source_name=name, fmt="txt")
+            rendering = render_summary(result, source_name=name, fmt=options.fmt)
             print(("\n" if separate else "") + rendering, end="")
             return True
         return export_summary(
@@ -142,52 +140,144 @@ def _publisher(
     return publish
 
 
-def _step_printer() -> Callable[[SummaryProgress], None]:
-    """Print `step k/m` once per step of a request planned at more than one."""
-    shown: list[str] = []
+class _StepLine:
+    """A request's `step k/m` on stderr: redrawn in place on a console, else one line each."""
 
-    def on_progress(progress: SummaryProgress) -> None:
+    def __init__(self) -> None:
+        self._console: bool = sys.stderr.isatty()
+        self._shown: str = ""
+
+    def __call__(self, progress: SummaryProgress) -> None:
+        """Show the step `progress` is on, once, for a request planned at more than one."""
         label = step_label(progress)
-        if label and label not in shown[-1:]:
-            shown.append(label)
+        if not label or label == self._shown:
+            return
+        self._shown = label
+        if self._console:
+            print(f"\r  step {label}", end="", file=sys.stderr, flush=True)
+        else:
             _status(f"  step {label}")
 
-    return on_progress
+    def end(self) -> None:
+        """End a redrawn line, so the next line starts on its own; a retry starts afresh."""
+        if self._console and self._shown:
+            _status()
+        self._shown = ""
 
 
-def _summarize_input(
-    source: Path,
-    target: Path | None,
-    summarizer: Summarizer,
-    options: RunOptions,
-    *,
-    separate: bool,
-) -> Outcome:
-    """Summarize one input into `target`, or to stdout without one; report it on stderr."""
-    info = get_document_info(str(source))
-    _status(f"Processing: {info['name']} ({info['size_mb']} MB)")
-    outcome = summarize_item(
-        summarizer,
-        source,
-        summary_type=options.summary_type,
-        language=options.language,
-        publish=_publisher(source, target, options, separate=separate),
-        on_progress=_step_printer(),
-    )
-    if outcome.status == "written":
-        if target is not None:
-            _status(f"  Saved to: {target}")
-        if outcome.notes:
-            _status(f"  Note: {'; '.join(outcome.notes)}")
-        return "written"
-    if outcome.status == "skipped":
-        _status(f"{source.name}: skipped ({outcome.reason})")
-        return "skipped"
-    if outcome.result is not None and target is not None:  # the summary ran; the write failed
-        _status(f"  Error: could not write {target}: {outcome.reason}")
-    else:
-        _status(f"  Error: {outcome.reason}")
-    return "failed"
+# Up to this many seconds a time prints in seconds, from it in minutes.
+_SECONDS_SHOWN = 120
+
+
+def _duration(seconds: float) -> str:
+    """`seconds` as the run prints it: whole seconds under two minutes, else whole minutes."""
+    if seconds < _SECONDS_SHOWN:
+        return f"{int(seconds)} s"
+    return f"{round(seconds / 60)} min"
+
+
+class _DeviceLostError(Exception):
+    """The graphics card failed mid-run under `--gpu`: no later input may start."""
+
+
+@dataclass
+class _Model:
+    """The built model and its plan; under the automatic mode, a way onto the processor."""
+
+    summarizer: Summarizer
+    plan: ComputePlan
+    automatic: bool
+    on_cpu: Callable[[], hardware.Loaded[Summarizer]]
+
+    def lost_device(self, exc: BaseException) -> bool:
+        """Whether `exc` says the graphics card this model runs on failed for good."""
+        return self.plan.device is not None and hardware.is_gpu_fatal_decode(exc)
+
+    def move_to_cpu(self) -> None:
+        """Close this model and build it again on the processor."""
+        self.summarizer.close()
+        loaded = self.on_cpu()
+        self.summarizer, self.plan = loaded.summarizer, loaded.plan
+
+
+@dataclass
+class _Processing:
+    """One run over its planned inputs, and its tally."""
+
+    model: _Model
+    options: RunOptions
+    counts: Counter[Outcome] = field(default_factory=Counter[Outcome])
+    printed: int = 0  # renderings on stdout so far; a blank line goes between two
+
+    def run(self, plan: list[PlannedInput]) -> None:
+        """Process each planned input in order; a card lost under `--gpu` ends the run."""
+        for number, (source, target, exists) in enumerate(plan, start=1):
+            _status(f"[{number}/{len(plan)}] {source.name}")
+            if exists:
+                _status(f"  skipped: {SKIPPED_EXISTS}")
+                self.counts["skipped"] += 1
+            else:
+                try:
+                    outcome = self._summarize(f"{number}/{len(plan)}", source, target)
+                except _DeviceLostError:
+                    self.counts["failed"] += 1
+                    return
+                self.counts[outcome] += 1
+            _status()
+
+    def _summarize(self, position: str, source: Path, target: Path | None) -> Outcome:
+        """Summarize one input into `target`, or to stdout without one; report it on stderr.
+
+        A graphics card lost mid-request moves the model onto the processor and
+        retries the input once, unless `--gpu` asked for the card.
+        """
+        started = time.monotonic()
+        steps = _StepLine()
+        publish = _publisher(source, target, self.options, separate=self.printed > 0)
+
+        def attempt() -> ItemOutcome:
+            return summarize_item(
+                self.model.summarizer,
+                source,
+                summary_type=self.options.summary_type,
+                language=self.options.language,
+                publish=publish,
+                on_progress=steps,
+                fatal=self.model.lost_device,
+            )
+
+        try:
+            outcome = attempt()
+        except RuntimeError as lost:  # only a lost graphics card gets out of summarize_item
+            steps.end()
+            if not self.model.automatic:
+                _failed(position, "the graphics card failed; --gpu runs on nothing else", lost)
+                raise _DeviceLostError from lost
+            self.model.move_to_cpu()
+            outcome = attempt()
+        steps.end()
+        if outcome.status == "written":
+            self.printed += target is None
+            arrow = "" if target is None else f" → {target}"
+            _status(f"  done in {_duration(time.monotonic() - started)}{arrow}")
+            for note in outcome.notes:
+                _status(f"  Note: {note}")
+            return "written"
+        if outcome.status == "skipped":
+            _status(f"  skipped ({outcome.reason})")
+            return "skipped"
+        reason = outcome.reason or outcome.error_class or outcome.status
+        if outcome.result is not None and target is not None:  # the summary ran; the write failed
+            reason = f"could not write {target}: {reason}"
+        _failed(position, reason, outcome.error_class or "extraction")
+        return "failed"
+
+
+def _failed(position: str, reason: str, error: BaseException | str) -> None:
+    """Report a failed input: its reason on stderr, only the error's class in the log."""
+    _status(f"  FAILED: {reason}")
+    error_class = error if isinstance(error, str) else type(error).__name__
+    log_warning(f"cli file {position} failed ({error_class})")
 
 
 class CliArgs(argparse.Namespace):
@@ -813,7 +903,7 @@ def _load_summarizer(
     report: HardwareReport,
     guard: GuardState,
     record: ModelRecord,
-) -> Summarizer:
+) -> _Model:
     """Plan the load on this machine, say which plan it is, and build the model.
 
     Exits 1 when the file cannot be loaded, `--gpu` has no GPU plan, or the build fails.
@@ -844,6 +934,36 @@ def _load_summarizer(
             threads=threads,
         )
 
+    def build(plan: ComputePlan, *, allow_fallback: bool) -> hardware.Loaded[Summarizer]:
+        try:
+            return hardware.build_summarizer(
+                model_manager.summarizer_factory,
+                record,
+                allow_fallback=allow_fallback,
+                ceiling=ceiling,
+                n_ctx=n_ctx,
+                on_preparing=lambda: _status(
+                    "Preparing the graphics card; the first time can take up to about a minute"
+                ),
+                plan=plan,
+                plan_cpu=lambda: planned(hardware.refresh(report), hardware.REASON_FALLBACK_LOAD),
+            )
+        except IncompatibleModelError as refused:
+            _stop(
+                EXIT_FAILED, refusal_message(refused.reason, record.path.name), label=_LOAD_FAILED
+            )
+        except Exception as e:  # the native loader's errors have no common base
+            logger = get_logger()
+            logger.exception("Loading the model failed")
+            _stop(EXIT_FAILED, str(e), label=_LOAD_FAILED)
+
+    def on_cpu() -> hardware.Loaded[Summarizer]:
+        machine = hardware.refresh(report)
+        cpu = planned(machine, hardware.REASON_FALLBACK_INFERENCE)
+        _say_plan(cpu, automatic=True)
+        _say_ram(cpu, machine)
+        return build(cpu, allow_fallback=False)
+
     fresh = hardware.refresh(report)
     try:
         plan = planned(fresh, None)
@@ -851,46 +971,11 @@ def _load_summarizer(
         _stop(EXIT_FAILED, _gpu_refusal(unavailable.reason))
     _say_ram(plan, fresh)
     _say_plan(plan, automatic=automatic)
-    try:
-        loaded = hardware.build_summarizer(
-            model_manager.summarizer_factory,
-            record,
-            allow_fallback=automatic,
-            ceiling=ceiling,
-            n_ctx=n_ctx,
-            on_preparing=lambda: _status(
-                "Preparing the graphics card; the first time can take up to about a minute"
-            ),
-            plan=plan,
-            plan_cpu=lambda: planned(hardware.refresh(report), hardware.REASON_FALLBACK_LOAD),
-        )
-    except IncompatibleModelError as refused:
-        _stop(EXIT_FAILED, refusal_message(refused.reason, record.path.name), label=_LOAD_FAILED)
-    except Exception as e:  # the native loader's errors have no common base
-        logger = get_logger()
-        logger.exception("Loading the model failed")
-        _stop(EXIT_FAILED, str(e), label=_LOAD_FAILED)
+    loaded = build(plan, allow_fallback=automatic)
     if loaded.fallback_reason is not None:
         _say_plan(loaded.plan, automatic=True)
         _say_ram(loaded.plan, hardware.refresh(report))
-    return loaded.summarizer
-
-
-def _run_plan(
-    plan: list[PlannedInput], summarizer: Summarizer, options: RunOptions
-) -> Counter[Outcome]:
-    counts: Counter[Outcome] = Counter()
-    printed = 0  # renderings on stdout so far; a blank line goes between two
-    for filepath, target, exists in plan:
-        if exists:
-            _status(f"{filepath.name}: skipped: {SKIPPED_EXISTS}")
-            counts["skipped"] += 1
-        else:
-            outcome = _summarize_input(filepath, target, summarizer, options, separate=printed > 0)
-            printed += target is None and outcome == "written"
-            counts[outcome] += 1
-        _status()
-    return counts
+    return _Model(loaded.summarizer, loaded.plan, automatic, on_cpu)
 
 
 class _Runtime(Protocol):
@@ -954,7 +1039,7 @@ def _run(args: CliArgs) -> int:
     report = _read_machine()
     guard = hardware.gpu_guard_check(__version__)
     record = _choose_model(args, settings)
-    summarizer = _load_summarizer(args, settings, report, guard, record)
+    model = _load_summarizer(args, settings, report, guard, record)
 
     _status(f"Model loaded. Processing {len(checked.plan)} file(s)...")
     _status(
@@ -963,16 +1048,20 @@ def _run(args: CliArgs) -> int:
     _status()
 
     options = RunOptions(summary_type, language, checked.replace, checked.fmt)
+    processing = _Processing(model, options)
+    started = time.monotonic()
     try:
-        counts = _run_plan(checked.plan, summarizer, options)
+        processing.run(checked.plan)
     finally:
-        summarizer.close()
+        model.summarizer.close()
 
+    counts = processing.counts
     _status(
-        f"Done. {counts['written']} written, {counts['skipped']} skipped, "
-        f"{counts['failed']} failed."
+        f"Done: {counts['written']} written · {counts['skipped']} skipped · "
+        f"{counts['failed']} failed of {len(checked.plan)} in "
+        f"{_duration(time.monotonic() - started)}"
     )
-    return EXIT_OK
+    return EXIT_FAILED if counts["failed"] else EXIT_OK
 
 
 def main(argv: list[str] | None = None) -> int:

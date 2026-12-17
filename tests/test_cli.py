@@ -12,6 +12,7 @@ import argparse
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
 import sys
@@ -21,7 +22,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
-from docsummarizer import acquisition, cli, model_files, native
+from docsummarizer import acquisition, cli, model_files, model_manager, native
 from docsummarizer.cli import (
     EXIT_INTERRUPTED,
     EXIT_OK,
@@ -31,15 +32,29 @@ from docsummarizer.cli import (
     _is_model_path,
     _resolve_language,
 )
+from docsummarizer.io_helpers import render_summary
+from docsummarizer.model_manager import SUMMARY_TYPE_DETAILED, StructuredSummary
 from docsummarizer.settings import Settings, load_settings, settings_path
 from tests import render_fakes
 from tests.acquisition_fakes import refuse_connections
-from tests.cli_support import Counters, run_cli, settings_bytes, synthetic_catalog
+from tests.cli_support import (
+    Counters,
+    FakeFactory,
+    fake_native,
+    fake_report,
+    present_verified,
+    run_cli,
+    settings_bytes,
+    synthetic_catalog,
+)
 from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    from docsummarizer.hardware import HardwareReport
+    from tests.cli_support import CliResult
 
 # A saved settings file each refusal must leave byte for byte as it was.
 _SAVED_SETTINGS = b'{"gpu_mode": "off", "n_threads": 4, "output_language": "German"}\n'
@@ -398,3 +413,241 @@ def test_resolve_language_flag_overrides_settings() -> None:
 def test_resolve_language_normalizes() -> None:
     args = _build_parser().parse_args(["d", "-l", "  auto "], namespace=CliArgs())
     assert _resolve_language(args, Settings(output_language="Chinese")) == "auto"
+
+
+# A string every document of a run holds, which no status or log line may repeat.
+_SENTINEL = "sentinel-quartz-lantern"
+
+
+def _model_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The synthetic model present and verified, every connection refused, the folder entered."""
+    _ = refuse_connections(monkeypatch)
+    entry, data = synthetic_catalog(monkeypatch, tmp_path)
+    _ = present_verified(entry, data)
+    monkeypatch.chdir(tmp_path)
+
+
+def _documents(folder: Path, *names: str, text: str = "some text") -> Path:
+    """`folder`, made, holding one document per name."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        _ = (folder / name).write_text(f"{text} in {name}", encoding="utf-8")
+    return folder
+
+
+def _summarize(
+    argv: list[str],
+    factory: FakeFactory | None = None,
+    *,
+    report: HardwareReport | None = None,
+    tty: bool = False,
+) -> tuple[CliResult, FakeFactory]:
+    """Run the CLI on a fake machine with `factory` building the model."""
+    with pytest.MonkeyPatch.context() as mp:
+        _ = fake_native(mp, report or fake_report(gpu=False), chat_format=render_fakes)
+        built = (factory or FakeFactory()).install(mp)
+        result = run_cli(argv, tty=tty)
+    return result, built
+
+
+def _appeared(*_args: object, **_kwargs: object) -> bool:
+    """An export whose target appeared during the run."""
+    return False
+
+
+def test_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run exits 0 only when no input failed; a failed load is 1, a missing model 3.
+
+    Catches `main` returning 0 whatever failed (a run where every input failed
+    exited 0), a skipped input counted as a failure, and a `--gpu` run that
+    falls back to a CPU build.
+    """
+    _model_ready(tmp_path, monkeypatch)
+    docs = _documents(tmp_path / "in", "a.txt", "b.txt", "c.txt")
+    failure = RuntimeError("model step failed")
+    codes: dict[str, int | str | None] = {}
+
+    codes["all written"] = _summarize([str(docs), "-o", "written"])[0].code
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(cli, "export_summary", _appeared)
+        codes["all skipped"] = _summarize([str(docs), "-o", "skipped"])[0].code
+    one = FakeFactory(raise_on_call={2: failure})
+    codes["one of three fails"] = _summarize([str(docs)], one)[0].code
+    every = FakeFactory(raise_on_call=dict.fromkeys((1, 2, 3), failure))
+    codes["all fail"] = _summarize([str(docs)], every)[0].code
+    with pytest.MonkeyPatch.context() as mp:
+        _ = fake_native(mp, fake_report(gpu=False), chat_format=render_fakes)
+        mp.setattr(model_manager, "summarizer_factory", _failing(OSError(errno.EIO, "bad file")))
+        codes["the build fails"] = run_cli([str(docs)]).code
+    gpu, built = _summarize([str(docs), "--gpu"])
+    codes["--gpu without a card"] = gpu.code
+    _ = settings_path().write_text(
+        json.dumps({"active_model": str(tmp_path / "gone.gguf")}), encoding="utf-8"
+    )
+    codes["the saved imported file is gone"] = _summarize([str(docs)])[0].code
+
+    _ = sys.stdout.write(f"cases={len(codes)} codes={codes}\n")
+    assert codes == {
+        "all written": EXIT_OK,
+        "all skipped": EXIT_OK,
+        "one of three fails": cli.EXIT_FAILED,
+        "all fail": cli.EXIT_FAILED,
+        "the build fails": cli.EXIT_FAILED,
+        "--gpu without a card": cli.EXIT_FAILED,
+        "the saved imported file is gone": cli.EXIT_UNAVAILABLE,
+    }
+    assert built.calls == []
+
+
+def _fixed(lead: str) -> StructuredSummary:
+    """The summary the fake model gives every document when its lead is `lead`."""
+    return StructuredSummary(
+        SUMMARY_TYPE_DETAILED, lead, [], None, lead, 1, 0, cut_short=False, degraded_reason=None
+    )
+
+
+@pytest.mark.windows
+def test_stdout_is_summaries_only_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Standard output holds the rendered summary alone, in UTF-8, as text or Markdown.
+
+    Catches a status line printed to stdout, streams left in the console's code
+    page (a cp1252 stream raises on the Chinese name), and stdout rendered as
+    text whatever `--format` says.
+    """
+    _model_ready(tmp_path, monkeypatch)
+    name = "报告.txt"
+    _ = (tmp_path / name).write_text("一座磨坊的报告", encoding="utf-8")
+    lead = "这份报告讲述了一座磨坊。"
+    extra: dict[str, int] = {}
+    for fmt, flags in (("txt", []), ("md", ["--format", "md"])):
+        factory = FakeFactory(result_fields={"lead": lead, "text": lead})
+        result, _ = _summarize([name, *flags], factory)
+        rendering = render_summary(_fixed(lead), source_name=name, fmt=fmt)
+        extra[fmt] = len(result.stdout.splitlines()) - len(rendering.splitlines())
+        assert result.code == EXIT_OK, result.stderr
+        assert result.stdout == rendering
+        assert "Done: " in result.stderr
+    _ = sys.stdout.write(f"stdout lines outside the rendering: {extra}\n")
+    assert extra == {"txt": 0, "md": 0}
+
+
+def test_progress_and_notes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each input reports its steps, outcome and notes on stderr; the file holds no note.
+
+    Catches a step printed twice or not at all, a note written into the
+    summary file or left out of stderr, steps redrawn with a carriage return
+    off a console (or not redrawn on one), and the request sent no progress
+    callback.
+    """
+    _model_ready(tmp_path, monkeypatch)
+    _ = (tmp_path / "doc.txt").write_text("some text", encoding="utf-8")
+    gaps: dict[str, object] = {"parts_failed": 2, "parts_total": 14, "cut_short": True}
+    factory = FakeFactory(progress_steps=4, result_fields=gaps)
+
+    result, _ = _summarize(["doc.txt", "-o", "out.txt"], factory)
+    lines = result.stderr.splitlines()
+    steps = [line.strip() for line in lines if line.strip().startswith("step ")]
+    written = (tmp_path / "out.txt").read_text(encoding="utf-8")
+    _ = sys.stdout.write(f"stderr={result.stderr!r}\n")
+    assert result.code == EXIT_OK, result.stderr
+    assert "[1/1] doc.txt" in lines
+    assert steps == ["step 1/4", "step 2/4", "step 3/4", "step 4/4"]
+    assert any(line.strip().startswith("done in ") for line in lines)
+    assert "2 of 14 parts could not be summarized" in result.stderr
+    assert "the summary was cut short at the length limit" in result.stderr
+    assert any(line.startswith("Done: ") for line in lines)
+    assert "\r" not in result.stderr
+    assert "could not be summarized" not in written
+    assert "cut short" not in written
+    (request,) = factory.requests
+    assert callable(request["on_progress"])
+    assert "should_cancel" in request
+
+    console, _ = _summarize(["doc.txt", "-o", "again.txt"], FakeFactory(progress_steps=4), tty=True)
+    assert console.code == EXIT_OK, console.stderr
+    assert "\r  step 1/4\r  step 2/4\r  step 3/4\r  step 4/4\n" in console.stderr
+
+
+def test_folder_run_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An output folder inside the input is never scanned; --overwrite replaces only its plan.
+
+    Catches `-r` scanning the summaries a first run wrote (the second run would
+    summarize four inputs), and an overwrite that touches a file it did not plan.
+    """
+    _model_ready(tmp_path, monkeypatch)
+    docs = _documents(tmp_path / "in", "a.txt", "b.md")
+    out = docs / "summaries"
+    first = FakeFactory()
+    once, _ = _summarize([str(docs), "-o", str(out)], first)
+    planned = out / "a.txt.detailed.txt"
+    user_file = out / "a_summary.txt"
+    _ = user_file.write_bytes(b"the user's own notes")
+    before = (user_file.read_bytes(), user_file.stat().st_mtime_ns)
+    second = FakeFactory(result_fields={"lead": "a second summary", "text": "a second summary"})
+
+    again, _ = _summarize([str(docs), "-o", str(out), "-r", "--overwrite"], second)
+
+    counts = (len(first.requests), len(second.requests))
+    _ = sys.stdout.write(f"inputs scanned without -r, with -r: {counts}\n")
+    assert (once.code, again.code) == (EXIT_OK, EXIT_OK), again.stderr
+    assert counts == (2, 2)
+    assert "a second summary" in planned.read_text(encoding="utf-8")
+    assert (user_file.read_bytes(), user_file.stat().st_mtime_ns) == before
+
+
+def test_cli_format_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The `-o` extension, in any case, or `--format` picks what the file holds.
+
+    Catches an upper-case `.DOCX` written as text, `--format` ignored for a
+    name without an extension, and a text header whose rule is not 50 `=`.
+    """
+    from docx import Document
+
+    _model_ready(tmp_path, monkeypatch)
+    _ = (tmp_path / "doc.txt").write_text("some text", encoding="utf-8")
+    runs: dict[str, list[str]] = {"x.docx": [], "Y.DOCX": [], "x.md": [], "x.txt": []}
+    runs["out"] = ["--format", "md"]
+    for target, flags in runs.items():
+        result, _ = _summarize(["doc.txt", "-o", target, *flags])
+        assert result.code == EXIT_OK, (target, result.stderr)
+
+    paragraphs = [len(Document(str(tmp_path / name)).paragraphs) for name in ("x.docx", "Y.DOCX")]
+    _ = sys.stdout.write(f"docx paragraphs={paragraphs}\n")
+    assert all(paragraphs)
+    assert (tmp_path / "x.md").read_text(encoding="utf-8").startswith("# ")
+    assert (tmp_path / "out").read_text(encoding="utf-8").startswith("# ")
+    assert (tmp_path / "x.txt").read_text(encoding="utf-8").splitlines()[2] == "=" * 50
+
+
+def test_failure_reason_reaches_stderr_not_document_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed input's reason reaches stderr; the log gets its class, never its text.
+
+    Catches the exception's message logged (it can quote the document), the
+    reason left off stderr, and the run exiting 0 with a failed input.
+    """
+    _model_ready(tmp_path, monkeypatch)
+    docs = _documents(tmp_path / "in", "a.txt", "b.txt", "c.txt", text=_SENTINEL)
+    factory = FakeFactory(raise_on_call={2: RuntimeError("model step failed")})
+
+    with caplog.at_level(logging.INFO, logger="DocSummarizer"):
+        result, _ = _summarize([str(docs), "-o", str(tmp_path / "out")], factory)
+
+    logged = caplog.text
+    _ = sys.stdout.write(f"stderr={result.stderr!r}\n")
+    assert result.code == cli.EXIT_FAILED
+    assert "FAILED: model step failed" in result.stderr
+    assert "cli file 2/3 failed (RuntimeError)" in logged
+    assert result.stderr.count(_SENTINEL) == 0
+    assert logged.count(_SENTINEL) == 0
+    assert logged.count("model step failed") == 0
+
+
+def test_run_times_print_in_seconds_then_minutes() -> None:
+    """Under two minutes a time prints in whole seconds, from two minutes in minutes.
+
+    Catches the switch at the wrong bound and a fraction of a second printed.
+    """
+    shown = [cli._duration(seconds) for seconds in (0.4, 119.9, 120, 1080)]
+    assert shown == ["0 s", "119 s", "2 min", "18 min"]

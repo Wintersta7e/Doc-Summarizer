@@ -635,7 +635,7 @@ def test_folder_run_never_replaces_unchecked_files(
     _LOG.info("written=%s preexisting_identical=%s", written, identical)
     assert written == 2
     assert identical == 2
-    assert "c.txt: skipped: summary exists" in printed
+    assert "] c.txt\n  skipped: summary exists\n" in printed
     assert cli_harness.calls == 2
 
 
@@ -820,7 +820,7 @@ def test_two_writers_appeared_during_run_cli(
     assert _run_cli(monkeypatch, str(src), "-o", str(out)) == 0
 
     assert target.read_bytes() == SENTINEL
-    assert "b.md: skipped (appeared during run)" in capsys.readouterr().err
+    assert "] b.md\n  skipped (appeared during run)\n" in capsys.readouterr().err
     assert _partials(out) == []
 
 
@@ -855,14 +855,16 @@ def test_two_writers_concurrent_cli(
             t.join(timeout=60)
         printed = capsys.readouterr().err
 
+        # Each input is planned by both writers: one saves it, so the other's
+        # outcome must be the round's one "appeared" line for that input.
+        appeared = printed.count("skipped (appeared during run)")
         for name in names:
             checked += 1
             target = out / f"{name}.detailed.txt"
-            saved = printed.count(f"Saved to: {target}")
-            appeared = printed.count(f"{name}: skipped (appeared during run)")
+            saved = printed.count(f"→ {target}")
             content = target.read_text(encoding="utf-8") if target.exists() else ""
             enders = sum(content.endswith(f"rendered by w{i}\n") for i in range(2))
-            if (saved, appeared, enders) != (1, 1, 1) or _partials(out):
+            if (saved, appeared, enders) != (1, len(names), 1) or _partials(out):
                 violations += 1
 
     _LOG.info("rounds x inputs = %s, violations = %s", checked, violations)

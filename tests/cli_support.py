@@ -9,7 +9,7 @@ character that code page cannot encode.
 from __future__ import annotations
 
 import io
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, cast
 
@@ -17,7 +17,7 @@ import pytest
 from typing_extensions import override
 
 from docsummarizer import acquisition, cli, hardware, model_files, model_manager, native
-from docsummarizer.model_manager import StructuredSummary
+from docsummarizer.model_manager import StructuredSummary, SummaryProgress
 from docsummarizer.settings import settings_path
 from tests.acquisition_fakes import entry_for
 from tests.gguf_writer import write_model_gguf
@@ -256,23 +256,37 @@ def _unchanged(machine: HardwareReport) -> HardwareReport:
 
 
 class FakeEngine:
-    """A built model: every document gets a fixed summary."""
+    """A built model: every document gets a fixed summary, shaped by its factory's settings."""
 
-    def __init__(self, factory: FakeFactory) -> None:
-        """Count closes on ``factory``."""
+    def __init__(self, factory: FakeFactory, plan: ComputePlan) -> None:
+        """Count closes and calls on ``factory``; ``plan`` is the one it was built with."""
         self._factory: FakeFactory = factory
+        self._plan: ComputePlan = plan
 
     def warm_up(self) -> None:
         """Nothing to warm."""
 
     def summarize_structured(
-        self, text: str, summary_type: str, /, **_options: object
+        self, text: str, summary_type: str, /, **options: object
     ) -> StructuredSummary:
-        """The fixed summary of ``text``."""
+        """The fixed summary of ``text``, after the factory's progress events and failures."""
+        factory = self._factory
+        factory.requests.append(options)
+        on_progress = cast("Callable[[SummaryProgress], None] | None", options["on_progress"])
+        for step in range(factory.progress_steps):
+            if on_progress is not None:
+                on_progress(SummaryProgress("reading", step, factory.progress_steps))
+        if factory.decode_code is not None and self._plan.device is not None:
+            msg = f"llama_decode returned {factory.decode_code}"
+            raise RuntimeError(msg)
+        failure = factory.raise_on_call.get(len(factory.requests))
+        if failure is not None:
+            raise failure
         lead = f"summary of {text}"
-        return StructuredSummary(
+        result = StructuredSummary(
             summary_type, lead, [], None, lead, 1, 0, cut_short=False, degraded_reason=None
         )
+        return replace(result, **factory.result_fields)
 
     def close(self) -> None:
         """Count the close."""
@@ -281,19 +295,30 @@ class FakeEngine:
 
 @dataclass
 class FakeFactory:
-    """Stands in for ``model_manager.summarizer_factory``; records each build.
+    """Stands in for ``model_manager.summarizer_factory``; records each build and request.
 
     Attributes:
         calls: ``(record.key, plan, n_ctx)`` per build, in order.
         closed: The built models closed so far.
         fail_on_gpu: Whether a build on a GPU plan raises.
         order: A shared call log the build appends ``"factory"`` to.
+        requests: Each summary request's keyword options, over every built model.
+        progress_steps: The progress events a request sends: steps 0 to n-1 of n.
+        result_fields: Fields a request's summary is given, over the fixed one's.
+        raise_on_call: The exception the n-th request (from 1, over every model) raises.
+        decode_code: The code every request on a GPU plan fails with, as llama's
+            decode error; None for none.
     """
 
     calls: list[tuple[str, ComputePlan, int]] = field(default_factory=list)
     closed: int = 0
     fail_on_gpu: bool = False
     order: list[str] = field(default_factory=list)
+    requests: list[dict[str, object]] = field(default_factory=list)
+    progress_steps: int = 0
+    result_fields: dict[str, object] = field(default_factory=dict)
+    raise_on_call: dict[int, Exception] = field(default_factory=dict)
+    decode_code: int | None = None
 
     def __call__(self, record: ModelRecord, plan: ComputePlan, n_ctx: int) -> FakeEngine:
         """Build, or raise on a GPU plan when told to."""
@@ -302,7 +327,7 @@ class FakeFactory:
         if self.fail_on_gpu and plan.device is not None:
             msg = "device lost"
             raise RuntimeError(msg)
-        return FakeEngine(self)
+        return FakeEngine(self, plan)
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> FakeFactory:
         """Make this the factory every build calls; return it."""
