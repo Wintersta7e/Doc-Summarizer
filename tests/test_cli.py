@@ -13,6 +13,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 from typing import TYPE_CHECKING, NoReturn
@@ -272,6 +273,47 @@ def test_list_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         ]
     assert (len(attempts), counters.natives, counters.constructions, hashes) == (0, 0, 0, [])
     assert settings_bytes() == saved
+
+
+# What a crafted model file or path can carry to steer a terminal or forge a
+# cell: an escape sequence, a tab, a line break, a right-to-left override.
+_HOSTILE = "\x1b[31mred\tcell\nrow"
+_HOSTILE_LICENSE = "MIT\u202edesrever"
+_RAW_CONTROLS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+_LIST_COLUMNS = 7
+
+
+def test_printed_names_cannot_steer_the_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model header or path holding control characters prints as visible escapes.
+
+    Catches any printed field left raw: a header name's line break splits its
+    row, its tab adds a column, and its escape byte or override reaches the
+    terminal.
+    """
+    models = tmp_path / "models"
+    models.mkdir()
+    _ = write_model_gguf(models / "crafted.gguf", name=_HOSTILE, license=_HOSTILE_LICENSE)
+    _ = settings_path().write_text(json.dumps({"models_dir": str(models)}), encoding="utf-8")
+    monkeypatch.setattr(native, "load_llama_cpp", _no_runtime)
+    monkeypatch.chdir(tmp_path)
+    _ = (tmp_path / "doc.txt").write_text("some text", encoding="utf-8")
+
+    listed = run_cli(["--list-models"])
+    refused = run_cli(["doc.txt", "-m", f"{_HOSTILE}.gguf"])
+
+    rows = [line.split("\t") for line in listed.stdout.splitlines()]
+    crafted = [row for row in rows if row[0].endswith("crafted.gguf")]
+    _ = sys.stdout.write(f"rows={rows!r} refused={refused.stderr!r}\n")
+    assert listed.code == EXIT_OK
+    assert [len(row) for row in rows] == [_LIST_COLUMNS] * len(rows)
+    assert len(crafted) == 1
+    assert crafted[0][1:2] == ["\\x1b[31mred\\tcell\\nrow"]
+    assert crafted[0][3:4] == ["MIT\\u202edesrever"]
+    assert len(refused.stderr.splitlines()) == 1
+    for text in (listed.stdout, listed.stderr, refused.stderr):
+        assert _RAW_CONTROLS.search(text) is None
 
 
 def test_refusal_writes_utf8_to_a_cp1252_stream() -> None:

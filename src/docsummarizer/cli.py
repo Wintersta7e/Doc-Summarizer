@@ -8,6 +8,7 @@ line goes to stderr, so a summary can be piped or redirected on its own.
 import argparse
 import io
 import os
+import re
 import sys
 from collections import Counter
 from collections.abc import Callable
@@ -72,9 +73,20 @@ EXIT_INTERRUPTED = 130
 _COMPLETE_PERCENT = 100
 
 
+# Every C0 control (tab and line breaks included), DEL, every C1 control and the
+# bidirectional overrides and isolates: a file name or a model header holding one
+# could rewrite the terminal, reorder a line, or forge a column or a row.
+_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def _terminal_safe(text: str) -> str:
+    """`text` with each character that could steer a terminal shown as its escape."""
+    return _UNSAFE.sub(lambda match: match[0].encode("unicode_escape").decode("ascii"), text)
+
+
 def _status(line: str = "") -> None:
-    """Print a line that is not a summary: to stderr."""
-    print(line, file=sys.stderr)
+    """Print one line that is not a summary to stderr, every control shown as an escape."""
+    print(_terminal_safe(line), file=sys.stderr)
 
 
 class _StopError(Exception):
@@ -119,15 +131,18 @@ def ensure_model() -> bool:
     _status(
         f"Model not found. Downloading {DEFAULT_MODEL.name} ({DEFAULT_MODEL.size_gb:.1f} GB)..."
     )
-    _status("This is a one-time download.\n")
+    _status("This is a one-time download.")
+    _status()
 
     _path, error = download_model(progress_callback=print_progress)
 
     if error:
-        _status(f"\nError: {error}")
+        _status()
+        _status(f"Error: {error}")
         return False
 
-    _status("Model downloaded successfully!\n")
+    _status("Model downloaded successfully!")
+    _status()
     return True
 
 
@@ -156,7 +171,8 @@ def _publisher(
 
     def publish(result: StructuredSummary) -> bool:
         if target is None:
-            rendering = render_summary(result, source_name=source.name, fmt="txt")
+            name = _terminal_safe(source.name)
+            rendering = render_summary(result, source_name=name, fmt="txt")
             print(("\n" if separate else "") + rendering, end="")
             return True
         return export_summary(
@@ -370,7 +386,7 @@ def _check_combinations(parser: argparse.ArgumentParser, args: CliArgs) -> None:
     if given:
         parser.error(f"{', '.join(given)} cannot be used with {action}")
     if args.model is not None and (args.list_models or _is_model_path(args.model)):
-        parser.error(f"-m {args.model} cannot be used with {action}")
+        parser.error(f"-m {_terminal_safe(args.model)} cannot be used with {action}")
 
 
 def _resolve_runtime(args: CliArgs, settings: Settings) -> tuple[int | None, str]:
@@ -593,7 +609,8 @@ def _list_models() -> int:
     active = resolution.record.key if isinstance(resolution, model_files.Resolved) else None
     for record in records:
         status = acquisition.file_status(models_dir, record.config, record.path)
-        fields = (record.key, record.name, str(record.size_bytes), record.license or "")
+        named = (record.key, record.name, str(record.size_bytes), record.license or "")
+        fields = tuple(_terminal_safe(field) for field in named)
         mark = "*" if record.key == active else ""
         print("\t".join((*fields, status, _verdict(record), mark)))
     return EXIT_OK
@@ -622,10 +639,9 @@ def _run(args: CliArgs) -> int:
 
     _status(f"Model loaded. Processing {len(checked.plan)} file(s)...")
     _status(
-        "Summary language: "
-        + ("matching each document" if language == LANGUAGE_AUTO else language)
-        + "\n"
+        "Summary language: " + ("matching each document" if language == LANGUAGE_AUTO else language)
     )
+    _status()
 
     options = RunOptions(summary_type, language, checked.replace, checked.fmt)
     try:

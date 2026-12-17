@@ -180,6 +180,7 @@ class ModelOptions(TypedDict, total=False):
     chat_template: str | None  # Default absent.
     n_tokens: int  # Default 16; token 3 is the end-of-sequence token when present.
     name: str | None  # ``general.name``; default absent.
+    license: str | None  # ``general.license``; default absent.
 
 
 def write_model_gguf(path: Path, **options: Unpack[ModelOptions]) -> Path:
@@ -208,6 +209,7 @@ def write_model_gguf(path: Path, **options: Unpack[ModelOptions]) -> Path:
     optional: dict[str, object | None] = {
         "general.type": general_type,
         "general.name": name,
+        "general.license": options.get("license"),
         f"{architecture}.context_length": context_length,
         "tokenizer.chat_template": chat_template,
     }
