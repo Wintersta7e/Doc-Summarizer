@@ -461,19 +461,25 @@ def _chat_format() -> ChatFormatModule | None:
     return runtime.llama_chat_format
 
 
-def _inspect_model(path: Path, chat_format: ChatFormatModule | None) -> None:
+def _inspect_model(
+    path: Path, chat_format: ChatFormatModule | None, cancel: threading.Event
+) -> None:
     """Refuse a file the app cannot load: its header, then its template's render.
 
     Without a runtime (``chat_format`` ``None``) the template is not checked,
     as in the listing. The render starts a capped child process, so this runs
-    on the import's worker.
+    on the import's worker. The copy is inspected after the copy stopped
+    polling ``cancel``, so a Cancel pressed meanwhile is honoured here.
 
     Raises:
         IncompatibleModelError: The file cannot be loaded, with the reason.
+        AcquisitionCancelledError: ``cancel`` was set before the inspection returned.
     """
     facts = inspect_gguf(path)
     if chat_format is not None:
         _ = check_render(facts, chat_format=chat_format)
+    if cancel.is_set():
+        raise AcquisitionCancelledError
 
 
 def _load_failure(exc: BaseException, record: ModelRecord) -> LoadError:
@@ -1767,7 +1773,9 @@ class ConsoleBridge(QObject):
 
         def work(post: Callable[[object], None]) -> _ImportResult:
             # Read on the worker: it may import the runtime.
-            inspect = functools.partial(_inspect_model, chat_format=_chat_format())
+            inspect = functools.partial(
+                _inspect_model, chat_format=_chat_format(), cancel=job.cancel
+            )
             try:
                 return import_file(
                     source,

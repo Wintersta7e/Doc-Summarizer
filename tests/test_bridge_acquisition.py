@@ -1853,6 +1853,55 @@ def test_import_cancel_restores_prior_state(
 
 
 @pytest.mark.usefixtures("qapp")
+def test_import_cancel_during_copy_inspection(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Cancel pressed while the finished copy is inspected drops it: nothing placed, nothing loads.
+
+    The copy's inspection runs after the copy stopped polling Cancel, and with
+    the runtime it renders the template in a child for up to a minute.
+    Mutation caught: an import that places the copy it was told to drop.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    factory = _Factory()
+    bridge = make_bridge(factory, synchronous=False)
+    _settle(bridge, lambda: _info(bridge)["state"] == "missing")
+    before = _info(bridge)
+    source = _source(tmp_path, model_bytes(seed=1))
+    original = _fingerprint(source)
+    inspecting_copy = threading.Event()
+    release = threading.Event()
+
+    def inspect(path: Path) -> object:
+        if path != source:
+            inspecting_copy.set()
+            _ = release.wait(_IMPORT_WAIT_S)
+        return inspect_gguf(path)
+
+    monkeypatch.setattr(bridge_mod, "inspect_gguf", inspect)
+
+    bridge.importModelFile(_file_url(source))
+    try:
+        assert inspecting_copy.wait(_IMPORT_WAIT_S)
+        bridge.cancelDownload()
+    finally:
+        release.set()
+    _settle(bridge, lambda: bridge._acq is None)
+
+    after = _info(bridge)
+    status = cast("str", bridge.property("statusText"))
+    _LOG.info("before %r, after %r, status %r", before, after, status)
+    # Free space is the disk's own, which other programs move.
+    assert {**after, "diskFree": 0.0} == {**before, "diskFree": 0.0}
+    assert "cancel" in status.casefold()
+    assert sorted(path.name for path in models_root.path.glob("*.gguf")) == []
+    assert list((models_root.path / ".partial").glob("import-*")) == []
+    assert (factory.builds, _loaded_key(bridge)) == (0, None)
+    assert _fingerprint(source) == original
+
+
+@pytest.mark.usefixtures("qapp")
 def test_import_swap_refused_for_pending_target(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
