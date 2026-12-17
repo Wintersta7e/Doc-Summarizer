@@ -16,7 +16,7 @@ from PySide6.QtTest import QSignalSpy
 from docsummarizer import hardware
 from docsummarizer.settings import settings_path
 from docsummarizer.ui.bridge import ConsoleBridge, SummaryEngine
-from tests.gguf_writer import install_model
+from tests.acquisition_support import install_verified
 from tests.test_ui_bridge import _FakeSummarizer
 
 if TYPE_CHECKING:
@@ -63,7 +63,7 @@ def _on_disk() -> dict[str, object]:
     return cast("dict[str, object]", json.loads(settings_path().read_text(encoding="utf-8")))
 
 
-@pytest.mark.usefixtures("qapp")
+@pytest.mark.usefixtures("qapp", "models_root")
 def test_setters_keep_unknown_keys() -> None:
     """Each setter saves its own field; keys this build does not know stay as they were.
 
@@ -71,7 +71,7 @@ def test_setters_keep_unknown_keys() -> None:
     """
     _write(dict(_UNKNOWN))
     bridge = _bridge()
-    _ = install_model()
+    _ = install_verified()
     bridge.checkModel()  # a loaded model, so the graphics change rebuilds it
     setters: list[tuple[str, Callable[[], None]]] = [
         ("setThreads", lambda: bridge.setThreads(3)),

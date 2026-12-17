@@ -326,7 +326,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 334 hits: white-box tests of module-private helpers and bridge state; making
+# 335 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false

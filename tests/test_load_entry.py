@@ -28,8 +28,9 @@ from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.model_manager import DEFAULT_MODEL, ModelRecord, build_model_record
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.bridge import ConsoleBridge, LoadError
+from tests.acquisition_support import default_twin, install_verified
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
-from tests.gguf_writer import install_model, write_model_gguf
+from tests.gguf_writer import write_model_gguf
 from tests.test_ui_bridge import _FakeSummarizer
 from tests.test_ui_startup import _REPORT as _GPU_MACHINE
 
@@ -38,6 +39,9 @@ if TYPE_CHECKING:
 
     from docsummarizer.hardware import ComputePlan, HardwareReport
     from docsummarizer.model_manager import StructuredSummary, SummaryProgress
+
+# Every load passes the gate: the default model is a verified few-byte twin.
+pytestmark = pytest.mark.usefixtures("models_root")
 
 _LOG = logging.getLogger(__name__)
 _REPO = Path(__file__).resolve().parents[1]
@@ -148,7 +152,8 @@ def _bridge(
 
 
 def _record() -> ModelRecord:
-    return build_model_record(install_model(), DEFAULT_MODEL)
+    """The default model's verified twin, as the gate lets it through."""
+    return build_model_record(install_verified(), default_twin())
 
 
 def _phases(bridge: ConsoleBridge) -> list[str]:
@@ -167,7 +172,7 @@ def _phases(bridge: ConsoleBridge) -> list[str]:
 def test_startup_same_target_twice_builds_once() -> None:
     """Catches a load entry that rebuilds what is already loaded."""
     factory = _Factory()
-    _ = install_model()  # before the bridge: the file's arrival is not a load phase
+    _ = install_verified()  # before the bridge: the file's arrival is not a load phase
     bridge = _bridge(factory)
     phases = _phases(bridge)
 
@@ -239,17 +244,16 @@ def test_failed_build_sets_error_before_on_failed(
 
 
 @pytest.mark.usefixtures("qapp")
-def test_refused_record_never_reaches_the_factory() -> None:
+def test_refused_record_never_reaches_the_factory(tmp_path: Path) -> None:
     factory = _Factory()
     bridge = _bridge(factory)
-    path = install_model()
+    # A local file: a cut catalog file is damaged, and the gate refuses it before inspection.
+    path = write_model_gguf(tmp_path / "cut.gguf")
     with path.open("r+b") as stream:
         _ = stream.truncate(path.stat().st_size - 1)
     failures: list[LoadError] = []
 
-    bridge.request_load(
-        build_model_record(path, DEFAULT_MODEL), "switch", on_failed=failures.append
-    )
+    bridge.request_load(build_model_record(path, None), "switch", on_failed=failures.append)
 
     assert failures == [("refused", "incomplete")]
     assert bridge.load_error == ("refused", "incomplete")
@@ -261,7 +265,7 @@ def test_startup_still_reports_load_complete() -> None:
     factory = _Factory()
     bridge = _bridge(factory)
     spy = QSignalSpy(bridge.loadComplete)
-    _ = install_model()
+    _ = install_verified()
 
     bridge.checkModel()
 
@@ -272,7 +276,7 @@ def test_startup_still_reports_load_complete() -> None:
 @pytest.mark.usefixtures("qapp")
 def test_acquired_loads_only_when_nothing_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
     def download(**_options: object) -> tuple[Path, str | None]:
-        return install_model(), None
+        return install_verified(), None
 
     monkeypatch.setattr(bridge_mod, "download_model", download)
     factory = _Factory()
@@ -291,7 +295,7 @@ def test_reload_frees_before_building() -> None:
     """Catches a reload that builds the new model while the old one still holds memory."""
     factory = _Factory()
     bridge = _bridge(factory)
-    _ = install_model()
+    _ = install_verified()
     bridge.checkModel()
 
     bridge.setGpuMode("off")
@@ -308,7 +312,7 @@ def test_switch_frees_before_building(tmp_path: Path) -> None:
     """Catches a switch that builds the new model while the old one still holds memory."""
     factory = _Factory()
     bridge = _bridge(factory)
-    _ = install_model()
+    _ = install_verified()
     bridge.checkModel()
     other = build_model_record(write_model_gguf(tmp_path / "other.gguf"), None)
 
@@ -429,7 +433,7 @@ def test_release_never_frees_under_a_call(tmp_path: Path) -> None:
     """Catches a release that closes the model a running summary still uses."""
     factory = _Factory()
     bridge = _bridge(factory)
-    _ = install_model()
+    _ = install_verified()
     bridge.checkModel()
     model = factory.models[0]
     doc = tmp_path / "d.txt"
@@ -508,7 +512,7 @@ def test_file_op_refused_for_pending_target_and_unloads_loaded(tmp_path: Path) -
 def test_file_op_on_loaded_file_waits_for_a_running_call(tmp_path: Path) -> None:
     factory = _Factory()
     bridge = _bridge(factory)
-    path = install_model()
+    path = install_verified()
     bridge.checkModel()
     model = factory.models[0]
     doc = tmp_path / "d.txt"
@@ -531,7 +535,7 @@ def test_file_op_on_loaded_file_waits_for_a_running_call(tmp_path: Path) -> None
 def test_shutdown_drops_requests() -> None:
     factory = _Factory()
     bridge = _bridge(factory)
-    _ = install_model()
+    _ = install_verified()
 
     bridge.shutdown()
     bridge.checkModel()
@@ -544,7 +548,7 @@ def test_a_build_finishing_after_quit_is_closed() -> None:
     factory = _Factory()
     bridge = _bridge(factory)
     factory.during_build = bridge.shutdown
-    _ = install_model()
+    _ = install_verified()
 
     bridge.checkModel()
 
@@ -609,7 +613,7 @@ def test_load_runs_in_order(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     """
     factory = _Factory()
     bridge = _bridge(factory)
-    _ = install_model()
+    _ = install_verified()
     bridge.checkModel()
     for owner, name in (
         (hardware, "refresh"),
@@ -645,7 +649,7 @@ def test_ceiling_is_an_oom_guard_only(
     Mutation caught: the ceiling taken from the free RAM; the ceiling exposed
     as a bridge property.
     """
-    record = make_record(tmp_path / "m.gguf", make_facts())
+    record = make_record(write_model_gguf(tmp_path / "m.gguf"), make_facts())
     sizes: dict[tuple[int, int], int] = {}
     bridge = None
     for ram_total in (_BOUNDARY_RAM, _BOUNDARY_RAM - 1):
@@ -694,7 +698,9 @@ def test_ram_warning_never_refuses(
         issues.append((kind, dict(detail)))
 
     monkeypatch.setattr(bridge, "_post_issue", post_issue)
-    record = make_record(tmp_path / "m.gguf", make_facts()) if large else _record()
+    record = (
+        make_record(write_model_gguf(tmp_path / "m.gguf"), make_facts()) if large else _record()
+    )
 
     bridge.request_load(record, "switch")
     assert bridge._pool.waitForDone(5000)
@@ -727,7 +733,9 @@ def test_render_check_runs_off_gui_thread(monkeypatch: pytest.MonkeyPatch, tmp_p
     bridge = ConsoleBridge(synchronous=False)
     phases = _phases(bridge)
     try:
-        bridge.request_load(make_record(tmp_path / "m.gguf", make_facts()), "acquired")
+        bridge.request_load(
+            make_record(write_model_gguf(tmp_path / "m.gguf"), make_facts()), "acquired"
+        )
         assert bridge._pool.waitForDone(LOAD_WAIT_MS)
         QCoreApplication.processEvents()
 

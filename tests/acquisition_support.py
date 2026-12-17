@@ -121,6 +121,20 @@ class ModelsRoot:
         return self.write_verified(default_twin())
 
 
+def install_verified() -> Path:
+    """``ModelsRoot.install_verified`` without the fixture, for a record built by hand.
+
+    A load through the bridge's gate passes it as ``default_twin()``'s file;
+    a test that also lists the folder needs ``models_root`` for the catalog.
+    """
+    entry = default_twin()
+    models = resolve_models_dir(None)
+    path = models / entry.filename
+    _ = path.write_bytes(_PINNED[entry.sha256])
+    assert acquisition.verify(entry, path, models) == "verified"
+    return path
+
+
 @pytest.fixture
 def models_root(monkeypatch: pytest.MonkeyPatch) -> ModelsRoot:
     """The app-data models folder, with the bridge's catalog = the default's twin."""

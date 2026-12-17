@@ -22,8 +22,7 @@ from docsummarizer.acquisition import DOWNLOAD_STATES, DownloadInfo, idle_downlo
 from docsummarizer.model_manager import DEFAULT_MODEL, DEFAULT_MODEL_ID
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.bridge import ConsoleBridge, LoadError, LoadPhase, model_state
-from tests.acquisition_support import default_twin
-from tests.gguf_writer import install_model
+from tests.acquisition_support import default_twin, install_verified
 from tests.test_load_entry import _Factory
 
 if TYPE_CHECKING:
@@ -121,13 +120,13 @@ def _info(bridge: ConsoleBridge) -> DownloadInfo:
     return info
 
 
-@pytest.mark.usefixtures("qapp")
+@pytest.mark.usefixtures("qapp", "models_root")
 def test_bridge_publishes_model_state() -> None:
     absent = _bridge(_Factory())
     absent.checkModel()
     assert absent.property("modelState") == "missing"
 
-    _ = install_model()
+    _ = install_verified()
     factory = _Factory()
     bridge = _bridge(factory)
     during: list[str] = []
@@ -148,7 +147,7 @@ def test_bridge_publishes_model_state() -> None:
     # The startup check publishes what is on disk then, not at construction.
     stale = _bridge(_Factory())
     assert stale.property("modelState") == "loading"
-    install_model().unlink()
+    install_verified().unlink()
     stale.checkModel()
     assert stale.property("modelState") == "missing"
 
@@ -162,7 +161,7 @@ def _download_stub(
         seen.append(_info(bridge))
         if error is not None:
             return Path(), error
-        return install_model(), None
+        return install_verified(), None
 
     return download
 
@@ -212,7 +211,8 @@ def test_download_info_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     # A load holds the slot, not a download: the download stays on offer.
     assert building == [True]
     done = _info(bridge)
-    assert (done["state"], done["allowed"], done["error"]) == ("imported", True, "")
+    # The load that follows publishes the file's gate verdict.
+    assert (done["state"], done["allowed"], done["error"]) == ("verified", True, "")
 
     failed_seen: list[DownloadInfo] = []
     monkeypatch.setattr(

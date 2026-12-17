@@ -26,15 +26,18 @@ from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QUrl, Signal,
 from docsummarizer import __version__, document_parser, hardware, native
 from docsummarizer.acquisition import (
     DISK_HEADROOM_BYTES,
+    LOADABLE_STATUSES,
     MAX_ATTEMPTS,
     DownloadInfo,
     DownloadState,
+    TransferProgress,
     disk_need,
     download_host,
     download_url,
     file_status,
     idle_download_info,
     is_offline,
+    load_gate,
     read_sidecar,
 )
 from docsummarizer.gguf import IncompatibleModelError
@@ -178,6 +181,10 @@ _ERROR_COPY: dict[str, str] = {
 # Where a kind's cause changes what the user should do next.
 _ERROR_COPY_BY_REASON: dict[tuple[str, str], str] = {
     ("tls", "clock"): "This computer's date or time looks wrong. Correct it, then Retry.",
+    ("source", "gate"): (
+        "The model file could not be read, or it changed while it was checked. "
+        "Close any program using it, then start DocSummarizer again."
+    ),
     ("busy", "import"): (
         "The model is about to reload. Import the file again once the current "
         "summary finishes or is stopped."
@@ -231,6 +238,7 @@ class _LoadSnapshot:
     session_fallback: PlanReason | None
     report: HardwareReport | None
     ram_total: int
+    models_dir: Path
 
 
 @dataclass(frozen=True)
@@ -241,8 +249,15 @@ class _RamLow:
     available_bytes: int
 
 
-# What a load job reports while it runs: a new phase, or a memory warning.
-_LoadPost = LoadPhase | _RamLow
+@dataclass(frozen=True)
+class _GateHash:
+    """The load gate hashes the file: started (``progress`` ``None``), or this far along."""
+
+    progress: TransferProgress | None = None
+
+
+# What a load job reports while it runs: a new phase, a memory warning, or the gate's hash.
+_LoadPost = LoadPhase | _RamLow | _GateHash
 
 
 @dataclass(frozen=True)
@@ -251,6 +266,8 @@ class _JobResult:
 
     outcome: hardware.Loaded[SummaryEngine] | LoadError
     read: HardwareReport | None
+    # The gate's hash ended without a verdict: the file could not be read, or it changed.
+    unhashed: bool = False
 
 
 @dataclass(frozen=True)
@@ -353,8 +370,12 @@ def _ignore_post(_post: object) -> None:
 
 
 def _default_record() -> ModelRecord:
-    """The default model's record; it reads the file's header, so not on the GUI thread."""
-    return build_model_record(get_model_path(), DEFAULT_MODEL)
+    """The default model's record; it reads the file's header, so not on the GUI thread.
+
+    Its entry comes from the catalog the bridge lists against, as the load gate checks it.
+    """
+    entry = next(entry for entry in CATALOG if entry.id == DEFAULT_MODEL_ID)
+    return build_model_record(get_model_path(), entry)
 
 
 class _LlamaRuntime(Protocol):
@@ -560,6 +581,8 @@ class ConsoleBridge(QObject):
         self._active_missing: Missing | None = None
         # The listing's failure: its error kind and the words the screen shows.
         self._failure: tuple[str, str] | None = None
+        # The last load's gate hash ended without a verdict: no hash is coming for that file.
+        self._gate_failure: tuple[str, str] | None = None
         # The model whose last load failed.
         self._failed_key: str | None = None
         self._batch_rows: list[dict[str, object]] = []
@@ -838,13 +861,14 @@ class ConsoleBridge(QObject):
         """Store the download map; the model state re-derives when its state moved.
 
         ``allowed`` is derived here: a download click would start now. The
-        subject is a catalog model a download may fetch, no download runs,
-        downloads are not turned off, and the folder exists with the space.
-        A summary or a load holding the slot does not block it.
+        subject is a catalog model a download may fetch, no download or hash
+        runs, downloads are not turned off, and the folder exists with the
+        space. A summary or a load holding the slot does not block it.
         """
         info["allowed"] = (
             self._downloadable
             and not self._downloading
+            and info["state"] != "verifying"
             and not is_offline()
             and self._models_dir().is_dir()
             and info["diskFree"] >= info["diskNeeded"]
@@ -1007,22 +1031,27 @@ class ConsoleBridge(QObject):
         info["bytesDone"] = float(done)
         info["diskNeeded"] = float(needed)
         info["diskFree"] = float(free)
-        info["errorKind"], info["error"] = self._failure or ("", "")
+        failed = info["state"] == "failed"
+        failure = self._failure or (self._gate_failure if failed else None)
+        info["errorKind"], info["error"] = failure or ("", "")
         self._downloadable = entry is not None and not entry.retired
         self._set_download_info(info)
 
     def _at_rest_state(self, subject: _Subject, models_dir: Path) -> DownloadState:
         """The subject's state with no job running: its last failure, else its file's status.
 
-        An unchecked file reads as ``verifying``: it is hashed before anything
-        calls it good or bad, so ``unchecked`` never reaches the screens.
+        An unchecked file reads as ``verifying``: its load hashes it before
+        anything calls it good or bad, so ``unchecked`` never reaches the
+        screens. One the gate's hash could not finish reads as ``failed``.
         """
         if self._failure is not None:
             return "failed"
         if subject.path is None:
             return "missing"
         status = file_status(models_dir, subject.config, subject.path)
-        return "verifying" if status == "unchecked" else status
+        if status == "unchecked":
+            return "verifying" if self._gate_failure is None else "failed"
+        return status
 
     def fallback_candidate(self) -> str | None:
         """After a failed load: the model the unset rule picks, when it is another, present one."""
@@ -1123,6 +1152,7 @@ class ConsoleBridge(QObject):
             session_fallback=self._session_fallback,
             report=self._report,
             ram_total=(self._report or self._cpu_report).ram_total,
+            models_dir=self._models_dir(),
         )
 
     def _enqueue(self, action: Callable[[], None]) -> None:
@@ -1166,6 +1196,7 @@ class ConsoleBridge(QObject):
             return
         self._set_busy(busy=True)
         self._inflight = _LoadJob(request, key)
+        self._gate_failure = None  # this load's gate hashes again
         self._set_load_phase("building")
         self._unload()  # two models never coexist (a reload would run out of VRAM)
         self._set_status("Reloading…" if request.trigger == "graphics" else "Loading model…", "ok")
@@ -1178,13 +1209,27 @@ class ConsoleBridge(QObject):
     def _load_job_worker(
         self, record: ModelRecord, snapshot: _LoadSnapshot, post: Callable[[_LoadPost], None]
     ) -> _JobResult:
-        """Size the context, plan the device and build, off the GUI thread.
+        """Gate the file, size the context, plan the device and build, off the GUI thread.
 
-        A failure comes back as its ``LoadError``. Each plan built, the CPU
-        fallback's too, posts ``building`` and checks the free memory first.
-        A machine report the job had to read itself comes back with the result,
-        so the bridge shows the counts the plan was made from.
+        The gate hashes a catalog file that was never checked, once, and lets
+        only a verified catalog file or a local one through. A failure comes
+        back as its ``LoadError``. Each plan built, the CPU fallback's too,
+        posts ``building`` and checks the free memory first. A machine report
+        the job had to read itself comes back with the result, so the bridge
+        shows the counts the plan was made from.
         """
+        try:
+            status = load_gate(
+                record.config,
+                record.path,
+                snapshot.models_dir,
+                on_verifying=lambda: post(_GateHash()),
+                on_progress=lambda progress: post(_GateHash(progress)),
+            )
+        except OSError as exc:  # no sidecar was written; the file stays unchecked
+            return _JobResult(("load-failed", str(exc)), None, unhashed=True)
+        if status not in LOADABLE_STATUSES:
+            return _JobResult(("load-failed", status), None, unhashed=status == "unchecked")
         facts = record.facts
         if facts is None:
             return _JobResult(("refused", record.refusal or "model file missing"), None)
@@ -1233,12 +1278,21 @@ class ConsoleBridge(QObject):
         return _JobResult(loaded, read)
 
     def _on_load_post(self, post: object) -> None:
-        """Show a phase the running load reached, or report its memory warning."""
+        """Show a phase the running load reached, its gate's hash, or its memory warning."""
         if isinstance(post, _RamLow):
             self._post_issue(
                 "ram-low",
                 {"need_bytes": post.need_bytes, "available_bytes": post.available_bytes},
             )
+        elif isinstance(post, _GateHash):
+            info = self._download_info.copy()
+            info["state"] = "verifying"
+            progress = post.progress or TransferProgress(0, int(info["bytesTotal"]), 0.0, None)
+            info["bytesDone"] = float(progress.bytes_done)
+            info["bytesTotal"] = float(progress.bytes_total)
+            info["rate"] = progress.rate
+            info["etaSeconds"] = -1.0 if progress.eta_seconds is None else progress.eta_seconds
+            self._set_download_info(info)
         else:
             self._set_load_phase(cast("LoadPhase", post))
 
@@ -1262,6 +1316,8 @@ class ConsoleBridge(QObject):
             self._persist_active_model(job.request.record)
         self._failed_key = None if error is None else job.request.record.key
         self._set_load_error(error)
+        self._gate_failure = ("source", _error_text("source", "gate")) if done.unhashed else None
+        self._refresh_download_info()  # the gate may have hashed the file
         self._set_load_phase("idle")
         self.computeChanged.emit()
         request = job.request

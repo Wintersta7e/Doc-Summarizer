@@ -20,8 +20,9 @@ from docsummarizer.model_manager import summarizer_factory
 from docsummarizer.paths import app_data_dir
 from docsummarizer.settings import load_settings
 from docsummarizer.ui.bridge import ConsoleBridge, SummaryEngine
+from tests.acquisition_support import install_verified
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
-from tests.gguf_writer import install_model
+from tests.gguf_writer import write_model_gguf
 from tests.test_hardware import indexed_card
 from tests.test_load_entry import (
     _GIB,
@@ -42,6 +43,9 @@ if TYPE_CHECKING:
     from docsummarizer.hardware import ComputePlan
     from docsummarizer.model_manager import ModelRecord
     from tests.fake_llama import FakeLlamaPackage
+
+# Every load passes the gate: the default model is a verified few-byte twin.
+pytestmark = pytest.mark.usefixtures("models_root")
 
 _LOG = logging.getLogger(__name__)
 
@@ -64,7 +68,9 @@ def _thread_sets(events: list[tuple[object, ...]]) -> list[tuple[object, ...]]:
 
 def _open(bridge: ConsoleBridge, tmp_path: Path) -> None:
     """Load a model and a document; the load reads the machine itself."""
-    bridge.request_load(make_record(tmp_path / "m.gguf", make_facts()), "acquired")
+    bridge.request_load(
+        make_record(write_model_gguf(tmp_path / "m.gguf"), make_facts()), "acquired"
+    )
     _settle(bridge, LOAD_WAIT_MS)
     doc = tmp_path / "d.txt"
     _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
@@ -152,7 +158,7 @@ def test_threads_changed_during_load_apply_on_publish() -> None:
         return fake
 
     bridge = ConsoleBridge(summarizer_factory=factory, synchronous=True)
-    _ = install_model()
+    _ = install_verified()
     bridge.checkModel()
     assert fake.threads == [plans[0].n_threads - 1]
 

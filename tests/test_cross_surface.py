@@ -34,6 +34,7 @@ from docsummarizer.model_manager import (
 )
 from docsummarizer.provenance import SourceSpan
 from docsummarizer.ui.bridge import ConsoleBridge
+from tests.acquisition_support import install_verified
 from tests.gguf_writer import install_model
 from tests.pipeline_fakes import (
     DETAILED_CT_REPLY,
@@ -51,6 +52,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from tests.pipeline_fakes import Respond
+
+# The bridge's load passes the gate: the default model is a verified few-byte twin.
+pytestmark = pytest.mark.usefixtures("models_root")
 
 _LOG = logging.getLogger(__name__)
 _N_CTX = 4096
@@ -169,7 +173,7 @@ def _respond(summary_type: str) -> Respond:
 
 
 def _bridge(engine: object) -> ConsoleBridge:
-    _ = install_model()
+    _ = install_verified()
     bridge = ConsoleBridge(
         summarizer_factory=lambda _record, _plan, _n_ctx: cast("_Fixed", engine),
         synchronous=True,

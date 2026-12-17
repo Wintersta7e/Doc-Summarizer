@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     from docsummarizer.hardware import ComputePlan, GpuDevice, HardwareReport, PlanReason
     from docsummarizer.model_manager import ModelRecord, StructuredSummary, SummaryProgress
 
+# Every load passes the gate: the default model is a verified few-byte twin.
+pytestmark = pytest.mark.usefixtures("models_root")
+
 _LOG = logging.getLogger(__name__)
 _FATAL = "llama_decode returned -3"
 _Issues = list[tuple[str, dict[str, object]]]

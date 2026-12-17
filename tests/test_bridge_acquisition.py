@@ -8,19 +8,23 @@ kilobytes, so a verified, missing or retired file costs nothing to set up.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
+import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import pytest
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtTest import QSignalSpy
 
-from docsummarizer import native
-from docsummarizer.acquisition import DISK_HEADROOM_BYTES, ERROR_KINDS
+from docsummarizer import acquisition, native
+from docsummarizer.acquisition import DISK_HEADROOM_BYTES, ERROR_KINDS, read_sidecar
 from docsummarizer.model_manager import DEFAULT_MODEL_ID
 from docsummarizer.settings import settings_path
 from docsummarizer.ui import bridge as bridge_mod
+from tests.acquisition_fakes import refuse_connections, snapshot
 from tests.acquisition_support import ModelsRoot, make_bridge, model_entry
 from tests.gguf_writer import write_model_gguf
 from tests.test_load_entry import _Factory
@@ -30,6 +34,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from types import ModuleType
 
+    from docsummarizer.acquisition import FileStatus, TransferProgress
     from docsummarizer.model_manager import ModelConfig
     from docsummarizer.ui.bridge import ConsoleBridge
     from tests.fake_llama import FakeLlamaPackage
@@ -38,6 +43,11 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.usefixtures("download_state_spy")
 
 _LOG = logging.getLogger(__name__)
+
+# An async start-up gets this many event-loop spins of up to this long to load;
+# each spin ends early on the model state moving. A loaded host is slow.
+_SPINS = 65
+_SPIN_MS = 1000
 
 # Captured at import, before the shared fixture swaps it for "no runtime".
 _REAL_CHAT_FORMAT = bridge_mod._chat_format
@@ -438,3 +448,121 @@ def test_error_copy_covers_every_kind() -> None:
     assert "3 GB" in disk
     assert "1 GB" in disk
     assert [text for text in texts if "inspect" in text.casefold()] == []
+
+
+def _spy_hashes(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Record the thread of every full hash the load gate runs."""
+    threads: list[int] = []
+    real = acquisition.verify
+
+    def verify(
+        entry: ModelConfig,
+        path: Path,
+        models_dir: Path,
+        *,
+        on_progress: Callable[[TransferProgress], None] | None = None,
+    ) -> FileStatus:
+        threads.append(threading.get_ident())
+        return real(entry, path, models_dir, on_progress=on_progress)
+
+    monkeypatch.setattr(acquisition, "verify", verify)
+    return threads
+
+
+def _wait_for_model(bridge: ConsoleBridge) -> None:
+    """Spin the event loop until the start-up's load has an outcome, or give up."""
+    spy = QSignalSpy(bridge.modelReadyChanged)
+    for _ in range(_SPINS):
+        if _state(bridge) in {"ready", "failed"}:
+            return
+        _ = spy.wait(_SPIN_MS)
+    pytest.fail(f"no load outcome; model state {_state(bridge)}")
+
+
+def _availability(bridge: ConsoleBridge) -> list[tuple[str, bool]]:
+    """Each published (state, allowed) pair: a download is never offered while a hash runs."""
+    seen: list[tuple[str, bool]] = []
+
+    def record() -> None:
+        info = _info(bridge)
+        seen.append((cast("str", info["state"]), cast("bool", info["allowed"])))
+
+    _ = bridge.downloadChanged.connect(record)
+    return seen
+
+
+@pytest.mark.usefixtures("qapp")
+def test_v20x_file_hashed_once(models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An upgrader's unrecorded file is hashed once, off the GUI thread, then loads.
+
+    Mutation caught: the hash moved onto the GUI thread (``checkModel``), or
+    re-run at every start-up because no record was written.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    path = models_root.write_unchecked(entry)
+    cache = models_root.path / ".cache" / "huggingface" / "download"
+    cache.mkdir(parents=True)
+    _ = (cache / f"{entry.filename}.metadata").write_text("0" * 40 + "\netag\n1.0\n")
+    _write_settings(_V20X_SETTINGS)
+    cache_before = snapshot(models_root.path / ".cache")
+    _LOG.info("read: sidecar %s", read_sidecar(path))
+    attempts = refuse_connections(monkeypatch)
+    hashes = _spy_hashes(monkeypatch)
+    factory = _Factory()
+
+    bridge = make_bridge(factory, synchronous=False)
+    seen = _availability(bridge)
+    _wait_for_model(bridge)
+    first = len(hashes)
+    again = _Factory()
+    _ = make_bridge(again)
+
+    recorded = read_sidecar(path)
+    _LOG.info(
+        "hashes %d then %d, hash threads %s (GUI %d), wrote %r, published %s",
+        first,
+        len(hashes) - first,
+        hashes,
+        threading.get_ident(),
+        recorded,
+        seen,
+    )
+    assert (first, len(hashes), factory.builds, again.builds) == (1, 1, 1, 1)
+    assert hashes[0] != threading.get_ident()
+    assert _state(bridge) == "ready"
+    assert recorded is not None
+    assert recorded.source == "existing"
+    assert ("verifying", False) in seen
+    assert ("verifying", True) not in seen
+    assert attempts == []
+    assert snapshot(models_root.path / ".cache") == cache_before
+
+
+@pytest.mark.usefixtures("qapp")
+def test_interrupted_gate_hash_writes_no_sidecar(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hash the disk interrupts records nothing, builds nothing and says it failed.
+
+    Mutation caught: an unreadable file left showing a hash that never comes.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    path = models_root.write_unchecked(entry)
+
+    def unreadable(*_args: object, **_kwargs: object) -> str:
+        raise OSError(errno.EIO, "read failed")
+
+    monkeypatch.setattr(acquisition, "_hash_file", unreadable)
+    factory = _Factory()
+
+    bridge = make_bridge(factory)
+
+    info = _info(bridge)
+    _LOG.info("builds %d, sidecar %r, map %r", factory.builds, read_sidecar(path), info)
+    assert read_sidecar(path) is None
+    assert factory.builds == 0
+    assert (info["state"], info["errorKind"], _state(bridge)) == ("failed", "source", "failed")
+    assert bridge.load_error is not None
+    assert bridge.load_error[0] == "load-failed"
