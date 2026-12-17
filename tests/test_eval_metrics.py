@@ -1053,3 +1053,15 @@ def test_m3a_is_hard_and_m3b_reports() -> None:
     assert (cell.p_b, cell.n_b, cell.p_c, cell.n_c) == (1.0, 1, 0.0, 1)
     assert "M3b" not in metrics.HARD_METRICS
     assert "M3b" not in metrics.PROPORTION_METRICS
+
+
+def test_m12d_is_hard() -> None:
+    """M12d gates as a check's exit code, never as a case run's verdict row.
+
+    Catches M12d added to the case-run table, where no case run carries it and
+    every comparison would fail on the missing name.
+    """
+    _LOG.info("hard checks: %s, hard metrics: %s", metrics.HARD_CHECKS, metrics.HARD_METRICS)
+    assert "M12d" in metrics.HARD_CHECKS
+    assert "M12d" not in metrics.HARD_METRICS
+    assert "M12d" not in metrics.PROPORTION_METRICS

@@ -41,7 +41,14 @@ from docsummarizer.model_manager import (
 )
 from eval import cases, metrics, run
 from tests import render_fakes
-from tests.fake_llama import make_facts, shell
+from tests.fake_llama import (
+    FakeHandler,
+    FakeLlama,
+    FakeLlamaPackage,
+    chat_handler_from,
+    make_facts,
+    shell,
+)
 from tests.gguf_writer import write_model_gguf
 from tests.test_gguf import _qwen35_hybrid
 
@@ -56,6 +63,7 @@ if TYPE_CHECKING:
         CreateChatCompletionStreamResponse,
         ModelRecord,
     )
+    from docsummarizer.non_thinking import Formatter
 
     # A fake's answer to the messages and options of one completion.
     _Respond: TypeAlias = Callable[[Sequence[Mapping[str, str]], Mapping[str, object]], str]
@@ -78,10 +86,15 @@ def _fresh_native() -> Iterator[None]:
 
 
 def _fake_llama(
-    monkeypatch: pytest.MonkeyPatch, chat_format: object = render_fakes
+    monkeypatch: pytest.MonkeyPatch,
+    chat_format: object = render_fakes,
+    package: types.ModuleType | None = None,
 ) -> types.ModuleType:
-    """A ``llama_cpp`` the app's selector loads as installed, with what the runner reads of it."""
-    pkg = types.ModuleType("llama_cpp")
+    """A ``llama_cpp`` the app's selector loads as installed, with what the runner reads of it.
+
+    ``package`` is the module to dress as installed; a bare module by default.
+    """
+    pkg = types.ModuleType("llama_cpp") if package is None else package
     pkg.__spec__ = importlib.util.spec_from_loader("llama_cpp", loader=None)
     pkg.__file__ = str(Path("fake-site", "llama_cpp", "__init__.py"))
     monkeypatch.setattr(pkg, "__version__", "0.3.35", raising=False)
@@ -2891,3 +2904,171 @@ def test_checks_inspect_unreadable_file(tmp_path: Path, capsys: pytest.CaptureFi
     code, out = _checked(tmp_path, capsys, "--checks", "inspect", "--model", str(model))
     assert code == 1
     assert out.startswith("failure: cannot read locked.gguf: ")
+
+
+class _CheckedPackage(FakeLlamaPackage):
+    """A ``llama_cpp`` whose ``Llama`` answers like ``_EvalLLM`` and reports blocking usage."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.respond: _Respond = _default_respond
+        self.finish: _Respond = _stopped
+        self.extra_prompt_tokens: int = 0
+
+    @override
+    def _llama(self, **options: object) -> FakeLlama:
+        model = _CheckedLlama(self, **options)
+        self.models.append(model)
+        return model
+
+
+class _CheckedLlama(FakeLlama):
+    """A built model: its usage counts the prompt its chat handler renders, as served."""
+
+    def __init__(self, package: _CheckedPackage, **options: object) -> None:
+        super().__init__(package, **options)
+        self.package: _CheckedPackage = package
+
+    @override
+    def create_chat_completion(
+        self, *, messages: Sequence[Mapping[str, str]], stream: bool = False, **_options: object
+    ) -> object:
+        assert not stream
+        handler = cast("FakeHandler", self.chat_handler)
+        rendered = cast("Formatter", handler.formatter)(messages=messages).prompt
+        prompt = len(self.tokenize(rendered.encode("utf-8"), add_bos=False, special=True))
+        response = _completion(
+            self.package.respond(messages, _options), self.package.finish(messages, _options)
+        )
+        prompt += self.package.extra_prompt_tokens
+        response["usage"] = {
+            "prompt_tokens": prompt,
+            "completion_tokens": 1,
+            "total_tokens": prompt + 1,
+        }
+        return response
+
+
+def _model_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, template: str = "shape:ok"
+) -> tuple[_CheckedPackage, Path]:
+    """The app's real load path on a fake package and an eight-CPU machine; a model file."""
+    pkg = _CheckedPackage()
+    _ = _fake_llama(monkeypatch, package=pkg)
+    monkeypatch.setattr(
+        render_fakes, "chat_formatter_to_chat_completion_handler", chat_handler_from, raising=False
+    )
+    report = _machine()
+
+    def detect(**_options: object) -> hardware.HardwareReport:
+        return report
+
+    monkeypatch.setattr(hardware, "detect_hardware", detect)
+    monkeypatch.setattr(hardware, "_ram_available", lambda: report.ram_available)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    return pkg, write_model_gguf(tmp_path / "model.gguf", chat_template=template)
+
+
+def _reasoning_prose(messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]) -> str:
+    if "response_format" in kwargs:
+        return _default_respond(messages, kwargs)
+    return f"<think>x</think>{_PROSE}"
+
+
+def _json_cut(_messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]) -> str:
+    return "length" if "response_format" in kwargs else "stop"
+
+
+def test_checks_model_gates_markers_and_length(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Item (b) fails on a reasoning tag in a raw completion and on a call cut at its budget.
+
+    Catches a check that reads the cleaned summary, where the app has already
+    stripped the tags, instead of each raw completion and how it ended.
+    """
+    pkg, model = _model_check(monkeypatch, tmp_path)
+    argv = ("--checks", "model", "--model", str(model))
+    code, out = _checked(tmp_path, capsys, *argv)
+    assert code == 0
+    assert "model: items run 3 (render, (b), (d)), failed none" in out
+    assert "model (b) brief call 0 (B1) head: " in out
+    for summary_type in SUMMARY_TYPES:
+        assert f"model (b) {summary_type}: " in out
+    assert len(pkg.models) == 1
+
+    pkg.respond = _reasoning_prose
+    code, out = _checked(tmp_path, capsys, *argv)
+    assert code == 1
+    assert "model (b): fail brief call 0 (B1): holds <think>" in out
+    assert "model (b): fail brief call 0 (B1): holds </think>" in out
+    assert "failed (b)" in out
+
+    pkg.respond, pkg.finish = _default_respond, _json_cut
+    code, out = _checked(tmp_path, capsys, *argv)
+    assert code == 1
+    assert re.search(r"model \(b\): fail detailed call \d+ \(\w+\): finish_reason length", out)
+    assert "failed (b)" in out
+
+
+def test_checks_model_refusal_constructs_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A template that leaves reasoning open is refused by the app's load before any model is built.
+
+    Catches a load path that constructs the model before its render check
+    (constructions 1).
+    """
+    pkg, model = _model_check(monkeypatch, tmp_path, "shape:open-after-kwarg")
+    code, out = _checked(tmp_path, capsys, "--checks", "model", "--model", str(model))
+    assert code == 0
+    assert "render: refused opens_reasoning" in out
+    assert "model (c): constructions 0" in out
+    assert "model: items run 2 (render, (c)), failed none" in out
+    assert pkg.models == []
+
+
+def test_checks_model_prompt_tokens_match_the_render(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Catches a handler that serves a prompt other than the forced render: one token more."""
+    pkg, model = _model_check(monkeypatch, tmp_path)
+    pkg.extra_prompt_tokens = 1
+    code, out = _checked(tmp_path, capsys, "--checks", "model", "--model", str(model))
+    assert code == 1
+    assert re.search(r"model \(d\): fail prompt_tokens (\d+), the forced render holds \d+", out)
+    assert "failed (d)" in out
+
+
+def test_checks_model_e3_prints_but_never_gates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unforced tail left open prints; only the default model's item (a) gates on it.
+
+    Catches E3 turned into a gate, and item (a) gating a model that is not the
+    default.
+    """
+    _, model = _model_check(monkeypatch, tmp_path, "shape:kwarg-gated")
+    argv = ("--checks", "model", "--model", str(model))
+    code, out = _checked(tmp_path, capsys, *argv)
+    assert code == 0
+    assert "E3 unforced tail: " in out
+    assert "E3 ends inside an open reasoning block: yes" in out
+    assert "model (a): forced and unforced renders differ at char " in out
+    assert "(printed only: not the default model)" in out
+
+    sha256 = hashlib.sha256(model.read_bytes()).hexdigest()
+    default = dataclasses.replace(model_manager.DEFAULT_MODEL, sha256=sha256)
+    monkeypatch.setattr(model_manager, "DEFAULT_MODEL", default)
+    code, out = _checked(tmp_path, capsys, *argv)
+    assert code == 1
+    assert "model (a): fail forced and unforced renders differ at char " in out
+    assert "failed (a)" in out
+
+
+def test_checks_model_without_a_model_runs_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out = _checked(tmp_path, capsys, "--checks", "model")
+    assert code == 2
+    assert "model: items run 0 (none), failed none" in out

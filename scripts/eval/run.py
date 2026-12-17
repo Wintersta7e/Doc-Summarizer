@@ -68,7 +68,7 @@ if TYPE_CHECKING:
         _Request,
     )
     from docsummarizer.native import NativeSelection
-    from docsummarizer.non_thinking import ChatFormatModule
+    from docsummarizer.non_thinking import ChatFormatModule, ChatPrompt, Formatter
     from eval.cases import Case
     from eval.metrics import CaseScore, M11Run, Target
 
@@ -1882,7 +1882,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--checks",
         metavar="LIST",
         help=(
-            "comma-separated checks to run: runstats, budgets, inspect; re-run inspect"
+            "comma-separated checks to run: runstats, budgets, inspect, model; re-run inspect"
             " on each model file when an architecture is added and after every"
             " llama-cpp-python version change"
         ),
@@ -3751,10 +3751,336 @@ def check_inspect(args: EvalArgs) -> int:
     return 1 if problems or refused else 0
 
 
+# --------------------------------------------------------------------------- #
+# --checks model: whether a model file serves summaries with its reasoning off
+# --------------------------------------------------------------------------- #
+
+# The conversation items E3, (a) and (d) lay out: fixed check text.
+_MODEL_TURNS: tuple[dict[str, str], ...] = (
+    {"role": "system", "content": "You write short, plain summaries. Answer in English."},
+    {
+        "role": "user",
+        "content": "Summarize this text in two sentences.\n\n" + CHECK_TEXT.split("\n\n", 1)[0],
+    },
+)
+_SHOWN_CHARS = 200  # the render tail and each prose head printed for a reader
+_GREEDY_TOKENS = 64  # item (a)'s fixed completion length
+_REASONING_TAGS = ("<think>", "</think>")
+
+
+class _HandlerBuilder(Protocol):
+    """``llama_cpp.llama_chat_format``'s builder of the handler ``Llama`` renders through."""
+
+    def chat_formatter_to_chat_completion_handler(self, formatter: _Unforced, /) -> object:
+        """The chat handler serving ``formatter``."""
+        ...
+
+
+class _HandledModel(Protocol):
+    """The loaded ``llama_cpp.Llama``: its chat handler, tokenizer and blocking completion."""
+
+    chat_handler: object
+
+    def tokenize(self, text: bytes, *, add_bos: bool = True, special: bool = False) -> list[int]:
+        """Tokens of ``text``."""
+        ...
+
+    def reset(self) -> None:
+        """Clear the context state."""
+        ...
+
+    def create_chat_completion(
+        self, *, messages: Sequence[Mapping[str, str]], **kwargs: object
+    ) -> CreateChatCompletionResponse:
+        """One blocking completion through ``chat_handler``."""
+        ...
+
+
+class _Items:
+    """The items ``--checks model`` ran, and the ones that failed."""
+
+    def __init__(self) -> None:
+        self.run: list[str] = []
+        self.failed: list[str] = []
+
+    def record(self, name: str, failures: Sequence[str]) -> None:
+        """Print an item's failures, or its pass."""
+        self.run.append(name)
+        for reason in failures:
+            print(f"model {name}: fail {reason}")
+        if failures:
+            self.failed.append(name)
+        else:
+            print(f"model {name}: pass")
+
+    def exit_code(self) -> int:
+        """2 when no item ran; 1 when one failed and M12d is a hard check; else 0."""
+        from eval import metrics
+
+        print(
+            f"model: items run {len(self.run)} ({', '.join(self.run) or 'none'}),"
+            f" failed {', '.join(self.failed) or 'none'}"
+        )
+        if not self.run:
+            return 2
+        return 1 if self.failed and "M12d" in metrics.HARD_CHECKS else 0
+
+
+def _first_difference(a: str, b: str) -> int:
+    """The index of the first char where ``a`` and ``b`` differ."""
+    pairs = enumerate(zip(a, b, strict=False))
+    return next((index for index, (x, y) in pairs if x != y), min(len(a), len(b)))
+
+
+class _Unforced:
+    """The file's template as the library builds it: no kwarg forces its reasoning off.
+
+    A system turn is folded into the user turn as the served formatter folds
+    it, so both lay out the same conversation.
+    """
+
+    def __init__(self, facts: GgufFacts, chat_format: ChatFormatModule, *, fold: bool) -> None:
+        from docsummarizer.gguf import IncompatibleModelError
+
+        if facts.chat_template is None:
+            reason = "no_chat_template"
+            raise IncompatibleModelError(reason)
+        stop = None if facts.eos_token_id is None else [facts.eos_token_id]
+        self.base: Formatter = chat_format.Jinja2ChatFormatter(
+            template=facts.chat_template,
+            eos_token=facts.eos_token,
+            bos_token=facts.bos_token,
+            stop_token_ids=stop,
+        )
+        self.fold: bool = fold
+
+    def __call__(self, *, messages: Sequence[Mapping[str, object]], **kwargs: object) -> ChatPrompt:
+        """Lay out ``messages``, folded when the served formatter folds them; keywords as given."""
+        from docsummarizer.non_thinking import _fold_system_turn
+
+        return self.base(messages=_fold_system_turn(messages) if self.fold else messages, **kwargs)
+
+    def render(self) -> str:
+        """The check turns as the unforced template lays them out."""
+        return self(messages=_MODEL_TURNS).prompt
+
+
+def _print_e3(facts: GgufFacts, chat_format: ChatFormatModule) -> None:
+    """E3's record, never a gate: the unforced render's tail, and whether reasoning is left open."""
+    from docsummarizer.non_thinking import _REASONING_PAIRS, _left_open
+
+    if facts.chat_template is None:
+        print("E3: no chat template")
+        return
+    try:
+        prompt = _Unforced(facts, chat_format, fold=False).render()
+    except Exception as error:
+        print(f"E3: the unforced render raised {type(error).__name__}")
+        return
+    user = _MODEL_TURNS[-1]["content"]
+    tail = prompt[prompt.rfind(user) + len(user) :] if user in prompt else prompt
+    left_open = any(_left_open(tail, opener, closer) for opener, closer in _REASONING_PAIRS)
+    print(f"E3 unforced tail: {prompt[-_SHOWN_CHARS:]!r}")
+    print(f"E3 ends inside an open reasoning block: {'yes' if left_open else 'no'}")
+
+
+def _refusal_failures(build: ModelBuild, module: ModuleType, reason: str) -> list[str]:
+    """Item (c): the app's load refuses with ``reason`` and constructs no ``Llama``.
+
+    The ``Llama`` of the package the app loads is wrapped for the load, so a
+    construction anywhere on its path is counted.
+    """
+    from docsummarizer.gguf import IncompatibleModelError
+
+    original = cast("_LlamaModule", cast("object", module)).Llama
+    constructed: list[dict[str, object]] = []
+
+    def counted(*args: object, **options: object) -> object:
+        constructed.append(options)
+        return original(*args, **options)
+
+    vars(module)["Llama"] = counted
+    refused: str | None = None
+    try:
+        model = build_summarizer(build)
+    except IncompatibleModelError as error:
+        refused = error.reason
+    else:
+        model.loaded.summarizer.close()
+    finally:
+        vars(module)["Llama"] = original
+    print(f"model (c): constructions {len(constructed)}")
+    failures: list[str] = []
+    if refused != reason:
+        failures.append(f"the app's load refused {refused or 'nothing'}, expected {reason}")
+    if constructed:
+        failures.append(f"constructions {len(constructed)}, expected 0")
+    return failures
+
+
+def _greedy(model: _HandledModel, handler: object) -> str:
+    """Greedy output of the check turns through ``handler``, from a cleared context."""
+    installed = model.chat_handler
+    model.chat_handler = handler
+    try:
+        model.reset()
+        response = model.create_chat_completion(
+            messages=_MODEL_TURNS, temperature=0.0, max_tokens=_GREEDY_TOKENS, seed=0
+        )
+    finally:
+        model.chat_handler = installed
+    return str(response["choices"][0]["message"].get("content") or "")
+
+
+def _same_output(
+    model: _HandledModel, forced: Formatter, unforced: _Unforced, handler_for: _HandlerBuilder
+) -> list[str]:
+    """Item (a): forced and unforced renders, and greedy output through each handler, agree."""
+    failures: list[str] = []
+    forced_text = forced(messages=_MODEL_TURNS).prompt
+    unforced_text = unforced.render()
+    if forced_text != unforced_text:
+        at = _first_difference(forced_text, unforced_text)
+        failures.append(f"forced and unforced renders differ at char {at}")
+    installed = _greedy(model, model.chat_handler)
+    plain = _greedy(model, handler_for.chat_formatter_to_chat_completion_handler(unforced))
+    if installed != plain:
+        at = _first_difference(installed, plain)
+        failures.append(f"greedy outputs of the two handlers differ at char {at}")
+    return failures
+
+
+def _call_failures(label: str, call: CallRecord) -> list[str]:
+    """One raw completion of item (b): non-empty, untagged, stopped, and parsed when JSON.
+
+    A prose call's head is printed for a reader: reasoning written without
+    tags carries no marker a check could match.
+    """
+    from eval import metrics
+
+    failures = [f"{label}: empty"] if not call.content else []
+    failures.extend(f"{label}: holds {tag}" for tag in _REASONING_TAGS if tag in call.content)
+    if call.finish_reason != "stop":
+        failures.append(f"{label}: finish_reason {call.finish_reason}")
+    form = _object_dict(call.kwargs.get("response_format"))
+    if form is None or form.get("type") != "json_object":
+        print(f"model (b) {label} head: {call.content[:_SHOWN_CHARS]!r}")
+    elif not metrics.m5_call(call.content, call.finish_reason, None).parsed:
+        failures.append(f"{label}: JSON does not parse")
+    return failures
+
+
+def _raw_call_failures(summarizer: Summarizer) -> list[str]:
+    """Item (b): every summary type of the check text through the app's entry point."""
+    from docsummarizer.model_manager import SUMMARY_TYPES
+
+    capture = capture_calls(summarizer)
+    failures: list[str] = []
+    for summary_type in SUMMARY_TYPES:
+        capture.calls, capture.steps = [], []
+        with stepping(summarizer, capture.steps):
+            try:
+                _ = summarizer.summarize_structured(CHECK_TEXT, summary_type)
+            except Exception as error:
+                failures.append(f"{summary_type}: the request raised {type(error).__name__}")
+        for call in capture.calls:
+            label = f"{summary_type} call {call.seq} ({call.step or 'no step'})"
+            failures.extend(_call_failures(label, call))
+        print(f"model (b) {summary_type}: {len(capture.calls)} calls")
+    return failures
+
+
+def _prompt_token_failures(
+    model: _HandledModel, forced: Formatter, unforced: _Unforced
+) -> list[str]:
+    """Item (d): a blocking call's ``prompt_tokens`` is the forced render, tokenized as served.
+
+    The handler tokenizes the render with special tokens parsed, adding a BOS
+    only when the render did not add its own.
+    """
+    rendered = forced(messages=_MODEL_TURNS)
+    add_bos = not cast("bool", getattr(rendered, "added_special", True))
+
+    def count(prompt: str) -> int:
+        return len(model.tokenize(prompt.encode("utf-8"), add_bos=add_bos, special=True))
+
+    tokens = count(rendered.prompt)
+    model.reset()
+    response = model.create_chat_completion(messages=_MODEL_TURNS, temperature=0.0, max_tokens=1)
+    usage = response.get("usage")
+    got = None if usage is None else usage["prompt_tokens"]
+    unforced_tokens = count(unforced.render())
+    print(
+        f"model (d): usage prompt_tokens {got}, forced render {tokens} tokens,"
+        f" unforced render {unforced_tokens} tokens"
+    )
+    return [] if got == tokens else [f"prompt_tokens {got}, the forced render holds {tokens}"]
+
+
+def check_model(args: EvalArgs) -> int:
+    """M12d: whether the model file serves every summary type with its reasoning off.
+
+    E3's record prints only. The render check's refusal makes the app's
+    refusal the whole check (item c); a model that renders is built through
+    the app's load and judged on its raw completions: the forced and unforced
+    renders and greedy outputs on the default model (a), every summary type's
+    calls (b), and the prompt the handler counts (d).
+    """
+    from docsummarizer.gguf import IncompatibleModelError, inspect_gguf
+    from docsummarizer.model_manager import DEFAULT_MODEL
+    from docsummarizer.non_thinking import build_chat_formatter, check_render
+
+    items = _Items()
+    if args.model is None or not args.model.is_file():
+        print("model: needs --model <gguf>")
+        return items.exit_code()
+    try:
+        facts = inspect_gguf(args.model)
+    except IncompatibleModelError as error:
+        print(f"refused: {error.reason}")
+        return items.exit_code()
+    module = _llama(args)
+    chat_format = cast(
+        "ChatFormatModule", cast("_LlamaModule", cast("object", module)).llama_chat_format
+    )
+    sha256 = _file_sha256(args.model)
+    build = ModelBuild(args.model, sha256, args.n_ctx, args.threads, args.n_gpu_layers)
+    _print_e3(facts, chat_format)
+    try:
+        verdict = check_render(facts, chat_format=chat_format)
+    except IncompatibleModelError as error:
+        print(f"render: refused {error.reason}")
+        items.record("render", [])
+        items.record("(c)", _refusal_failures(build, module, error.reason))
+        return items.exit_code()
+    print(f"render: {verdict}")
+    items.record("render", [])
+    merge = verdict == "merge_system"
+    forced = build_chat_formatter(facts, merge_system=merge, chat_format=chat_format)
+    unforced = _Unforced(facts, chat_format, fold=merge)
+    summarizer = build_summarizer(build).loaded.summarizer
+    try:
+        model = cast("_HandledModel", cast("object", summarizer.llm))
+        builder = cast("_HandlerBuilder", cast("object", chat_format))
+        same = _same_output(model, forced, unforced, builder)
+        if sha256 == DEFAULT_MODEL.sha256:
+            items.record("(a)", same)
+        else:
+            for reason in same or ["renders and greedy outputs agree"]:
+                print(f"model (a): {reason} (printed only: not the default model)")
+        tokens = _prompt_token_failures(model, forced, unforced)
+        items.record("(b)", _raw_call_failures(summarizer))
+        items.record("(d)", tokens)
+    finally:
+        summarizer.close()
+    return items.exit_code()
+
+
 CHECKS: dict[str, Callable[[EvalArgs], int]] = {
     "runstats": check_runstats,
     "budgets": check_prompt_budgets,
     "inspect": check_inspect,
+    "model": check_model,
 }
 
 

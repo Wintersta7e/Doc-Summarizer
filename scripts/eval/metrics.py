@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
     from py3langid.langid import LanguageIdentifier
 
-METRIC_VERSION: int = 5
+METRIC_VERSION: int = 6
 
 # Each output language a run can name, mapped to the classifier's code. The
 # names are the GUI picker's, plus Traditional Chinese.
@@ -975,6 +975,9 @@ HARD_METRICS = ("M1", "M2", "M3a", "M4", "M8", "M10", "M12a")
 PROPORTION_METRICS = ("M5", "M6", "M7", "M10range", "M10target")
 # Printed beside the others in every verdict, never gating.
 REPORT_METRICS = ("M3b",)
+# Hard, but scored by a check, never by a case run: any failure is a regression.
+# M12d: the model's raw completions with its reasoning off (`--checks model`).
+HARD_CHECKS = ("M12d",)
 
 
 def noise_delta(p_b: float, n_b: int, p_c: float, n_c: int, floor: float) -> float:
