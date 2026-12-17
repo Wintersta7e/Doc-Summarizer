@@ -167,6 +167,7 @@ ban-relative-imports = "all"
 # Optional, heavy or platform-only modules: imported inside the function that
 # needs them, so a module-level import is an error and the lazy one is allowed.
 banned-module-level-imports = [
+    "_winapi",
     "docx",
     "llama_cpp",
     "psutil",

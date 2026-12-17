@@ -8,6 +8,9 @@ import ctypes
 import dataclasses
 import logging
 import multiprocessing
+import multiprocessing.context
+import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -450,6 +453,39 @@ def test_render_child_judges_rows_until_none(
     assert cast("object", parent.recv()) == ("ready", 8)
     assert cast("object", parent.recv()) == "ok"
     assert not parent.poll()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="there a console's Ctrl-C is no signal")
+@pytest.mark.parametrize("when", ["starting", "rendering"])
+def test_render_process_ignores_ctrl_c_all_its_life(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    when: str,
+) -> None:
+    """A terminal's Ctrl-C reaches the render process too; its verdict and its silence hold.
+
+    Catches a process that takes the Ctrl-C while its interpreter starts or
+    while it renders: it prints a traceback and dies, and a sound template
+    reads as broken.
+    """
+    template = "shape:ok"
+    if when == "starting":
+        start = multiprocessing.context.SpawnProcess.start
+
+        def start_then_ctrl_c(process: multiprocessing.context.SpawnProcess) -> None:
+            start(process)
+            os.kill(cast("int", process.pid), signal.SIGINT)
+
+        monkeypatch.setattr(multiprocessing.context.SpawnProcess, "start", start_then_ctrl_c)
+    else:
+        template = "shape:ctrl-c"
+    facts = _facts(tmp_path / "m.gguf", chat_template=template)
+    outcomes = check_renders([facts], chat_format=render_fakes)
+    err = capfd.readouterr().err
+    _LOG.info("stderr=%r", err)
+    assert outcomes == ["ok"]
+    assert "Traceback" not in err
 
 
 @final

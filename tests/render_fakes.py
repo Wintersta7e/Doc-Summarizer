@@ -11,6 +11,7 @@ it wherever the real library would go.
 from __future__ import annotations
 
 import os
+import signal
 from typing import TYPE_CHECKING, NamedTuple, NoReturn
 
 if TYPE_CHECKING:
@@ -55,6 +56,11 @@ def _spin() -> NoReturn:
 def _exit_process() -> NoReturn:
     """Work that ends the rendering process."""
     os._exit(3)
+
+
+def _ctrl_c() -> None:
+    """Work that gets a Ctrl-C, as a terminal's reaches every process in its group."""
+    signal.raise_signal(signal.SIGINT)
 
 
 class Prompt(NamedTuple):
@@ -105,6 +111,7 @@ SHAPES: dict[str, Shape] = {
     "shape:alloc-small": Shape(_CLOSED, _CLOSED, then=_allocate(1 << 20)),
     "shape:loop": Shape(_CLOSED, _CLOSED, then=_spin),
     "shape:exit": Shape(_CLOSED, _CLOSED, then=_exit_process),
+    "shape:ctrl-c": Shape(_CLOSED, _CLOSED, then=_ctrl_c),
 }
 # The other reasoning markers, one open and one closed shape each.
 for _name, (_opener, _closer) in {

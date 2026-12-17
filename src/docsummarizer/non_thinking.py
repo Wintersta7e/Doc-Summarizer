@@ -27,18 +27,25 @@ import contextlib
 import ctypes
 import importlib
 import multiprocessing
+import signal
 import sys
-from typing import TYPE_CHECKING, Literal, Protocol, cast, final
+import threading
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, cast, final
 
 from docsummarizer.gguf import N_CTX_FLOOR, IncompatibleModelError
 from docsummarizer.logger import log_info, log_warning
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Generator, Mapping, Sequence
     from multiprocessing.connection import Connection, PipeConnection
     from multiprocessing.process import BaseProcess
 
     from docsummarizer.gguf import GgufFacts
+
+    # Windows' process creation call's positional arguments.
+    _CreateProcessArgs: TypeAlias = tuple[
+        str | None, str | None, object, object, bool, int, dict[str, str], str | None, object
+    ]
 
 __all__ = [
     "N_CTX_FLOOR",
@@ -448,6 +455,49 @@ def _render_child(conn: Connection | PipeConnection, module_name: str, budget: i
         conn.send(_render_verdict(facts, module))
 
 
+# Windows' process creation flag for a new process group, which starts with Ctrl-C off.
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+# One start at a time swaps Windows' process creation call.
+_START_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _deaf_to_ctrl_c() -> Generator[None, None, None]:
+    """Processes this thread starts in the block ignore Ctrl-C all their life.
+
+    A console's Ctrl-C reaches every process attached to it, and a terminal's
+    every process in its foreground group, so a render process hit while its
+    interpreter starts prints a traceback and dies, and its template reads as
+    broken. On Windows they start in a new process group, which has Ctrl-C
+    off; elsewhere they inherit SIGINT blocked from this thread, while this
+    process's other threads still take it.
+    """
+    if sys.platform == "win32":
+        import _winapi
+
+        create = _winapi.CreateProcess
+        starter = threading.get_ident()
+
+        def create_process(*args: object) -> tuple[int, int, int, int]:
+            if threading.get_ident() == starter:
+                flags = cast("int", args[5]) | _CREATE_NEW_PROCESS_GROUP
+                args = (*args[:5], flags, *args[6:])
+            return create(*cast("_CreateProcessArgs", args))
+
+        with _START_LOCK:
+            _winapi.CreateProcess = create_process
+            try:
+                yield
+            finally:
+                _winapi.CreateProcess = create
+        return
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        yield
+    finally:
+        _ = signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
 _TIMED_OUT = "timeout"
 _EXITED = "process-exited"
 
@@ -524,7 +574,8 @@ def check_renders(
             args=(child_conn, name, RENDER_MEMORY_BUDGET_BYTES),
             daemon=True,
         )
-        process.start()
+        with _deaf_to_ctrl_c():
+            process.start()
         child_conn.close()
         try:
             _, limit = cast("tuple[str, int]", _exchange(conn, None, RENDER_START_TIMEOUT_S))
