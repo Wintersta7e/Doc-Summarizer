@@ -678,6 +678,146 @@ def test_m6_reads_result_fields_and_falls_back_to_no_points() -> None:
     assert "M6" in metrics.PROPORTION_METRICS
 
 
+def _cited(text: str, start: int) -> model_manager.SummaryPoint:
+    return model_manager.SummaryPoint(text, provenance.SourceSpan(start, start + 5, "quote", 1.0))
+
+
+def _summary(
+    summary_type: str, points: list[model_manager.SummaryPoint], parts: int
+) -> model_manager.StructuredSummary:
+    return model_manager.StructuredSummary(
+        summary_type,
+        _LEAD,
+        points,
+        None,
+        "rendered text is never scored",
+        parts_total=parts,
+        parts_failed=0 if points else parts,
+        cut_short=False,
+        degraded_reason=None if points else "all_parts",
+    )
+
+
+def _scored_multi(points: list[model_manager.SummaryPoint], parts: int) -> run.CaseMetrics:
+    case = cases.Case("en-lit-m", model_manager.SUMMARY_TYPE_DETAILED, LANGUAGE_AUTO)
+    asked = run.ScoringInput(case, "x" * 900, metrics.Target("en", None), parts)
+    return run.score_case_run(asked, _summary(case.summary_type, points, parts), [])
+
+
+def test_m8_counts_thirds_on_multi_part_json_runs() -> None:
+    """A multi-part json run's citations must reach every third of the document.
+
+    Catches thirds counted over point order instead of span positions, an
+    uncited point counted as reaching a third, a single-part run scored, and a
+    degraded run (no points) passing for want of anything to count.
+    """
+    spread = metrics.m8([10, 400, 850], 900)
+    front = metrics.m8([10, 20, 400], 900)
+    _LOG.info("spread: %s; front-loaded: %s", spread, front)
+    assert (spread.thirds, spread.deciles, spread.violation) == (3, (0, 4, 9), False)
+    assert (front.thirds, front.deciles, front.violation) == (2, (0, 4), True)
+    assert metrics.m8([899], 900).thirds == 1  # the last char stays in the last third
+
+    uncited = model_manager.SummaryPoint("An uncited point about the bakery.")
+    points = [_cited("a", 850), uncited, _cited("b", 10), _cited("c", 400)]
+    runs = {
+        "spread": _scored_multi(points, 3),
+        "front": _scored_multi([_cited("a", 10), uncited, _cited("b", 400)], 3),
+        "single": _scored_multi(points, 1),
+        "degraded": _scored_multi([], 3),
+    }
+    scored = {name: m["M8"] for name, m in runs.items() if m["M8"] is not None}
+    _LOG.info("runs scored: %s of %s: %s", len(scored), len(runs), scored)
+    assert set(scored) == {"spread", "front", "degraded"}
+    assert scored["spread"] == {"violations": 0, "thirds": 3, "deciles": [0, 4, 9], "cited": 3}
+    assert scored["front"]["violations"] == 1
+    assert scored["front"]["cited"] == 2
+    assert scored["degraded"] == {"violations": 1, "thirds": 0, "deciles": [], "cited": 0}
+    line = _case_run_line("en-lit-m/detailed/auto", runs["front"])
+    assert run._case_scores([line])[0].hard["M8"] == 1
+    assert "M8" in metrics.HARD_METRICS
+
+
+def test_m10_reads_the_production_constants(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M10's range and count are the ones the instructions are built from.
+
+    Catches a copied range or copied thresholds: patching the pipeline's own
+    constant must move the verdict.
+    """
+    three = [
+        "The bakery opens at five every morning.",
+        "Its owner heats the oven before dawn.",
+        "Children buy fresh bread after school.",
+    ]
+    assert metrics.m10_brief(three)
+    assert not metrics.m10_detailed(3, 100).over
+    assert metrics.m10_detailed(3, 100).at_target
+
+    monkeypatch.setattr(model_manager, "BRIEF_SENTENCES", (1, 1))
+
+    def two_points(_tokens: int) -> int:
+        return 2
+
+    monkeypatch.setattr(model_manager, "detailed_point_count", two_points)
+    counted = metrics.m10_detailed(3, 100)
+    _LOG.info("brief in range: %s; detailed: %s", metrics.m10_brief(three), counted)
+    assert not metrics.m10_brief(three)
+    assert counted == metrics.M10Count(points=3, target=2)
+    assert counted.over
+    assert not counted.at_target
+
+    case = cases.Case("en-lit-s", model_manager.SUMMARY_TYPE_DETAILED, LANGUAGE_AUTO)
+    asked = run.ScoringInput(case, _LEAD, metrics.Target("en", None), 1, 100)
+    points = [model_manager.SummaryPoint(text) for text in three]
+    result = _summary(case.summary_type, points, 1)
+    m10 = run.score_case_run(asked, result, [])["M10"]
+    _LOG.info("scored detailed: %s", m10)
+    assert m10 == {
+        "summary_type": case.summary_type,
+        "count": 3,
+        "target": [2],
+        "violations": 1,
+        "on_target": False,
+    }
+    unknown = run.ScoringInput(case, _LEAD, metrics.Target("en", None), 1)
+    assert run.score_case_run(unknown, result, [])["M10"] is None
+    scores = run._case_scores([_case_run_line(case.id, {"cell": list(_CELL), "M10": m10})])
+    assert scores[0].hard == {"M10": 1}
+    assert scores[0].proportion == {"M10target": (0, 1)}
+
+
+def test_m10_structured_over_cap_is_hard() -> None:
+    """A Structured section past its cap is a hard violation; at the cap it passes.
+
+    Catches the conclusions read against the section cap, or a Brief scored as
+    hard when its range is only a proportion.
+    """
+    cap = model_manager.SECTION_POINT_MAX
+    at_cap = {"PURPOSE": cap, "METHOD": 1, "CONCLUSIONS": model_manager.CONCLUSIONS_MAX}
+    over = {**at_cap, "RESULTS": cap + 1}
+    over_conclusions = {**at_cap, "CONCLUSIONS": model_manager.CONCLUSIONS_MAX + 1}
+    _LOG.info("at cap %s, over %s", at_cap, over)
+    assert not metrics.m10_structured(at_cap)
+    assert metrics.m10_structured(over)
+    assert metrics.m10_structured(over_conclusions)
+    assert "M10" in metrics.HARD_METRICS
+
+    brief = {
+        "cell": ["en", "prose", "single"],
+        "M10": {
+            "summary_type": model_manager.SUMMARY_TYPE_BRIEF,
+            "count": 7,
+            "target": list(model_manager.BRIEF_SENTENCES),
+            "violations": 0,
+            "on_target": False,
+        },
+    }
+    [score] = run._case_scores([_case_run_line("en-lit-s/brief/auto", brief)])
+    assert "M10" not in score.hard
+    assert score.proportion == {"M10range": (0, 1)}
+    assert {"M10range", "M10target"} <= set(metrics.PROPORTION_METRICS)
+
+
 _CELL = ("de", "json", "single")
 
 

@@ -3,9 +3,10 @@
 
 M1 output presence, M2 language compliance (per call and on the result), M3a
 conversational framing, M3b task-echo titles, M4 truncation, M5 JSON-call
-success, M6 degradation, M7 citation hit rate and M12a reproducibility, plus the verdict
-between two runs. Every metric keeps what it counted, so a report can print
-numerator, denominator and each failing unit.
+success, M6 degradation, M7 citation hit rate, M8 coverage across parts, M10 length
+against target and M12a reproducibility, plus the verdict between two runs. Every
+metric keeps what it counted, so a report can print numerator, denominator and each
+failing unit.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
 
     from py3langid.langid import LanguageIdentifier
 
-METRIC_VERSION: int = 3
+METRIC_VERSION: int = 4
 
 # Each output language a run can name, mapped to the classifier's code. The
 # names are the GUI picker's, plus Traditional Chinese.
@@ -790,14 +791,85 @@ def m6(result: Mapping[str, object]) -> M6Run | None:
     )
 
 
+_THIRDS = 3
+_DECILES = 10
+
+
+@dataclass(frozen=True)
+class M8Run:
+    """One multi-part json run: the thirds and deciles of the document its citations reach."""
+
+    thirds: int
+    deciles: tuple[int, ...]
+
+    @property
+    def violation(self) -> bool:
+        """Whether some third of the document went uncited."""
+        return self.thirds < _THIRDS
+
+
+def m8(cited_starts: Sequence[int], document_chars: int) -> M8Run:
+    """Where the cited spans start, as a share of the document's length.
+
+    The caller scores multi-part json runs only. A degraded run cites nothing,
+    so it reaches no third and is a violation.
+    """
+    positions = [start / document_chars for start in cited_starts] if document_chars else []
+    thirds = {min(_THIRDS - 1, math.floor(_THIRDS * pos)) for pos in positions}
+    deciles = {min(_DECILES - 1, math.floor(_DECILES * pos)) for pos in positions}
+    return M8Run(thirds=len(thirds), deciles=tuple(sorted(deciles)))
+
+
+def m10_brief(scored_units: Sequence[str]) -> bool:
+    """Whether a Brief summary's scored units fall inside the instruction's sentence range."""
+    low, high = model_manager.BRIEF_SENTENCES
+    return low <= len(scored_units) <= high
+
+
+@dataclass(frozen=True)
+class M10Count:
+    """A Detailed summary's point count against the count its request asked for."""
+
+    points: int
+    target: int
+
+    @property
+    def over(self) -> bool:
+        """More points than asked: a hard violation."""
+        return self.points > self.target
+
+    @property
+    def at_target(self) -> bool:
+        """Exactly the points asked for."""
+        return self.points == self.target
+
+
+def m10_detailed(points: int, document_tokens: int) -> M10Count:
+    """The point count against the pipeline's own count for a document this long."""
+    return M10Count(points, model_manager.detailed_point_count(document_tokens))
+
+
+_CONCLUSIONS = "CONCLUSIONS"
+
+
+def m10_structured(section_counts: Mapping[str, int]) -> bool:
+    """Whether any section holds more points than the pipeline caps it at."""
+    section, conclusions = model_manager.SECTION_POINT_MAX, model_manager.CONCLUSIONS_MAX
+    return any(
+        count > (conclusions if name == _CONCLUSIONS else section)
+        for name, count in section_counts.items()
+    )
+
+
 # The noise band's floors: on the corpus aggregate and per cell.
 AGG_FLOOR = 0.05
 CELL_FLOOR = 0.10
 # Below this many units in either arm, a cell's proportions are not compared.
 MIN_CELL_N = 20
 
-HARD_METRICS = ("M1", "M2", "M3a", "M4", "M12a")
-PROPORTION_METRICS = ("M5", "M6", "M7")
+HARD_METRICS = ("M1", "M2", "M3a", "M4", "M8", "M10", "M12a")
+# M10range: Brief inside its sentence range; M10target: Detailed at exactly its count.
+PROPORTION_METRICS = ("M5", "M6", "M7", "M10range", "M10target")
 # Printed beside the others in every verdict, never gating.
 REPORT_METRICS = ("M3b",)
 

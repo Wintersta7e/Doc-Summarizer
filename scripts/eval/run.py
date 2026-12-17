@@ -250,6 +250,32 @@ class M7Score(TypedDict):
     hit_rate: float
 
 
+class M8Score(TypedDict):
+    """M8: the thirds and deciles of the document a multi-part json run's citations reach."""
+
+    violations: int
+    thirds: int
+    deciles: list[int]
+    cited: int
+
+
+class M10Score(TypedDict):
+    """M10: the returned length against the count the request asked for.
+
+    ``count`` is the scored units of a Brief, the points of a Detailed, and the
+    points over all sections of a Structured summary. ``violations`` is 1 for
+    more than asked (Detailed over its count, a Structured section over its
+    cap); a Brief is never scored for it. ``on_target`` is a Brief inside its
+    sentence range or a Detailed at exactly its count, ``None`` for Structured.
+    """
+
+    summary_type: str
+    count: int
+    target: list[int]
+    violations: int
+    on_target: bool | None
+
+
 class M12aScore(TypedDict):
     """M12a: whether a re-run returned the first run's text."""
 
@@ -271,6 +297,8 @@ class CaseMetrics(TypedDict):
     M5: M5Score | None
     M6: M6Score | None
     M7: M7Score | None
+    M8: M8Score | None
+    M10: M10Score | None
     M12a: M12aScore | None
 
 
@@ -303,6 +331,8 @@ class CaseRunLine(TypedDict):
     repetition: int
     n_ctx: int
     parts: int
+    document_chars: int
+    document_tokens: int | None
     result: ResultRecord | None
     run_stats: dict[str, object] | None
     calls: int
@@ -1216,6 +1246,10 @@ class CaseRun:
     repetition: int
     n_ctx: int
     parts: int
+    # The text as passed, which citation offsets index, and the tokens the
+    # pipeline counted in it stripped; ``None`` when it never counted them.
+    document_chars: int
+    document_tokens: int | None
     result: ResultRecord | None
     run_stats: dict[str, object] | None
     calls: list[CallRecord]
@@ -1302,14 +1336,79 @@ def _result_points(result: StructuredSummary) -> list[SummaryPoint]:
     return points
 
 
+def _m8(result: StructuredSummary | None, document_chars: int) -> M8Score | None:
+    """M8 over a multi-part json run's result; the caller decides that it is one."""
+    from eval import metrics
+
+    if result is None:
+        return None
+    starts = [p.citation.start for p in _result_points(result) if p.citation is not None]
+    scored = metrics.m8(starts, document_chars)
+    return {
+        "violations": int(scored.violation),
+        "thirds": scored.thirds,
+        "deciles": list(scored.deciles),
+        "cited": len(starts),
+    }
+
+
+def _m10(
+    result: StructuredSummary | None, result_units: Sequence[str], document_tokens: int | None
+) -> M10Score | None:
+    """M10 over the result; a Detailed run without its document's token count is not scored."""
+    from docsummarizer import model_manager
+    from eval import metrics
+
+    if result is None:
+        return None
+    kind = result.summary_type
+    if kind == model_manager.SUMMARY_TYPE_BRIEF:
+        scored = [unit for unit in result_units if metrics.is_scored(unit)]
+        low, high = model_manager.BRIEF_SENTENCES
+        on_target = metrics.m10_brief(scored)
+        return {
+            "summary_type": kind,
+            "count": len(scored),
+            "target": [low, high],
+            "violations": 0,
+            "on_target": on_target,
+        }
+    if kind == model_manager.SUMMARY_TYPE_STRUCTURED:
+        counts = {name: len(points) for name, points in (result.sections or {}).items()}
+        caps = [model_manager.SECTION_POINT_MAX, model_manager.CONCLUSIONS_MAX]
+        over = metrics.m10_structured(counts)
+        return {
+            "summary_type": kind,
+            "count": sum(counts.values()),
+            "target": caps,
+            "violations": int(over),
+            "on_target": None,
+        }
+    if document_tokens is None:
+        return None
+    detailed = metrics.m10_detailed(len(result.points), document_tokens)
+    return {
+        "summary_type": kind,
+        "count": detailed.points,
+        "target": [detailed.target],
+        "violations": int(detailed.over),
+        "on_target": detailed.at_target,
+    }
+
+
 @dataclass(frozen=True)
 class ScoringInput:
-    """What a case run was asked: the case, its document text, its target and its part count."""
+    """What a case run was asked: the case, its document text, its target and its part count.
+
+    ``document_tokens`` is the count the pipeline read for the stripped text;
+    ``None`` leaves a Detailed run's length unscored.
+    """
 
     case: Case
     text: str
     target: Target
     parts: int
+    document_tokens: int | None = None
 
 
 def score_case_run(
@@ -1385,6 +1484,8 @@ def score_case_run(
         "M5": _m5(calls) if path == "json" else None,
         "M6": _m6(result),
         "M7": m7,
+        "M8": _m8(result, len(text)) if path == "json" and parts > 1 else None,
+        "M10": _m10(result, result_units, asked.document_tokens),
         "M12a": None,
     }
 
@@ -1411,14 +1512,18 @@ def _m12a(first: CaseRun | None, rerun: CaseRun) -> M12aScore | None:
 
 
 def _counting_parts(
-    summarizer: Summarizer, observed: list[int]
+    summarizer: Summarizer, observed: list[tuple[int, int]]
 ) -> Callable[[str, str, int, int], list[tuple[str, int]]]:
-    """The request's part cutter, recording how many parts it cut."""
+    """The request's part cutter, recording the parts it cut and the tokens it was given.
+
+    The tokens are the pipeline's own count of the stripped document, the one
+    its Detailed point count reads.
+    """
     original = summarizer._cut
 
     def counting(text: str, summary_type: str, tokens: int, n: int) -> list[tuple[str, int]]:
         parts = original(text, summary_type, tokens, n)
-        observed.append(len(parts))
+        observed.append((len(parts), tokens))
         return parts
 
     return counting
@@ -1426,12 +1531,13 @@ def _counting_parts(
 
 def _run_one(
     summarizer: Summarizer, capture: CapturingLlama, spec: RunSpec, text: str
-) -> tuple[StructuredSummary | None, str | None, int, Contention]:
+) -> tuple[StructuredSummary | None, str | None, tuple[int, int | None], Contention]:
+    """One case run: its result or error, ``(parts, document tokens)`` and its contention."""
     capture.calls = []
     capture.tokenized = {}
     capture.reset()
     capture.set_seed(spec.seed)
-    observed: list[int] = []
+    observed: list[tuple[int, int]] = []
     # An instance attribute shadows the method for this run; the del below drops it.
     vars(summarizer)["_cut"] = _counting_parts(summarizer, observed)
     result: StructuredSummary | None = None
@@ -1451,8 +1557,9 @@ def _run_one(
     finally:
         end = snapshot_now()
         del vars(summarizer)["_cut"]
-    parts = getattr(result, "parts_total", None) or (observed[0] if observed else 0)
-    return result, error, parts, count_contention(start, end)
+    parts = getattr(result, "parts_total", None) or (observed[0][0] if observed else 0)
+    tokens = observed[0][1] if observed else None
+    return result, error, (parts, tokens), count_contention(start, end)
 
 
 def run_cases(
@@ -1472,15 +1579,17 @@ def run_cases(
     done: list[CaseRun] = []
     for spec in runs:
         case, text = spec.case, texts[spec.case.doc]
-        result, error, parts, contention = _run_one(summarizer, capture, spec, text)
+        result, error, (parts, tokens), contention = _run_one(summarizer, capture, spec, text)
         stats = result.run_stats if result is not None else None
-        asked = ScoringInput(case, text, targets[case.id], parts)
+        asked = ScoringInput(case, text, targets[case.id], parts, tokens)
         case_run = CaseRun(
             case=case.id,
             seed=spec.seed,
             repetition=spec.repetition,
             n_ctx=summarizer.n_ctx,
             parts=parts,
+            document_chars=len(text),
+            document_tokens=tokens,
             result=_result_record(result) if result is not None else None,
             run_stats=_record(stats) if stats is not None else None,
             calls=capture.calls,
@@ -1735,8 +1844,24 @@ def _share(num: int, den: int) -> str:
     return f"{num}/{den}"
 
 
+def _length_cells(metrics: Sequence[CaseMetrics]) -> tuple[str, str, str]:
+    """M8 runs reaching every third, M10 runs within their count, M10 runs on target."""
+    from docsummarizer.model_manager import SUMMARY_TYPE_BRIEF
+
+    m8s = [score for m in metrics if (score := m.get("M8")) is not None]
+    m10s = [score for m in metrics if (score := m.get("M10")) is not None]
+    hard = [score for score in m10s if score["summary_type"] != SUMMARY_TYPE_BRIEF]
+    fits = [score["on_target"] for score in m10s if score["on_target"] is not None]
+    return (
+        _share(sum(1 for score in m8s if not score["violations"]), len(m8s)),
+        _share(sum(1 for score in hard if not score["violations"]), len(hard)),
+        _share(sum(fits), len(fits)),
+    )
+
+
 def _table_row(name: str, runs: Sequence[CaseRunLine]) -> str:
     metrics = [run["metrics"] for run in runs]
+    m8, m10, m10t = _length_cells(metrics)
     calls = sum(m["M1"]["calls"] for m in metrics)
     m1 = _share(calls - sum(m["M1"]["violations"] for m in metrics), calls)
     m2 = _share(sum(1 for m in metrics if m["M2"]["passed"]), len(metrics))
@@ -1755,8 +1880,30 @@ def _table_row(name: str, runs: Sequence[CaseRunLine]) -> str:
     m12a = _share(sum(1 for m in m12as if m["identical"]), len(m12as))
     return (
         f"{name:<28} {len(runs):>5} {m1:>9} {m2:>9} {m3a:>9} {m3b:>9} {m4:>9} {m5:>9} "
-        f"{m6:>9} {m7:>9} {m12a:>7}"
+        f"{m6:>9} {m7:>9} {m8:>9} {m10:>9} {m10t:>9} {m12a:>7}"
     )
+
+
+def _print_length_counts(first: Sequence[CaseRunLine]) -> None:
+    """Each scored case run's M8 thirds and deciles, and its M10 count beside its tokens."""
+    for run in first:
+        m8 = run["metrics"].get("M8")
+        if m8 is not None:
+            deciles = ",".join(str(decile) for decile in m8["deciles"]) or "none"
+            print(
+                f"M8 {run['case']}: thirds={m8['thirds']}/3 deciles={deciles} cited={m8['cited']}"
+            )
+        m10 = run["metrics"].get("M10")
+        if m10 is not None:
+            target = "-".join(str(bound) for bound in m10["target"])
+            verdict = "over" if m10["violations"] else "within"
+            if m10["on_target"] is not None:
+                verdict += ", on target" if m10["on_target"] else ", off target"
+            generated = (run.get("run_stats") or {}).get("generated_tokens")
+            print(
+                f"M10 {run['case']}: {m10['summary_type']} {m10['count']} vs {target} "
+                f"({verdict}) generated_tokens={generated}"
+            )
 
 
 def _print_json_counts(cells: Mapping[str, Sequence[CaseRunLine]]) -> None:
@@ -1784,8 +1931,9 @@ def print_table(case_runs: Sequence[CaseRunLine]) -> None:
     """One row per cell and an aggregate row, read from repetition 0; then the counts.
 
     M3a and M3b read hits / case runs scored; M6 reads json-path runs not
-    degraded; the other columns read passes. Each json cell's M5 failure counts
-    and M6 degraded runs follow the table.
+    degraded; M10t reads Brief runs inside their sentence range and Detailed runs
+    at their count; the other columns read passes. Each json cell's M5 failure
+    counts and M6 degraded runs follow the table, then each case run's M8 and M10.
     """
     first = [run for run in case_runs if run.get("repetition", 0) == 0]
     cells: dict[str, list[CaseRunLine]] = {}
@@ -1793,12 +1941,13 @@ def print_table(case_runs: Sequence[CaseRunLine]) -> None:
         cells.setdefault("/".join(run["metrics"]["cell"]), []).append(run)
     print(
         f"{'cell':<28} {'runs':>5} {'M1':>9} {'M2':>9} {'M3a':>9} {'M3b':>9} {'M4':>9} "
-        f"{'M5':>9} {'M6':>9} {'M7':>9} {'M12a':>7}"
+        f"{'M5':>9} {'M6':>9} {'M7':>9} {'M8':>9} {'M10':>9} {'M10t':>9} {'M12a':>7}"
     )
     for name in sorted(cells):
         print(_table_row(name, cells[name]))
     print(_table_row("aggregate", first))
     _print_json_counts(cells)
+    _print_length_counts(first)
     for run in first:
         metrics = run["metrics"]
         for off in metrics["M2"]["off_target"]:
@@ -1957,6 +2106,8 @@ def _case_run_line(index: int, case_run: CaseRun) -> CaseRunLine:
         "repetition": case_run.repetition,
         "n_ctx": case_run.n_ctx,
         "parts": case_run.parts,
+        "document_chars": case_run.document_chars,
+        "document_tokens": case_run.document_tokens,
         "result": case_run.result,
         "run_stats": case_run.run_stats,
         "calls": len(case_run.calls),
@@ -2398,7 +2549,9 @@ def _rescore_one(
         msg = f"{case.id}: {exc}"
         raise _RefusedError(msg) from exc
     records = [_call_record(call) for call in stored]
-    asked = ScoringInput(case, text, target, line["parts"])
+    # Read from the line, never recounted: a file written before it holds none.
+    tokens = line.get("document_tokens")
+    asked = ScoringInput(case, text, target, line["parts"], tokens)
     result, error = _replay(case, text, line["n_ctx"], line, stored)
     coverage_m7: M7Score | None = None
     try:
@@ -2414,6 +2567,8 @@ def _rescore_one(
         repetition=line["repetition"],
         n_ctx=line["n_ctx"],
         parts=line["parts"],
+        document_chars=len(text),
+        document_tokens=tokens,
         result=_result_record(result) if result is not None else None,
         run_stats=line["run_stats"],
         calls=records,
@@ -2519,7 +2674,12 @@ def rescore(eval_dir: Path, source: Path) -> int:
 
 COMPARE_FIELDS = ("machine_id", "backend", "metric_version", "corpus_hash", "seeds", "cases")
 # Each metric that reads a raw field older results files lack: (line kind, field).
-METRIC_FIELDS: dict[str, tuple[str, str]] = {"M5": ("call", "kwargs")}
+METRIC_FIELDS: dict[str, tuple[str, str]] = {
+    "M5": ("call", "kwargs"),
+    "M8": ("case_run", "document_chars"),
+    "M10": ("case_run", "document_tokens"),
+    "M10target": ("case_run", "document_tokens"),
+}
 
 
 def _unscored(base: Results, candidate: Results) -> set[str]:
@@ -2548,6 +2708,7 @@ def _unscored(base: Results, candidate: Results) -> set[str]:
 
 def _case_scores(case_runs: Sequence[CaseRunLine]) -> list[CaseScore]:
     """A verdict's view of each repetition-0 case run; repetitions exist for timing only."""
+    from docsummarizer.model_manager import SUMMARY_TYPE_BRIEF
     from eval import metrics
 
     scores: list[CaseScore] = []
@@ -2561,6 +2722,10 @@ def _case_scores(case_runs: Sequence[CaseRunLine]) -> list[CaseScore]:
             "M2": scored.get("M2"),
             "M3a": scored.get("M3a"),
             "M4": scored.get("M4"),
+            "M8": scored.get("M8"),
+            "M10": m10
+            if (m10 := scored.get("M10")) and m10["summary_type"] != SUMMARY_TYPE_BRIEF
+            else None,
             "M12a": scored.get("M12a"),
         }
         hard = {
@@ -2575,6 +2740,9 @@ def _case_scores(case_runs: Sequence[CaseRunLine]) -> list[CaseScore]:
             proportion["M6"] = (1 - int(m6["degraded"]), 1)  # not degraded: higher is better
         if (m7 := scored.get("M7")) is not None:
             proportion["M7"] = (int(m7["tight"]), int(m7["points"]))
+        if (m10 := scored.get("M10")) is not None and m10["on_target"] is not None:
+            name = "M10range" if m10["summary_type"] == SUMMARY_TYPE_BRIEF else "M10target"
+            proportion[name] = (int(m10["on_target"]), 1)
         m3b = scored.get("M3b")
         report = {"M3b": (1 - int(m3b["violations"]), 1)} if m3b is not None else {}
         cell = scored["cell"]
@@ -2625,7 +2793,9 @@ def compare(eval_dir: Path | None, b: Path, c: Path) -> int:
     b_scores, c_scores = (
         [
             replace(
-                score, proportion={k: v for k, v in score.proportion.items() if k not in unscored}
+                score,
+                hard={k: v for k, v in score.hard.items() if k not in unscored},
+                proportion={k: v for k, v in score.proportion.items() if k not in unscored},
             )
             for score in _case_scores(results.case_runs)
         ]

@@ -766,6 +766,26 @@ def test_capture_records_kwargs_and_result_fields(monkeypatch: pytest.MonkeyPatc
     assert case_run.metrics["M6"] is not None
 
 
+def test_case_run_records_document_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A case run keeps the length its citations index and the tokens its count was read from.
+
+    Catches the stripped length stored as ``document_chars`` (offsets index the
+    text as passed) or a token count of the unstripped text.
+    """
+    monkeypatch.setattr(run, "snapshot_now", _empty_snapshot)
+    text = "\n\n   " + _SINGLE_TEXT + "\n"
+    spec = run.RunSpec(cases.Case("single", SUMMARY_TYPE_DETAILED, "auto"), 0)
+    targets = {spec.case.id: metrics.Target("en", None)}
+    [case_run] = run.run_cases(_shell(_EvalLLM(), 4096), [spec], {"single": text}, targets)
+    line = run._case_run_line(0, case_run)
+    _LOG.info("chars %s, tokens %s", line["document_chars"], line["document_tokens"])
+    assert line["document_chars"] == len(text)
+    assert line["document_tokens"] == len(_SINGLE_TEXT.encode()) // 3
+    m10 = case_run.metrics["M10"]
+    assert m10 is not None
+    assert m10["target"] == [model_manager.detailed_point_count(len(_SINGLE_TEXT) // 3)]
+
+
 class _WarmingLLM(_EvalLLM):
     """``_EvalLLM`` with the raw completion a GPU build's warm-up runs, which it can fail."""
 
