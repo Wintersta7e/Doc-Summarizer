@@ -725,7 +725,7 @@ def test_folder_run_never_scans_its_outputs(
     assert scanned == [3, 3]
     assert first_calls == 3
     assert cli_harness.calls == first_calls  # the second run wrote nothing
-    assert second.count(": skipped: summary exists") == 3
+    assert "Nothing to do: 3 summaries already exist (use --overwrite)" in second
 
 
 @pytest.mark.parametrize("case", ["folder", "folder-dot-dot", "file"])
@@ -771,13 +771,13 @@ def test_folder_input_with_existing_file_output_is_refused(
     assert cli_harness.constructions == 0
 
 
-def test_folder_run_without_documents_exits_1_before_the_model(
+def test_folder_run_without_documents_exits_2_before_the_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     cli_harness: _CliHarness,
 ) -> None:
-    """Catches an empty folder run that loads the model, or exits as a usage error."""
+    """Catches an empty folder run that loads the model or creates its output folder."""
     src = _make_inputs(tmp_path / "in", "notes.bin")
     out = tmp_path / "out"
 
@@ -785,7 +785,7 @@ def test_folder_run_without_documents_exits_1_before_the_model(
 
     err = capsys.readouterr().err
     _LOG.info("exit %s, stderr %r", code, err)
-    assert code == 1
+    assert code == cli.EXIT_USAGE
     assert err.startswith(f"Error: No supported documents found in: {src}")
     assert cli_harness.constructions == 0
     assert not out.exists()

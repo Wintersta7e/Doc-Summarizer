@@ -9,6 +9,7 @@ line goes to stderr: stdout carries only summaries.
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 from typing import TYPE_CHECKING, NoReturn
@@ -125,10 +126,14 @@ def test_ensure_model_reports_a_failed_download(
     assert "Error: disk full" in capsys.readouterr().err
 
 
-def test_main_exits_1_when_the_model_cannot_be_had(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_main_exits_1_when_the_model_cannot_be_had(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = tmp_path / "doc.txt"
+    _ = doc.write_text("some text", encoding="utf-8")
     monkeypatch.setattr(cli, "ensure_model", lambda: False)
 
-    assert _run_cli(monkeypatch, "doc.txt") == 1
+    assert _run_cli(monkeypatch, str(doc)) == 1
 
 
 @pytest.mark.usefixtures("model_ready")
@@ -148,7 +153,7 @@ def test_main_without_an_input_is_a_usage_error(monkeypatch: pytest.MonkeyPatch)
 def test_main_refuses_a_missing_input(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert _run_cli(monkeypatch, str(tmp_path / "absent.txt")) == 1
+    assert _run_cli(monkeypatch, str(tmp_path / "absent.txt")) == USAGE_ERROR
     assert "Path does not exist" in capsys.readouterr().err
 
 
@@ -156,7 +161,7 @@ def test_main_refuses_a_missing_input(
 def test_main_refuses_a_folder_without_documents(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert _run_cli(monkeypatch, str(tmp_path)) == 1
+    assert _run_cli(monkeypatch, str(tmp_path)) == USAGE_ERROR
     assert "No supported documents found" in capsys.readouterr().err
 
 
@@ -250,7 +255,7 @@ def test_an_output_folder_that_cannot_be_made_is_refused(
 
     out = str(blocker / "sub") + os.sep
     assert _run_cli(monkeypatch, str(doc), "-o", out) == USAGE_ERROR
-    assert "could not create the output folder" in capsys.readouterr().err
+    assert "can't write to" in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures("model_ready")
@@ -285,9 +290,27 @@ def test_a_run_reports_an_unwritable_target(
 ) -> None:
     doc = tmp_path / "doc.txt"
     _ = doc.write_text("some text", encoding="utf-8")
-    target = tmp_path / "missing-folder" / "out.txt"
+    target = tmp_path / "out.txt"
+
+    def disk_full(*_args: object, **_kwargs: object) -> NoReturn:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(cli, "export_summary", disk_full)
 
     assert _run_cli(monkeypatch, str(doc), "-o", str(target)) == 0
     err = capsys.readouterr().err
     assert "Done. 0 written, 0 skipped, 1 failed." in err
     assert f"Error: could not write {target}" in err
+
+
+@pytest.mark.usefixtures("model_ready")
+def test_format_decides_what_a_suffixless_output_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches `--format` parsed but not applied: the file would hold plain text."""
+    doc = tmp_path / "doc.txt"
+    _ = doc.write_text("some text", encoding="utf-8")
+    target = tmp_path / "notes"
+
+    assert _run_cli(monkeypatch, str(doc), "-o", str(target), "--format", "md") == 0
+    assert target.read_text(encoding="utf-8").startswith("# doc")

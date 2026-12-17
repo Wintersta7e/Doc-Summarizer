@@ -8,12 +8,14 @@ target and goes through `publish`, so no file is ever half-written or
 replaced unless the caller asked for that.
 """
 
+import contextlib
 import functools
 import os
 import re
 import secrets
 import string
 import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -164,6 +166,37 @@ def plan_folder_run(
             raise FolderRunRefusedError(reason, kind="output_inside_recursive")
         planned.append(PlannedOutput(source, relative.as_posix(), target, os.path.lexists(target)))
     return planned
+
+
+def prepare_output_dir(output_dir: Path, *, overwrite: bool) -> str | None:
+    """Create `output_dir` and prove a run can publish into it, before any model step.
+
+    The proof is a temp file made there and, in skip mode on a platform that
+    publishes with a hard link, a hard link to it; both are removed whatever
+    happens. Returns None when the folder is usable, else the line to show the
+    user. Never raises `OSError`.
+    """
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        handle, name = tempfile.mkstemp(dir=output_dir, prefix=".docsummarizer-", suffix=".partial")
+    except OSError:
+        return f"can't write to {output_dir}; choose another output folder"
+    os.close(handle)
+    probe = Path(name)
+    linked = output_dir / f".docsummarizer-{secrets.token_hex(8)}.partial"
+    try:
+        if not overwrite and sys.platform != "win32":
+            os.link(probe, linked)
+    except OSError:
+        return (
+            "this folder's filesystem cannot add files without risking an overwrite; "
+            "use --overwrite / Replace, or another folder"
+        )
+    finally:
+        with contextlib.suppress(OSError):
+            probe.unlink(missing_ok=True)
+            linked.unlink(missing_ok=True)
+    return None
 
 
 def summary_txt(source_name: str, summary: str, summary_type: str | None = None) -> str:

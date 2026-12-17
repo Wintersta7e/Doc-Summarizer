@@ -15,8 +15,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NoReturn
 
-from docsummarizer import __version__
-from docsummarizer.document_parser import find_documents, get_document_info
+from docsummarizer import __version__, model_manager
+from docsummarizer.document_parser import (
+    SUPPORTED_EXTENSION_SET,
+    find_documents,
+    get_document_info,
+)
+from docsummarizer.gguf import IncompatibleModelError, inspect_gguf
 from docsummarizer.hardware import plan_from_request
 from docsummarizer.io_helpers import (
     EXPORT_FORMATS,
@@ -25,6 +30,7 @@ from docsummarizer.io_helpers import (
     export_summary,
     format_for_path,
     plan_folder_run,
+    prepare_output_dir,
     render_summary,
     same_file,
     step_label,
@@ -49,6 +55,7 @@ from docsummarizer.model_manager import (
     normalize_language,
     summarizer_factory,
 )
+from docsummarizer.non_thinking import refusal_message
 from docsummarizer.settings import Settings, load_settings
 
 # The process exit codes: every input summarized; an input or the model failed;
@@ -133,6 +140,7 @@ class RunOptions:
     summary_type: str = SUMMARY_TYPE_DETAILED
     language: str = LANGUAGE_AUTO
     replace: bool = True
+    fmt: str = "txt"
 
 
 # One planned input: the source, its output (None = console), and whether its
@@ -150,9 +158,8 @@ def _publisher(
             rendering = render_summary(result, source_name=source.name, fmt="txt")
             print(("\n" if separate else "") + rendering, end="")
             return True
-        fmt = format_for_path(target) or "txt"
         return export_summary(
-            target, result, source_name=source.name, fmt=fmt, replace=options.replace
+            target, result, source_name=source.name, fmt=options.fmt, replace=options.replace
         )
 
     return publish
@@ -278,7 +285,7 @@ Examples:
         "-o",
         "--output",
         help="Output file or directory (default: print to console). A file's extension "
-        "(.txt, .md, .docx) picks its format; any other is written as text.",
+        "(.txt, .md, .docx) picks its format; a name without one is written as text.",
     )
     _ = parser.add_argument(
         "--format",
@@ -395,63 +402,121 @@ def _names_a_directory(value: str) -> bool:
     )
 
 
-def _make_output_dir(out: Path) -> None:
-    try:
-        out.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        _refuse(f"could not create the output folder: {e.strerror or e}")
+def _find_inputs(input_path: Path, *, recursive: bool) -> list[Path]:
+    """The documents to summarize; exits 2 when the path is missing or holds none."""
+    if not input_path.exists():
+        _refuse(f"Path does not exist: {input_path}")
+    found = find_documents(input_path, recursive=recursive)
+    if not found:
+        supported = ", ".join(sorted(SUPPORTED_EXTENSION_SET))
+        _refuse(f"No supported documents found in: {input_path} ({supported})")
+    return found
 
 
-def _single_file_target(input_path: Path, output: str, summary_type: str) -> Path:
+def _output_format(args: CliArgs, *, folder_input: bool) -> str:
+    """`--format`, else the `-o` file's extension, else txt; exits 2 when they cannot agree."""
+    named: str | None = None
+    if args.output is not None and not folder_input and not _names_a_directory(args.output):
+        out = Path(args.output)
+        named = format_for_path(out)
+        if out.suffix and named is None:
+            _refuse(
+                f"{args.output}: a summary is written as "
+                + ", ".join(f".{fmt}" for fmt in EXPORT_FORMATS)
+            )
+    if args.format is None:
+        return named or "txt"
+    if named is not None and named != args.format:
+        _refuse(f"--format {args.format} contradicts the .{named} of {args.output}")
+    if args.format == "docx" and args.output is None:
+        _refuse("--format docx needs -o: a .docx file cannot be printed")
+    return args.format
+
+
+def _single_file_target(input_path: Path, output: str, summary_type: str, fmt: str) -> Path:
     """A named file's output under `-o`; exits 2 when it would replace the input."""
     out = Path(output)
-    to_dir = _names_a_directory(output)
-    target = out / summary_filename(input_path, summary_type, "txt") if to_dir else out
-    if same_file(target, input_path):
+    if _names_a_directory(output):
+        out /= summary_filename(input_path, summary_type, fmt)
+    if same_file(out, input_path):
         _refuse("the output would replace the input file; choose another output")
-    if to_dir:
-        _make_output_dir(out)
-    return target
+    return out
 
 
 def _plan_folder_run(
-    args: CliArgs, input_dir: Path, output: str, summary_type: str
+    args: CliArgs, input_dir: Path, output: str, summary_type: str, fmt: str
 ) -> list[PlannedInput]:
-    """A folder run's plan; exits 1 with no document to read, 2 on an unsafe `-o`."""
+    """A folder run's plan; exits 2 on an output that is not a usable folder."""
     out = Path(output)
+    if not out.exists() and not _names_a_directory(output) and format_for_path(out) is not None:
+        _refuse(f"a folder input needs an output folder; did you mean -o {out.stem}/?")
     try:
         planned = plan_folder_run(
-            input_dir,
-            out,
-            summary_type=summary_type,
-            fmt="txt",
-            recursive=False,
+            input_dir, out, summary_type=summary_type, fmt=fmt, recursive=args.recursive
         )
     except FolderRunRefusedError as refused:
-        if refused.kind == "no_documents":
-            _stop(EXIT_FAILED, refused.reason)
         _refuse(refused.reason)
-    _make_output_dir(out)
     return [(p.source, p.target, p.exists and not args.overwrite) for p in planned]
 
 
-def _plan_run(
-    args: CliArgs, input_path: Path, summary_type: str
-) -> tuple[list[PlannedInput], bool]:
-    """Resolve every output before the model loads; returns the plan and `replace`.
+def _check_model_choice(value: str | None) -> None:
+    """`-m` names a catalog id, or a model file whose header the app can load; else exit 2.
 
-    A folder run leaves an existing output alone unless `--overwrite`; a named
-    single input always writes its output, and a console run writes no file.
+    Only the header is read: nothing is hashed, rendered or downloaded here.
     """
-    if input_path.is_dir() and args.output is not None:
-        return _plan_folder_run(args, input_path, args.output, summary_type), args.overwrite
-    files = find_documents(input_path)
-    if not files:
-        _stop(EXIT_FAILED, f"No supported documents found in: {args.input}")
+    if value is None:
+        return
+    if not _is_model_path(value):
+        if all(entry.id != value for entry in model_manager.CATALOG):
+            _refuse(f"unknown model id {value!r}; --list-models shows the models")
+        return
+    path = Path(value).absolute()
+    if not path.is_file():
+        _refuse(f"no model file at {path}")
+    try:
+        _ = inspect_gguf(path)
+    except IncompatibleModelError as refused:
+        _refuse(refusal_message(refused.reason, path.name))
+    except OSError as e:
+        _refuse(f"could not read {path}: {e.strerror or e}")
+
+
+@dataclass(frozen=True)
+class _CheckedRun:
+    """A command line every check passed: what to summarize, and how to write it."""
+
+    plan: list[PlannedInput]
+    fmt: str
+    replace: bool
+
+
+def _check_run(args: CliArgs, input_path: Path, summary_type: str) -> _CheckedRun:
+    """Check the input, the output, the format and `-m` before any model step.
+
+    Exits 2 on a refusal, and 0 when a folder run has nothing left to write.
+    """
+    sources = _find_inputs(input_path, recursive=args.recursive)
+    folder_run = input_path.is_dir() and args.output is not None
+    fmt = _output_format(args, folder_input=input_path.is_dir())
+    replace = args.overwrite if folder_run else True
+    output_dir: Path | None = None
     if args.output is None:
-        return [(f, None, False) for f in files], True
-    target = _single_file_target(input_path, args.output, summary_type)
-    return [(input_path, target, False)], True
+        plan: list[PlannedInput] = [(source, None, False) for source in sources]
+    elif folder_run:
+        plan = _plan_folder_run(args, input_path, args.output, summary_type, fmt)
+        output_dir = Path(args.output)
+    else:
+        target = _single_file_target(input_path, args.output, summary_type, fmt)
+        plan, output_dir = [(input_path, target, False)], target.parent
+    _check_model_choice(args.model)
+    if folder_run and all(skip for _source, _target, skip in plan):
+        _status(f"Nothing to do: {len(plan)} summaries already exist (use --overwrite)")
+        raise _StopError(EXIT_OK)
+    if output_dir is not None:
+        unusable = prepare_output_dir(output_dir, overwrite=replace)
+        if unusable is not None:
+            _refuse(unusable)
+    return _CheckedRun(plan, fmt, replace)
 
 
 def _load_summarizer(args: CliArgs, settings: Settings) -> Summarizer:
@@ -495,34 +560,32 @@ def _run(args: CliArgs) -> int:
         _status("Error: --list-models is not available in this version")
         return EXIT_USAGE
 
-    if not ensure_model():
-        return EXIT_FAILED
-
-    if args.input is None:  # --download-only: the model was all it asked for
+    if args.input is None:  # --download-only: the model is all it asks for
+        if not ensure_model():
+            return EXIT_FAILED
         _status("Model is ready.")
         return EXIT_OK
 
-    input_path = Path(args.input)
-    if not input_path.exists():
-        _status(f"Error: Path does not exist: {args.input}")
-        return EXIT_FAILED
-
     summary_type = args.type or SUMMARY_TYPE_DETAILED
-    plan, replace = _plan_run(args, input_path, summary_type)
+    checked = _check_run(args, Path(args.input), summary_type)
+
+    if not ensure_model():
+        return EXIT_FAILED
 
     settings = load_settings()
     language = _resolve_language(args, settings)
     summarizer = _load_summarizer(args, settings)
 
-    _status(f"Model loaded. Processing {len(plan)} file(s)...")
+    _status(f"Model loaded. Processing {len(checked.plan)} file(s)...")
     _status(
         "Summary language: "
         + ("matching each document" if language == LANGUAGE_AUTO else language)
         + "\n"
     )
 
+    options = RunOptions(summary_type, language, checked.replace, checked.fmt)
     try:
-        counts = _run_plan(plan, summarizer, RunOptions(summary_type, language, replace))
+        counts = _run_plan(checked.plan, summarizer, options)
     finally:
         summarizer.close()
 
@@ -546,6 +609,9 @@ def main(argv: list[str] | None = None) -> int:
         return _run(args)
     except _StopError as stop:
         return stop.code
+    except KeyboardInterrupt:
+        _status("Stopped.")
+        return EXIT_INTERRUPTED
 
 
 if __name__ == "__main__":

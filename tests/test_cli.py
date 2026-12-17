@@ -9,10 +9,18 @@ directly. A refusal must exit 2 before any model or network step.
 from __future__ import annotations
 
 import argparse
+import errno
+import os
 import sys
-from typing import TYPE_CHECKING
+import tempfile
+from typing import TYPE_CHECKING, NoReturn
 
+import pytest
+
+from docsummarizer import cli
 from docsummarizer.cli import (
+    EXIT_INTERRUPTED,
+    EXIT_OK,
     EXIT_USAGE,
     CliArgs,
     _build_parser,
@@ -28,13 +36,58 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    import pytest
-
 # A saved settings file each refusal must leave byte for byte as it was.
 _SAVED_SETTINGS = b'{"gpu_mode": "off", "n_threads": 4, "output_language": "German"}\n'
 
+# The refusal that names a folder input's document-like output, and what it suggests.
+_DOCUMENT_LIKE_OUTPUT = "folder + -o new.md"
+_SUGGESTION = "-o new/"
+
+
+def _write(*names: str) -> Callable[[Path, pytest.MonkeyPatch], object]:
+    """A setup writing each named file, its folders included, in the working folder."""
+
+    def setup(folder: Path, _mp: pytest.MonkeyPatch) -> None:
+        for name in names:
+            path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_bytes(b"not a model" if name.endswith(".gguf") else b"some text")
+
+    return setup
+
+
+def _mkdir(name: str) -> Callable[[Path, pytest.MonkeyPatch], object]:
+    """A setup making one empty folder in the working folder."""
+
+    def setup(folder: Path, _mp: pytest.MonkeyPatch) -> None:
+        (folder / name).mkdir(exist_ok=True)
+
+    return setup
+
+
+def _failing(error: OSError) -> Callable[..., NoReturn]:
+    """A stand-in for a filesystem call that raises `error`."""
+
+    def fail(*_args: object, **_kwargs: object) -> NoReturn:
+        raise error
+
+    return fail
+
+
+def _unwritable(folder: Path, mp: pytest.MonkeyPatch) -> None:
+    """The document exists; no file can be created anywhere."""
+    _ = _write("doc.txt")(folder, mp)
+    mp.setattr(tempfile, "mkstemp", _failing(PermissionError(errno.EACCES, "denied")))
+
+
+def _no_links(folder: Path, mp: pytest.MonkeyPatch) -> None:
+    """The documents exist; the filesystem refuses hard links."""
+    _ = _write("docs/a.txt")(folder, mp)
+    mp.setattr(os, "link", _failing(OSError(errno.EPERM, "not permitted")))
+
+
 # (case id, argv, setup run in the working folder first, or None)
-_REFUSALS: list[tuple[str, list[str], Callable[[Path], object] | None]] = [
+_REFUSALS: list[tuple[str, list[str], Callable[[Path, pytest.MonkeyPatch], object] | None]] = [
     ("no input and no action", [], None),
     ("--threads 0", ["doc.txt", "--threads", "0"], None),
     ("--threads -3", ["doc.txt", "--threads", "-3"], None),
@@ -43,7 +96,28 @@ _REFUSALS: list[tuple[str, list[str], Callable[[Path], object] | None]] = [
     ("--list-models with -t", ["--list-models", "-t", "brief"], None),
     ("--list-models with -m", ["--list-models", "-m", "x"], None),
     ("--download-only with a -m path", ["--download-only", "-m", "./x.gguf"], None),
+    ("a missing path", ["absent.txt"], None),
+    ("an empty folder", ["empty"], _mkdir("empty")),
+    ("a folder with no supported document", ["nodocs"], _write("nodocs/notes.bin")),
+    (
+        "folder + -o an existing file",
+        ["docs", "-o", "existing.txt"],
+        _write("docs/a.txt", "existing.txt"),
+    ),
+    ("folder -o == input", ["docs", "-o", "docs"], _write("docs/a.txt")),
+    ("file -o == input", ["doc.txt", "-o", "doc.txt"], _write("doc.txt")),
+    (_DOCUMENT_LIKE_OUTPUT, ["docs", "-o", "new.md"], _write("docs/a.txt")),
+    ("-o x.pdf", ["doc.txt", "-o", "x.pdf"], _write("doc.txt")),
+    ("--format md -o x.docx", ["doc.txt", "--format", "md", "-o", "x.docx"], _write("doc.txt")),
+    ("--format docx with no -o", ["doc.txt", "--format", "docx"], _write("doc.txt")),
+    ("-m an unknown id", ["doc.txt", "-m", "no-such-model"], _write("doc.txt")),
+    ("-m a missing file", ["doc.txt", "-m", "absent.gguf"], _write("doc.txt")),
+    ("-m a refused file", ["doc.txt", "-m", "refused.gguf"], _write("doc.txt", "refused.gguf")),
+    ("an unwritable output", ["doc.txt", "-o", "out/"], _unwritable),
+    ("-r into an ancestor of the input", ["o/i", "-o", "o", "-r"], _write("o/i/i/x.txt")),
 ]
+if sys.platform != "win32":  # Windows publishes with a rename, never a hard link
+    _REFUSALS.append(("skip mode without hard links", ["docs", "-o", "linkout"], _no_links))
 
 
 def test_refusals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -51,28 +125,90 @@ def test_refusals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     Catches a refusal reached only after a model or network step: a check moved
     below the native selection, a download or a model build counts one here.
+    Catches a folder input whose `-o summary.md` quietly becomes a folder of
+    that name instead of a refusal that suggests `-o summary/`.
     """
     monkeypatch.chdir(tmp_path)
     attempts = refuse_connections(monkeypatch)
     counters = Counters.install(monkeypatch)
     _ = settings_path().write_bytes(_SAVED_SETTINGS)
 
-    cases = 0
+    stderr: dict[str, str] = {}
     for case_id, argv, setup in _REFUSALS:
-        if setup is not None:
-            _ = setup(tmp_path)
-        result = run_cli(argv)
-        assert result.code == EXIT_USAGE, case_id
+        with pytest.MonkeyPatch.context() as mp:
+            if setup is not None:
+                _ = setup(tmp_path, mp)
+            result = run_cli(argv)
+        assert result.code == EXIT_USAGE, (case_id, result.stderr)
         assert settings_bytes() == _SAVED_SETTINGS, case_id
-        cases += 1
+        stderr[case_id] = result.stderr
 
     reached = (len(attempts), counters.natives, counters.transfers, counters.constructions)
     _ = sys.stdout.write(
-        f"cases={cases} connections={reached[0]} constructions={counters.constructions} "
-        f"transfers={counters.transfers}\n"
+        f"cases={len(stderr)} connections={reached[0]} natives={counters.natives} "
+        f"constructions={counters.constructions} transfers={counters.transfers}\n"
     )
-    assert cases > 0
+    assert stderr
     assert reached == (0, 0, 0, 0)
+    assert _SUGGESTION in stderr[_DOCUMENT_LIKE_OUTPUT]
+    assert not (tmp_path / "new.md").exists()
+
+
+def _two_documents(folder: Path) -> Path:
+    """A folder `in` holding two documents."""
+    source = folder / "in"
+    source.mkdir()
+    for name in ("a.txt", "b.md"):
+        _ = (source / name).write_text(f"content of {name}", encoding="utf-8")
+    return source
+
+
+def test_nothing_to_do(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A folder run whose summaries all exist exits 0 before any model step.
+
+    Catches a model check placed before the up-to-date check: it counts a
+    native selection, a transfer or a connection here.
+    """
+    source = _two_documents(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    for name in ("a.txt", "b.md"):
+        _ = (out / f"{name}.detailed.txt").write_text("an earlier summary", encoding="utf-8")
+    attempts = refuse_connections(monkeypatch)
+    counters = Counters.install(monkeypatch)
+
+    result = run_cli([str(source), "-o", str(out)])
+
+    _ = sys.stdout.write(
+        f"code={result.code} connections={len(attempts)} natives={counters.natives} "
+        f"constructions={counters.constructions} transfers={counters.transfers}\n"
+    )
+    assert result.code == EXIT_OK
+    assert "Nothing to do: 2 summaries already exist (use --overwrite)" in result.stderr
+    assert result.stdout == ""
+    assert (len(attempts), counters.natives, counters.transfers, counters.constructions) == (
+        0,
+        0,
+        0,
+        0,
+    )
+
+
+def test_keyboard_interrupt_in_validation_exits_130(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ctrl-C while the inputs are checked exits 130 without a traceback."""
+    source = _two_documents(tmp_path)
+
+    def interrupted(*_args: object, **_kwargs: object) -> NoReturn:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "plan_folder_run", interrupted)
+
+    result = run_cli([str(source), "-o", str(tmp_path / "out")])
+
+    assert result.code == EXIT_INTERRUPTED
+    assert "Traceback" not in result.stderr
 
 
 def test_refusal_writes_utf8_to_a_cp1252_stream() -> None:
