@@ -27,7 +27,7 @@ import pytest
 from markdown_it import MarkdownIt
 from markdown_it.renderer import RendererHTML
 
-from docsummarizer import cli, io_helpers, model_manager
+from docsummarizer import acquisition, cli, io_helpers, model_manager
 from docsummarizer.document_parser import find_documents
 from docsummarizer.io_helpers import (
     EXPORT_FORMATS,
@@ -574,14 +574,20 @@ def cli_harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CliHarness]:
         msg = "network access is not allowed in this test"
         raise OSError(msg)
 
-    monkeypatch.setattr(cli, "ensure_model", lambda: True)
     _ = install_model()
+    # The installed header stands in for the pinned file, so its hash is never checked.
+    monkeypatch.setattr(acquisition, "load_gate", _verified)
     _ = fake_native(monkeypatch, fake_report(gpu=False))
     monkeypatch.setattr(model_manager, "summarizer_factory", FakeSummarizer)
     monkeypatch.setattr(socket.socket, "connect", no_network)
     monkeypatch.setattr(socket, "create_connection", no_network)
     yield harness
     assert harness.connections == 0
+
+
+def _verified(*_args: object, **_kwargs: object) -> str:
+    """The load gate's answer for a file the test treats as the pinned one."""
+    return "verified"
 
 
 def _run_cli(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str | None:

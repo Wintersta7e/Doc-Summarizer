@@ -17,7 +17,7 @@ from dataclasses import fields
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from docsummarizer import cli, model_manager
+from docsummarizer import model_manager
 from docsummarizer.model_manager import (
     CATALOG,
     DEFAULT_MODEL,
@@ -28,8 +28,6 @@ from docsummarizer.model_manager import (
 from tests.gguf_writer import install_model, write_model_gguf
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     import pytest
 
 _LOG = logging.getLogger(__name__)
@@ -41,13 +39,6 @@ _REPO_ID = re.compile(r"[^/\s]+/[^/\s]+")
 _REVISION = re.compile(r"[0-9a-f]{40}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _LICENSES = {"Apache-2.0", "MIT"}
-
-
-def _no_download(
-    progress_callback: Callable[[float, str], None],
-) -> tuple[Path | None, str | None]:
-    progress_callback(100.0, "done")
-    return None, None
 
 
 def test_catalog_shape() -> None:
@@ -93,15 +84,8 @@ def test_size_gb_is_derived() -> None:
     assert literals == []
 
 
-def test_size_display_is_rounded(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The CLI and every QML size label show one decimal."""
-    monkeypatch.setattr(cli, "is_model_downloaded", lambda: False)
-    monkeypatch.setattr(cli, "download_model", _no_download)
-    assert cli.ensure_model()
-    assert f"({DEFAULT_MODEL.size_gb:.1f} GB)" in capsys.readouterr().err
-
+def test_size_display_is_rounded() -> None:
+    """Every QML size label shows one decimal (the CLI's prompt: tests/test_cli_download.py)."""
     qml = sorted((_SRC / "ui" / "qml" / "App").glob("*.qml"))
     uses = [
         (path.name, match.end())

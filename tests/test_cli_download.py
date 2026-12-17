@@ -1,0 +1,451 @@
+# SPDX-License-Identifier: MIT
+"""Tests for how the CLI gets its model: the saved choice, consent, and --download-only.
+
+Each run goes through ``cli.main`` with a synthetic catalog. A download is
+served by a loopback ``FakeHub`` that ``HF_ENDPOINT`` points at; every run that
+must not download refuses every connection, so a wrong branch is seen as a
+connection attempt and never reaches a real server.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, NoReturn
+
+import pytest
+
+from docsummarizer import acquisition, cli, model_files, model_manager
+from docsummarizer.acquisition import AcquisitionError
+from docsummarizer.settings import settings_path
+from tests import render_fakes
+from tests.acquisition_fakes import (
+    FakeHub,
+    count_connections,
+    entry_for,
+    hub_path,
+    payload,
+    refuse_connections,
+)
+from tests.cli_support import (
+    FakeFactory,
+    fake_native,
+    fake_report,
+    present_verified,
+    run_cli,
+    synthetic_catalog,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from docsummarizer.acquisition import ErrorKind
+    from docsummarizer.model_manager import ModelConfig
+    from tests.cli_support import CliResult
+
+_LOG = logging.getLogger(__name__)
+_DOC = "doc.txt"
+_YES = ["y\n"]
+_PROMPT_END = "[y/N]"
+# The fake model's summary of the test document, which its rendering ends with.
+_SUMMARY = "summary of some text"
+
+
+@dataclass(frozen=True)
+class _Setup:
+    """The catalog's default entry, its file's bytes, the models folder and the factory."""
+
+    entry: ModelConfig
+    data: bytes
+    models: Path
+    factory: FakeFactory
+
+    @property
+    def path(self) -> Path:
+        """Where the default entry's file goes."""
+        return self.models / self.entry.filename
+
+    def status(self) -> str:
+        """The default entry's file status, from its stat and sidecar."""
+        return acquisition.file_status(self.models, self.entry, self.path)
+
+
+# A second catalog entry, listed but never present unless a test puts it there.
+_OTHER = entry_for(
+    payload(64), id="other-test-model", name="Other test model", filename="other-test-model.gguf"
+)
+
+
+def _setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Setup:
+    """Two catalog entries, the second the default; a CPU machine; a document to summarize."""
+    entry, data = synthetic_catalog(monkeypatch, tmp_path)
+    monkeypatch.setattr(model_manager, "CATALOG", (_OTHER, entry))
+    _ = fake_native(monkeypatch, fake_report(gpu=False), chat_format=render_fakes)
+    factory = FakeFactory().install(monkeypatch)
+    _ = (tmp_path / _DOC).write_text("some text", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    return _Setup(entry, data, model_files.resolve_models_dir(None), factory)
+
+
+def _no_network(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Refuse every connection, the download server a loopback port; return the attempts."""
+    monkeypatch.setenv("HF_ENDPOINT", "http://127.0.0.1:9")
+    return refuse_connections(monkeypatch)
+
+
+def _hub(setup: _Setup, monkeypatch: pytest.MonkeyPatch, *script: int) -> FakeHub:
+    """A hub serving the default entry's bytes, answering ``script``'s statuses first.
+
+    ``HF_ENDPOINT`` points at it; enter it to start serving.
+    """
+    hub = FakeHub({f"{setup.entry.repo_id}/{setup.entry.filename}": setup.data})
+    hub.script = list(script)
+    monkeypatch.setenv("HF_ENDPOINT", hub.url)
+    return hub
+
+
+def _count(monkeypatch: pytest.MonkeyPatch, name: str, real: Callable[..., object]) -> list[object]:
+    """Count the calls of ``acquisition.<name>``, which still runs; return the call list."""
+    calls: list[object] = []
+
+    def counted(*args: object, **kwargs: object) -> object:
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(acquisition, name, counted)
+    return calls
+
+
+def _save(**fields: object) -> None:
+    """Write a settings file holding ``fields``."""
+    _ = settings_path().write_text(json.dumps(fields), encoding="utf-8")
+
+
+def _paths(hub: FakeHub) -> list[str]:
+    return [path for path, _headers in hub.requests]
+
+
+def test_missing_model_off_tty_exits_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no console to ask on, a missing model is never downloaded: exit 3 and a hint.
+
+    Catches the transfer started unasked (a connection attempt).
+    """
+    setup = _setup(tmp_path, monkeypatch)
+    attempts = _no_network(monkeypatch)
+
+    result = run_cli([_DOC])
+
+    _LOG.info("stderr=%r attempts=%s", result.stderr, attempts)
+    assert result.code == cli.EXIT_UNAVAILABLE
+    assert attempts == []
+    assert "docsummarizer-cli --download-only" in result.stderr
+    assert str(setup.models) in result.stderr
+    assert setup.factory.calls == []
+
+
+def test_tty_answer_n_exits_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answering no at the prompt downloads nothing; the prompt is on stderr."""
+    setup = _setup(tmp_path, monkeypatch)
+    attempts = _no_network(monkeypatch)
+
+    result = run_cli([_DOC], stdin_lines=["n\n"], tty=True)
+
+    assert result.code == cli.EXIT_UNAVAILABLE
+    assert attempts == []
+    assert result.stdout == ""
+    assert _PROMPT_END in result.stderr
+    assert setup.factory.calls == []
+
+
+def test_tty_answer_y_downloads_then_summarizes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Answering yes downloads the file once, then summarizes with it.
+
+    The prompt names the model, the bytes to fetch and the host.
+    """
+    setup = _setup(tmp_path, monkeypatch)
+    _ = count_connections(monkeypatch)
+    with _hub(setup, monkeypatch) as hub:
+        result = run_cli([_DOC], stdin_lines=["Yes\n"], tty=True)
+
+    prompt = next(line for line in result.stderr.splitlines() if _PROMPT_END in line)
+    _LOG.info("prompt=%r requests=%s", prompt, _paths(hub))
+    assert result.code == cli.EXIT_OK, result.stderr
+    assert _paths(hub) == [hub_path(setup.entry)]
+    assert [key for key, _plan, _n_ctx in setup.factory.calls] == [setup.entry.id]
+    assert result.stdout.endswith(f"{_SUMMARY}\n")
+    assert setup.status() == "verified"
+    assert setup.entry.name in prompt
+    assert f"{setup.entry.size_bytes / 10**9:.1f} GB ({setup.entry.size_bytes:,} bytes)" in prompt
+    assert "127.0.0.1" in prompt
+    assert "one-time" in prompt
+
+
+def test_download_only_verifies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """--download-only fetches the default model and leaves it verified, with progress."""
+    setup = _setup(tmp_path, monkeypatch)
+    with _hub(setup, monkeypatch):
+        result = run_cli(["--download-only"])
+
+    _LOG.info("stderr=%r", result.stderr)
+    assert result.code == cli.EXIT_OK, result.stderr
+    assert setup.status() == "verified"
+    assert "100%" in result.stderr
+    assert "\r" not in result.stderr
+    assert result.stdout == ""
+
+
+def test_download_only_on_verified_file_hashes_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--download-only on a verified file hashes it in full once, offline."""
+    setup = _setup(tmp_path, monkeypatch)
+    _ = present_verified(setup.entry, setup.data)
+    attempts = _no_network(monkeypatch)
+    verifies = _count(monkeypatch, "verify", acquisition.verify)
+
+    result = run_cli(["--download-only"])
+
+    assert result.code == cli.EXIT_OK, result.stderr
+    assert len(verifies) == 1
+    assert attempts == []
+
+
+def test_download_only_server_403_exits_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A refused download leaves --download-only without a verified file: exit 1."""
+    setup = _setup(tmp_path, monkeypatch)
+    with _hub(setup, monkeypatch, 403):
+        result = run_cli(["--download-only"])
+
+    assert result.code == cli.EXIT_FAILED
+    assert setup.status() != "verified"
+    assert "Traceback" not in result.stderr
+
+
+def test_transfer_failure_after_consent_exits_3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transfer that fails after a yes is a model the run cannot have: exit 3."""
+    setup = _setup(tmp_path, monkeypatch)
+    with _hub(setup, monkeypatch, 403):
+        result = run_cli([_DOC], stdin_lines=_YES, tty=True)
+
+    assert result.code == cli.EXIT_UNAVAILABLE
+    assert setup.factory.calls == []
+
+
+_CONNECTION_ROWS: tuple[tuple[ErrorKind, str], ...] = (
+    ("tls", "clock"),
+    ("tls", "unverified"),
+    ("unreachable", ""),
+)
+
+
+def test_connection_failure_wording(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each connection failure has its own line; the two that block a download offer the file.
+
+    Catches one generic line for every kind, and the manual route (the URL,
+    the size and the checksum) missing from the unverified or unreachable line.
+    """
+    setup = _setup(tmp_path, monkeypatch)
+    attempts = _no_network(monkeypatch)
+    url = acquisition.download_url(setup.entry)
+    fields = {
+        "folder": setup.models,
+        "host": acquisition.download_host(),
+        "sha256": setup.entry.sha256,
+        "size": f"{setup.entry.size_bytes:,}",
+        "url": url,
+    }
+    shown: dict[tuple[str, str], str] = {}
+    for kind, reason in _CONNECTION_ROWS:
+
+        def fail(
+            *_args: object, kind: ErrorKind = kind, reason: str = reason, **_kw: object
+        ) -> NoReturn:
+            raise AcquisitionError(kind, reason)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(acquisition, "download", fail)
+            run = run_cli([_DOC], stdin_lines=_YES, tty=True)
+            only = run_cli(["--download-only"])
+        line = "Error: " + cli._TRANSFER_LINES[kind, reason].format(**fields)
+        shown[kind, reason] = line
+        _LOG.info("row %s/%s: %r", kind, reason, line)
+        for result, code in ((run, cli.EXIT_UNAVAILABLE), (only, cli.EXIT_FAILED)):
+            assert result.code == code, (kind, reason, result.stderr)
+            assert result.stderr.splitlines().count(line) == 1, (line, result.stderr)
+            assert "Traceback" not in result.stderr
+            assert "inspect" not in result.stderr.lower()
+
+    _LOG.info("rows=%d", len(shown))
+    assert len(shown) == len(_CONNECTION_ROWS)
+    assert len(set(shown.values())) == len(shown)
+    assert "date or time" in shown["tls", "clock"]
+    for key in (("tls", "unverified"), ("unreachable", "")):
+        assert url in shown[key]
+        assert setup.entry.sha256 in shown[key]
+        assert "-m" in shown[key]
+    assert attempts == []
+
+
+def test_every_transfer_failure_has_its_own_line() -> None:
+    """Every failure a download can raise has a distinct line naming its cause.
+
+    Catches a kind left without a line (a KeyError at run time) and two
+    kinds sharing one line.
+    """
+    lines = cli._TRANSFER_LINES
+    expected = {(kind, "") for kind in acquisition.ERROR_KINDS if kind != "tls"}
+    expected |= {("tls", "clock"), ("tls", "unverified")}
+    _LOG.info("lines=%d", len(lines))
+    assert set(lines) == expected
+    assert len(set(lines.values())) == len(lines)
+    assert not [text for text in lines.values() if "inspect" in text.lower()]
+
+
+def test_offline_mode_never_prompts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offline mode on a console says why and exits 3 without asking."""
+    _ = _setup(tmp_path, monkeypatch)
+    attempts = _no_network(monkeypatch)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+    result = run_cli([_DOC], stdin_lines=_YES, tty=True)
+
+    assert result.code == cli.EXIT_UNAVAILABLE
+    assert _PROMPT_END not in result.stderr
+    assert "HF_HUB_OFFLINE" in result.stderr
+    assert attempts == []
+
+
+def test_damaged_file_is_repaired_after_consent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A same-size file with the wrong bytes is checked, then replaced after a yes."""
+    setup = _setup(tmp_path, monkeypatch)
+    _ = setup.path.write_bytes(bytes(len(setup.data)))
+    swaps = _count(monkeypatch, "swap_in", acquisition.swap_in)
+    _ = count_connections(monkeypatch)
+    with _hub(setup, monkeypatch):
+        result = run_cli([_DOC], stdin_lines=_YES, tty=True)
+
+    lines = result.stderr.splitlines()
+    checking = [i for i, line in enumerate(lines) if line.startswith("Checking ")]
+    asked = [i for i, line in enumerate(lines) if _PROMPT_END in line]
+    _LOG.info("stderr=%r", result.stderr)
+    assert result.code == cli.EXIT_OK, result.stderr
+    assert len(checking) == 1
+    assert len(asked) == 1
+    assert checking[0] < asked[0]
+    assert len(swaps) == 1
+    assert setup.status() == "verified"
+    assert setup.path.read_bytes() == setup.data
+
+
+def test_fresh_machine_targets_default_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No settings and an empty folder: the default entry is the one named and fetched."""
+    setup = _setup(tmp_path, monkeypatch)
+    with pytest.MonkeyPatch.context() as mp:
+        attempts = _no_network(mp)
+        plain = run_cli([_DOC])
+    with _hub(setup, monkeypatch) as hub:
+        fetched = run_cli(["--download-only"])
+
+    assert plain.code == cli.EXIT_UNAVAILABLE
+    assert setup.entry.name in plain.stderr
+    assert _OTHER.name not in plain.stderr
+    assert attempts == []
+    assert fetched.code == cli.EXIT_OK, fetched.stderr
+    assert _paths(hub) == [hub_path(setup.entry)]
+    assert setup.status() == "verified"
+
+
+def test_saved_model_is_never_substituted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A saved model that is gone exits 3; the present catalog file is never loaded instead.
+
+    Only a saved choice of none loads the present file.
+    """
+    setup = _setup(tmp_path, monkeypatch)
+    _ = present_verified(setup.entry, setup.data)
+    attempts = _no_network(monkeypatch)
+    gone = str(tmp_path / "gone-model.gguf")
+    results: dict[str, CliResult] = {}
+    for saved in (gone, "no-such-model", _OTHER.id):
+        _save(active_model=saved)
+        results[saved] = run_cli([_DOC])
+    _save(active_model=None)
+    unset = run_cli([_DOC])
+
+    _LOG.info("stderr per saved model: %s", {k: r.stderr for k, r in results.items()})
+    for saved, result in results.items():
+        assert result.code == cli.EXIT_UNAVAILABLE, (saved, result.stderr)
+    for saved in (gone, "no-such-model"):
+        assert saved in results[saved].stderr
+        assert "--list-models" in results[saved].stderr
+        assert "-m" in results[saved].stderr
+    assert "--download-only" in results[_OTHER.id].stderr
+    assert unset.code == cli.EXIT_OK, unset.stderr
+    assert [key for key, _plan, _n_ctx in setup.factory.calls] == [setup.entry.id]
+    assert attempts == []
+
+
+# A hash block small enough that the test file takes several.
+_SMALL_BLOCK = 128
+
+
+def test_unchecked_catalog_file_is_backfilled_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A catalog file from before sidecars is hashed once, then trusted from its record.
+
+    An interrupted hash exits 130 and records nothing.
+    """
+    setup = _setup(tmp_path, monkeypatch)
+    _ = setup.path.write_bytes(setup.data)
+    _save(n_threads=4, use_gpu=True, appearance="System", output_language="auto")
+    attempts = _no_network(monkeypatch)
+    verifies = _count(monkeypatch, "verify", acquisition.verify)
+
+    first = run_cli([_DOC])
+    sidecar = acquisition.read_sidecar(setup.path)
+    first_hashes = len(verifies)
+    second = run_cli([_DOC])
+
+    acquisition.sidecar_path(setup.path).unlink()
+    blocks = 0
+
+    def report(_throttle: object, done: int, *, force: bool = False) -> None:
+        nonlocal blocks
+        blocks += not force
+        if done > _SMALL_BLOCK:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(acquisition, "_HASH_BLOCK", _SMALL_BLOCK)
+    monkeypatch.setattr(acquisition._ProgressThrottle, "report", report)
+    interrupted = run_cli([_DOC])
+
+    checking = [line for line in first.stderr.splitlines() if line.startswith("Checking ")]
+    _LOG.info(
+        "status before=unchecked sidecar=%s interrupted status=%s blocks=%d",
+        sidecar,
+        setup.status(),
+        blocks,
+    )
+    assert len(setup.data) > 2 * _SMALL_BLOCK
+    assert first.code == cli.EXIT_OK, first.stderr
+    assert len(checking) == 1
+    assert sidecar is not None
+    assert sidecar.source == "existing"
+    assert first_hashes == 1
+    assert second.code == cli.EXIT_OK, second.stderr
+    assert len(verifies) == first_hashes + 1  # only the interrupted run hashed again
+    assert len(setup.factory.calls) == 2
+    assert interrupted.code == cli.EXIT_INTERRUPTED
+    assert blocks == 2
+    assert acquisition.read_sidecar(setup.path) is None
+    assert attempts == []

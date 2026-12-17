@@ -119,13 +119,6 @@ class Counters:
         monkeypatch.setattr(native, "select_native", reached("natives"))
         monkeypatch.setattr(acquisition, "download", reached("transfers"))
         monkeypatch.setattr(model_manager, "summarizer_factory", reached("constructions"))
-        # The CLI's own bindings of a download and a build, for as long as it has them.
-        for name, counter in (
-            ("download_model", "transfers"),
-            ("summarizer_factory", "constructions"),
-        ):
-            if hasattr(cli, name):
-                monkeypatch.setattr(cli, name, reached(counter))
         return counters
 
 

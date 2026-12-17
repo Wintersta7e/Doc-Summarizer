@@ -40,18 +40,16 @@ from docsummarizer.io_helpers import (
 )
 from docsummarizer.logger import get_logger
 from docsummarizer.model_manager import (
-    DEFAULT_MODEL,
     LANGUAGE_AUTO,
     OUTPUT_LANGUAGES,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPES,
+    ModelConfig,
     ModelRecord,
     StructuredSummary,
     Summarizer,
     SummaryProgress,
     build_model_record,
-    download_model,
-    is_model_downloaded,
     local_n_ctx,
     normalize_language,
     resolve_n_ctx,
@@ -67,10 +65,6 @@ EXIT_FAILED = 1
 EXIT_USAGE = 2
 EXIT_UNAVAILABLE = 3
 EXIT_INTERRUPTED = 130
-
-# A progress percentage at or past this has finished.
-_COMPLETE_PERCENT = 100
-
 
 # Every C0 control (tab and line breaks included), DEL, every C1 control and the
 # bidirectional overrides and isolates: a file name or a model header holding one
@@ -110,39 +104,6 @@ def _utf8_streams() -> None:
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(encoding="utf-8", errors="replace")
-
-
-def print_progress(percent: float, message: str) -> None:
-    """Print download progress to stderr."""
-    bar_length = 40
-    filled = int(bar_length * percent / _COMPLETE_PERCENT)
-    bar = "=" * filled + "-" * (bar_length - filled)
-    print(f"\r[{bar}] {percent:.1f}% - {message}", end="", flush=True, file=sys.stderr)
-    if percent >= _COMPLETE_PERCENT:
-        _status()
-
-
-def ensure_model() -> bool:
-    """Ensure the model is downloaded."""
-    if is_model_downloaded():
-        return True
-
-    _status(
-        f"Model not found. Downloading {DEFAULT_MODEL.name} ({DEFAULT_MODEL.size_gb:.1f} GB)..."
-    )
-    _status("This is a one-time download.")
-    _status()
-
-    _path, error = download_model(progress_callback=print_progress)
-
-    if error:
-        _status()
-        _status(f"Error: {error}")
-        return False
-
-    _status("Model downloaded successfully!")
-    _status()
-    return True
 
 
 Outcome = Literal["written", "skipped", "failed"]
@@ -574,29 +535,228 @@ def _model_file(value: str) -> ModelRecord:
     return replace(record, render=verdict)
 
 
-def _listed_model(key: str | None, active: str | None, models_dir: Path) -> ModelRecord | None:
-    """The listed row keyed `key`, else the saved model's row; None when neither has one."""
-    records = model_files.list_models(models_dir, model_manager.CATALOG, chat_format=_chat_format())
-    if key is not None:
-        return next((record for record in records if record.key == key), None)
-    resolution = model_files.resolve_active_model(active, records)
-    return resolution.record if isinstance(resolution, model_files.Resolved) else None
+# Why a download stopped, by the failure's (kind, reason): one line naming the
+# cause. Fields: host, url, size (bytes), sha256, folder.
+_TRANSFER_LINES: dict[tuple[str, str], str] = {
+    ("network", ""): "the connection to {host} kept dropping, so the download stopped; "
+    "run the same command again to resume it",
+    ("http", ""): "{host} refused the download; run the same command again later",
+    ("size", ""): "the downloaded file was not the published size, so it was discarded",
+    ("hash", ""): "the downloaded file did not match its published checksum, so it was discarded",
+    ("offline", ""): "offline mode (HF_HUB_OFFLINE) forbids downloading",
+    ("disk", ""): "there is not enough free disk space in {folder} for the download",
+    ("folder", ""): "the models folder {folder} cannot be written",
+    ("locked", ""): "another download of this model is running; let it finish first",
+    ("in_use", ""): "another program holds the model file open, so it was not replaced; "
+    "close it, then run the same command again",
+    ("source", ""): "the model file could not be read",
+    ("incompatible", ""): "the downloaded file is not a model this app can run",
+    ("exists", ""): "a file of that name is already in {folder}",
+    ("busy", ""): "another model operation is running in {folder}; let it finish first",
+    ("tls", "clock"): "the secure connection failed because this computer's date or time "
+    "looks wrong; correct it, then run the same command again",
+    ("tls", "unverified"): "the connection to {host} could not be verified, so nothing was "
+    "downloaded; to add the model by hand, download {url} ({size} bytes, sha256 {sha256}) "
+    "and pass it with -m <path> or place it in {folder}",
+    ("unreachable", ""): "{host} could not be reached; check the network, or add the model "
+    "by hand: download {url} ({size} bytes, sha256 {sha256}) and pass it with -m <path>",
+}
+
+
+def _transfer_line(failed: acquisition.AcquisitionError, entry: ModelConfig, folder: Path) -> str:
+    """The line naming why `entry`'s download into `folder` stopped."""
+    text = _TRANSFER_LINES.get((failed.kind, failed.reason)) or _TRANSFER_LINES[failed.kind, ""]
+    return text.format(
+        folder=folder,
+        host=acquisition.download_host(),
+        sha256=entry.sha256,
+        size=f"{entry.size_bytes:,}",
+        url=acquisition.download_url(entry),
+    )
+
+
+# Off a console, a download prints one progress line per this many percent.
+_PROGRESS_STEP = 10
+
+
+class _ProgressLine:
+    """A download's progress on stderr: redrawn in place on a console, else every 10 %."""
+
+    def __init__(self) -> None:
+        self._console: bool = sys.stderr.isatty()
+        self._shown: int = -1
+
+    def __call__(self, progress: acquisition.TransferProgress) -> None:
+        """Show `progress`; off a console, only when it reaches the next whole step."""
+        percent = 100 * progress.bytes_done // max(progress.bytes_total, 1)
+        text = (
+            f"Downloading: {percent}% ({progress.bytes_done:,} of {progress.bytes_total:,} bytes)"
+        )
+        if self._console:
+            print(f"\r{text}", end="", file=sys.stderr, flush=True)
+        elif percent // _PROGRESS_STEP > self._shown:
+            self._shown = percent // _PROGRESS_STEP
+            _status(text)
+
+    def end(self) -> None:
+        """End a redrawn line, so the next line starts on its own."""
+        if self._console:
+            _status()
+
+
+def _fetch(
+    entry: ModelConfig, folder: Path, path: Path, status: acquisition.FileStatus, *, code: int
+) -> None:
+    """Download `entry`'s file to `path`, resuming a part and replacing a damaged file.
+
+    Exits `code` with the cause when the download stops.
+    """
+    progress = _ProgressLine()
+    try:
+        if status == "damaged":
+            _ = acquisition.adopt_interrupted(entry, folder, path)
+        placed = acquisition.download(
+            entry, folder, on_progress=progress, should_cancel=lambda: False
+        )
+        if placed == acquisition.partial_path(entry, folder):
+            _ = acquisition.swap_in(entry, folder)
+    except acquisition.AcquisitionError as failed:
+        progress.end()
+        _stop(code, _transfer_line(failed, entry, folder))
+    progress.end()
+
+
+def _ask_to_download(entry: ModelConfig, folder: Path, hint: str) -> None:
+    """Ask on the console before `entry` is downloaded; exit 3 when it cannot or may not be."""
+    if acquisition.is_offline():
+        _stop(
+            EXIT_UNAVAILABLE,
+            f"{entry.name} is not downloaded, and offline mode (HF_HUB_OFFLINE) forbids "
+            "downloading it",
+        )
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        _stop(
+            EXIT_UNAVAILABLE, f"{entry.name} is not downloaded; `{hint}` fetches it into {folder}"
+        )
+    part = acquisition.partial_path(entry, folder)
+    done = part.stat().st_size if part.is_file() else 0
+    need = entry.size_bytes - (done if done <= entry.size_bytes else 0)
+    prompt = (
+        f"{entry.name} is not downloaded. Download {need / 10**9:.1f} GB ({need:,} bytes) "
+        f"from {acquisition.download_host()}? This is a one-time download. [y/N] "
+    )
+    print(_terminal_safe(prompt), end="", file=sys.stderr, flush=True)
+    if sys.stdin.readline().strip().casefold() not in {"y", "yes"}:
+        _stop(EXIT_UNAVAILABLE, "nothing was downloaded")
+
+
+def _run_target(model_id: str | None, active: str | None, folder: Path) -> ModelRecord:
+    """The listed row a run loads, present or not: `model_id`'s, the saved one's, the default's.
+
+    Exits 3 when the saved model is neither listed nor a catalog entry: no
+    other model is ever put in its place.
+    """
+    records = model_files.list_models(folder, model_manager.CATALOG, chat_format=_chat_format())
+    if model_id is None:
+        resolution = model_files.resolve_active_model(active, records)
+        if isinstance(resolution, model_files.Resolved):
+            return resolution.record
+        if isinstance(resolution, model_files.Unset):
+            model_id = model_manager.DEFAULT_MODEL_ID
+        elif resolution.config is None:
+            _stop(
+                EXIT_UNAVAILABLE,
+                f"the saved model {resolution.key} is not available; --list-models shows "
+                "the models, and -m chooses one",
+            )
+        else:
+            model_id = resolution.config.id
+    record = next((row for row in records if row.key == model_id), None)
+    if record is None:  # a retired entry is listed only while its file is here
+        _stop(EXIT_UNAVAILABLE, f"{model_id} is no longer offered and its file is not in {folder}")
+    return record
 
 
 def _choose_model(args: CliArgs, settings: Settings) -> ModelRecord:
-    """The model this run loads: `-m`'s, else the saved one; fetched when it is absent."""
+    """The model this run loads, on disk: `-m`'s, else the saved one, else the default.
+
+    A catalog file from an earlier version is hashed once first. One that is
+    missing or damaged is downloaded only after a yes on the console; else the
+    run exits 3.
+    """
     if args.model is not None and _is_model_path(args.model):
         return _model_file(args.model)
-    models_dir = model_files.resolve_models_dir(settings.models_dir)
-    record = _listed_model(args.model, settings.active_model, models_dir)
-    if record is None or not record.present:
-        if not ensure_model():
-            raise _StopError(EXIT_FAILED)
-        key = args.model or model_manager.DEFAULT_MODEL_ID
-        record = _listed_model(key, None, models_dir)
-    if record is None:
-        _stop(EXIT_FAILED, "no model to load")
-    return record
+    folder = model_files.resolve_models_dir(settings.models_dir)
+    record = _run_target(args.model, settings.active_model, folder)
+    status = acquisition.load_gate(
+        record.config,
+        record.path,
+        folder,
+        on_verifying=lambda: _status(
+            f"Checking {record.name} once: a file from an earlier version is verified "
+            "before its first use"
+        ),
+    )
+    if status in acquisition.LOADABLE_STATUSES:
+        return record
+    entry = record.config
+    if entry is None or status == "unchecked":
+        _stop(EXIT_UNAVAILABLE, f"{record.path} changed while it was read; run the command again")
+    fetchable = acquisition.downloadable_entry(entry.id, model_manager.CATALOG)
+    if fetchable is None:
+        _stop(EXIT_UNAVAILABLE, f"{entry.name} is no longer offered, and its file is {status}")
+    hint = "docsummarizer-cli --download-only" + (f" -m {args.model}" if args.model else "")
+    _ask_to_download(fetchable, folder, hint)
+    _fetch(fetchable, folder, record.path, status, code=EXIT_UNAVAILABLE)
+    return _run_target(entry.id, None, folder)
+
+
+def _download_target(model_id: str | None, active: str | None, folder: Path) -> ModelConfig:
+    """The catalog entry --download-only works on: `-m`'s, the saved one's or the default.
+
+    Exits 2 when that is a local file or an id the catalog does not hold.
+    """
+    if model_id is None:
+        records = model_files.list_models(folder, model_manager.CATALOG, chat_format=None)
+        resolution = model_files.resolve_active_model(active, records)
+        if isinstance(resolution, model_files.Unset):
+            model_id = model_manager.DEFAULT_MODEL_ID
+        else:
+            resolved = isinstance(resolution, model_files.Resolved)
+            config = resolution.record.config if resolved else resolution.config
+            if config is None:
+                key = resolution.record.key if resolved else resolution.key
+                _refuse(
+                    f"the saved model {key} is not a catalog model, so there is nothing "
+                    "to download; -m chooses one"
+                )
+            model_id = config.id
+    entry = next((entry for entry in model_manager.CATALOG if entry.id == model_id), None)
+    if entry is None:
+        _refuse(f"unknown model id {model_id!r}; --list-models shows the models")
+    return entry
+
+
+def _download_only(args: CliArgs) -> int:
+    """Fetch, check or repair one catalog model's file; 0 only when it ends verified."""
+    settings = load_settings()
+    folder = model_files.resolve_models_dir(settings.models_dir)
+    entry = _download_target(args.model, settings.active_model, folder)
+    path = folder / entry.filename
+    status = acquisition.file_status(folder, entry, path)
+    if status in {"verified", "unchecked"}:
+        _status(f"Checking {entry.name}")
+        status = acquisition.verify(entry, path, folder)
+    if status in {"missing", "partial", "damaged"}:
+        fetchable = acquisition.downloadable_entry(entry.id, model_manager.CATALOG)
+        if fetchable is None:
+            _refuse(f"{entry.name} is no longer offered for download")
+        _fetch(fetchable, folder, path, status, code=EXIT_FAILED)
+        status = acquisition.file_status(folder, entry, path)
+    if status != "verified":
+        _stop(EXIT_FAILED, f"{path} changed while it was checked; run the command again")
+    _status(f"{entry.name} is ready in {folder}")
+    return EXIT_OK
 
 
 def _plan_line(plan: ComputePlan) -> str:
@@ -771,10 +931,7 @@ def _run(args: CliArgs) -> int:
         return _list_models()
 
     if args.input is None:  # --download-only: the model is all it asks for
-        if not ensure_model():
-            return EXIT_FAILED
-        _status("Model is ready.")
-        return EXIT_OK
+        return _download_only(args)
 
     summary_type = args.type or SUMMARY_TYPE_DETAILED
     checked = _check_run(args, Path(args.input), summary_type)

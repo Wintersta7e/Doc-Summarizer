@@ -16,11 +16,12 @@ import os
 import re
 import sys
 import tempfile
+from dataclasses import replace
 from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
-from docsummarizer import acquisition, cli, native
+from docsummarizer import acquisition, cli, model_files, native
 from docsummarizer.cli import (
     EXIT_INTERRUPTED,
     EXIT_OK,
@@ -30,7 +31,7 @@ from docsummarizer.cli import (
     _is_model_path,
     _resolve_language,
 )
-from docsummarizer.settings import Settings, settings_path
+from docsummarizer.settings import Settings, load_settings, settings_path
 from tests import render_fakes
 from tests.acquisition_fakes import refuse_connections
 from tests.cli_support import Counters, run_cli, settings_bytes, synthetic_catalog
@@ -90,6 +91,13 @@ def _no_links(folder: Path, mp: pytest.MonkeyPatch) -> None:
     mp.setattr(os, "link", _failing(OSError(errno.EPERM, "not permitted")))
 
 
+def _local_saved(_folder: Path, mp: pytest.MonkeyPatch) -> None:
+    """The saved model is a local file in the models folder; the settings file is untouched."""
+    path = write_model_gguf(model_files.resolve_models_dir(None) / "local-model.gguf")
+    saved = replace(load_settings(), active_model=str(path))
+    mp.setattr(cli, "load_settings", lambda: saved)
+
+
 # (case id, argv, setup run in the working folder first, or None)
 _REFUSALS: list[tuple[str, list[str], Callable[[Path, pytest.MonkeyPatch], object] | None]] = [
     ("no input and no action", [], None),
@@ -100,6 +108,8 @@ _REFUSALS: list[tuple[str, list[str], Callable[[Path, pytest.MonkeyPatch], objec
     ("--list-models with -t", ["--list-models", "-t", "brief"], None),
     ("--list-models with -m", ["--list-models", "-m", "x"], None),
     ("--download-only with a -m path", ["--download-only", "-m", "./x.gguf"], None),
+    ("--download-only -m an unknown id", ["--download-only", "-m", "no-such-model"], None),
+    ("--download-only with a local saved model", ["--download-only"], _local_saved),
     ("a missing path", ["absent.txt"], None),
     ("an empty folder", ["empty"], _mkdir("empty")),
     ("a folder with no supported document", ["nodocs"], _write("nodocs/notes.bin")),
