@@ -8,8 +8,10 @@ kilobytes, so a verified, missing or retired file costs nothing to set up.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -22,11 +24,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QSignalSpy
 
-from docsummarizer import acquisition, native
+from docsummarizer import acquisition, model_files, native, non_thinking
 from docsummarizer.acquisition import (
     DISK_HEADROOM_BYTES,
     ERROR_KINDS,
@@ -36,9 +38,12 @@ from docsummarizer.acquisition import (
     partial_path,
     read_sidecar,
 )
+from docsummarizer.gguf import IncompatibleModelError, inspect_gguf
 from docsummarizer.model_manager import DEFAULT_MODEL_ID
+from docsummarizer.non_thinking import RENDER_START_TIMEOUT_S, refusal_message
 from docsummarizer.settings import settings_path
 from docsummarizer.ui import bridge as bridge_mod
+from tests import render_fakes
 from tests.acquisition_fakes import (
     FakeHub,
     count_connections,
@@ -60,11 +65,13 @@ from tests.gguf_writer import write_model_gguf
 from tests.test_load_entry import _Factory
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from types import ModuleType
 
-    from docsummarizer.acquisition import ErrorKind, FileStatus
-    from docsummarizer.model_manager import ModelConfig
+    from docsummarizer.acquisition import ErrorKind, FileStatus, SidecarSource
+    from docsummarizer.gguf import GgufFacts
+    from docsummarizer.model_manager import ModelConfig, ModelRecord
+    from docsummarizer.non_thinking import ChatFormatModule
     from docsummarizer.ui.bridge import ConsoleBridge
     from tests.fake_llama import FakeLlamaPackage
 
@@ -1052,9 +1059,11 @@ def _hub_for(entry: ModelConfig) -> FakeHub:
 _REFUSAL_KEYS = ("state", "errorKind", "error")
 
 
-def _check_busy_refusal(before: dict[str, object], after: dict[str, object]) -> None:
+def _check_busy_refusal(
+    before: dict[str, object], after: dict[str, object], reason: str = ""
+) -> None:
     assert (after["state"], after["errorKind"]) == ("failed", "busy")
-    assert after["error"] == bridge_mod._error_text("busy")
+    assert after["error"] == bridge_mod._error_text("busy", reason)
     kept = {key: value for key, value in before.items() if key not in _REFUSAL_KEYS}
     assert {key: value for key, value in after.items() if key not in _REFUSAL_KEYS} == kept
 
@@ -1510,3 +1519,388 @@ def test_repair_moves_smaller_file_through_file_op(
         entry.id,
         1,
     )
+
+
+# An import's wait: a render child's start allowance, plus the copy of a few kilobytes.
+_IMPORT_WAIT_S = RENDER_START_TIMEOUT_S + 10.0
+_IMPORT_PART = re.compile(r"import-[0-9a-f]{32}\.part")
+
+
+def _source(tmp_path: Path, data: bytes, name: str = "my-model.gguf") -> Path:
+    """The user's own model file, outside the models folder."""
+    path = tmp_path / "elsewhere" / name
+    path.parent.mkdir(exist_ok=True)
+    _ = path.write_bytes(data)
+    return path
+
+
+def _file_url(path: Path) -> str:
+    """``path`` as the model-file dialog hands it over."""
+    return QUrl.fromLocalFile(str(path)).toString()
+
+
+def _fingerprint(path: Path) -> tuple[int, str]:
+    """What an import must never change about its source: ``mtime_ns`` and sha256."""
+    return path.stat().st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _imported_bytes(bridge: ConsoleBridge) -> list[float]:
+    """The copied byte count of every map published while an import runs."""
+    seen: list[float] = []
+
+    def record() -> None:
+        info = _info(bridge)
+        if info["state"] == "importing":
+            seen.append(cast("float", info["bytesDone"]))
+
+    _ = bridge.downloadChanged.connect(record)
+    return seen
+
+
+@pytest.mark.usefixtures("qapp")
+def test_import_through_slot(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A copy of a catalog model's pinned bytes is that model: verified under its name, loaded.
+
+    The source is only read and keeps its own name. Mutation caught: a pinned
+    copy placed as a local file (``imported``, never verified).
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    connections = count_connections(monkeypatch)
+    factory = _Factory()
+    bridge = make_bridge(factory)
+    copied = _imported_bytes(bridge)
+    source = _source(tmp_path, model_bytes(), "renamed-by-hand.gguf")
+    original = _fingerprint(source)
+
+    bridge.importModelFile(_file_url(source))
+
+    info = _info(bridge)
+    recorded = read_sidecar(models_root.file(entry))
+    _LOG.info("map %r, sidecar %r, copied %s", info, recorded, copied)
+    assert models_root.file(entry).read_bytes() == model_bytes()
+    assert recorded is not None
+    assert recorded.source == "import"
+    assert (info["state"], info["modelId"], _loaded_key(bridge), factory.builds) == (
+        "verified",
+        entry.id,
+        entry.id,
+        1,
+    )
+    assert copied[-1] == len(model_bytes())
+    assert _fingerprint(source) == original
+    assert not (models_root.path / source.name).exists()
+    assert list((models_root.path / ".partial").glob("import-*")) == []
+    assert connections == []
+
+
+@pytest.mark.usefixtures("qapp")
+def test_import_through_slot_local_file(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A file no catalog model pins is imported, never verified, and inspected twice off-thread.
+
+    The source, then its copy, both before the listing shows the row; with the
+    runtime each inspection renders the template on the import's worker.
+    Mutations caught: a copy placed without its own inspection; a render run
+    on the GUI thread.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    factory = _Factory()
+    bridge = make_bridge(factory, synchronous=False)
+    _settle(bridge, lambda: _info(bridge)["state"] == "missing")
+    source = _source(tmp_path, model_bytes(seed=1))
+    original = _fingerprint(source)
+    dest = models_root.path / source.name
+    events: list[tuple[str, object]] = []
+    renders: list[tuple[str, int]] = []
+
+    def inspect(path: Path) -> object:
+        events.append(("inspect", path))
+        return inspect_gguf(path)
+
+    def check_render(facts: GgufFacts, *, chat_format: ChatFormatModule) -> str:
+        renders.append((threading.current_thread().name, threading.get_ident()))
+        return non_thinking.check_render(facts, chat_format=chat_format)
+
+    def list_models(
+        models_dir: Path, catalog: Sequence[ModelConfig], *, chat_format: ChatFormatModule | None
+    ) -> list[ModelRecord]:
+        rows = model_files.list_models(models_dir, catalog, chat_format=chat_format)
+        events.append(("listed", any(row.path == dest for row in rows)))
+        return rows
+
+    monkeypatch.setattr(bridge_mod, "inspect_gguf", inspect)
+    monkeypatch.setattr(bridge_mod, "check_render", check_render)
+    monkeypatch.setattr(bridge_mod, "list_models", list_models)
+    monkeypatch.setattr(bridge_mod, "_chat_format", lambda: render_fakes)
+
+    bridge.importModelFile(_file_url(source))
+    job = bridge._acq
+    assert job is not None
+    assert job.worker is not None
+    job.worker.thread.join(_IMPORT_WAIT_S)
+    _settle(bridge, lambda: _loaded_key(bridge) is not None)
+
+    _LOG.info("events %s, render threads %s (GUI %s)", events, renders, threading.get_ident())
+    inspected = [path for kind, path in events if kind == "inspect"]
+    assert len(inspected) == 2
+    first, copy = cast("list[Path]", inspected)
+    assert first == source
+    assert copy.parent == models_root.path / ".partial"
+    assert _IMPORT_PART.fullmatch(copy.name)
+    assert events.index(("listed", True)) > events.index(("inspect", copy))
+    assert len(renders) == 2
+    assert all(ident != threading.get_ident() for _name, ident in renders)
+    assert read_sidecar(dest) is None
+    assert (_info(bridge)["state"], _loaded_key(bridge), factory.builds) == (
+        "imported",
+        str(dest.absolute()),
+        1,
+    )
+    assert _fingerprint(source) == original
+
+
+# Each refused import's source: not a model, a local file, or the pinned bytes.
+_REFUSED_SOURCES: dict[str, Callable[[], bytes]] = {
+    "incompatible": lambda: b"no model here " * 64,
+    "exists": lambda: model_bytes(seed=1),
+    "disk": lambda: model_bytes(seed=1),
+    "locked": model_bytes,
+}
+
+
+def _hold_lock(stack: contextlib.ExitStack, root: ModelsRoot, entry: ModelConfig) -> None:
+    """Hold ``entry``'s part lock from another process until ``stack`` closes."""
+    child = stack.enter_context(run_child("hold-lock", str(root.path), entry.sha256))
+    assert child.stdout is not None
+    assert child.stdout.readline() == "held\n"
+    _ = stack.callback(release_child, child)
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("kind", sorted(_REFUSED_SOURCES))
+def test_import_through_slot_refused(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str
+) -> None:
+    """A refused import fails with its kind and leaves the folder and the source as they were.
+
+    ``incompatible`` and ``disk`` refuse before a byte is copied, so no import
+    part is ever made; ``exists`` keeps the file already there; ``locked``
+    (another window downloads the pinned file) keeps the damaged file.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    source = _source(tmp_path, _REFUSED_SOURCES[kind]())
+    original = _fingerprint(source)
+    if kind == "exists":
+        _ = (models_root.path / source.name).write_bytes(model_bytes(seed=2))
+    if kind == "locked":
+        _ = models_root.write_damaged(entry)
+    bridge = make_bridge(_Factory())
+    copied = _imported_bytes(bridge)
+    usage = shutil.disk_usage(models_root.path)
+
+    def nearly_full(_path: object) -> object:
+        return usage._replace(free=1000)
+
+    before = snapshot(models_root.path)
+    with contextlib.ExitStack() as stack:
+        if kind == "locked":
+            _hold_lock(stack, models_root, entry)
+        if kind == "disk":
+            monkeypatch.setattr(shutil, "disk_usage", nearly_full)
+
+        bridge.importModelFile(_file_url(source))
+
+    # Read once released: Windows refuses to read a held lock. The holder made it, not the import.
+    after = snapshot(models_root.path)
+    _ = after.pop(f".partial/{entry.sha256}.lock", None)
+    info = _info(bridge)
+
+    _LOG.info("%s: map %r, copied %s", kind, info, copied)
+    assert (info["state"], info["errorKind"]) == ("failed", kind)
+    assert info["error"]
+    assert bridge._acq is None
+    assert after == before
+    assert _fingerprint(source) == original
+    if kind in {"incompatible", "disk"}:
+        assert copied == [0.0]
+        assert not (models_root.path / ".partial").exists()
+
+
+@pytest.mark.usefixtures("qapp")
+def test_import_through_slot_swaps_over_a_damaged_file(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A pinned copy over a damaged file waits as the part, then is swapped in through the slot.
+
+    Mutation caught: the swap made outside ``run_model_file_op``, or recorded
+    as downloaded.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    path = models_root.write_damaged(entry, smaller=False)
+    factory = _Factory()
+    bridge = make_bridge(factory)  # the gate refuses the damaged file: nothing built
+    ops = _spy_file_ops(monkeypatch, bridge)
+    swaps: list[tuple[str, object]] = []
+
+    def swap_in(
+        entry: ModelConfig, models_dir: Path, *, source: SidecarSource = "download"
+    ) -> Path:
+        swaps.append((source, bridge.property("busy")))
+        return acquisition.swap_in(entry, models_dir, source=source)
+
+    monkeypatch.setattr(bridge_mod, "swap_in", swap_in)
+    connections = count_connections(monkeypatch)
+    source = _source(tmp_path, model_bytes())
+
+    bridge.importModelFile(_file_url(source))
+
+    recorded = read_sidecar(path)
+    _LOG.info("file ops %s, swaps %s, sidecar %r", ops.log, swaps, recorded)
+    assert ops.log == [("file_op", path.name)]
+    assert (ops.answers, swaps) == ([True], [("import", True)])
+    assert path.read_bytes() == model_bytes()
+    assert recorded is not None
+    assert recorded.source == "import"
+    assert not partial_path(entry, models_root.path).exists()
+    assert connections == []
+    assert (_info(bridge)["state"], _loaded_key(bridge), factory.builds) == (
+        "verified",
+        entry.id,
+        1,
+    )
+
+
+@pytest.mark.usefixtures("qapp")
+def test_import_reinspects_copy(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A copy refused on its second inspection is never placed or listed; the source is kept.
+
+    Mutation caught: an inspector that checks the source only.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    bridge = make_bridge(_Factory())
+    source = _source(tmp_path, model_bytes(seed=1))
+    original = _fingerprint(source)
+    inspected: list[Path] = []
+    reason = "opens_reasoning"
+
+    def inspect(path: Path) -> object:
+        inspected.append(path)
+        if path != source:
+            raise IncompatibleModelError(reason)
+        return inspect_gguf(path)
+
+    monkeypatch.setattr(bridge_mod, "inspect_gguf", inspect)
+
+    bridge.importModelFile(_file_url(source))
+    bridge.checkModel()  # a fresh listing
+
+    info = _info(bridge)
+    _LOG.info("inspected %s, map %r", inspected, info)
+    assert len(inspected) == 2
+    assert (info["state"], info["errorKind"]) == ("failed", "incompatible")
+    assert info["error"] == refusal_message(reason, source.name)
+    assert all(row.path.name != source.name for row in bridge._records)
+    assert sorted(path.name for path in models_root.path.glob("*.gguf")) == []
+    assert _fingerprint(source) == original
+
+
+@pytest.mark.usefixtures("qapp")
+def test_import_cancel_restores_prior_state(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Cancel during an import deletes its copy and brings back the map before it, failure and all.
+
+    Mutation caught: a cancelled import left as ``importing``, or one that
+    forgets the earlier download's failure.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    bridge = make_bridge(_Factory())
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    bridge.beginDownload("")  # downloads are off: a failure the map shows
+    before = _info(bridge)
+    folder = snapshot(models_root.path)
+    source = _source(tmp_path, model_bytes(seed=1))
+    during: list[str] = []
+
+    def inspect(path: Path) -> object:
+        during.append(cast("str", _info(bridge)["state"]))
+        bridge.cancelDownload()
+        return inspect_gguf(path)
+
+    monkeypatch.setattr(bridge_mod, "inspect_gguf", inspect)
+
+    bridge.importModelFile(_file_url(source))
+
+    after = _info(bridge)
+    _LOG.info("before %r, during %s, after %r", before, during, after)
+    assert (before["state"], before["errorKind"]) == ("failed", "offline")
+    assert during == ["importing"]
+    # Free space is the disk's own, which other programs move.
+    assert {**after, "diskFree": 0.0} == {**before, "diskFree": 0.0}
+    assert bridge._acq is None
+    assert snapshot(models_root.path) == folder
+
+
+@pytest.mark.usefixtures("qapp")
+def test_import_swap_refused_for_pending_target(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An import whose swap targets the file about to load says so in its own words.
+
+    The damaged file stays byte for byte and the verified copy waits as the
+    part, which the next Repair swaps in with no connection. Fails if the
+    refused swap is treated as running, or if the import borrows Repair's words.
+    """
+    entry = model_entry("new-model")
+    other = model_entry("other-model", seed=1)
+    models_root.use_catalog(entry, other)
+    monkeypatch.setenv("HF_ENDPOINT", _ENDPOINT)
+    dest = models_root.write_damaged(entry, smaller=False)
+    old = dest.read_bytes()
+    _ = models_root.write_verified(other)
+    _write_settings({"active_model": entry.id})
+    factory = _Factory()
+    bridge = make_bridge(factory)  # the damaged file is the active model; its load failed
+    connections = count_connections(monkeypatch)
+    ops = _spy_file_ops(monkeypatch, bridge)
+    target = bridge._active
+    assert target is not None
+    source = _source(tmp_path, model_bytes())
+    seen: list[tuple[dict[str, object], dict[str, object], object]] = []
+
+    # Another model's build holds the slot while the damaged file is asked for.
+    def hold() -> None:
+        bridge.request_load(target, "switch")
+        before = _info(bridge)
+        bridge.importModelFile(_file_url(source))
+        seen.append((before, _info(bridge), bridge._acq))
+
+    factory.during_build = hold
+    bridge.request_load(next(row for row in bridge._records if row.key == other.id), "switch")
+    factory.during_build = lambda: None
+    refused = (dest.read_bytes() == old, partial_path(entry, models_root.path).stat().st_size)
+
+    bridge.beginDownload(entry.id)
+
+    _LOG.info("import %s, file ops %s, answers %s", seen, ops.log, ops.answers)
+    [(before, after, job)] = seen
+    assert job is None
+    _check_busy_refusal(before, after, "import")
+    assert after["error"] != bridge_mod._error_text("busy")
+    assert ops.answers[0] is False
+    assert refused == (True, entry.size_bytes)
+    assert _moves(ops)[-1] == "swap_in"
+    assert connections == []
+    assert dest.read_bytes() == model_bytes()
+    assert (_info(bridge)["state"], _loaded_key(bridge)) == ("verified", entry.id)

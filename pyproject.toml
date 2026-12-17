@@ -188,7 +188,7 @@ extend-ignore-names = [
     "busyChanged", "canSummarize", "cancelSummarize", "checkModel", "computeChanged", "computeLabel", "contextSize",
     "cancelDownload", "cpuCount", "createRequest", "currentFileName", "discardPartialDownload", "docChanged",
     "downloadChanged", "downloadPercent",
-    "extractedText", "gpuMode", "hasDoc", "loadComplete", "loadDocument",
+    "extractedText", "gpuMode", "hasDoc", "importModelFile", "loadComplete", "loadDocument",
     "downloadInfo", "modelDownloaded", "modelName", "modelQuant", "modelReady", "modelReadyChanged",
     "modelSizeGb", "modelState", "outgoingData", "outputLanguage", "outputLanguages", "resumeGpu",
     "saveSummary", "savedFlash", "setAppearance", "setGpuMode", "setOutputLanguage", "setSummaryType", "setThreads",
