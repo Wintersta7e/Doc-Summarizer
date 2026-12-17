@@ -66,6 +66,7 @@ if TYPE_CHECKING:
         StructuredSummary,
         Summarizer,
         SummaryPoint,
+        _Completion,
         _Request,
     )
     from docsummarizer.native import NativeSelection
@@ -1559,17 +1560,23 @@ def _counting_parts(
 
 
 @contextmanager
-def stepping(summarizer: Summarizer, steps: list[str]) -> Generator[None, None, None]:
+def stepping(
+    summarizer: Summarizer, steps: list[str], returned: list[str | None] | None = None
+) -> Generator[None, None, None]:
     """Append each step ``summarizer`` asks the model for to ``steps``, then restore.
 
     Every completion goes through the pipeline's one ``_complete``, so the step
-    it was entered with is the step of the call it makes.
+    it was entered with is the step of the call it makes. ``returned``, when
+    given, gets the finish reason each completion handed back to the pipeline.
     """
-    original = cast("Callable[..., object]", summarizer._complete)
+    original = cast("Callable[..., _Completion]", summarizer._complete)
 
-    def complete(req: object, step: str, *args: object, **kwargs: object) -> object:
+    def complete(req: object, step: str, *args: object, **kwargs: object) -> _Completion:
         steps.append(step)
-        return original(req, step, *args, **kwargs)
+        completion = original(req, step, *args, **kwargs)
+        if returned is not None:
+            returned.append(completion.finish_reason)
+        return completion
 
     # An instance attribute shadows the method; the del below drops it.
     vars(summarizer)["_complete"] = complete
@@ -1883,7 +1890,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--checks",
         metavar="LIST",
         help=(
-            "comma-separated checks to run: runstats, budgets, inspect, model, schema; re-run"
+            "comma-separated checks to run: runstats, budgets, inspect, model, schema,"
+            " cut_short; re-run"
             " inspect and schema"
             " on each model file when an architecture is added and after every"
             " llama-cpp-python version change"
@@ -4218,12 +4226,89 @@ def check_schema(args: EvalArgs) -> int:
     return 1 if failures else 0
 
 
+# The Brief budget the cut_short check forces on every Brief step: far below
+# what a summary of the check text needs, so the model must hit it.
+CUT_SHORT_BUDGET = 64
+_BRIEF_STEPS = ("B1", "BM", "BR")
+
+
+def _cut_short_run(
+    summarizer: Summarizer, capture: CapturingLlama, *, patched: bool, streamed: bool
+) -> list[str] | None:
+    """One Brief request of the check text; its failures, or ``None`` when it made no call.
+
+    The patch lives only inside the request, so the app's budgets are back
+    before any later check runs.
+    """
+    from docsummarizer import model_manager
+
+    brief = model_manager.SUMMARY_TYPE_BRIEF
+    budgets = model_manager._STEP_OUTPUT_TOKENS
+    forced = {(step, brief): CUT_SHORT_BUDGET for step in _BRIEF_STEPS} if patched else {}
+    capture.calls, capture.steps = [], []
+    returned: list[str | None] = []
+    cancel = (lambda: False) if streamed else None
+    with patch.dict(budgets, forced), stepping(summarizer, capture.steps, returned):
+        label = f"{'streamed' if streamed else 'blocking'} budget {budgets['B1', brief]}"
+        result = summarizer.summarize_structured(CHECK_TEXT, brief, should_cancel=cancel)
+    raw = [call.finish_reason for call in capture.calls]
+    print(
+        f"cut_short {label}: calls {len(raw)},"
+        f" max_tokens {[call.kwargs.get('max_tokens') for call in capture.calls]},"
+        f" raw {raw}, returned {returned}, cut_short {result.cut_short}"
+    )
+    if not raw:
+        return None
+    failures = [f"{label}: cut_short {result.cut_short}"] if result.cut_short is not patched else []
+    for n, call in enumerate(capture.calls, 1):
+        if patched and call.kwargs.get("max_tokens") != CUT_SHORT_BUDGET:
+            failures.append(f"{label}: call {n} max_tokens {call.kwargs.get('max_tokens')}")
+        if call.stream is not streamed:
+            failures.append(f"{label}: call {n} stream {call.stream}")
+    if len(returned) != len(raw):
+        failures.append(f"{label}: {len(raw)} completions, {len(returned)} returned")
+    failures.extend(
+        f"{label}: finish_reason mismatch: call {n} raw {sent} returned {back}"
+        for n, (sent, back) in enumerate(zip(raw, returned, strict=False), 1)
+        if sent != back
+    )
+    return failures
+
+
+def check_cut_short(args: EvalArgs) -> int:
+    """A Brief summary cut at its budget is flagged, on the blocking and the streamed path.
+
+    The Brief steps' budget is forced down in-process, so the app's own
+    detection meets a real cut without the public entry point taking a budget;
+    each completion's raw finish reason must be the one the pipeline got back.
+    """
+    if args.model is None or not args.model.is_file():
+        print("cut_short: needs --model <gguf>")
+        return 2
+    _ = _llama(args)
+    failed = 0
+    runs = [(patched, streamed) for patched in (True, False) for streamed in (False, True)]
+    with _check_summarizer(args, args.model) as summarizer:
+        capture = capture_calls(summarizer)
+        for patched, streamed in runs:
+            failures = _cut_short_run(summarizer, capture, patched=patched, streamed=streamed)
+            if failures is None:
+                print("cut_short: a run made no call")
+                return 2
+            failed += 1 if failures else 0
+            for reason in failures:
+                print(f"cut_short: fail {reason}")
+    print(f"cut_short: {len(runs)} runs, {failed} failed")
+    return 1 if failed else 0
+
+
 CHECKS: dict[str, Callable[[EvalArgs], int]] = {
     "runstats": check_runstats,
     "budgets": check_prompt_budgets,
     "inspect": check_inspect,
     "model": check_model,
     "schema": check_schema,
+    "cut_short": check_cut_short,
 }
 
 

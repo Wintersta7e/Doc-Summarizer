@@ -3177,3 +3177,88 @@ def test_checks_schema_without_a_model_runs_nothing(
     code, out = _checked(tmp_path, capsys, "--checks", "schema")
     assert code == 2
     assert out == "schema: needs --model <gguf>\n"
+
+
+def _cut_at_budget(_messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]) -> str:
+    """A model that runs out of room at the forced budget and ends on its own above it."""
+    budget = cast("int", kwargs["max_tokens"])
+    return "length" if budget <= run.CUT_SHORT_BUDGET else "stop"
+
+
+def test_checks_cut_short_patches_the_brief_budget(
+    eval_llm: _EvalLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Four Brief runs: the forced budget reaches the model and the cut is flagged on both paths.
+
+    Catches a patch on the wrong name (the model sees 1024 and ``cut_short``
+    stays False), and a streamed run that takes the blocking path.
+    """
+    eval_llm.finish = _cut_at_budget
+    received: list[tuple[bool, object]] = []
+    answer = eval_llm.create_chat_completion
+
+    def create(
+        *, messages: Sequence[Mapping[str, str]], stream: bool = False, **kwargs: object
+    ) -> CreateChatCompletionResponse | Iterator[CreateChatCompletionStreamResponse]:
+        received.append((stream, kwargs.get("max_tokens")))
+        return answer(messages=messages, stream=stream, **kwargs)
+
+    monkeypatch.setattr(eval_llm, "create_chat_completion", create)
+    app_budget = model_manager._STEP_OUTPUT_TOKENS["B1", SUMMARY_TYPE_BRIEF]
+    code, out = _checked(tmp_path, capsys, "--checks", "cut_short", "--model", str(_gguf(tmp_path)))
+    assert code == 0
+    forced = run.CUT_SHORT_BUDGET
+    assert received == [(False, forced), (True, forced), (False, app_budget), (True, app_budget)]
+    for path in ("blocking", "streamed"):
+        assert (
+            f"cut_short {path} budget {forced}: calls 1, max_tokens [{forced}],"
+            " raw ['length'], returned ['length'], cut_short True"
+        ) in out
+        assert (
+            f"cut_short {path} budget {app_budget}: calls 1, max_tokens [{app_budget}],"
+            " raw ['stop'], returned ['stop'], cut_short False"
+        ) in out
+    assert "cut_short: 4 runs, 0 failed" in out
+    assert model_manager._STEP_OUTPUT_TOKENS["B1", SUMMARY_TYPE_BRIEF] == app_budget
+
+
+def test_checks_cut_short_fails_when_finish_reasons_disagree(
+    eval_llm: _EvalLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A completion handed back with another finish reason than the model sent fails its run.
+
+    Catches a check that trusts the pipeline's returned reason: the unforced
+    runs fail on the comparison alone, since their ``cut_short`` is still right.
+    """
+    eval_llm.finish = _cut_at_budget
+    complete = cast("Callable[..., model_manager._Completion]", model_manager.Summarizer._complete)
+
+    def lose(*args: object, **kwargs: object) -> model_manager._Completion:
+        return complete(*args, **kwargs)._replace(finish_reason=None)
+
+    monkeypatch.setattr(model_manager.Summarizer, "_complete", lose)
+    code, out = _checked(tmp_path, capsys, "--checks", "cut_short", "--model", str(_gguf(tmp_path)))
+    assert code == 1
+    app_budget = model_manager._STEP_OUTPUT_TOKENS["B1", SUMMARY_TYPE_BRIEF]
+    for path in ("blocking", "streamed"):
+        for budget, raw in ((run.CUT_SHORT_BUDGET, "length"), (app_budget, "stop")):
+            assert (
+                f"cut_short: fail {path} budget {budget}: finish_reason mismatch:"
+                f" call 1 raw {raw} returned None"
+            ) in out
+        assert f"cut_short: fail {path} budget {app_budget}: cut_short" not in out
+    assert "cut_short: 4 runs, 4 failed" in out
+
+
+def test_checks_cut_short_without_a_model_runs_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out = _checked(tmp_path, capsys, "--checks", "cut_short")
+    assert code == 2
+    assert out == "cut_short: needs --model <gguf>\n"

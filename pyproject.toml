@@ -205,13 +205,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 474 hits: a test's name states the behaviour it checks; a docstring that
+    # 475 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 235 hits: an assert compares against the literal the behaviour must
+    # 236 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 356 hits: white-box tests of module-private helpers and bridge state;
+    # 361 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -241,15 +241,17 @@ extend-ignore-names = [
 "tests/acquisition_fakes.py" = ["S603"]  # 1 hit: run_child starts this file's child modes with sys.executable
 "scripts/eval/run.py" = [
     "S603",  # 3 hits: fixed tool argv lists, never a shell
-    # 69 hits: bootstrap() must pin sys.path and app data before any first-party
+    # 70 hits: bootstrap() must pin sys.path and app data before any first-party
     # import (test_bootstrap_points_app_data_at_the_eval_dir).
     "PLC0415",
-    # 10 hits: the budget check drives the Summarizer's private step builders
+    # 11 hits: the budget check drives the Summarizer's private step builders
     # with a private request and reads its scaffold budgets, so it never
     # re-types a prompt; a case run counts its parts at the private part cutter
     # and records each call's step at the private completion choke point; the
     # schema check makes its bound call through the private JSON step, the one
-    # place that builds that step's messages.
+    # place that builds that step's messages; the cut_short check forces the
+    # private Brief step budgets for one request, the only way to cut a summary
+    # without a budget argument on the public entry point.
     "SLF001",
     # 1 hit: a seeded random.Random for reproducible sampling, never security;
     # another sampler would change the language self-test's reported rates.
@@ -336,7 +338,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 445 hits: white-box tests of module-private helpers and bridge state; making
+# 451 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
@@ -344,14 +346,16 @@ reportPrivateUsage = false
 [[tool.basedpyright.executionEnvironments]]
 root = "scripts/eval"
 extraPaths = ["src", "scripts"]
-# 21 hits, all in run.py: the budget check drives the Summarizer's private step
+# 23 hits, all in run.py: the budget check drives the Summarizer's private step
 # builders with a private request so it never re-types a prompt and reads the
 # scaffold budgets they must fit; a case run counts its parts at the private
 # part cutter and records each call's step at the private completion choke point;
 # the model check folds a system turn and reads an open reasoning tail with the
 # render check's own private helpers, never a copy of them; the schema check
 # builds every summary schema and its bound call with the app's own private
-# schema, text and request builders and JSON step, so it checks what is sent.
+# schema, text and request builders and JSON step, so it checks what is sent;
+# the cut_short check forces the private Brief step budgets for one request and
+# reads the finish reason each private completion hands back.
 reportPrivateUsage = false
 
 # --------------------------------------------------------------------------- #
