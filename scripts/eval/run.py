@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from types import ModuleType
 
     from docsummarizer.gguf import GgufFacts
-    from docsummarizer.hardware import ComputePlan
+    from docsummarizer.hardware import ComputePlan, HardwareReport, Loaded, PlanReason
     from docsummarizer.model_manager import (
         ChatCompletionResponseChoice,
         ChatCompletionResponseMessage,
@@ -58,6 +58,7 @@ if TYPE_CHECKING:
         CompletionUsage,
         CreateChatCompletionResponse,
         CreateChatCompletionStreamResponse,
+        ModelRecord,
         RunStats,
         StructuredSummary,
         Summarizer,
@@ -982,20 +983,179 @@ def _native_header() -> dict[str, object] | None:
     }
 
 
-def build_summarizer(model: Path, *, n_ctx: int, plan: ComputePlan) -> Summarizer:
-    """Load the model through the app's factory: the runner's one load site."""
-    from docsummarizer.model_manager import build_model_record, summarizer_factory
+@dataclass(frozen=True)
+class ModelBuild:
+    """The model file a run loads, and the developer's overrides of the app's load.
 
-    return summarizer_factory(build_model_record(model, None), plan, n_ctx)
+    ``None`` leaves a value to the app: the context its load job sizes, the
+    thread count and the GPU layers its compute plan picks.
+    """
+
+    model: Path
+    sha256: str
+    n_ctx: int | None
+    threads: int | None
+    n_gpu_layers: int | None
 
 
-def _build_plan(n_gpu_layers: int, n_threads: int | None) -> ComputePlan:
-    """The compute plan for ``--n-gpu-layers`` and ``--threads``, as the app would make it."""
-    from docsummarizer.hardware import plan_from_layers
+@dataclass(frozen=True)
+class RunnerModel:
+    """A model built by the app's load sequence, and the wall time that took.
 
-    if n_gpu_layers == 0:
-        return plan_from_layers(0, n_threads, request="off", reason="user_off")
-    return plan_from_layers(n_gpu_layers, n_threads, request="require", reason="gpu_full")
+    Attributes:
+        loaded: The summarizer and the plan it was built with, a fallback's included.
+        load_seconds: Wall time around the app's builder.
+        overrides: The options that replaced the app's choice for this build.
+    """
+
+    loaded: Loaded[Summarizer]
+    load_seconds: float
+    overrides: tuple[str, ...]
+
+
+def app_context(record: ModelRecord, facts: GgufFacts, ram_total: int) -> tuple[int, int | None]:
+    """The context the app's load job gives ``record``, and the memory ceiling it applied."""
+    from docsummarizer import hardware
+    from docsummarizer.model_manager import local_n_ctx, resolve_n_ctx
+
+    own = local_n_ctx(facts.trained_ctx) if record.config is None else record.config.n_ctx
+    ceiling = hardware.max_ctx(facts, ram_total)
+    return resolve_n_ctx(own, ceiling), ceiling
+
+
+@dataclass(frozen=True)
+class _Planner:
+    """``plan_compute`` for one load, as the app's load job calls it."""
+
+    report: HardwareReport
+    facts: GgufFacts
+    n_ctx: int
+    guard_suspended: bool
+
+    def plan(self, request: str, session_fallback: PlanReason | None = None) -> ComputePlan:
+        from docsummarizer import hardware
+
+        return hardware.plan_compute(
+            self.report,
+            self.facts,
+            n_ctx=self.n_ctx,
+            request=request,
+            threads=None,
+            guard_suspended=self.guard_suspended,
+            session_fallback=session_fallback,
+        )
+
+
+def _overridden_plan(planner: _Planner, build: ModelBuild) -> ComputePlan:
+    """The app's plan, with ``--n-gpu-layers`` and ``--threads`` applied over it.
+
+    Layers on a GPU need the plan's device: on a CPU plan they are refused,
+    never built as a CPU load that claims offloaded layers.
+    """
+    from docsummarizer import hardware
+
+    layers = build.n_gpu_layers
+    request = hardware.REQUEST_OFF if layers == 0 else hardware.REQUEST_AUTO
+    plan = planner.plan(request)
+    if layers is not None and layers != 0:
+        if plan.device is None:
+            msg = f"--n-gpu-layers {layers}: the app plans this machine on the CPU ({plan.reason})"
+            raise _RefusedError(msg)
+        on_gpu = plan.layers_total if layers < 0 else min(layers, plan.layers_total)
+        plan = replace(plan, n_gpu_layers=layers, layers_on_gpu=on_gpu)
+    if build.threads is not None:
+        plan = replace(plan, n_threads=build.threads, n_threads_batch=build.threads)
+    return plan
+
+
+def _print_build(model: RunnerModel, ceiling: int | None, *, layers_set: bool) -> None:
+    plan = model.loaded.plan
+    device = "CPU" if plan.device is None else plan.device.description or plan.device.name
+    whose = " (the auto plan's)" if layers_set else ""
+    print(
+        f"model built on {device}: layers {plan.layers_on_gpu}/{plan.layers_total}, "
+        f"threads {plan.n_threads}, n_ctx {model.loaded.summarizer.n_ctx}, "
+        f"ceiling {'none' if ceiling is None else ceiling}, "
+        f"ram_need {plan.ram_need}{whose}, reason {plan.reason}, "
+        f"fallback {model.loaded.fallback_reason or 'none'}, "
+        f"overrides {','.join(model.overrides) or 'none'}, load {model.load_seconds:.2f} s"
+    )
+
+
+def build_summarizer(build: ModelBuild, *, n_ctx: int | None = None) -> RunnerModel:
+    """Load the model the way the app's load job does: the runner's one load site.
+
+    The record, its context, the compute plan and the load sequence (crash
+    guard, warm-up, CPU fallback) are the app's, so a run measures the load
+    users get. ``n_ctx``, else ``build.n_ctx``, replaces the computed context;
+    the build's plan overrides turn the fallback off, so a failing override is
+    an error, never a quiet CPU run.
+    """
+    from docsummarizer import __version__, hardware
+    from docsummarizer.model_manager import CATALOG, build_model_record, summarizer_factory
+
+    selection = _NATIVE_RUN.selection
+    if selection is None:
+        msg = "no library set selected before the model load"
+        raise RuntimeError(msg)
+    report = hardware.refresh(
+        hardware.detect_hardware(
+            lib_set=selection.set,
+            lib_reason=selection.reason,
+            lib_dir=selection.lib_dir,
+            gpu_device_count=selection.gpu_device_count,
+        )
+    )
+    entry = next((config for config in CATALOG if config.sha256 == build.sha256), None)
+    record = build_model_record(build.model, entry)
+    facts = record.facts
+    if facts is None:
+        msg = f"model refused: {record.refusal or 'model file missing'}"
+        raise _RefusedError(msg)
+    computed, ceiling = app_context(record, facts, report.ram_total)
+    asked = n_ctx if n_ctx is not None else build.n_ctx
+    context = computed if asked is None else asked
+    set_by_flag = {
+        "threads": build.threads is not None,
+        "n_gpu_layers": build.n_gpu_layers is not None,
+        "n_ctx": asked is not None,
+    }
+    overrides = tuple(name for name, is_set in set_by_flag.items() if is_set)
+    planner = _Planner(report, facts, context, hardware.gpu_guard_check(__version__).suspended)
+    start = time.perf_counter()
+    loaded = hardware.build_summarizer(
+        summarizer_factory,
+        record,
+        n_ctx=context,
+        plan=_overridden_plan(planner, build),
+        allow_fallback=build.threads is None and build.n_gpu_layers is None,
+        on_preparing=lambda: print("warming up the model on the GPU"),
+        plan_cpu=lambda: planner.plan(hardware.REQUEST_AUTO, hardware.REASON_FALLBACK_LOAD),
+        ceiling=ceiling,
+    )
+    model = RunnerModel(loaded, time.perf_counter() - start, overrides)
+    _print_build(model, ceiling, layers_set=build.n_gpu_layers not in {None, 0})
+    return model
+
+
+def build_entry(model: RunnerModel, *, split: bool) -> dict[str, object]:
+    """One model build of a run, as the results header records it."""
+    loaded = model.loaded
+    return {
+        "split": split,
+        "n_ctx": loaded.summarizer.n_ctx,
+        "plan": asdict(loaded.plan),
+        "overrides": list(model.overrides),
+        "fallback_reason": loaded.fallback_reason,
+        "load_seconds": round(model.load_seconds, 3),
+    }
+
+
+def backend_name(plan: ComputePlan) -> str:
+    """``cpu``, or ``gpu:`` and the card a plan placed layers on."""
+    if plan.device is None:
+        return "cpu"
+    return f"gpu:{plan.device.description or plan.device.name}"
 
 
 @dataclass(frozen=True)
@@ -1282,6 +1442,7 @@ HEADER_FIELDS: tuple[str, ...] = (
     "threads",
     "n_ctx",
     "split_n_ctx",
+    "builds",
     "seeds",
     "repeat",
     "repeat_scope",
@@ -1331,7 +1492,7 @@ class EvalArgs(argparse.Namespace):
     eval_dir: Path | None = None
     model: Path | None = None
     threads: int | None = None
-    n_gpu_layers: int = 0
+    n_gpu_layers: int | None = None
     n_ctx: int | None = None
     seeds: tuple[int, ...] = (0,)
     repeat: int = 1
@@ -1385,8 +1546,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _ = parser.add_argument("--eval-dir", type=Path, help="holds corpus/, results/ and appdata/")
     _ = parser.add_argument("--model", type=Path, help="the GGUF model file")
-    _ = parser.add_argument("--threads", type=int, help="CPU threads (default: half the cores)")
-    _ = parser.add_argument("--n-gpu-layers", type=int, default=0, help="layers to offload")
+    _ = parser.add_argument("--threads", type=int, help="CPU threads (default: the app's plan)")
+    _ = parser.add_argument(
+        "--n-gpu-layers",
+        type=int,
+        help="layers to offload, 0 for the CPU (default: the app's plan)",
+    )
     _ = parser.add_argument("--n-ctx", type=int, help="context window (default: the app's)")
     _ = parser.add_argument("--seeds", type=_seed_list, default=(0,), help="comma-separated")
     _ = parser.add_argument(
@@ -1629,12 +1794,6 @@ def _peak_rss_bytes() -> int | None:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
 
 
-def _default_n_ctx() -> int:
-    from docsummarizer.model_manager import DEFAULT_MODEL
-
-    return DEFAULT_MODEL.n_ctx
-
-
 def _call_lines(index: int, case_run: CaseRun) -> list[CallLine]:
     return [
         {
@@ -1677,35 +1836,27 @@ def _case_run_line(index: int, case_run: CaseRun) -> CaseRunLine:
     }
 
 
-@dataclass(frozen=True)
-class ModelBuild:
-    """How a tier run loads the model: the file, its default context and the hardware split."""
-
-    model: Path
-    n_ctx: int
-    n_threads: int | None
-    n_gpu_layers: int
-
-
 def _run_passes(
     build: ModelBuild,
     runs: Sequence[RunSpec],
     texts: Mapping[str, str],
     targets: Mapping[str, Target],
     sink: IO[str],
-) -> tuple[list[CaseRunLine], int]:
-    """Run every pass, a split pass on its own model build; stream each case run's lines."""
+) -> tuple[list[CaseRunLine], list[tuple[RunnerModel, bool]]]:
+    """Run every pass, a split pass on its own model build; stream each case run's lines.
+
+    Returns the case-run lines and each pass's model with whether it was the split pass.
+    """
     from eval import cases
 
-    passes: list[tuple[int, list[RunSpec]]] = []
+    passes: list[tuple[bool, list[RunSpec]]] = []
     for spec in runs:
-        n_ctx = cases.SPLIT_N_CTX if spec.case.split else build.n_ctx
-        if passes and passes[-1][0] == n_ctx:
+        if passes and passes[-1][0] == spec.case.split:
             passes[-1][1].append(spec)
         else:
-            passes.append((n_ctx, [spec]))
+            passes.append((spec.case.split, [spec]))
     lines: list[CaseRunLine] = []
-    plan = _build_plan(build.n_gpu_layers, build.n_threads)
+    builds: list[tuple[RunnerModel, bool]] = []
 
     def stream(case_run: CaseRun) -> None:
         line = _case_run_line(len(lines), case_run)
@@ -1715,14 +1866,16 @@ def _run_passes(
         sink.flush()
         lines.append(line)
 
-    for n_ctx, specs in passes:
-        summarizer = build_summarizer(build.model, n_ctx=n_ctx, plan=plan)
+    for split, specs in passes:
+        model = build_summarizer(build, n_ctx=cases.SPLIT_N_CTX if split else None)
+        builds.append((model, split))
+        summarizer = model.loaded.summarizer
         try:
             # Each case run reaches the results file through ``stream`` as it ends.
             _ = run_cases(summarizer, specs, texts, targets, on_run=stream)
         finally:
             summarizer.close()
-    return lines, plan.n_threads
+    return lines, builds
 
 
 def _run_tier(args: EvalArgs) -> int:
@@ -1737,7 +1890,6 @@ def _run_tier(args: EvalArgs) -> int:
     if not args.model.is_file():
         msg = f"model not found: {args.model}"
         raise _RefusedError(msg)
-    args.n_ctx = args.n_ctx or _default_n_ctx()
     expanded = expand_runs(_select_cases(args, args.tier), args.seeds, args.repeat)
     runs = [replace(spec, detect=args.detect) for spec in expanded]
     documents = {doc.id: doc for doc in _documents_for(args, args.eval_dir, runs)}
@@ -1753,8 +1905,8 @@ def _run_tier(args: EvalArgs) -> int:
     partial = final.with_name(final.name + ".partial")
     _ = _llama(args)
     with partial.open("w", encoding="utf-8") as sink:
-        lines, threads = _run_passes(
-            ModelBuild(args.model, args.n_ctx, args.threads, args.n_gpu_layers),
+        lines, builds = _run_passes(
+            ModelBuild(args.model, model_sha, args.n_ctx, args.threads, args.n_gpu_layers),
             runs,
             texts,
             targets,
@@ -1769,7 +1921,8 @@ def _run_tier(args: EvalArgs) -> int:
     for case_id in not_split:
         print(f"not split: {case_id}")
     version, lib_dir = _llama_cpp_install()
-    gpu = f"gpu:{Path(lib_dir).name}" if lib_dir else "gpu"
+    first = builds[0][0].loaded.plan
+    main_ctx = [model.loaded.summarizer.n_ctx for model, split in builds if not split]
     header: dict[str, object] = {
         "kind": "header",
         "metric_version": metrics.METRIC_VERSION,
@@ -1791,11 +1944,12 @@ def _run_tier(args: EvalArgs) -> int:
         "model_size": args.model.stat().st_size,
         "llama_cpp_version": version,
         "lib_dir": lib_dir,
-        "backend": "cpu" if args.n_gpu_layers == 0 else gpu,
+        "backend": "+".join(dict.fromkeys(backend_name(m.loaded.plan) for m, _ in builds)),
         "native": _native_header(),
-        "n_gpu_layers": args.n_gpu_layers,
-        "threads": threads,
-        "n_ctx": args.n_ctx,
+        "n_gpu_layers": first.n_gpu_layers,
+        "threads": first.n_threads,
+        "n_ctx": main_ctx[0] if main_ctx else None,
+        "builds": [build_entry(model, split=split) for model, split in builds],
         "split_n_ctx": cases.SPLIT_N_CTX if any(s.case.split for s in runs) else None,
         "seeds": list(args.seeds),
         "repeat": args.repeat,
@@ -1916,13 +2070,15 @@ class ReplayLlama(_ChatModel):
 
 def replay_summarizer(llm: ReplayLlama, n_ctx: int) -> Summarizer:
     """A summarizer around ``llm`` with no model loaded: the replay's construction site."""
+    from docsummarizer.hardware import plan_from_layers
     from docsummarizer.model_manager import Summarizer
 
     summarizer = object.__new__(Summarizer)
     summarizer.llm = llm
     summarizer.n_ctx = n_ctx
-    # A CPU plan: a replay touches no device, so it writes no crash marker.
-    summarizer.plan = _build_plan(0, None)
+    # A CPU plan: a replay touches no device, so it writes no crash marker; it
+    # runs no thread either, so it reads no thread count off the host.
+    summarizer.plan = plan_from_layers(0, 0, request="off", reason="user_off")
     return summarizer
 
 
@@ -2459,11 +2615,10 @@ def check_runstats(args: EvalArgs) -> int:
         print("runstats: needs --model <gguf>")
         return 2
     _ = _llama(args)
-    summarizer = build_summarizer(
-        args.model,
-        n_ctx=args.n_ctx or _default_n_ctx(),
-        plan=_build_plan(args.n_gpu_layers, args.threads),
+    build = ModelBuild(
+        args.model, _file_sha256(args.model), args.n_ctx, args.threads, args.n_gpu_layers
     )
+    summarizer = build_summarizer(build).loaded.summarizer
     try:
         capture = capture_calls(summarizer)
         if summarizer.perf_snapshot() is None:

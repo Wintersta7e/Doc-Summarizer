@@ -16,10 +16,11 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QSignalSpy
 
 from docsummarizer import __version__, hardware, native
-from docsummarizer.model_manager import summarizer_factory
+from docsummarizer.model_manager import DEFAULT_MODEL, summarizer_factory
 from docsummarizer.paths import app_data_dir
 from docsummarizer.settings import load_settings
-from docsummarizer.ui.bridge import ConsoleBridge, SummaryEngine
+from docsummarizer.ui.bridge import ConsoleBridge, SummaryEngine, _context_size
+from eval import run
 from tests.acquisition_support import install_verified
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
 from tests.gguf_writer import write_model_gguf
@@ -402,3 +403,35 @@ def test_load_keeps_the_report_it_read(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (compute["libReason"], compute["threads"]) == ("test", plans[0].n_threads)
     assert bridge.property("threads") == plans[0].n_threads
     assert fake.threads == []
+
+
+def test_eval_runner_sizes_the_context_like_the_load_job(tmp_path: Path) -> None:
+    """The eval runner's context and ceiling equal the load job's for each kind of record.
+
+    Catches the runner's own call order drifting from the app's, on a catalog
+    record, a local file with a short trained window, and ceilings under the
+    model's window.
+    """
+    facts = make_facts()
+    local = make_record(tmp_path / "local.gguf", facts)
+    catalog = replace(local, config=DEFAULT_MODEL)
+    short = make_record(tmp_path / "short.gguf", make_facts(trained_ctx=6000))
+    roomy = 64 * _GIB
+    slope = (facts.kv_bytes_per_token_per_layer or 0) * (facts.attention_layers or 0)
+    tight = hardware.ram_need(facts, 0, 0) + slope * 6500
+    rows = (
+        ("catalog", catalog, roomy),
+        ("local, short window", short, roomy),
+        ("local, capped", local, tight),
+        ("catalog, capped", catalog, tight),
+    )
+    capped = 0
+    for name, record, ram_total in rows:
+        assert record.facts is not None
+        n_ctx, own, ceiling = _context_size(record, ram_total)
+        runner = run.app_context(record, record.facts, ram_total)
+        _LOG.info("%s: app %s (model %s, ceiling %s), runner %s", name, n_ctx, own, ceiling, runner)
+        assert runner == (n_ctx, ceiling), name
+        if n_ctx < own:
+            capped += 1
+    assert capped == 2

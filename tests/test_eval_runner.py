@@ -41,7 +41,7 @@ from docsummarizer.model_manager import (
 )
 from eval import cases, metrics, run
 from tests import render_fakes
-from tests.fake_llama import shell
+from tests.fake_llama import make_facts, shell
 from tests.gguf_writer import write_model_gguf
 from tests.test_gguf import _qwen35_hybrid
 
@@ -49,9 +49,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from typing import TypeAlias
 
+    from docsummarizer.gguf import GgufFacts
+    from docsummarizer.hardware import ComputePlan
     from docsummarizer.model_manager import (
         CreateChatCompletionResponse,
         CreateChatCompletionStreamResponse,
+        ModelRecord,
     )
 
     # A fake's answer to the messages and options of one completion.
@@ -639,15 +642,22 @@ def _shell(fake: object, n_ctx: int, llama: object | None = None) -> Summarizer:
     return shell(fake, n_ctx, llama=llama)
 
 
+def _built(summarizer: Summarizer) -> run.RunnerModel:
+    """The runner's load site's answer for ``summarizer``: its own plan, no fallback."""
+    loaded = hardware.Loaded(summarizer=summarizer, plan=summarizer.plan, fallback_reason=None)
+    return run.RunnerModel(loaded, 0.0, ())
+
+
 @pytest.fixture
 def eval_llm(monkeypatch: pytest.MonkeyPatch) -> _EvalLLM:
     """Every ``build_summarizer`` returns a shell around one shared fake, at the asked context."""
     fake = _EvalLLM()
     _ = _fake_llama(monkeypatch)
 
-    def build(_model: Path, *, n_ctx: int, **_options: object) -> Summarizer:
-        fake.built.append(n_ctx)
-        return _shell(fake, n_ctx)
+    def build(build: run.ModelBuild, *, n_ctx: int | None = None) -> run.RunnerModel:
+        size = n_ctx or build.n_ctx or model_manager.DEFAULT_MODEL.n_ctx
+        fake.built.append(size)
+        return _built(_shell(fake, size))
 
     monkeypatch.setattr(run, "build_summarizer", build)
     monkeypatch.setattr(run, "snapshot_now", _empty_snapshot)
@@ -724,12 +734,205 @@ def test_case_loop_captures_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
     assert all(case_run.parts > 1 for case_run in runs if case_run.case.startswith("multi/"))
     assert all(case_run.parts == 1 for case_run in runs if case_run.case.startswith("single/"))
 
-    sources = sorted((_REPO / "scripts" / "eval").glob("*.py"))
-    texts = [p.read_text(encoding="utf-8") for p in sources]
-    sites = sum(len(re.findall(r"\bsummarizer_factory\(", text)) for text in texts)
-    direct = sum(len(re.findall(r"\bSummarizer\(", text)) for text in texts)
-    _LOG.info("model load sites in scripts/eval: %s factory, %s direct", sites, direct)
-    assert (sites, direct) == (1, 0)
+
+class _WarmingLLM(_EvalLLM):
+    """``_EvalLLM`` with the raw completion a GPU build's warm-up runs, which it can fail."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_warm_up: bool = False
+
+    def create_completion(self, prompt: list[int], max_tokens: int) -> dict[str, object]:
+        del prompt, max_tokens
+        if self.fail_warm_up:
+            msg = "warm-up failed"
+            raise RuntimeError(msg)
+        return {}
+
+
+_CARD = hardware.GpuDevice(
+    index=1,
+    name="Vulkan0",
+    description="Test GPU A",
+    kind=hardware.KIND_DISCRETE,
+    vram_total=8 * 2**30,
+    vram_free=7 * 2**30,
+    device_id=None,
+)
+
+
+def _machine(*gpus: hardware.GpuDevice) -> hardware.HardwareReport:
+    """Eight logical CPUs and 32 GiB, with ``gpus`` on a Vulkan set, else a CPU set."""
+    return hardware.HardwareReport(
+        cpu_logical=8,
+        cpu_physical=4,
+        cpu_performance=4,
+        ram_total=32 * 2**30,
+        ram_available=16 * 2**30,
+        lib_set="vulkan" if gpus else "cpu",
+        lib_reason="test",
+        gpus=gpus,
+    )
+
+
+def _app_load(
+    monkeypatch: pytest.MonkeyPatch, report: hardware.HardwareReport, fake: _EvalLLM
+) -> list[tuple[ComputePlan, int]]:
+    """The runner's real load site on a fake machine, model header and factory.
+
+    Returns the factory's calls, ``(plan, n_ctx)`` each, as they happen.
+    """
+    _ = _fake_llama(monkeypatch)
+    facts = make_facts()
+
+    def detect(**_options: object) -> hardware.HardwareReport:
+        return report
+
+    def inspect(_path: Path) -> GgufFacts:
+        return facts
+
+    calls: list[tuple[ComputePlan, int]] = []
+
+    def factory(_record: ModelRecord, plan: ComputePlan, n_ctx: int) -> Summarizer:
+        calls.append((plan, n_ctx))
+        return shell(fake, n_ctx, plan=plan)
+
+    monkeypatch.setattr(hardware, "detect_hardware", detect)
+    monkeypatch.setattr(hardware, "_ram_available", lambda: report.ram_available)
+    monkeypatch.setattr(model_manager, "inspect_gguf", inspect)
+    monkeypatch.setattr(model_manager, "summarizer_factory", factory)
+    monkeypatch.setattr(run, "snapshot_now", _empty_snapshot)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    return calls
+
+
+def _one_case_argv(eval_dir: Path, model: Path, *flags: str) -> list[str]:
+    tier = ["--tier", "smoke", "--case", "zh-lit-m", "--model", str(model)]
+    return ["--eval-dir", str(eval_dir), *tier, *flags]
+
+
+def test_runner_builds_through_build_summarizer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A tier run's model comes from the app's builder, on the app's plan or the overrides on it.
+
+    Catches a runner that constructs ``Summarizer`` itself (factory calls 0),
+    one that ignores an override, and an override that falls back to the CPU
+    in silence.
+    """
+    report = _machine(_CARD)
+    fake = _WarmingLLM()
+    calls = _app_load(monkeypatch, report, fake)
+    expected = hardware.plan_compute(
+        report,
+        make_facts(),
+        n_ctx=model_manager.LOCAL_N_CTX,
+        request="auto",
+        threads=None,
+        guard_suspended=False,
+        session_fallback=None,
+    )
+    model = _gguf(tmp_path)
+
+    def tier(name: str, *flags: str) -> tuple[list[ComputePlan], dict[str, object]]:
+        calls.clear()
+        eval_dir = _corpus(tmp_path / name, ("zh-lit-m",))
+        code = run.main(_one_case_argv(eval_dir, model, *flags))
+        out = capsys.readouterr().out
+        _LOG.info("%s %s -> %s\n%s\nfactory calls: %s", name, flags, code, out, calls)
+        assert code == 0, f"factory calls: {len(calls)}"
+        assert {n_ctx for _, n_ctx in calls} == {model_manager.LOCAL_N_CTX}
+        builds = cast("list[dict[str, object]]", _results(eval_dir)[0]["builds"])
+        assert len(builds) == 1
+        return [plan for plan, _ in calls], {**_results(eval_dir)[0], **builds[0]}
+
+    plans, header = tier("auto")
+    assert len(plans) == 1, f"factory calls: {len(plans)}"
+    assert dataclasses.asdict(plans[0]) == dataclasses.asdict(expected)
+    assert expected.device == _CARD
+    assert header["plan"] == dataclasses.asdict(expected)
+    assert (header["backend"], header["overrides"], header["fallback_reason"]) == (
+        "gpu:Test GPU A",
+        [],
+        None,
+    )
+
+    plans, header = tier("override", "--threads", "3", "--n-gpu-layers", "5")
+    got = plans[0]
+    assert (got.n_threads, got.n_threads_batch, got.n_gpu_layers, got.layers_on_gpu) == (3, 3, 5, 5)
+    assert got.device == _CARD
+    assert (header["threads"], header["n_gpu_layers"]) == (3, 5)
+    assert header["overrides"] == ["threads", "n_gpu_layers"]
+
+    plans, header = tier("off", "--n-gpu-layers", "0")
+    assert (plans[0].device, plans[0].reason, header["backend"]) == (None, "user_off", "cpu")
+
+    fake.fail_warm_up = True
+    plans, header = tier("fallback")
+    assert [plan.device for plan in plans] == [_CARD, None]
+    assert (plans[1].reason, header["fallback_reason"]) == (
+        "fallback_load",
+        "RuntimeError: warm-up failed",
+    )
+    calls.clear()
+    eval_dir = _corpus(tmp_path / "no-fallback", ("zh-lit-m",))
+    with pytest.raises(RuntimeError, match="warm-up failed"):
+        _ = run.main(_one_case_argv(eval_dir, model, "--threads", "3"))
+    assert [plan.device for plan, _ in calls] == [_CARD]
+
+
+def test_runner_refuses_gpu_layers_on_a_cpu_plan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--n-gpu-layers N`` where the app plans the CPU is refused, naming the plan's reason.
+
+    Catches an override that builds a device-less plan with layers set: a load
+    the app never makes, with no crash guard and no warm-up.
+    """
+    calls = _app_load(monkeypatch, _machine(), _WarmingLLM())
+    eval_dir = _corpus(tmp_path / "eval", ("zh-lit-m",))
+    code = run.main(_one_case_argv(eval_dir, _gguf(tmp_path), "--n-gpu-layers", "5"))
+    out = capsys.readouterr().out
+    _LOG.info("%s\nfactory calls: %s", out, calls)
+    assert code == 2
+    assert "refused: --n-gpu-layers 5" in out
+    assert "(gpu_runtime_unavailable)" in out
+    assert calls == []
+
+
+def test_harness_constructs_no_summarizer_directly() -> None:
+    """No harness file calls ``Summarizer`` or loads a full ``Llama``: models come from the app.
+
+    The one exempt call is the budget check's tokenizer-only
+    ``Llama(vocab_only=True)``, which loads no weights. Catches a runner that
+    builds its model by hand, outside the plan users get.
+    """
+    files = sorted((_REPO / "scripts" / "eval").glob("*.py"))
+    hits: list[str] = []
+    exempt: list[str] = []
+    for path in files:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else None
+            if isinstance(func, ast.Attribute):
+                name = func.attr
+            if name not in {"Summarizer", "Llama"}:
+                continue
+            vocab_only = any(
+                keyword.arg == "vocab_only"
+                and isinstance(keyword.value, ast.Constant)
+                and keyword.value.value is True
+                for keyword in node.keywords
+            )
+            (exempt if name == "Llama" and vocab_only else hits).append(
+                f"{path.name}:{node.lineno}"
+            )
+    _LOG.info("files scanned: %s, exempt: %s, hits: %s", len(files), exempt, hits)
+    assert files
+    assert hits == []
+    assert len(exempt) == 1
 
 
 def test_case_runs_sample_at_their_own_seed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1669,8 +1872,8 @@ def _counted(monkeypatch: pytest.MonkeyPatch, fake: _CountedLLM) -> None:
     monkeypatch.setattr(pkg, "llama_cpp", low, raising=False)
     monkeypatch.setitem(sys.modules, "llama_cpp.llama_cpp", low)
 
-    def build(_model: Path, *, n_ctx: int, **_options: object) -> Summarizer:
-        return _shell(fake, n_ctx, pkg)
+    def build(build: run.ModelBuild, *, n_ctx: int | None = None) -> run.RunnerModel:
+        return _built(_shell(fake, n_ctx or build.n_ctx or model_manager.DEFAULT_MODEL.n_ctx, pkg))
 
     monkeypatch.setattr(run, "build_summarizer", build)
     monkeypatch.setattr(sys, "path", list(sys.path))
