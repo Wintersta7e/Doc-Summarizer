@@ -13,9 +13,9 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, NoReturn
+from typing import Literal, NoReturn, Protocol, cast
 
-from docsummarizer import __version__, model_manager
+from docsummarizer import __version__, acquisition, model_files, model_manager, native
 from docsummarizer.document_parser import (
     SUPPORTED_EXTENSION_SET,
     find_documents,
@@ -44,6 +44,7 @@ from docsummarizer.model_manager import (
     OUTPUT_LANGUAGES,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPES,
+    ModelRecord,
     StructuredSummary,
     Summarizer,
     SummaryProgress,
@@ -55,7 +56,7 @@ from docsummarizer.model_manager import (
     normalize_language,
     summarizer_factory,
 )
-from docsummarizer.non_thinking import refusal_message
+from docsummarizer.non_thinking import ChatFormatModule, refusal_message
 from docsummarizer.settings import Settings, load_settings
 
 # The process exit codes: every input summarized; an input or the model failed;
@@ -554,11 +555,54 @@ def _run_plan(
     return counts
 
 
+class _Runtime(Protocol):
+    """What the listing reads of the loaded runtime: its chat-template library."""
+
+    @property
+    def llama_chat_format(self) -> ChatFormatModule:
+        """The library a model's chat template is rendered with."""
+        ...
+
+
+def _chat_format() -> ChatFormatModule | None:
+    """The runtime's chat-template library; None without a runtime, so nothing is judged."""
+    try:
+        runtime = native.load_llama_cpp()
+    except native.NativeLoadError:
+        return None
+    return cast("_Runtime", cast("object", runtime)).llama_chat_format
+
+
+def _verdict(record: ModelRecord) -> str:
+    """Whether the runtime can serve the file: a refusal code, compatible or not-checked."""
+    if record.refusal is not None:
+        return record.refusal
+    return "not-checked" if record.render is None else "compatible"
+
+
+def _list_models() -> int:
+    """Print one tab-separated line per model the app lists, the saved one marked `*`.
+
+    Reads the settings and file headers only: it writes no setting, hashes no
+    file, loads no model and opens no connection.
+    """
+    settings = load_settings()
+    models_dir = model_files.resolve_models_dir(settings.models_dir)
+    records = model_files.list_models(models_dir, model_manager.CATALOG, chat_format=_chat_format())
+    resolution = model_files.resolve_active_model(settings.active_model, records)
+    active = resolution.record.key if isinstance(resolution, model_files.Resolved) else None
+    for record in records:
+        status = acquisition.file_status(models_dir, record.config, record.path)
+        fields = (record.key, record.name, str(record.size_bytes), record.license or "")
+        mark = "*" if record.key == active else ""
+        print("\t".join((*fields, status, _verdict(record), mark)))
+    return EXIT_OK
+
+
 def _run(args: CliArgs) -> int:
     """Carry out a parsed command line; returns the exit code."""
     if args.list_models:
-        _status("Error: --list-models is not available in this version")
-        return EXIT_USAGE
+        return _list_models()
 
     if args.input is None:  # --download-only: the model is all it asks for
         if not ensure_model():

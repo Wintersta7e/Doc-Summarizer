@@ -17,9 +17,14 @@ from typing_extensions import override
 
 from docsummarizer import acquisition, cli, model_manager, native
 from docsummarizer.settings import settings_path
+from tests.acquisition_fakes import entry_for
+from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from pathlib import Path
+
+    from docsummarizer.model_manager import ModelConfig
 
 
 @dataclass(frozen=True)
@@ -124,3 +129,24 @@ def settings_bytes() -> bytes | None:
     """The saved settings file's bytes, or None when there is none."""
     path = settings_path()
     return path.read_bytes() if path.exists() else None
+
+
+def synthetic_catalog(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[ModelConfig, bytes]:
+    """Make the catalog one test entry, also the default; return it and its file's bytes.
+
+    The bytes are a model header whose chat template renders cleanly with
+    ``tests.render_fakes``; the entry is pinned to them.
+    """
+    source = write_model_gguf(tmp_path / "synthetic-model.gguf", chat_template="shape:ok")
+    data = source.read_bytes()
+    source.unlink()
+    entry = entry_for(
+        data,
+        id="tiny-test-model",
+        name="Tiny test model",
+        repo_id="example/tiny",
+        filename="tiny-test-model.gguf",
+    )
+    monkeypatch.setattr(model_manager, "CATALOG", (entry,))
+    monkeypatch.setattr(model_manager, "DEFAULT_MODEL_ID", entry.id)
+    return entry, data

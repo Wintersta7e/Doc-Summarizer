@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -17,7 +19,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
-from docsummarizer import cli
+from docsummarizer import acquisition, cli, native
 from docsummarizer.cli import (
     EXIT_INTERRUPTED,
     EXIT_OK,
@@ -29,8 +31,10 @@ from docsummarizer.cli import (
     _resolve_runtime,
 )
 from docsummarizer.settings import Settings, settings_path
+from tests import render_fakes
 from tests.acquisition_fakes import refuse_connections
-from tests.cli_support import Counters, run_cli, settings_bytes
+from tests.cli_support import Counters, run_cli, settings_bytes, synthetic_catalog
+from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -209,6 +213,65 @@ def test_keyboard_interrupt_in_validation_exits_130(
 
     assert result.code == EXIT_INTERRUPTED
     assert "Traceback" not in result.stderr
+
+
+def _counting(calls: list[str], name: str, real: Callable[..., object]) -> Callable[..., object]:
+    """`real`, logging each call's `name` to `calls` first."""
+
+    def call(*args: object, **kwargs: object) -> object:
+        calls.append(name)
+        return real(*args, **kwargs)
+
+    return call
+
+
+def _no_runtime() -> NoReturn:
+    raise native.NativeLoadError(native.ERROR_IMPORT_FAILED)
+
+
+def test_list_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--list-models` prints one tab-separated line per model and reads nothing more.
+
+    Catches the listing routed through a hash or a load (a counter reads 1),
+    and `compatible` printed when the render check never ran (the run without
+    a runtime must say `not-checked`).
+    """
+    entry, data = synthetic_catalog(monkeypatch, tmp_path)
+    models = tmp_path / "models"
+    models.mkdir()
+    _ = (models / entry.filename).write_bytes(data)
+    local = write_model_gguf(models / "local-notes.gguf", chat_template="shape:ok")
+    saved = json.dumps({"models_dir": str(models), "active_model": str(local)}).encode()
+    _ = settings_path().write_bytes(saved)
+    attempts = refuse_connections(monkeypatch)
+    counters = Counters.install(monkeypatch)
+    hashes: list[str] = []
+    monkeypatch.setattr(hashlib, "sha256", _counting(hashes, "sha256", hashlib.sha256))
+    monkeypatch.setattr(hashlib, "new", _counting(hashes, "new", hashlib.new))
+    monkeypatch.setattr(acquisition, "verify", _counting(hashes, "verify", acquisition.verify))
+
+    expected = [
+        [entry.id, entry.name, str(len(data)), entry.license, "unchecked"],
+        [str(local.absolute()), "local-notes", str(local.stat().st_size), "", "imported"],
+    ]
+    for runtime, verdict in ((False, "not-checked"), (True, "compatible")):
+        with pytest.MonkeyPatch.context() as mp:
+            if runtime:
+                mp.setattr(cli, "_chat_format", lambda: render_fakes)
+            else:
+                mp.setattr(native, "load_llama_cpp", _no_runtime)
+            result = run_cli(["--list-models"])
+        rows = [line.split("\t") for line in result.stdout.splitlines()]
+        _ = sys.stdout.write(
+            f"rows={rows} connections={len(attempts)} natives={counters.natives} "
+            f"constructions={counters.constructions} hashes={hashes}\n"
+        )
+        assert result.code == EXIT_OK, result.stderr
+        assert rows == [
+            [*row, verdict, mark] for row, mark in zip(expected, ("", "*"), strict=True)
+        ]
+    assert (len(attempts), counters.natives, counters.constructions, hashes) == (0, 0, 0, [])
+    assert settings_bytes() == saved
 
 
 def test_refusal_writes_utf8_to_a_cp1252_stream() -> None:
