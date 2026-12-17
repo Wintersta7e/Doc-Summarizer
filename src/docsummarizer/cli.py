@@ -869,7 +869,14 @@ def _ask_to_download(entry: ModelConfig, folder: Path, hint: str) -> None:
         f"from {acquisition.download_host()}? This is a one-time download. [y/N] "
     )
     print(_terminal_safe(prompt), end="", file=sys.stderr, flush=True)
-    if sys.stdin.readline().strip().casefold() not in {"y", "yes"}:
+    try:
+        answer = sys.stdin.readline()
+    except KeyboardInterrupt:
+        _status()  # Ctrl-C echoes no line break: the stop line needs a line of its own
+        raise
+    if not answer.endswith("\n"):
+        _status()  # nor does the end of input
+    if answer.strip().casefold() not in {"y", "yes"}:
         _stop(EXIT_UNAVAILABLE, "nothing was downloaded")
 
 

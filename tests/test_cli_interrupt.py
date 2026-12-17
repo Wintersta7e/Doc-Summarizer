@@ -270,6 +270,46 @@ def test_ctrl_c_at_consent_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert "Stopped after 0/1 (0 written)" in result.stderr
 
 
+def _interrupted_read() -> str:
+    """A read of the prompt's answer that Ctrl-C interrupts."""
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize(
+    ("answer", "code", "said"),
+    [
+        (_interrupted_read, cli.EXIT_INTERRUPTED, "Stopped after 0/1 (0 written)"),
+        (None, cli.EXIT_UNAVAILABLE, "Error: nothing was downloaded"),
+    ],
+    ids=["ctrl-c", "end-of-input"],
+)
+def test_prompt_left_without_an_answer_ends_its_line(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: Callable[[], str] | None,
+    code: int,
+    said: str,
+) -> None:
+    """Ctrl-C or end of input at the download question prints its line on a line of its own.
+
+    The question ends without a line break and neither echoes one. Catches the
+    stop or refusal line glued to the end of the question.
+    """
+    _ = _absent(tmp_path, monkeypatch)
+    with pytest.MonkeyPatch.context() as mp:
+        _ = fake_native(mp, fake_report(gpu=False), chat_format=render_fakes)
+        _ = FakeFactory().install(mp)
+        result = run_cli([_DOC], stdin_lines=[] if answer is None else [answer], tty=True)
+
+    lines = result.stderr.splitlines()
+    _LOG.info("stderr=%r", result.stderr)
+    (question,) = [line for line in lines if "[y/N]" in line]
+    assert result.code == code, result.stderr
+    assert question.endswith("[y/N] ")
+    assert lines[lines.index(question) + 1].startswith(said)
+    assert "Traceback" not in result.stderr
+
+
 def test_main_on_a_worker_thread_installs_no_handler(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorder: _Recorder
 ) -> None:
