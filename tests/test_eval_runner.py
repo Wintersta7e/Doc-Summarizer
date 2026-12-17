@@ -735,6 +735,37 @@ def test_case_loop_captures_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
     assert all(case_run.parts == 1 for case_run in runs if case_run.case.startswith("single/"))
 
 
+def test_capture_records_kwargs_and_result_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each JSON call's line keeps the schema it was sent; the result keeps its part counts.
+
+    Catches a call line written without its keyword arguments, which leaves M5
+    no schema to check, or a result line without the part counts M6 sums.
+    """
+    monkeypatch.setattr(run, "snapshot_now", _empty_snapshot)
+    spec = run.RunSpec(cases.Case("multi", SUMMARY_TYPE_DETAILED, "auto"), 0)
+    targets = {spec.case.id: metrics.Target("en", None)}
+    [case_run] = run.run_cases(_shell(_EvalLLM(), 4096), [spec], {"multi": _MULTI_TEXT}, targets)
+    lines = run._call_lines(0, case_run)
+    forms = [
+        cast("dict[str, object]", line["kwargs"]["response_format"])
+        for line in lines
+        if "response_format" in line["kwargs"]
+    ]
+    result = run._case_run_line(0, case_run)["result"]
+    _LOG.info(
+        "calls captured: %s, json calls: %s, parts: %s", len(lines), len(forms), case_run.parts
+    )
+    assert case_run.parts > 1
+    assert forms
+    assert all(form["type"] == "json_object" and "schema" in form for form in forms)
+    assert result is not None
+    assert result.get("parts_total") == case_run.parts
+    m5 = case_run.metrics["M5"]
+    assert m5 is not None
+    assert m5["calls"] == len(forms)
+    assert case_run.metrics["M6"] is not None
+
+
 class _WarmingLLM(_EvalLLM):
     """``_EvalLLM`` with the raw completion a GPU build's warm-up runs, which it can fail."""
 
@@ -1159,7 +1190,7 @@ def test_cli_smoke_tier_writes_a_complete_results_file(
     assert header["n_ctx"] == 4096
     assert header["tier"] == "smoke"
 
-    for column in ("M1", "M2", "M3a", "M3b", "M4", "M7", "M12a"):
+    for column in ("M1", "M2", "M3a", "M3b", "M4", "M5", "M6", "M7", "M12a"):
         assert column in out
     assert re.search(r"cases=17 case_runs=17 calls=[1-9]\d* scored_units=\d+", out)
     assert not (tmp_path / "DocSummarizer").exists()
@@ -1767,6 +1798,39 @@ def _compared(
     out = capsys.readouterr().out
     _LOG.info("--compare %s %s -> %s\n%s", b.name, c.name, code, out)
     return code, out
+
+
+def _with_call_line(path: Path, *, kwargs: bool) -> Path:
+    """A compare file with one call line, carrying ``kwargs`` or written before it existed."""
+    call: dict[str, object] = {"kind": "call", "run": 0, "seq": 0, "content": "{}"}
+    if kwargs:
+        call["kwargs"] = {"response_format": {"type": "json_object"}}
+    with _compare_file(path).open("a", encoding="utf-8") as fh:
+        run.write_line(fh, call)
+    return path
+
+
+def test_compare_refuses_a_metric_missing_in_one_arm(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A metric one arm cannot score refuses the comparison; one neither can is not scored.
+
+    Catches a verdict that reads an arm without the raw field as a change in M5.
+    """
+    old = _with_call_line(tmp_path / "old.jsonl", kwargs=False)
+    new = _with_call_line(tmp_path / "new.jsonl", kwargs=True)
+    code, out = _compared(tmp_path, old, new, capsys)
+    assert code == 2
+    assert "M5 needs the call lines' kwargs, which arm B lacks" in out
+    code, out = _compared(tmp_path, new, old, capsys)
+    assert code == 2
+    assert "which arm C lacks" in out
+
+    code, out = _compared(tmp_path, old, old, capsys)
+    assert code == 0
+    assert "M5 not scored: neither arm's call lines carry kwargs" in out
+    assert not re.search(r"^\S+ +M5 ", out, re.MULTILINE)
+    assert re.search(r"^\S+ +M7 ", out, re.MULTILINE)
 
 
 @pytest.mark.parametrize("name", _COMPARE_FIELDS)

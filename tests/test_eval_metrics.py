@@ -13,6 +13,7 @@ import logging
 import random
 import re
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -531,6 +532,150 @@ def test_every_case_language_has_m3_lists() -> None:
     for table in (metrics.M3A_OPENERS, metrics.M3A_CLOSERS, metrics.M3B_SUMMARY_WORDS):
         assert codes <= table.keys()
         assert all(table[code] for code in codes)
+
+
+_LEAD = "The village bakery opens at five every morning."
+_GOOD_JSON = json.dumps(
+    {
+        "lead": _LEAD,
+        "points": [{"text": "The oven is heated before dawn.", "quote": "heats the oven"}],
+    }
+)
+
+
+def _detailed_schema() -> dict[str, object]:
+    return model_manager._json_schema(model_manager.SUMMARY_TYPE_DETAILED, 5, 0)
+
+
+def _case_run_line(case: str, scores: object, calls: int = 0) -> run.CaseRunLine:
+    line = {"case": case, "seed": 0, "repetition": 0, "calls": calls, "metrics": scores}
+    return cast("run.CaseRunLine", cast("object", line))
+
+
+def _m5_calls() -> list[run.CallRecord]:
+    """A good call, an unparseable one, one without ``points`` and a good one cut short."""
+    form = {"type": "json_object", "schema": _detailed_schema()}
+    sent = (
+        (_GOOD_JSON, "stop"),
+        ("Here is the summary you asked for.", "stop"),
+        (json.dumps({"lead": _LEAD}), "stop"),
+        (_GOOD_JSON, "length"),
+    )
+    return [
+        run.CallRecord(
+            seq,
+            [],
+            {"response_format": form},
+            stream=False,
+            content=content,
+            finish_reason=finish,
+            usage=None,
+            perf=None,
+            error=None,
+        )
+        for seq, (content, finish) in enumerate(sent)
+    ]
+
+
+def test_m5_counts_parse_schema_and_length_failures(capsys: pytest.CaptureFixture[str]) -> None:
+    """A JSON call succeeds only parsed, carrying its schema's fields and stopped on its own.
+
+    Catches a scorer that counts any parsed call, one whose JSON closed before
+    the token limit cut it, or a cell table that drops the failure counts.
+    """
+    schema = _detailed_schema()
+    judged = [metrics.m5_call(c.content, c.finish_reason, schema) for c in _m5_calls()]
+    _LOG.info("m5 calls: %s", judged)
+    assert [one.success for one in judged] == [True, False, False, False]
+    assert [one.parsed for one in judged] == [True, False, True, True]
+    assert [one.schema_ok for one in judged] == [True, False, False, True]
+    assert [one.stopped for one in judged] == [True, True, True, False]
+    assert not metrics.m5_call(_GOOD_JSON, "stop", None).schema_ok
+    assert not metrics.schema_fields_ok({"lead": _LEAD, "points": "none"}, schema)
+    assert not metrics.schema_fields_ok({"lead": _LEAD, "points": [{"text": _LEAD}]}, schema)
+    assert not metrics.schema_fields_ok({"lead": 5, "points": []}, schema)
+
+    case = cases.Case("en-lit-s", model_manager.SUMMARY_TYPE_DETAILED, LANGUAGE_AUTO)
+    asked = run.ScoringInput(case, _LEAD, metrics.Target("en", None), 1)
+    scored = run.score_case_run(asked, None, _m5_calls())
+    assert scored["M5"] == {
+        "calls": 4,
+        "ok": 1,
+        "parse_fail": 1,
+        "schema_fail": 1,
+        "length_stops": 1,
+        "failed_calls": [1, 2, 3],
+    }
+    line = _case_run_line(case.id, scored, 4)
+    run.print_table([line])
+    out = capsys.readouterr().out
+    _LOG.info("table:\n%s", out)
+    assert "M5 en/json/single: calls=4 parse-fail=1 schema-fail=1 length-stops=1" in out
+    assert re.search(r"^aggregate .* 1/4 ", out, re.MULTILINE)
+    assert run._case_scores([line])[0].proportion["M5"] == (1, 4)
+
+
+def test_m5_uses_the_app_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M5's parse leg is the app's own parser.
+
+    Catches a re-implemented parser, which would pass JSON the app degrades.
+    """
+
+    def parse_nothing(_raw: str) -> None:
+        return None
+
+    monkeypatch.setattr(model_manager, "parse_structured_json", parse_nothing)
+    judged = [metrics.m5_call(c.content, c.finish_reason, _detailed_schema()) for c in _m5_calls()]
+    _LOG.info("parsed with the patched parser: %s", [one.parsed for one in judged])
+    assert not any(one.parsed or one.success for one in judged)
+
+
+def test_m6_reads_result_fields_and_falls_back_to_no_points() -> None:
+    """Degradation reads the result's own fields, and the no-points shape without them.
+
+    Catches reading only the fallback (a degraded run that kept no points is
+    the same either way, a record with points and a reason is not), and an M6
+    that gates on the degraded share, where higher would read as better.
+    """
+    failed: dict[str, object] = {
+        "summary_type": model_manager.SUMMARY_TYPE_DETAILED,
+        "points": [],
+        "sections": None,
+        "degraded_reason": "all_parts",
+        "parts_total": 4,
+        "parts_failed": 4,
+    }
+    clean = {**failed, "points": [{"text": _LEAD}], "degraded_reason": None, "parts_failed": 0}
+    old_empty: dict[str, object] = {
+        "summary_type": model_manager.SUMMARY_TYPE_STRUCTURED,
+        "points": [],
+    }
+    old_sections: dict[str, object] = {**old_empty, "sections": {"KEY POINTS": [{"text": _LEAD}]}}
+    brief = {**clean, "summary_type": model_manager.SUMMARY_TYPE_BRIEF}
+    scored = {
+        name: metrics.m6(record)
+        for name, record in (
+            ("failed", failed),
+            ("clean", clean),
+            ("old_empty", old_empty),
+            ("old_sections", old_sections),
+            ("brief", brief),
+        )
+    }
+    _LOG.info("m6: %s", scored)
+    assert scored["failed"] == metrics.M6Run(degraded=True, parts_failed=4, parts_total=4)
+    assert scored["clean"] == metrics.M6Run(degraded=False, parts_failed=0, parts_total=4)
+    assert scored["old_empty"] == metrics.M6Run(degraded=True, parts_failed=0, parts_total=0)
+    assert scored["old_sections"] == metrics.M6Run(degraded=False, parts_failed=0, parts_total=0)
+    assert scored["brief"] is None
+
+    run_m6 = _scored_detailed(_detailed(_LEAD, _LEAD))["M6"]
+    assert run_m6 is not None
+    assert run_m6 == {"degraded": False, "parts_failed": 0, "parts_total": 1}
+    degraded_run = {"cell": list(_CELL), "M6": {**run_m6, "degraded": True}}
+    line = _case_run_line("de-lit-s/detailed/auto", degraded_run)
+    assert run._case_scores([line])[0].proportion["M6"] == (0, 1)
+    assert "M6" in metrics.PROPORTION_METRICS
 
 
 _CELL = ("de", "json", "single")

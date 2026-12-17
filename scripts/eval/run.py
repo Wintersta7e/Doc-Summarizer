@@ -219,6 +219,25 @@ class M4Score(TypedDict):
     truncated_calls: list[int]
 
 
+class M5Score(TypedDict):
+    """M5: JSON calls parsed by the app's parser, carrying their schema's fields, stopped."""
+
+    calls: int
+    ok: int
+    parse_fail: int
+    schema_fail: int  # parsed, but short of the schema's fields
+    length_stops: int
+    failed_calls: list[int]
+
+
+class M6Score(TypedDict):
+    """M6: whether a json-path run fell back to prose, and its failed parts."""
+
+    degraded: bool
+    parts_failed: int
+    parts_total: int
+
+
 class M7Score(TypedDict):
     """M7: how tightly the returned points' citations hold their quotes."""
 
@@ -249,6 +268,8 @@ class CaseMetrics(TypedDict):
     M3a: M3aScore | None
     M3b: M3bScore | None
     M4: M4Score
+    M5: M5Score | None
+    M6: M6Score | None
     M7: M7Score | None
     M12a: M12aScore | None
 
@@ -1241,6 +1262,39 @@ def _model_quotes(calls: Sequence[CallRecord]) -> dict[str, str]:
     return quotes
 
 
+def _m5(calls: Sequence[CallRecord]) -> M5Score:
+    """M5 over the calls sent with ``response_format`` type ``json_object``."""
+    from eval import metrics
+
+    judged = [
+        (call, metrics.m5_call(call.content, call.finish_reason, _object_dict(form.get("schema"))))
+        for call in calls
+        if (form := _object_dict(call.kwargs.get("response_format"))) is not None
+        and form.get("type") == "json_object"
+    ]
+    return {
+        "calls": len(judged),
+        "ok": sum(1 for _, one in judged if one.success),
+        "parse_fail": sum(1 for _, one in judged if not one.parsed),
+        "schema_fail": sum(1 for _, one in judged if one.parsed and not one.schema_ok),
+        "length_stops": sum(1 for call, _ in judged if call.finish_reason == "length"),
+        "failed_calls": [call.seq for call, one in judged if not one.success],
+    }
+
+
+def _m6(result: StructuredSummary | None) -> M6Score | None:
+    from eval import metrics
+
+    scored = metrics.m6(_result_record(result)) if result is not None else None
+    if scored is None:
+        return None
+    return {
+        "degraded": scored.degraded,
+        "parts_failed": scored.parts_failed,
+        "parts_total": scored.parts_total,
+    }
+
+
 def _result_points(result: StructuredSummary) -> list[SummaryPoint]:
     points = list(result.points)
     for section in (result.sections or {}).values():
@@ -1328,6 +1382,8 @@ def score_case_run(
             "calls": len(calls),
             "truncated_calls": [call.seq for call, cut in zip(calls, m4, strict=True) if cut],
         },
+        "M5": _m5(calls) if path == "json" else None,
+        "M6": _m6(result),
         "M7": m7,
         "M12a": None,
     }
@@ -1689,17 +1745,47 @@ def _table_row(name: str, runs: Sequence[CaseRunLine]) -> str:
     m3bs = [score for m in metrics if (score := m.get("M3b")) is not None]
     m3b = _share(sum(score["violations"] for score in m3bs), len(m3bs))
     m4 = _share(calls - sum(m["M4"]["violations"] for m in metrics), calls)
+    m5s = [score for m in metrics if (score := m.get("M5")) is not None]
+    m5 = _share(sum(score["ok"] for score in m5s), sum(score["calls"] for score in m5s))
+    m6s = [score for m in metrics if (score := m.get("M6")) is not None]
+    m6 = _share(sum(1 for score in m6s if not score["degraded"]), len(m6s))
     m7s = [score for m in metrics if (score := m["M7"]) is not None]
     m7 = _share(sum(m["tight"] for m in m7s), sum(m["points"] for m in m7s))
     m12as = [rerun for m in metrics if (rerun := m.get("M12a")) is not None]
     m12a = _share(sum(1 for m in m12as if m["identical"]), len(m12as))
-    return f"{name:<28} {len(runs):>5} {m1:>9} {m2:>9} {m3a:>9} {m3b:>9} {m4:>9} {m7:>9} {m12a:>7}"
+    return (
+        f"{name:<28} {len(runs):>5} {m1:>9} {m2:>9} {m3a:>9} {m3b:>9} {m4:>9} {m5:>9} "
+        f"{m6:>9} {m7:>9} {m12a:>7}"
+    )
+
+
+def _print_json_counts(cells: Mapping[str, Sequence[CaseRunLine]]) -> None:
+    """Each cell's M5 failure counts and M6 degraded runs and parts; nothing for a prose cell."""
+    for name in sorted(cells):
+        runs = cells[name]
+        m5s = [score for run in runs if (score := run["metrics"].get("M5")) is not None]
+        m6s = [score for run in runs if (score := run["metrics"].get("M6")) is not None]
+        if m5s:
+            print(
+                f"M5 {name}: calls={sum(s['calls'] for s in m5s)} "
+                f"parse-fail={sum(s['parse_fail'] for s in m5s)} "
+                f"schema-fail={sum(s['schema_fail'] for s in m5s)} "
+                f"length-stops={sum(s['length_stops'] for s in m5s)}"
+            )
+        if m6s:
+            print(
+                f"M6 {name}: degraded={sum(1 for s in m6s if s['degraded'])}/{len(m6s)} "
+                f"parts_failed={sum(s['parts_failed'] for s in m6s)}/"
+                f"{sum(s['parts_total'] for s in m6s)}"
+            )
 
 
 def print_table(case_runs: Sequence[CaseRunLine]) -> None:
     """One row per cell and an aggregate row, read from repetition 0; then the counts.
 
-    M3a and M3b read hits / case runs scored; the other columns read passes.
+    M3a and M3b read hits / case runs scored; M6 reads json-path runs not
+    degraded; the other columns read passes. Each json cell's M5 failure counts
+    and M6 degraded runs follow the table.
     """
     first = [run for run in case_runs if run.get("repetition", 0) == 0]
     cells: dict[str, list[CaseRunLine]] = {}
@@ -1707,11 +1793,12 @@ def print_table(case_runs: Sequence[CaseRunLine]) -> None:
         cells.setdefault("/".join(run["metrics"]["cell"]), []).append(run)
     print(
         f"{'cell':<28} {'runs':>5} {'M1':>9} {'M2':>9} {'M3a':>9} {'M3b':>9} {'M4':>9} "
-        f"{'M7':>9} {'M12a':>7}"
+        f"{'M5':>9} {'M6':>9} {'M7':>9} {'M12a':>7}"
     )
     for name in sorted(cells):
         print(_table_row(name, cells[name]))
     print(_table_row("aggregate", first))
+    _print_json_counts(cells)
     for run in first:
         metrics = run["metrics"]
         for off in metrics["M2"]["off_target"]:
@@ -2431,6 +2518,32 @@ def rescore(eval_dir: Path, source: Path) -> int:
 # --------------------------------------------------------------------------- #
 
 COMPARE_FIELDS = ("machine_id", "backend", "metric_version", "corpus_hash", "seeds", "cases")
+# Each metric that reads a raw field older results files lack: (line kind, field).
+METRIC_FIELDS: dict[str, tuple[str, str]] = {"M5": ("call", "kwargs")}
+
+
+def _unscored(base: Results, candidate: Results) -> set[str]:
+    """The metrics neither arm can score; refused when only one arm lacks the field."""
+    unscored: set[str] = set()
+    for metric, (kind, name) in METRIC_FIELDS.items():
+        lacking = [
+            arm
+            for arm, results in (("B", base), ("C", candidate))
+            if any(
+                name not in line
+                for line in (results.calls if kind == "call" else results.case_runs)
+            )
+        ]
+        if len(lacking) == 1:
+            msg = (
+                f"{metric} needs the {kind} lines' {name}, which arm {lacking[0]} lacks: "
+                "re-run that arm with this runner"
+            )
+            raise _RefusedError(msg)
+        if lacking:
+            print(f"{metric} not scored: neither arm's {kind} lines carry {name}")
+            unscored.add(metric)
+    return unscored
 
 
 def _case_scores(case_runs: Sequence[CaseRunLine]) -> list[CaseScore]:
@@ -2455,8 +2568,13 @@ def _case_scores(case_runs: Sequence[CaseRunLine]) -> list[CaseScore]:
             for name in metrics.HARD_METRICS
             if (score := by_name[name]) is not None
         }
-        m7 = scored.get("M7")
-        proportion = {"M7": (int(m7["tight"]), int(m7["points"]))} if m7 is not None else {}
+        proportion: dict[str, tuple[int, int]] = {}
+        if (m5 := scored.get("M5")) is not None:
+            proportion["M5"] = (int(m5["ok"]), int(m5["calls"]))
+        if (m6 := scored.get("M6")) is not None:
+            proportion["M6"] = (1 - int(m6["degraded"]), 1)  # not degraded: higher is better
+        if (m7 := scored.get("M7")) is not None:
+            proportion["M7"] = (int(m7["tight"]), int(m7["points"]))
         m3b = scored.get("M3b")
         report = {"M3b": (1 - int(m3b["violations"]), 1)} if m3b is not None else {}
         cell = scored["cell"]
@@ -2503,12 +2621,22 @@ def compare(eval_dir: Path | None, b: Path, c: Path) -> int:
     if differ:
         msg = f"the arms differ in {', '.join(differ)}"
         raise _RefusedError(msg)
-    b_scores, c_scores = _case_scores(base.case_runs), _case_scores(candidate.case_runs)
+    unscored = _unscored(base, candidate)
+    b_scores, c_scores = (
+        [
+            replace(
+                score, proportion={k: v for k, v in score.proportion.items() if k not in unscored}
+            )
+            for score in _case_scores(results.case_runs)
+        ]
+        for results in (base, candidate)
+    )
     if not b_scores or not c_scores:
         msg = "zero case runs"
         raise _RefusedError(msg)
 
-    outcome = metrics.verdict(b_scores, c_scores)
+    full = metrics.verdict(b_scores, c_scores)
+    outcome = replace(full, rows=[row for row in full.rows if row.metric not in unscored])
     print(f"verdict: B {len(b_scores)} case runs, C {len(c_scores)} case runs (repetition 0)")
     print(f"{'scope':<34} {'metric':<9} {'B':>6} {'n':>5} {'C':>6} {'n':>5} {'delta':>6}  status")
     for row in outcome.rows:

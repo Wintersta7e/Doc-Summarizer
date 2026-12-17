@@ -2,8 +2,8 @@
 """Scoring for evaluation runs: pure functions over stored text, no model and no I/O.
 
 M1 output presence, M2 language compliance (per call and on the result), M3a
-conversational framing, M3b task-echo titles, M4 truncation, M7 citation hit
-rate and M12a reproducibility, plus the verdict
+conversational framing, M3b task-echo titles, M4 truncation, M5 JSON-call
+success, M6 degradation, M7 citation hit rate and M12a reproducibility, plus the verdict
 between two runs. Every metric keeps what it counted, so a report can print
 numerator, denominator and each failing unit.
 """
@@ -16,16 +16,16 @@ import re
 import sys
 import unicodedata
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
-from docsummarizer import provenance
+from docsummarizer import model_manager, provenance
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from py3langid.langid import LanguageIdentifier
 
-METRIC_VERSION: int = 2
+METRIC_VERSION: int = 3
 
 # Each output language a run can name, mapped to the classifier's code. The
 # names are the GUI picker's, plus Traditional Chinese.
@@ -692,6 +692,104 @@ def m7(points: Sequence[PointRecord], document: str) -> M7:
     )
 
 
+def _object(value: object) -> dict[str, object] | None:
+    return cast("dict[str, object]", value) if isinstance(value, dict) else None
+
+
+def _array(value: object) -> list[object] | None:
+    return cast("list[object]", value) if isinstance(value, list) else None
+
+
+def _object_fields_ok(value: object, schema: Mapping[str, object]) -> bool:
+    """An object schema's leg: every required key present, every known property valid."""
+    fields = _object(value)
+    if fields is None or any(name not in fields for name in _array(schema.get("required")) or []):
+        return False
+    properties = (_object(schema.get("properties")) or {}).items()
+    return all(
+        sub_schema is None or name not in fields or schema_fields_ok(fields[name], sub_schema)
+        for name, sub_schema in ((name, _object(sub)) for name, sub in properties)
+    )
+
+
+def schema_fields_ok(value: object, schema: Mapping[str, object]) -> bool:
+    """Whether ``value`` carries what ``schema`` asks: its types, required keys and items.
+
+    A subset of JSON Schema: ``type`` (object, array, string, integer),
+    ``properties``, ``required`` and ``items``. Array bounds are not read: the
+    grammar check and the point counts own them. A type outside the subset passes.
+    """
+    kind = schema.get("type")
+    if kind == "object":
+        return _object_fields_ok(value, schema)
+    if kind == "array":
+        items = _object(schema.get("items"))
+        values = _array(value)
+        return values is not None and (
+            items is None or all(schema_fields_ok(item, items) for item in values)
+        )
+    if kind == "string":
+        return isinstance(value, str)
+    return kind != "integer" or (isinstance(value, int) and not isinstance(value, bool))
+
+
+@dataclass(frozen=True)
+class M5Call:
+    """One JSON call: parsed by the app's parser, carrying its schema's fields, stopped."""
+
+    parsed: bool
+    schema_ok: bool
+    stopped: bool
+
+    @property
+    def success(self) -> bool:
+        """Whether the call parsed, satisfied its schema and stopped on its own."""
+        return self.parsed and self.schema_ok and self.stopped
+
+
+def m5_call(
+    raw_content: str, finish_reason: str | None, schema: Mapping[str, object] | None
+) -> M5Call:
+    """Score one JSON call's raw content; a call sent without a schema fails the schema leg."""
+    parsed = model_manager.parse_structured_json(raw_content)
+    schema_ok = parsed is not None and schema is not None and schema_fields_ok(parsed, schema)
+    return M5Call(parsed=parsed is not None, schema_ok=schema_ok, stopped=finish_reason == "stop")
+
+
+@dataclass(frozen=True)
+class M6Run:
+    """One json-path run: whether it fell back to prose, and its failed parts."""
+
+    degraded: bool
+    parts_failed: int
+    parts_total: int
+
+
+def _count(value: object) -> int:
+    return value if isinstance(value, int) else 0
+
+
+def m6(result: Mapping[str, object]) -> M6Run | None:
+    """M6 over one result record; ``None`` for a prose-path (Brief) run.
+
+    ``degraded`` is a set ``degraded_reason``. A record written before results
+    carried it counts a run that returned no points as degraded, the fallback's
+    shape; its part counts read 0.
+    """
+    if result.get("summary_type") == model_manager.SUMMARY_TYPE_BRIEF:
+        return None
+    if "degraded_reason" in result:
+        degraded = result["degraded_reason"] is not None
+    else:
+        sections = (_object(result.get("sections")) or {}).values()
+        degraded = not (_array(result.get("points")) or any(_array(s) for s in sections))
+    return M6Run(
+        degraded=degraded,
+        parts_failed=_count(result.get("parts_failed")),
+        parts_total=_count(result.get("parts_total")),
+    )
+
+
 # The noise band's floors: on the corpus aggregate and per cell.
 AGG_FLOOR = 0.05
 CELL_FLOOR = 0.10
@@ -699,7 +797,7 @@ CELL_FLOOR = 0.10
 MIN_CELL_N = 20
 
 HARD_METRICS = ("M1", "M2", "M3a", "M4", "M12a")
-PROPORTION_METRICS = ("M7",)
+PROPORTION_METRICS = ("M5", "M6", "M7")
 # Printed beside the others in every verdict, never gating.
 REPORT_METRICS = ("M3b",)
 
