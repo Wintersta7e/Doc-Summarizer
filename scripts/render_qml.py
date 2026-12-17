@@ -29,8 +29,14 @@ from PySide6.QtCore import QEventLoop, QTimer, QUrl
 from PySide6.QtGui import QGuiApplication, QImage
 from PySide6.QtQuick import QQuickView
 
-from docsummarizer.hardware import HardwareReport
-from docsummarizer.model_manager import ModelRecord, StructuredSummary, SummaryPoint
+from docsummarizer.acquisition import (
+    DISK_HEADROOM_BYTES,
+    download_host,
+    download_url,
+    idle_download_info,
+)
+from docsummarizer.hardware import HardwareReport, recommend_tier
+from docsummarizer.model_manager import CATALOG, ModelRecord, StructuredSummary, SummaryPoint
 from docsummarizer.provenance import SourceSpan
 from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
 from docsummarizer.ui.fonts import register_fonts
@@ -45,6 +51,8 @@ SCREENS = ("summary", "extract", "batch", "config", "firstrun")
 THEMES = ("dark", "light")
 # How long a screen runs before it is grabbed: its fades have finished.
 SETTLE_MS = 600
+# The free space the first-run still shows, whatever disk renders it.
+_PREVIEW_DISK_FREE = 40e9
 # The machine every still shows, whatever renders it: 8 CPUs (so 4 threads), no GPU.
 _PREVIEW_MACHINE = HardwareReport(
     cpu_logical=8,
@@ -130,8 +138,29 @@ class _PreviewBridge(ConsoleBridge):
         self.batchRowsChanged.emit()
 
     def seed_machine(self, report: HardwareReport) -> None:
+        """Read ``report`` as start-up does, the model pick included, so no still waits for it."""
         self._cpu_report = report
         self._report = report
+        self._tier = recommend_tier(report, CATALOG, self._settings.gpu_mode, guard_suspended=False)
+        self.firstRunChanged.emit()
+
+    def seed_first_run(self) -> None:
+        """Show the picked model as a first launch finds it: not downloaded, the space free."""
+        tier = self._tier
+        if tier is None:
+            msg = "seed_machine picks the model; call it first"
+            raise RuntimeError(msg)
+        entry = next(entry for entry in CATALOG if entry.id == tier.entry_id)
+        info = idle_download_info(
+            state="missing", model_id=entry.id, name=entry.name, bytes_total=entry.size_bytes
+        )
+        info["host"] = download_host()
+        info["url"] = download_url(entry)
+        info["sha256"] = entry.sha256
+        info["diskNeeded"] = float(entry.size_bytes + DISK_HEADROOM_BYTES)
+        info["diskFree"] = _PREVIEW_DISK_FREE
+        self._download_info = info
+        self.downloadChanged.emit()
 
 
 class _Args(argparse.Namespace):
@@ -170,6 +199,8 @@ def load_preview(screen: str, theme: str) -> QQuickView:
     )
     bridge.seed_machine(_PREVIEW_MACHINE)
     bridge.seed_document("spiral-vane-pump.pdf", SAMPLE_SOURCE)
+    if screen == "firstrun":
+        bridge.seed_first_run()
     view.engine().addImportPath(str(_QML_DIR))
     view.setInitialProperties({"bridge": bridge})
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)

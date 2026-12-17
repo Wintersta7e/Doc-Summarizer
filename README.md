@@ -86,7 +86,7 @@ option — see [Building from source](#building-from-source).
 
 1. Open [Releases](https://github.com/Wintersta7e/Doc-Summarizer/releases/latest).
 2. Download `DocSummarizer-vX.Y.Z-windows-x64.exe` (Windows) or `DocSummarizer-vX.Y.Z-linux-x64` (Linux).
-3. Run it. On first launch, download the model (~2.5 GB, one-time).
+3. Run it. On first launch, download the recommended model (one-time; its size is shown first), use a `.gguf` file you already have, or choose Not now and explore first.
 
 ### Verify a download
 

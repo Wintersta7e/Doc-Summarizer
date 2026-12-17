@@ -46,6 +46,7 @@ _COMPONENTS = [
     "BatchScreen",
     "ConfigScreen",
     "FirstRunOverlay",
+    "AcquisitionActions",
 ]
 # The components that declare `required property var bridge`.
 _TAKES_BRIDGE = frozenset(
@@ -57,6 +58,7 @@ _TAKES_BRIDGE = frozenset(
         "BatchScreen",
         "ConfigScreen",
         "FirstRunOverlay",
+        "AcquisitionActions",
     }
 )
 
