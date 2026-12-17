@@ -164,7 +164,7 @@ ApplicationWindow {
         id: firstRun
         anchors.fill: parent
         bridge: win.bridge
-        shown: !win.bridge.modelDownloaded || win.forceFirstRun
+        shown: win.bridge.modelState === "missing" || win.forceFirstRun
         visible: shown
         onEnter: {
             win.forceFirstRun = false;

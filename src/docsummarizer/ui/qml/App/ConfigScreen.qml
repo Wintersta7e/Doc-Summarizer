@@ -15,6 +15,8 @@ Item {
 
     // The ConsoleBridge, passed down from Main.qml.
     required property var bridge
+    // The model file is on disk and checked: verified, or imported as is.
+    readonly property bool modelOnDisk: screen.bridge.downloadInfo.state === "verified" || screen.bridge.downloadInfo.state === "imported"
 
     signal reinitialize
 
@@ -147,8 +149,8 @@ Item {
                         wrapMode: Text.WordWrap
                     }
                     Text {
-                        text: screen.bridge.modelDownloaded ? "● DOWNLOADED · VERIFIED" : "● NOT DOWNLOADED"
-                        color: screen.bridge.modelDownloaded ? Theme.accent : Theme.brass
+                        text: screen.modelOnDisk ? "● DOWNLOADED · VERIFIED" : "● NOT DOWNLOADED"
+                        color: screen.modelOnDisk ? Theme.accent : Theme.brass
                         font.family: Theme.mono
                         font.pixelSize: 10
                         font.letterSpacing: 1

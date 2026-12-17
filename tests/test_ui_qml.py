@@ -9,6 +9,7 @@ visual is asserted — that needs a display.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -18,8 +19,14 @@ from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent
 
 from docsummarizer.ui.bridge import ConsoleBridge
 
-_QML_DIR = Path(__file__).resolve().parents[1] / "src" / "docsummarizer" / "ui" / "qml"
+_LOG = logging.getLogger(__name__)
+
+_ROOT = Path(__file__).resolve().parents[1]
+_QML_DIR = _ROOT / "src" / "docsummarizer" / "ui" / "qml"
 _APP_DIR = _QML_DIR / "App"
+# Bridge members that were deleted, never to be redefined: the screens read
+# the download map and the model state instead.
+_REMOVED_BRIDGE_MEMBERS = ("modelDownloaded", "downloadPercent")
 
 # Every QML file in the App module.
 _COMPONENTS = [
@@ -79,3 +86,25 @@ def test_component_compiles_and_instantiates(engine: QQmlApplicationEngine, name
     initial = {"bridge": bridge} if name in _TAKES_BRIDGE else {}
     obj = component.createWithInitialProperties(initial, engine.rootContext())
     assert obj is not None, f"{name}.qml failed to instantiate: {component.errorString()}"
+
+
+@pytest.mark.usefixtures("qapp")
+def test_removed_bridge_members_absent() -> None:
+    """Fails if either Property is re-added or a QML file still reads it.
+
+    The scan covers the app's screens and every QML file under ``scripts``.
+    """
+    meta = ConsoleBridge().metaObject()
+    files = sorted([*_APP_DIR.glob("*.qml"), *(_ROOT / "scripts").rglob("*.qml")])
+    _LOG.info("properties scanned: %d, QML files scanned: %d", meta.propertyCount(), len(files))
+    assert meta.propertyCount() > 0
+    assert files
+    assert [name for name in _REMOVED_BRIDGE_MEMBERS if meta.indexOfProperty(name) != -1] == []
+    reads = [
+        f"{path.name}:{number}"
+        for path in files
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        for name in _REMOVED_BRIDGE_MEMBERS
+        if f"bridge.{name}" in line
+    ]
+    assert reads == []

@@ -14,6 +14,8 @@ Item {
 
     // The ConsoleBridge, passed down from Main.qml.
     required property var bridge
+    // How much of the model has arrived, in percent.
+    readonly property real pct: screen.bridge.downloadInfo.bytesTotal > 0 ? 100 * screen.bridge.downloadInfo.bytesDone / screen.bridge.downloadInfo.bytesTotal : 0
 
     signal enter
 
@@ -158,7 +160,7 @@ Item {
                     }
 
                     Text {
-                        text: Math.round(screen.bridge.downloadPercent) + "%"
+                        text: Math.round(screen.pct) + "%"
                         color: Theme.accent
                         font.family: Theme.mono
                         font.pixelSize: 26
@@ -171,7 +173,7 @@ Item {
                 Layout.fillWidth: true
                 from: 0
                 to: 1
-                value: screen.bridge.downloadPercent / 100
+                value: screen.pct / 100
             }
 
             Text {
@@ -188,13 +190,13 @@ Item {
             Button {
                 id: action
                 Layout.fillWidth: true
-                enabled: !(screen.started && screen.bridge.downloadPercent < 100)
-                text: screen.bridge.downloadPercent >= 100 ? "Enter Console" : (screen.started ? "Downloading… " + Math.round(screen.bridge.downloadPercent) + "%" : "Begin Download")
+                enabled: !(screen.started && screen.pct < 100)
+                text: screen.pct >= 100 ? "Enter Console" : (screen.started ? "Downloading… " + Math.round(screen.pct) + "%" : "Begin Download")
                 onClicked: {
                     if (!screen.started) {
                         screen.started = true;
                         screen.bridge.beginDownload();
-                    } else if (screen.bridge.downloadPercent >= 100) {
+                    } else if (screen.pct >= 100) {
                         screen.enter();
                     }
                 }

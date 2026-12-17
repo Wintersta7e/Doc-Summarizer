@@ -24,7 +24,19 @@ from typing import Literal, Protocol, TypeVar, cast
 from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QUrl, Signal, Slot
 
 from docsummarizer import __version__, document_parser, hardware, native
-from docsummarizer.acquisition import DownloadInfo, DownloadState, file_status, idle_download_info
+from docsummarizer.acquisition import (
+    DISK_HEADROOM_BYTES,
+    MAX_ATTEMPTS,
+    DownloadInfo,
+    DownloadState,
+    disk_need,
+    download_host,
+    download_url,
+    file_status,
+    idle_download_info,
+    is_offline,
+    read_sidecar,
+)
 from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.hardware import ComputePlan, HardwareReport, PlanReason, plan_from_request
 from docsummarizer.io_helpers import (
@@ -64,7 +76,6 @@ from docsummarizer.model_manager import (
     build_model_record,
     download_model,
     get_model_path,
-    is_model_downloaded,
     local_n_ctx,
     normalize_language,
     resolve_n_ctx,
@@ -121,6 +132,68 @@ _AT_REST_DOWNLOAD_STATES: dict[DownloadState, ModelState] = {
     "partial": "missing",
     "failed": "missing",
 }
+
+# What a failed job says, one text per error kind. ``incompatible`` has none:
+# it shows the inspection's own refusal. No text offers a way past a check.
+_ERROR_COPY: dict[str, str] = {
+    "network": (
+        f"Could not reach the download server after {MAX_ATTEMPTS} attempts. "
+        "Retry, or use a model file you already have."
+    ),
+    "http": "The server refused the download.",
+    "size": (
+        "The server offered a file that does not match the published model. Nothing was kept."
+    ),
+    "hash": (
+        "The download did not match the published model and was deleted. "
+        "Retry starts from the beginning."
+    ),
+    "offline": (
+        "Downloads are turned off on this computer (HF_HUB_OFFLINE). "
+        "Use a model file you already have."
+    ),
+    "disk": "Not enough free space: {needed} needed, {free} free.",
+    "folder": "The models folder is missing or cannot be read: {folder}",
+    "locked": "Another DocSummarizer window is downloading this model.",
+    "in_use": (
+        "The repaired copy is ready, but another program is using the old file. Repair again later."
+    ),
+    "source": (
+        "The file could not be read, or it changed while it was copied. Choose another file."
+    ),
+    "exists": "That model is already in the models folder.",
+    "tls": (
+        "The secure connection to {host} could not be verified. "
+        "Get the model file another way, then use it here."
+    ),
+    "unreachable": (
+        "The download server cannot be reached from this computer. "
+        "Use a model file you already have."
+    ),
+    "busy": (
+        "The model is about to reload. Repair works once the current summary "
+        "finishes or is stopped."
+    ),
+}
+# Where a kind's cause changes what the user should do next.
+_ERROR_COPY_BY_REASON: dict[tuple[str, str], str] = {
+    ("tls", "clock"): "This computer's date or time looks wrong. Correct it, then Retry.",
+    ("busy", "import"): (
+        "The model is about to reload. Import the file again once the current "
+        "summary finishes or is stopped."
+    ),
+}
+
+
+def _error_text(kind: str, reason: str = "", **facts: str) -> str:
+    """The words a failure of ``kind`` (and ``reason``) shows, with ``facts`` filled in.
+
+    Raises:
+        KeyError: ``kind`` has no text (``incompatible``), or a fact the text names is absent.
+    """
+    template = _ERROR_COPY_BY_REASON.get((kind, reason)) or _ERROR_COPY[kind]
+    return template.format(**facts)
+
 
 # A new download or another model stops the running call; a graphics reload waits.
 _STOPPING_TRIGGERS: frozenset[LoadTrigger] = frozenset({"acquired", "switch"})
@@ -473,12 +546,14 @@ class ConsoleBridge(QObject):
         self._summary_type: str = SUMMARY_TYPE_DETAILED
         self._download_pct: float = 0.0
         self._downloading: bool = False
+        # Whether the map's subject is a catalog model a download may fetch.
+        self._downloadable: bool = False
+        # Nothing is known until the start-up listing publishes the real state;
+        # until then the screens show the model as loading.
         self._download_info: DownloadInfo = idle_download_info(
-            state="imported" if get_model_path().is_file() else "missing",
-            model_id=DEFAULT_MODEL_ID,
-            name=DEFAULT_MODEL.name,
-            bytes_total=float(DEFAULT_MODEL.size_bytes),
+            state="verifying", model_id="", name="", bytes_total=0.0
         )
+        self._download_info["allowed"] = False
         # The models folder's listing at the last check, and what it resolved to.
         self._records: list[ModelRecord] = []
         self._active: ModelRecord | None = None
@@ -578,11 +653,6 @@ class ConsoleBridge(QObject):
         return self._get_summarizer() is not None
 
     modelReady: Property = Property(bool, _get_model_ready, notify=modelReadyChanged)
-
-    def _get_model_downloaded(self) -> bool:
-        return is_model_downloaded()
-
-    modelDownloaded: Property = Property(bool, _get_model_downloaded, notify=modelReadyChanged)
 
     def _get_model_name(self) -> str:
         return DEFAULT_MODEL.name
@@ -726,11 +796,6 @@ class ConsoleBridge(QObject):
 
     summaryTypes: Property = Property(list, _get_summary_types, constant=True)
 
-    def _get_download_pct(self) -> float:
-        return self._download_pct
-
-    downloadPercent: Property = Property(float, _get_download_pct, notify=downloadChanged)
-
     def _get_model_state(self) -> str:
         return model_state(
             loaded=self._get_summarizer() is not None,
@@ -756,7 +821,6 @@ class ConsoleBridge(QObject):
         if self._busy != busy:
             self._busy = busy
             self.busyChanged.emit()
-            self._set_download_info(self._download_info.copy())  # re-derives "allowed"
         if not busy:
             self._drain()  # the slot is free: run what waited for it
 
@@ -773,9 +837,18 @@ class ConsoleBridge(QObject):
     def _set_download_info(self, info: DownloadInfo) -> None:
         """Store the download map; the model state re-derives when its state moved.
 
-        ``allowed`` is derived here: no download running and the slot free.
+        ``allowed`` is derived here: a download click would start now. The
+        subject is a catalog model a download may fetch, no download runs,
+        downloads are not turned off, and the folder exists with the space.
+        A summary or a load holding the slot does not block it.
         """
-        info["allowed"] = info["state"] != "downloading" and not self._busy
+        info["allowed"] = (
+            self._downloadable
+            and not self._downloading
+            and not is_offline()
+            and self._models_dir().is_dir()
+            and info["diskFree"] >= info["diskNeeded"]
+        )
         if info == self._download_info:
             return
         moved = info["state"] != self._download_info["state"]
@@ -865,13 +938,16 @@ class ConsoleBridge(QObject):
         """Resolve the saved model: load it, or keep it missing with nothing substituted."""
         self._active = None
         self._active_missing = None
+        models_dir = self._models_dir()
+        folder_error = ("folder", _error_text("folder", folder=str(models_dir)))
         if isinstance(listing, OSError):
             log_warning(f"models folder unreadable ({type(listing).__name__})")
             self._records = []
-            self._failure = ("folder", f"The models folder cannot be read: {self._models_dir()}")
+            self._failure = folder_error
             self._refresh_download_info()
             return
-        self._failure = None
+        # A chosen folder that is gone lists every model absent; say why.
+        self._failure = None if models_dir.is_dir() else folder_error
         self._records = listing
         match resolve_active_model(self._settings.active_model, listing):
             case Resolved(record):
@@ -905,25 +981,48 @@ class ConsoleBridge(QObject):
         return _Subject(entry.id, entry.name, entry, path, entry.size_bytes)
 
     def _refresh_download_info(self) -> None:
-        """Publish the download map for the current subject."""
+        """Publish the download map for the current subject, read from its files on disk."""
         subject = self._subject()
+        models_dir = self._models_dir()
+        entry = subject.config
         info = self._download_info.copy()
+        info["state"] = self._at_rest_state(subject, models_dir)
         info["modelId"] = subject.model_id
         info["name"] = subject.name
         info["bytesTotal"] = float(subject.size_bytes)
-        info["error"] = ""
-        info["errorKind"] = ""
-        if self._failure is not None:
-            info["state"] = "failed"
-            info["errorKind"], info["error"] = self._failure
-        elif subject.path is None:
-            info["state"] = "missing"
-        elif self._active is not None:
-            info["state"] = "imported"
-        else:
-            status = file_status(self._models_dir(), subject.config, subject.path)
-            info["state"] = "verifying" if status == "unchecked" else status
+        info["rate"] = 0.0
+        info["etaSeconds"] = -1.0
+        info["attempt"] = 1
+        info["retryInSeconds"] = None
+        info["host"] = download_host()
+        info["url"] = "" if entry is None else download_url(entry)
+        info["sha256"] = "" if entry is None else entry.sha256
+        sidecar = None if subject.path is None else read_sidecar(subject.path)
+        info["hashedAt"] = "" if sidecar is None else sidecar.hashed_at
+        needed = free = done = 0
+        if entry is not None and models_dir.is_dir():
+            needed, free = disk_need(entry, models_dir)
+            # The part a download would resume from: what the need leaves out.
+            done = entry.size_bytes + DISK_HEADROOM_BYTES - needed
+        info["bytesDone"] = float(done)
+        info["diskNeeded"] = float(needed)
+        info["diskFree"] = float(free)
+        info["errorKind"], info["error"] = self._failure or ("", "")
+        self._downloadable = entry is not None and not entry.retired
         self._set_download_info(info)
+
+    def _at_rest_state(self, subject: _Subject, models_dir: Path) -> DownloadState:
+        """The subject's state with no job running: its last failure, else its file's status.
+
+        An unchecked file reads as ``verifying``: it is hashed before anything
+        calls it good or bad, so ``unchecked`` never reaches the screens.
+        """
+        if self._failure is not None:
+            return "failed"
+        if subject.path is None:
+            return "missing"
+        status = file_status(models_dir, subject.config, subject.path)
+        return "verifying" if status == "unchecked" else status
 
     def fallback_candidate(self) -> str | None:
         """After a failed load: the model the unset rule picks, when it is another, present one."""

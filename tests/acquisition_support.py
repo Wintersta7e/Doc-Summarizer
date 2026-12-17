@@ -11,9 +11,11 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
+import logging
 import tempfile
+import weakref
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
@@ -26,7 +28,11 @@ from tests.acquisition_fakes import entry_for, payload
 from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
     from docsummarizer.model_manager import ModelConfig
+
+_LOG = logging.getLogger(__name__)
 
 # The bytes each pinned hash stands for, so a writer needs only the entry.
 _PINNED: dict[str, bytes] = {}
@@ -152,3 +158,31 @@ def make_bridge(
     )
     bridge.start_up()
     return bridge
+
+
+@pytest.fixture
+def download_state_spy(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """Record the download state every bridge publishes; each must be one of the nine.
+
+    Yields the states in the order published, across every bridge the test builds.
+    """
+    seen: list[str] = []
+    original: Callable[..., None] = ConsoleBridge.__init__
+
+    def init(bridge: ConsoleBridge, *args: object, **kwargs: object) -> None:
+        original(bridge, *args, **kwargs)
+        # Weak: a connection that held the bridge would keep it alive for ever.
+        ref = weakref.ref(bridge)
+
+        def record() -> None:
+            alive = ref()
+            if alive is not None:
+                info = cast("dict[str, object]", alive.property("downloadInfo"))
+                seen.append(cast("str", info["state"]))
+
+        _ = bridge.downloadChanged.connect(record)
+
+    monkeypatch.setattr(ConsoleBridge, "__init__", init)
+    yield seen
+    _LOG.info("download states published: %s", sorted(set(seen)))
+    assert set(seen) <= set(acquisition.DOWNLOAD_STATES), seen

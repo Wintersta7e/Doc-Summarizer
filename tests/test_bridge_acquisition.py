@@ -17,6 +17,7 @@ import pytest
 from PySide6.QtGui import QGuiApplication
 
 from docsummarizer import native
+from docsummarizer.acquisition import DISK_HEADROOM_BYTES, ERROR_KINDS
 from docsummarizer.model_manager import DEFAULT_MODEL_ID
 from docsummarizer.settings import settings_path
 from docsummarizer.ui import bridge as bridge_mod
@@ -29,8 +30,12 @@ if TYPE_CHECKING:
     from pathlib import Path
     from types import ModuleType
 
+    from docsummarizer.model_manager import ModelConfig
     from docsummarizer.ui.bridge import ConsoleBridge
     from tests.fake_llama import FakeLlamaPackage
+
+# Every download state a bridge here publishes must be one of the nine.
+pytestmark = pytest.mark.usefixtures("download_state_spy")
 
 _LOG = logging.getLogger(__name__)
 
@@ -289,3 +294,147 @@ def test_chat_format_is_none_without_a_runtime(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(native, "load_llama_cpp", absent)
 
     assert _REAL_CHAT_FORMAT() is None
+
+
+# A download server address no test connects to: the map only names it.
+_ENDPOINT = "http://127.0.0.1:9"
+# The size of a resumable part, in bytes.
+_PART = 100
+# The fields QML reads as doubles: an int would wrap above 2 GiB there.
+_BYTE_FIELDS = ("bytesDone", "bytesTotal", "rate", "etaSeconds", "diskFree", "diskNeeded")
+
+
+def _no_file(_root: ModelsRoot, _entry: ModelConfig) -> None:
+    """Nothing on disk: no file, no part."""
+
+
+def _part(root: ModelsRoot, entry: ModelConfig) -> None:
+    _ = root.write_partial(entry, _PART)
+
+
+def _verified(root: ModelsRoot, entry: ModelConfig) -> None:
+    _ = root.write_verified(entry)
+
+
+def _damaged(root: ModelsRoot, entry: ModelConfig) -> None:
+    _ = root.write_damaged(entry)
+
+
+def _local(root: ModelsRoot, _entry: ModelConfig) -> None:
+    local = write_model_gguf(root.path / "mine.gguf")
+    _write_settings({"active_model": str(local)})
+
+
+_STATUS_CASES: dict[str, tuple[Callable[[ModelsRoot, ModelConfig], None], str]] = {
+    "missing": (_no_file, "missing"),
+    "partial": (_part, "partial"),
+    "verified": (_verified, "verified"),
+    "damaged": (_damaged, "damaged"),
+    "local": (_local, "imported"),
+}
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("name", list(_STATUS_CASES))
+def test_download_info_per_status(
+    name: str, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The map reads the subject's files: status, sizes, disk need, record, address and pin.
+
+    Mutation caught: the start-up check publishing "imported" for every model it
+    resolved, so a 17-byte catalog file read as a good one.
+    """
+    monkeypatch.setenv("HF_ENDPOINT", _ENDPOINT)
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    setup, state = _STATUS_CASES[name]
+    setup(models_root, entry)
+
+    bridge = make_bridge(_Factory())
+
+    info = _info(bridge)
+    _LOG.info("%s: %r", name, info)
+    assert info["state"] == state
+    for key in _BYTE_FIELDS:
+        assert type(info[key]) is float, key
+    assert (info["attempt"], info["retryInSeconds"]) == (1, None)
+    assert (info["hashedAt"] != "") == (name == "verified")
+    if name == "local":
+        assert info["bytesTotal"] == (models_root.path / "mine.gguf").stat().st_size
+        assert (info["url"], info["sha256"], info["diskNeeded"]) == ("", "", 0.0)
+        assert info["allowed"] is False
+        return
+    part = _PART if name == "partial" else 0
+    assert info["bytesTotal"] == entry.size_bytes
+    assert (info["bytesDone"], info["diskNeeded"]) == (
+        part,
+        entry.size_bytes - part + DISK_HEADROOM_BYTES,
+    )
+    assert info["url"] == f"{_ENDPOINT}/owner/new-model/resolve/{entry.revision}/new-model.gguf"
+    assert info["sha256"] == entry.sha256
+    assert info["allowed"] is True
+
+
+@pytest.mark.usefixtures("qapp")
+def test_download_is_not_offered_offline_or_without_a_folder(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A click that could not start is not offered: downloads off, or no models folder.
+
+    A chosen folder that is gone also says so, as the unreadable one does.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    offline = make_bridge(_Factory())
+    monkeypatch.delenv("HF_HUB_OFFLINE")
+    _write_settings({"models_dir": str(tmp_path / "gone")})
+    no_folder = make_bridge(_Factory())
+
+    for bridge in (offline, no_folder):
+        _LOG.info("not offered: %r", _info(bridge))
+    assert (_state(offline), _info(offline)["allowed"]) == ("missing", False)
+    gone = _info(no_folder)
+    assert (gone["state"], gone["errorKind"]) == ("failed", "folder")
+    assert str(tmp_path / "gone") in cast("str", gone["error"])
+    assert (gone["diskNeeded"], gone["allowed"]) == (0.0, False)
+    assert _state(no_folder) == "missing"
+
+
+@pytest.mark.usefixtures("qapp")
+def test_unchecked_is_never_published(
+    models_root: ModelsRoot, download_state_spy: list[str]
+) -> None:
+    """A catalog file with no verification record is published as verifying, never unchecked.
+
+    Mutation caught: publishing ``file_status`` raw.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    _ = models_root.write_unchecked(entry)
+
+    _ = make_bridge(_Factory())
+
+    _LOG.info("published states: %r", download_state_spy)
+    assert download_state_spy[:1] == ["verifying"]
+    assert "unchecked" not in download_state_spy
+
+
+def test_error_copy_covers_every_kind() -> None:
+    """Every error kind has its words, and none offers to skip a check.
+
+    A cause that changes the next step (a wrong clock, an import) has its own.
+    """
+    kinds = set(bridge_mod._ERROR_COPY) | {"incompatible"}
+    texts = [*bridge_mod._ERROR_COPY.values(), *bridge_mod._ERROR_COPY_BY_REASON.values()]
+    _LOG.info("error kinds checked: %d, texts: %d", len(kinds), len(texts))
+    assert kinds == set(ERROR_KINDS)
+    assert bridge_mod._error_text("tls", "clock") != bridge_mod._error_text(
+        "tls", "unverified", host="hub.test"
+    )
+    assert "hub.test" in bridge_mod._error_text("tls", "unverified", host="hub.test")
+    assert bridge_mod._error_text("busy", "import") != bridge_mod._error_text("busy")
+    disk = bridge_mod._error_text("disk", needed="3 GB", free="1 GB")
+    assert "3 GB" in disk
+    assert "1 GB" in disk
+    assert [text for text in texts if "inspect" in text.casefold()] == []

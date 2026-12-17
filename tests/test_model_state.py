@@ -22,6 +22,7 @@ from docsummarizer.acquisition import DOWNLOAD_STATES, DownloadInfo, idle_downlo
 from docsummarizer.model_manager import DEFAULT_MODEL, DEFAULT_MODEL_ID
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.bridge import ConsoleBridge, LoadError, LoadPhase, model_state
+from tests.acquisition_support import default_twin
 from tests.gguf_writer import install_model
 from tests.test_load_entry import _Factory
 
@@ -166,7 +167,9 @@ def _download_stub(
     return download
 
 
-@pytest.mark.usefixtures("qapp")
+# The models folder's catalog is the default's few-byte twin, so the disk
+# check never depends on the free space of the machine running the test.
+@pytest.mark.usefixtures("qapp", "models_root")
 def test_download_info_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     keys = set(DownloadInfo.__annotations__)
     for name in _DOWNLOAD_KEYS:
@@ -180,16 +183,21 @@ def test_download_info_shape(monkeypatch: pytest.MonkeyPatch) -> None:
 
     factory = _Factory()
     bridge = _bridge(factory)
+    # Before the start-up check nothing is known: the model reads as loading.
+    unknown = _info(bridge)
+    assert (unknown["state"], unknown["modelId"], unknown["allowed"]) == ("verifying", "", False)
+    bridge.checkModel()
     info = _info(bridge)
     assert set(info) == keys
+    twin = default_twin()
     assert (info["state"], info["modelId"], info["name"]) == (
         "missing",
         DEFAULT_MODEL_ID,
-        DEFAULT_MODEL.name,
+        twin.name,
     )
     for field in ("bytesDone", "bytesTotal", "rate", "etaSeconds", "diskFree", "diskNeeded"):
         assert type(info[field]) is float, field
-    assert info["bytesTotal"] == DEFAULT_MODEL.size_bytes
+    assert info["bytesTotal"] == twin.size_bytes
     assert info["allowed"] is True
 
     building: list[bool] = []
@@ -199,9 +207,10 @@ def test_download_info_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     bridge.beginDownload()
     assert [(i["state"], i["bytesDone"], i["allowed"]) for i in seen] == [
         ("downloading", 0.0, False),
-        ("downloading", DEFAULT_MODEL.size_bytes / 2, False),
+        ("downloading", twin.size_bytes / 2, False),
     ]
-    assert building == [False]
+    # A load holds the slot, not a download: the download stays on offer.
+    assert building == [True]
     done = _info(bridge)
     assert (done["state"], done["allowed"], done["error"]) == ("imported", True, "")
 
@@ -216,6 +225,7 @@ def test_download_info_shape(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.usefixtures("qapp")
 def test_download_info_reaches_qml_as_double() -> None:
+    """A size above 2**31 - 1 reaches QML whole: the map carries it as a double float."""
     engine = QQmlEngine()
     component = QQmlComponent(engine)
     component.setData(
@@ -228,12 +238,18 @@ def test_download_info_reaches_qml_as_double() -> None:
         ),
         "",
     )
-    bridge = ConsoleBridge(parent=engine)
+    bridge = ConsoleBridge(synchronous=True, parent=engine)
+    # The check publishes the real default model, missing, as the subject.
+    bridge.checkModel()
     obj = component.createWithInitialProperties({"bridge": bridge}, engine.rootContext())
     assert obj is not None, component.errorString()
 
-    assert obj.property("total") == 2497281120
-    assert DEFAULT_MODEL.size_bytes == 2497281120
+    total = _info(bridge)["bytesTotal"]
+    in_qml = cast("object", obj.property("total"))
+    _LOG.info("bytesTotal %r (%s) reads %r in QML", total, type(total).__name__, in_qml)
+    assert type(total) is float
+    assert in_qml == 2497281120
+    assert DEFAULT_MODEL.size_bytes == 2497281120 > 2**31 - 1
 
 
 @pytest.mark.usefixtures("qapp")

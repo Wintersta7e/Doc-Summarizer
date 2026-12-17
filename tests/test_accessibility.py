@@ -37,7 +37,7 @@ from PySide6.QtGui import QAccessible, QColor, QGuiApplication, QKeyEvent
 from PySide6.QtQml import QJSValue, QQmlEngine, QQmlExpression
 from PySide6.QtQuick import QQuickWindow
 
-from docsummarizer.model_manager import StructuredSummary, SummaryPoint, get_model_path
+from docsummarizer.model_manager import StructuredSummary, SummaryPoint
 from docsummarizer.ui.app import create_engine
 from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
 from render_qml import SCREENS, THEMES, load_preview
@@ -52,6 +52,9 @@ _LOG = logging.getLogger(__name__)
 # How long a screen runs before it is inspected: its first bindings and
 # timers have fired.
 _SETTLE_MS = 200
+# How often, and how many times, a window waits for the model check's result.
+_SETTLE_STEP_MS = 10
+_MAX_SETTLE_SPINS = 500
 # A Tab walk longer than this has left the screen's focus cycle.
 _MAX_TABS = 200
 _CONTROL_CLASSES = frozenset(
@@ -494,19 +497,26 @@ def _main_window(qapp: QGuiApplication, *, model: bool) -> Generator[QQuickWindo
 
     Args:
         qapp: The running application.
-        model: Whether the model file is on disk; without it the first-run
-            overlay opens with the window.
+        model: Whether a model may be present. Without one the app's model
+            check runs, finds the folder empty, and the first-run overlay
+            opens; with one no check runs, so the overlay stays closed.
 
     Yields:
         The shown window.
     """
     QAccessible.setActive(True)
-    if model:
-        _ = get_model_path().write_bytes(b"")  # the app only checks that the file exists
     engine, bridge = create_engine(qapp)
     window = engine.rootObjects()[0]
     assert isinstance(window, QQuickWindow)
     try:
+        if not model:
+            bridge.checkModel()
+            # The check lists the folder on a worker; its result arrives as an event.
+            for _ in range(_MAX_SETTLE_SPINS):
+                if bridge.property("modelState") == "missing":
+                    break
+                _spin(_SETTLE_STEP_MS)
+            assert bridge.property("modelState") == "missing"
         _spin(_SETTLE_MS)
         yield window
     finally:
