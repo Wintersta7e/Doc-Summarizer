@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from docsummarizer.model_manager import ModelRecord
+    from tests.acquisition_support import ModelsRoot
 
 # Captured at import, before the shared fixture swaps it for a fixed machine.
 _REAL_PROBE = bridge_mod._native_report
@@ -76,7 +77,7 @@ def _settle(done: Callable[[], bool]) -> None:
 
 
 def test_gui_start_up_selects_native_off_gui_thread(
-    monkeypatch: pytest.MonkeyPatch, qapp: QGuiApplication
+    monkeypatch: pytest.MonkeyPatch, qapp: QGuiApplication, models_root: ModelsRoot
 ) -> None:
     """The library set is chosen on a worker, and the model check waits for its report.
 
@@ -105,6 +106,7 @@ def test_gui_start_up_selects_native_off_gui_thread(
     monkeypatch.setattr(ConsoleBridge, "request_load", request_load)
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)  # launch installs its own
 
+    _ = models_root.install_verified()  # a model for the check to find
     engine, bridge = app_mod.launch(qapp)
     try:
         _settle(lambda: len(events) == 3)

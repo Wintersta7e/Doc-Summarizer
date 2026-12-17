@@ -24,7 +24,7 @@ from typing import Literal, Protocol, TypeVar, cast
 from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QUrl, Signal, Slot
 
 from docsummarizer import __version__, document_parser, hardware, native
-from docsummarizer.acquisition import DownloadInfo, DownloadState, idle_download_info
+from docsummarizer.acquisition import DownloadInfo, DownloadState, file_status, idle_download_info
 from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.hardware import ComputePlan, HardwareReport, PlanReason, plan_from_request
 from docsummarizer.io_helpers import (
@@ -40,12 +40,22 @@ from docsummarizer.io_helpers import (
     summarize_item,
 )
 from docsummarizer.logger import get_logger, log_debug, log_error, log_info, log_warning
+from docsummarizer.model_files import (
+    Missing,
+    Resolved,
+    Unset,
+    list_models,
+    resolve_active_model,
+    resolve_models_dir,
+)
 from docsummarizer.model_manager import (
+    CATALOG,
     DEFAULT_MODEL,
     DEFAULT_MODEL_ID,
     OUTPUT_LANGUAGES,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPES,
+    ModelConfig,
     ModelRecord,
     StructuredSummary,
     SummarizationCancelledError,
@@ -61,7 +71,7 @@ from docsummarizer.model_manager import (
 )
 from docsummarizer.model_manager import summarizer_factory as _summarizer_factory
 from docsummarizer.native import NativeLoadError
-from docsummarizer.non_thinking import refusal_message
+from docsummarizer.non_thinking import ChatFormatModule, refusal_message
 from docsummarizer.settings import (
     GPU_MODE_AUTO,
     GPU_MODES,
@@ -171,6 +181,17 @@ class _JobResult:
 
 
 @dataclass(frozen=True)
+class _Subject:
+    """The model the download map describes; ``path`` is ``None`` for a missing local file."""
+
+    model_id: str
+    name: str
+    config: ModelConfig | None
+    path: Path | None
+    size_bytes: int
+
+
+@dataclass(frozen=True)
 class _GpuFatal:
     """A call the graphics card failed fatally: its error's class, never its message."""
 
@@ -261,6 +282,28 @@ def _ignore_post(_post: object) -> None:
 def _default_record() -> ModelRecord:
     """The default model's record; it reads the file's header, so not on the GUI thread."""
     return build_model_record(get_model_path(), DEFAULT_MODEL)
+
+
+class _LlamaRuntime(Protocol):
+    """The member of the ``llama_cpp`` package the listing reads."""
+
+    @property
+    def llama_chat_format(self) -> ChatFormatModule:
+        """The chat-format library that checks a template's render."""
+        ...
+
+
+def _chat_format() -> ChatFormatModule | None:
+    """The runtime's chat-format library; ``None`` without a runtime (templates unchecked).
+
+    It may import the runtime, so it is called on a worker.
+    """
+    try:
+        # Through ``object``: a module and a protocol share no declared members.
+        runtime = cast("_LlamaRuntime", cast("object", native.load_llama_cpp()))
+    except NativeLoadError:
+        return None
+    return runtime.llama_chat_format
 
 
 def _load_failure(exc: BaseException, record: ModelRecord) -> LoadError:
@@ -436,6 +479,14 @@ class ConsoleBridge(QObject):
             name=DEFAULT_MODEL.name,
             bytes_total=float(DEFAULT_MODEL.size_bytes),
         )
+        # The models folder's listing at the last check, and what it resolved to.
+        self._records: list[ModelRecord] = []
+        self._active: ModelRecord | None = None
+        self._active_missing: Missing | None = None
+        # The listing's failure: its error kind and the words the screen shows.
+        self._failure: tuple[str, str] | None = None
+        # The model whose last load failed.
+        self._failed_key: str | None = None
         self._batch_rows: list[dict[str, object]] = []
         self._last_summary: StructuredSummary | None = None
         self._cancel_requested: bool = False
@@ -795,19 +846,101 @@ class ConsoleBridge(QObject):
         fields = " ".join(f"{key}={value}" for key, value in sorted(detail.items()))
         log_warning(f"Issue {kind}: {fields}")
 
+    def _models_dir(self) -> Path:
+        return resolve_models_dir(self._settings.models_dir)
+
     def checkModel(self) -> None:
-        """Publish whether the default model is on disk, and request its load when it is."""
+        """List the models folder off the GUI thread, then load the saved model or say why not."""
+        models_dir = self._models_dir()
 
-        def done(record: ModelRecord) -> None:
-            self._set_download_state("imported" if record.present else "missing")
-            if record.present:
-                self._set_status(f"{DEFAULT_MODEL.name} ready", "ok")
-            else:
-                self._set_status(f"{DEFAULT_MODEL.name} not downloaded", "warn")
-            self.request_load(record if record.present else None, "startup")
-            self.modelReadyChanged.emit()
+        def listing() -> list[ModelRecord] | OSError:
+            try:
+                return list_models(models_dir, CATALOG, chat_format=_chat_format())
+            except OSError as exc:  # the folder exists but cannot be read
+                return exc
 
-        self._run(_default_record, done)
+        self._run(listing, self._on_listing)
+
+    def _on_listing(self, listing: list[ModelRecord] | OSError) -> None:
+        """Resolve the saved model: load it, or keep it missing with nothing substituted."""
+        self._active = None
+        self._active_missing = None
+        if isinstance(listing, OSError):
+            log_warning(f"models folder unreadable ({type(listing).__name__})")
+            self._records = []
+            self._failure = ("folder", f"The models folder cannot be read: {self._models_dir()}")
+            self._refresh_download_info()
+            return
+        self._failure = None
+        self._records = listing
+        match resolve_active_model(self._settings.active_model, listing):
+            case Resolved(record):
+                self._active = record
+                self._set_status(f"{record.name} ready", "ok")
+                self.request_load(record, "startup")
+            case Missing() as missing:
+                self._active_missing = missing
+                self._set_status(f"{self._subject().name} not downloaded", "warn")
+            case Unset():
+                self._set_status(f"{self._subject().name} not downloaded", "warn")
+        self._refresh_download_info()
+
+    def _subject(self) -> _Subject:
+        """The model the download map describes.
+
+        The resolved model, else the missing one, else the default; a missing
+        local path has no file to look at.
+        """
+        if self._active is not None:
+            record = self._active
+            return _Subject(record.key, record.name, record.config, record.path, record.size_bytes)
+        if self._active_missing is not None:
+            key, config = self._active_missing.key, self._active_missing.config
+            if config is None:
+                return _Subject(key, Path(key).name, None, None, 0)
+            path = self._models_dir() / config.filename
+            return _Subject(key, config.name, config, path, config.size_bytes)
+        entry = next(entry for entry in CATALOG if entry.id == DEFAULT_MODEL_ID)
+        path = self._models_dir() / entry.filename
+        return _Subject(entry.id, entry.name, entry, path, entry.size_bytes)
+
+    def _refresh_download_info(self) -> None:
+        """Publish the download map for the current subject."""
+        subject = self._subject()
+        info = self._download_info.copy()
+        info["modelId"] = subject.model_id
+        info["name"] = subject.name
+        info["bytesTotal"] = float(subject.size_bytes)
+        info["error"] = ""
+        info["errorKind"] = ""
+        if self._failure is not None:
+            info["state"] = "failed"
+            info["errorKind"], info["error"] = self._failure
+        elif subject.path is None:
+            info["state"] = "missing"
+        elif self._active is not None:
+            info["state"] = "imported"
+        else:
+            status = file_status(self._models_dir(), subject.config, subject.path)
+            info["state"] = "verifying" if status == "unchecked" else status
+        self._set_download_info(info)
+
+    def fallback_candidate(self) -> str | None:
+        """After a failed load: the model the unset rule picks, when it is another, present one."""
+        if self._failed_key is None:
+            return None
+        resolution = resolve_active_model(None, self._records)
+        if isinstance(resolution, Resolved) and resolution.record.key != self._failed_key:
+            return resolution.record.key
+        return None
+
+    def _persist_active_model(self, record: ModelRecord) -> None:
+        """Save the first model that loaded as the one to start with; a saved one stays."""
+        if self._settings.active_model is not None:
+            return
+        self._settings.active_model = record.key
+        if not save_settings(self._settings, "active_model"):
+            self._post_issue("settings-save-failed", {"field": "active_model"})
 
     def request_load(
         self,
@@ -1027,6 +1160,8 @@ class ConsoleBridge(QObject):
             return
         if loaded is not None:
             self._keep_loaded(job, loaded)
+            self._persist_active_model(job.request.record)
+        self._failed_key = None if error is None else job.request.record.key
         self._set_load_error(error)
         self._set_load_phase("idle")
         self.computeChanged.emit()
