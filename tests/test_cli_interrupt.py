@@ -20,7 +20,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NoReturn, cast
 
 import pytest
 
@@ -293,6 +293,39 @@ def test_second_ctrl_c_exits_at_once(tmp_path: Path, mode: str, gap: float) -> N
     assert code == cli.EXIT_INTERRUPTED, rest
     assert elapsed < 1.0
     assert sorted(config.glob(_MARKERS)) == []
+
+
+class _ExitedError(Exception):
+    """Stands in for the process ending."""
+
+
+def test_exit_at_once_ends_the_check_processes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The second Ctrl-C's exit ends a live check process before the process goes.
+
+    Catches an exit that leaves one behind: it finds its parent gone and
+    prints a traceback over the console after the run has ended.
+    """
+    exits: list[int] = []
+
+    def record_exit(code: int) -> NoReturn:
+        exits.append(code)
+        raise _ExitedError
+
+    context = multiprocessing.get_context("spawn")
+    process = context.Process(target=time.sleep, args=(60,), daemon=True)
+    process.start()
+    monkeypatch.setattr(os, "_exit", record_exit)
+    try:
+        with pytest.raises(_ExitedError):
+            cli._exit_interrupted()
+        process.join(5)
+        alive = process.is_alive()
+    finally:
+        process.kill()
+        process.join()
+
+    assert exits == [cli.EXIT_INTERRUPTED]
+    assert not alive
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows counts presses through the console")

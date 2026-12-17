@@ -8,6 +8,7 @@ line goes to stderr, so a summary can be piped or redirected on its own.
 import argparse
 import ctypes
 import io
+import multiprocessing
 import os
 import re
 import signal
@@ -120,8 +121,10 @@ _CTRL_BREAK_EVENT = 1
 
 
 def _exit_interrupted() -> NoReturn:
-    """End the process at once with 130, no cleanup run but the GPU marker's removal."""
+    """End the process at once with 130: only the GPU marker and live check processes go first."""
     hardware.clear_inflight_marker()  # else the next launch would suspend the GPU
+    for child in multiprocessing.active_children():
+        child.kill()  # an orphan prints a traceback once it finds its parent gone
     os._exit(EXIT_INTERRUPTED)
 
 
