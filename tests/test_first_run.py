@@ -732,6 +732,10 @@ def test_download_waits_for_recommendation(
 
     bridge = ConsoleBridge(summarizer_factory=_Factory(), synchronous=False, hardware_probe=probe)
     held: tuple[bool, str, bool] = (True, "", True)
+    # The held machine read keeps a pool thread; the model check needs a second,
+    # which the pool's default size gives a one-core host no room for.
+    threads = bridge._pool.maxThreadCount()
+    bridge._pool.setMaxThreadCount(max(threads, 2))
     try:
         with _main_window(bridge) as window:
             overlay = _item(window, "firstRunOverlay")
@@ -755,6 +759,7 @@ def test_download_waits_for_recommendation(
         # The machine read ends and its model check runs before the bridge goes.
         _settle(bridge, lambda: bridge._report is not None)
         assert bridge._pool.waitForDone(int(_WAIT_S * 1000))
+        bridge._pool.setMaxThreadCount(threads)
         QCoreApplication.processEvents()
 
     _LOG.info("held %s; shown %s; calls %s", held, shown, calls)
