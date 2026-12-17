@@ -1159,7 +1159,7 @@ def test_cli_smoke_tier_writes_a_complete_results_file(
     assert header["n_ctx"] == 4096
     assert header["tier"] == "smoke"
 
-    for column in ("M1", "M2", "M4", "M7", "M12a"):
+    for column in ("M1", "M2", "M3a", "M3b", "M4", "M7", "M12a"):
         assert column in out
     assert re.search(r"cases=17 case_runs=17 calls=[1-9]\d* scored_units=\d+", out)
     assert not (tmp_path / "DocSummarizer").exists()

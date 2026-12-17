@@ -296,8 +296,8 @@ extend-ignore-names = [
 "tests/test_eval_metrics.py" = [
     # 1 hit: seeded random.Random test data, never security.
     "S311",
-    # 8 hits: the CJK fixtures use full-width punctuation on purpose; the
-    # classifier under test must see real CJK text.
+    # 14 hits: the CJK fixtures use full-width punctuation on purpose; the
+    # classifier and the M3 opener, closer and title rules must see real CJK text.
     "RUF001",
 ]
 # 54 hits: the detector's samples are real Turkish, Cyrillic and CJK text

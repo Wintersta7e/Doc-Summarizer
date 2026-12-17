@@ -196,6 +196,21 @@ class M2Score(TypedDict):
     off_target: list[OffTargetRecord]
 
 
+class M3aScore(TypedDict):
+    """M3a: a conversational opener or sign-off around the returned text."""
+
+    violations: int
+    opener: str | None
+    closer: str | None
+
+
+class M3bScore(TypedDict):
+    """M3b: a task-echo title on the returned text's first line; counted, never gating."""
+
+    violations: int
+    title: str | None
+
+
 class M4Score(TypedDict):
     """M4: calls the token limit cut short."""
 
@@ -231,6 +246,8 @@ class CaseMetrics(TypedDict):
     cell: list[str]
     M1: M1Score
     M2: M2Score
+    M3a: M3aScore | None
+    M3b: M3bScore | None
     M4: M4Score
     M7: M7Score | None
     M12a: M12aScore | None
@@ -1260,10 +1277,18 @@ def score_case_run(
     ]
     result_units: list[str] = []
     m7: M7Score | None = None
+    m3a: M3aScore | None = None
+    m3b: M3bScore | None = None
     if result is not None:
         points = _result_points(result)
         texts = [result.lead or "", *(point.text for point in points)]
         result_units = [unit for t in texts for unit in metrics.split_units(t)]
+        if target.code in metrics.M3A_OPENERS:  # a language without lists is not scored
+            hit = metrics.m3a(result_units, target.code)
+            m3a = {"violations": int(hit.hit), "opener": hit.opener, "closer": hit.closer}
+            first = next((ln.strip() for t in texts for ln in t.splitlines() if ln.strip()), "")
+            titled = metrics.m3b(first, target.code)
+            m3b = {"violations": int(titled), "title": first if titled else None}
         if case.summary_type != SUMMARY_TYPE_BRIEF:
             scored = metrics.m7(metrics.point_records(points, _model_quotes(calls)), text)
             m7 = {
@@ -1296,6 +1321,8 @@ def score_case_run(
                 {"call": off.call, "unit": off.unit, "got": off.got} for off in m2.off_target
             ],
         },
+        "M3a": m3a,
+        "M3b": m3b,
         "M4": {
             "violations": sum(m4),
             "calls": len(calls),
@@ -1657,21 +1684,31 @@ def _table_row(name: str, runs: Sequence[CaseRunLine]) -> str:
     calls = sum(m["M1"]["calls"] for m in metrics)
     m1 = _share(calls - sum(m["M1"]["violations"] for m in metrics), calls)
     m2 = _share(sum(1 for m in metrics if m["M2"]["passed"]), len(metrics))
+    m3as = [score for m in metrics if (score := m.get("M3a")) is not None]
+    m3a = _share(sum(score["violations"] for score in m3as), len(m3as))
+    m3bs = [score for m in metrics if (score := m.get("M3b")) is not None]
+    m3b = _share(sum(score["violations"] for score in m3bs), len(m3bs))
     m4 = _share(calls - sum(m["M4"]["violations"] for m in metrics), calls)
     m7s = [score for m in metrics if (score := m["M7"]) is not None]
     m7 = _share(sum(m["tight"] for m in m7s), sum(m["points"] for m in m7s))
     m12as = [rerun for m in metrics if (rerun := m.get("M12a")) is not None]
     m12a = _share(sum(1 for m in m12as if m["identical"]), len(m12as))
-    return f"{name:<28} {len(runs):>5} {m1:>9} {m2:>9} {m4:>9} {m7:>9} {m12a:>7}"
+    return f"{name:<28} {len(runs):>5} {m1:>9} {m2:>9} {m3a:>9} {m3b:>9} {m4:>9} {m7:>9} {m12a:>7}"
 
 
 def print_table(case_runs: Sequence[CaseRunLine]) -> None:
-    """One row per cell and an aggregate row, read from repetition 0; then the counts."""
+    """One row per cell and an aggregate row, read from repetition 0; then the counts.
+
+    M3a and M3b read hits / case runs scored; the other columns read passes.
+    """
     first = [run for run in case_runs if run.get("repetition", 0) == 0]
     cells: dict[str, list[CaseRunLine]] = {}
     for run in first:
         cells.setdefault("/".join(run["metrics"]["cell"]), []).append(run)
-    print(f"{'cell':<28} {'runs':>5} {'M1':>9} {'M2':>9} {'M4':>9} {'M7':>9} {'M12a':>7}")
+    print(
+        f"{'cell':<28} {'runs':>5} {'M1':>9} {'M2':>9} {'M3a':>9} {'M3b':>9} {'M4':>9} "
+        f"{'M7':>9} {'M12a':>7}"
+    )
     for name in sorted(cells):
         print(_table_row(name, cells[name]))
     print(_table_row("aggregate", first))
@@ -1680,6 +1717,14 @@ def print_table(case_runs: Sequence[CaseRunLine]) -> None:
         for off in metrics["M2"]["off_target"]:
             where = "result" if off["call"] is None else f"call {off['call']}"
             print(f"M2 off-target: {run['case']} {where} [{off['got']}]: {off['unit']}")
+        m3a = metrics.get("M3a")
+        if m3a is not None and m3a["opener"] is not None:
+            print(f"M3a opener: {run['case']}: {m3a['opener']}")
+        if m3a is not None and m3a["closer"] is not None:
+            print(f"M3a closer: {run['case']}: {m3a['closer']}")
+        m3b = metrics.get("M3b")
+        if m3b is not None and m3b["title"] is not None:
+            print(f"M3b title: {run['case']}: {m3b['title']}")
         m12a = metrics.get("M12a")
         if m12a is not None and not m12a["identical"]:
             print(f"M12a first difference: {run['case']} at char {m12a['first_diff']}")
@@ -2401,6 +2446,7 @@ def _case_scores(case_runs: Sequence[CaseRunLine]) -> list[CaseScore]:
         by_name = {
             "M1": scored.get("M1"),
             "M2": scored.get("M2"),
+            "M3a": scored.get("M3a"),
             "M4": scored.get("M4"),
             "M12a": scored.get("M12a"),
         }
@@ -2411,10 +2457,12 @@ def _case_scores(case_runs: Sequence[CaseRunLine]) -> list[CaseScore]:
         }
         m7 = scored.get("M7")
         proportion = {"M7": (int(m7["tight"]), int(m7["points"]))} if m7 is not None else {}
+        m3b = scored.get("M3b")
+        report = {"M3b": (1 - int(m3b["violations"]), 1)} if m3b is not None else {}
         cell = scored["cell"]
         scores.append(
             metrics.CaseScore(
-                line["case"], line["seed"], (cell[0], cell[1], cell[2]), hard, proportion
+                line["case"], line["seed"], (cell[0], cell[1], cell[2]), hard, proportion, report
             )
         )
     return scores

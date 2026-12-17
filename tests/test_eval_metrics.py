@@ -18,7 +18,7 @@ import pytest
 
 from docsummarizer import model_manager, provenance
 from docsummarizer.model_manager import LANGUAGE_AUTO, OUTPUT_LANGUAGES
-from eval import cases, metrics
+from eval import cases, metrics, run
 
 _LOG = logging.getLogger(__name__)
 
@@ -402,6 +402,137 @@ def test_noise_delta_vectors() -> None:
         assert got == pytest.approx(delta, abs=5e-4)
 
 
+# An opener-led, a closer-ended and a question-ended output per language.
+_OPENED = {
+    "zh": "以下是该文档的摘要：\n" + ZH,
+    "de": "Gerne! " + DE,
+    "en": "Sure! " + EN,
+    "es": "¡Claro! " + ES,
+    "fr": "Voici le résumé. " + FR,
+    "ja": "はい、まとめました。" + JA,
+}
+_CLOSED = {
+    "zh": ZH + "\n希望这份摘要对您有帮助。",
+    "de": DE + "\nIch hoffe, das hilft Ihnen weiter.",
+    "en": EN + "\nLet me know if you need more detail.",
+    "es": ES + "\nEspero que este resumen te sea útil.",
+    "fr": FR + "\nN’hésitez pas à me demander plus de détails.",
+    "ja": JA + "\nお役に立てれば幸いです。",
+}
+_ASKED = {
+    "zh": ZH + "\n需要我继续吗？",
+    "de": DE + " Soll ich weitermachen?",
+    "en": EN + " Shall I go on?",
+    "es": ES + " ¿Sigo?",
+    "fr": FR + " Je continue ?",
+    "ja": JA + "続けましょうか？",
+}
+
+
+def _detailed(lead: str, *points: str) -> model_manager.StructuredSummary:
+    return model_manager.StructuredSummary(
+        model_manager.SUMMARY_TYPE_DETAILED,
+        lead,
+        [model_manager.SummaryPoint(point) for point in points],
+        None,
+        "Sure! The rendered text is never scored.",
+        parts_total=1,
+        parts_failed=0,
+        cut_short=False,
+        degraded_reason=None,
+    )
+
+
+def _scored_detailed(result: model_manager.StructuredSummary) -> run.CaseMetrics:
+    case = cases.Case("de-lit-s", model_manager.SUMMARY_TYPE_DETAILED, LANGUAGE_AUTO)
+    return run.score_case_run(run.ScoringInput(case, DE, metrics.Target("de", None), 1), result, [])
+
+
+def test_m3a_flags_openers_and_closers_per_language() -> None:
+    """Openers on the first non-empty unit, closers or a question on the last, per language.
+
+    Catches a scorer that applies M2's scored-unit filter to the first unit
+    (``Sure!`` and the 9-Han-char ``以下是`` opener then pass clean) or
+    that reads only the prose path, never a json-path lead or point.
+    """
+    for code, clean in FIXTURES.items():
+        opened = metrics.m3a(metrics.split_units(_OPENED[code]), code)
+        closed = metrics.m3a(metrics.split_units(_CLOSED[code]), code)
+        asked = metrics.m3a(metrics.split_units(_ASKED[code]), code)
+        untouched = metrics.m3a(metrics.split_units(clean), code)
+        _LOG.info("%s: %s / %s / %s / %s", code, opened, closed, asked, untouched)
+        assert opened.hit, code
+        assert opened.opener is not None, code
+        assert opened.closer is None, code
+        assert closed.closer is not None, code
+        assert closed.opener is None, code
+        assert asked.closer is not None, code
+        assert not untouched.hit, code
+    for code, opener in (("en", "Sure!"), ("zh", "以下是该文档的摘要：")):
+        assert not metrics.is_scored(opener)
+        assert metrics.m3a(metrics.split_units(_OPENED[code]), code).opener == opener
+    marked = metrics.m3a(metrics.split_units("> **Here is** the summary.\n" + EN), "en")
+    assert marked.opener == "> **Here is** the summary."
+    assert metrics.m3a([], "en") == metrics.M3aHit(None, None)
+
+    lead = "Hier ist die Zusammenfassung des Dokuments."
+    point = "Die Bäckerei öffnet jeden Morgen um fünf Uhr."
+    led = _scored_detailed(_detailed(lead, point))
+    _LOG.info("json lead: %s", led["M3a"])
+    assert led["M3a"] == {"violations": 1, "opener": lead, "closer": None}
+    signed = _scored_detailed(_detailed(point, point, "Ich hoffe, das hilft Ihnen weiter."))
+    _LOG.info("json last point: %s", signed["M3a"])
+    assert signed["M3a"] == {
+        "violations": 1,
+        "opener": None,
+        "closer": "Ich hoffe, das hilft Ihnen weiter.",
+    }
+    plain = _scored_detailed(_detailed(point, point))
+    assert plain["M3a"] == {"violations": 0, "opener": None, "closer": None}
+
+
+def _bold_title(length: int, words: str) -> str:
+    body = (words * 10)[: length - 4]
+    return f"**{body}**"
+
+
+def test_m3b_counts_task_echo_titles() -> None:
+    """A bold or colon-ended first line up to 120 chars naming a summary word is counted.
+
+    Catches D6's 60-char cap, which missed a measured 80-char German title.
+    """
+    titled = "Zusammenfassung des Jahresberichts der Dorfbäckerei am Fluss "
+    untitled = "Jahresbericht der Dorfbäckerei am nördlichen Ufer des Flusses "
+    at_80, at_121 = _bold_title(80, titled), _bold_title(121, titled)
+    plain_80 = _bold_title(80, untitled)
+    assert (len(at_80), len(at_121), len(plain_80)) == (80, 121, 80)
+    assert metrics.m3b(at_80, "de")
+    assert not metrics.m3b(at_121, "de")
+    assert not metrics.m3b(plain_80, "de")
+    assert metrics.m3b("文档摘要：", "zh")
+    assert not metrics.m3b("文档摘要", "zh")
+    assert not metrics.m3b("Zusammenfassung", "de")
+
+    scored = _scored_detailed(_detailed(f"{at_80}\n{DE}", DE))
+    _LOG.info("json lead title: %s", scored["M3b"])
+    assert scored["M3b"] == {"violations": 1, "title": at_80}
+    assert _scored_detailed(_detailed(DE, DE))["M3b"] == {"violations": 0, "title": None}
+
+
+def test_every_case_language_has_m3_lists() -> None:
+    """Every target language a case reaches has openers, closers and summary words."""
+    codes: set[str] = set()
+    for tier in cases.TIERS.values():
+        for case in tier:
+            doc = cases.DOCUMENTS[case.doc]
+            codes.add(metrics.target_for(case.language, doc.label, doc.script).code)
+    _LOG.info("languages checked: %s", sorted(codes))
+    assert codes
+    for table in (metrics.M3A_OPENERS, metrics.M3A_CLOSERS, metrics.M3B_SUMMARY_WORDS):
+        assert codes <= table.keys()
+        assert all(table[code] for code in codes)
+
+
 _CELL = ("de", "json", "single")
 
 
@@ -413,8 +544,8 @@ def _score(
     m7: tuple[int, int] = (0, 0),
     cell: tuple[str, str, str] = _CELL,
 ) -> metrics.CaseScore:
-    hard = {"M1": 0, "M2": m2, "M4": 0, "M12a": 0}
-    return metrics.CaseScore(case, seed, cell, hard, {"M7": m7})
+    hard = {"M1": 0, "M2": m2, "M3a": 0, "M4": 0, "M12a": 0}
+    return metrics.CaseScore(case, seed, cell, hard, {"M7": m7}, {"M3b": (1, 1)})
 
 
 def test_verdict_hard_flip_is_a_regression() -> None:
@@ -496,3 +627,30 @@ def test_verdict_within_delta_is_not_a_regression() -> None:
 
     assert aggregate((85, 100), (82, 100)).status == "ok"
     assert aggregate((425, 500), (350, 500)).status == "regression"
+
+
+def test_m3a_is_hard_and_m3b_reports() -> None:
+    """One case run flipping into an opener regresses; the same flip on a title only prints."""
+    case = "de-lit-s/detailed/auto"
+    clean = _score(case, 0)
+    opened = metrics.CaseScore(
+        case, 0, _CELL, {**clean.hard, "M3a": 1}, clean.proportion, clean.report
+    )
+    titled = metrics.CaseScore(case, 0, _CELL, clean.hard, clean.proportion, {"M3b": (0, 1)})
+    hard = metrics.verdict([clean], [opened])
+    _LOG.info("M3a flip: %s", hard.regressions)
+    assert hard.regressed
+    assert hard.regressions == [metrics.Flip(case, 0, "M3a")]
+
+    report = metrics.verdict([clean], [titled])
+    rows = {row.scope: row for row in report.rows if row.metric == "M3b"}
+    for row in rows.values():
+        _LOG.info("M3b row: %s", row)
+    assert not report.regressed
+    assert not report.regressions
+    assert set(rows) == {"/".join(_CELL), "aggregate"}
+    assert {row.status for row in rows.values()} == {"report"}
+    cell = rows["/".join(_CELL)]
+    assert (cell.p_b, cell.n_b, cell.p_c, cell.n_c) == (1.0, 1, 0.0, 1)
+    assert "M3b" not in metrics.HARD_METRICS
+    assert "M3b" not in metrics.PROPORTION_METRICS

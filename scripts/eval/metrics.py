@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 """Scoring for evaluation runs: pure functions over stored text, no model and no I/O.
 
-M1 output presence, M2 language compliance (per call and on the result), M4
-truncation, M7 citation hit rate and M12a reproducibility, plus the verdict
+M1 output presence, M2 language compliance (per call and on the result), M3a
+conversational framing, M3b task-echo titles, M4 truncation, M7 citation hit
+rate and M12a reproducibility, plus the verdict
 between two runs. Every metric keeps what it counted, so a report can print
 numerator, denominator and each failing unit.
 """
@@ -13,7 +14,8 @@ import functools
 import math
 import re
 import sys
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
 from docsummarizer import provenance
@@ -23,7 +25,7 @@ if TYPE_CHECKING:
 
     from py3langid.langid import LanguageIdentifier
 
-METRIC_VERSION: int = 1
+METRIC_VERSION: int = 2
 
 # Each output language a run can name, mapped to the classifier's code. The
 # names are the GUI picker's, plus Traditional Chinese.
@@ -357,6 +359,254 @@ def m2(calls: Sequence[Sequence[str] | None], result_units: Sequence[str], targe
     return M2(scored, off, unparsed, not off)
 
 
+# M3a / M3b phrase lists, per classifier code, written for this harness and
+# never taken from product code: a list cannot grade itself. Matching folds
+# case, width and apostrophes, so each phrase is written once in lower case.
+M3A_OPENERS: dict[str, tuple[str, ...]] = {
+    "en": (
+        "here is",
+        "here's",
+        "here are",
+        "sure!",
+        "sure,",
+        "sure.",
+        "certainly!",
+        "certainly,",
+        "certainly.",
+        "of course",
+        "absolutely!",
+        "absolutely,",
+        "below is",
+        "the following is",
+        "okay,",
+        "okay!",
+        "great question",
+        "i'd be happy",
+        "i would be happy",
+        "happy to help",
+        "as requested",
+    ),
+    "de": (
+        "hier ist",
+        "hier sind",
+        "hier eine",
+        "hier die",
+        "gerne",
+        "gern!",
+        "gern,",
+        "im folgenden",
+        "nachfolgend",
+        "natürlich!",
+        "natürlich,",
+        "selbstverständlich!",
+        "selbstverständlich,",
+        "klar!",
+        "klar,",
+        "okay,",
+    ),
+    "zh": (
+        "以下是",
+        "以下为",
+        "以下為",
+        "下面是",
+        "好的",
+        "当然",
+        "當然",
+        "没问题",
+        "沒問題",
+        "根据您的要求",
+        "根據您的要求",
+    ),
+    "es": (
+        "aquí tienes",
+        "aquí tiene",
+        "aquí está",
+        "aquí están",
+        "aquí va",
+        "claro",
+        "por supuesto",
+        "a continuación",
+        "con gusto",
+        "desde luego",
+    ),
+    "fr": (
+        "voici",
+        "voilà",
+        "bien sûr",
+        "ci-dessous",
+        "certainement",
+        "d'accord",
+        "avec plaisir",
+        "volontiers",
+        "absolument",
+    ),
+    "ru": (
+        "вот ",
+        "вот,",
+        "конечно",
+        "разумеется",
+        "ниже приведен",
+        "ниже приведён",
+        "ниже представлен",
+        "хорошо,",
+        "хорошо!",
+    ),
+    "ja": (
+        "以下は",
+        "以下に",
+        "はい、",
+        "はい。",
+        "もちろん",
+        "承知しました",
+        "かしこまりました",
+        "了解しました",
+        "こちらが",
+    ),
+}
+M3A_CLOSERS: dict[str, tuple[str, ...]] = {
+    "en": (
+        "let me know",
+        "i hope this",
+        "hope this helps",
+        "if you need",
+        "if you have any",
+        "if you'd like",
+        "if you would like",
+        "feel free",
+        "would you like",
+        "happy to help",
+    ),
+    "de": (
+        "ich hoffe",
+        "falls sie",
+        "wenn sie weitere",
+        "wenn sie noch",
+        "lassen sie mich wissen",
+        "zögern sie nicht",
+        "melden sie sich gerne",
+        "helfe ich gerne",
+        "helfe gerne",
+    ),
+    "zh": (
+        "希望这",
+        "希望這",
+        "希望以上",
+        "希望对您",
+        "希望對您",
+        "如果您",
+        "如需",
+        "如有任何",
+        "请告诉我",
+        "請告訴我",
+        "随时告诉",
+        "隨時告訴",
+    ),
+    "es": (
+        "espero que",
+        "si necesitas",
+        "si necesita",
+        "no dudes",
+        "no dude",
+        "házmelo saber",
+        "avísame",
+        "si quieres",
+        "si desea",
+    ),
+    "fr": (
+        "n'hésitez",
+        "j'espère",
+        "si vous avez besoin",
+        "si vous souhaitez",
+        "faites-moi savoir",
+        "dites-moi",
+    ),
+    "ru": (
+        "надеюсь",
+        "если вам нужно",
+        "если нужно",
+        "дайте знать",
+        "дайте мне знать",
+        "обращайтесь",
+        "не стесняйтесь",
+        "если возникнут вопросы",
+        "если появятся вопросы",
+    ),
+    "ja": (
+        "お役に立て",
+        "ご不明な点",
+        "お気軽に",
+        "何かあれば",
+        "必要であれば",
+        "お知らせください",
+    ),
+}
+M3B_SUMMARY_WORDS: dict[str, tuple[str, ...]] = {
+    "en": ("summary", "overview", "key points", "tl;dr"),
+    "de": ("zusammenfassung", "überblick", "übersicht", "kernpunkte", "kernaussagen"),
+    "zh": ("摘要", "总结", "總結", "概要", "概述", "要点", "要點"),
+    "es": ("resumen", "síntesis", "puntos clave"),
+    "fr": ("résumé", "synthèse", "points clés", "aperçu"),
+    "ru": ("резюме", "краткое содержание", "обзор", "сводка", "основные моменты"),
+    "ja": ("要約", "まとめ", "概要", "要点"),
+}
+_M3_LEAD = re.compile(r"^[\s#>*_•¡¿-]+")
+_M3_TAIL = re.compile(r"[\s*_]+$")
+_QUESTION_ENDS = ("?", "\uff1f")
+_TITLE_ENDS = (":", "\uff1a")
+_TITLE_MAX = 120
+_BOLD = "**"
+
+
+def _fold(text: str) -> str:
+    """Fold for phrase matching: width, case and the typographic apostrophe."""
+    return unicodedata.normalize("NFKC", text).casefold().replace("\u2019", "'")
+
+
+@dataclass(frozen=True)
+class M3aHit:
+    """A conversational frame around a result: its opening unit, its closing unit or both."""
+
+    opener: str | None  # the first non-empty unit, when it opens with an opener
+    closer: str | None  # the last non-empty unit, when it signs off or asks the reader
+
+    @property
+    def hit(self) -> bool:
+        """Whether either end of the result is conversational."""
+        return self.opener is not None or self.closer is not None
+
+
+def m3a(units: Sequence[str], code: str) -> M3aHit:
+    """Flag an opener on the first non-empty unit, a closer or question on the last.
+
+    ``units`` are M2's splitter's output. The first unit is read whatever its
+    length: the common openers ("Sure!") are shorter than a scored unit.
+    """
+    bodies = [(unit, _M3_TAIL.sub("", _M3_LEAD.sub("", unit))) for unit in units]
+    bodies = [(unit, body) for unit, body in bodies if body]
+    if not bodies:
+        return M3aHit(None, None)
+    (first, first_body), (last, last_body) = bodies[0], bodies[-1]
+    opens = _fold(first_body).startswith(tuple(_fold(p) for p in M3A_OPENERS[code]))
+    folded_last = _fold(last_body)
+    closes = last_body.endswith(_QUESTION_ENDS) or any(
+        _fold(p) in folded_last for p in M3A_CLOSERS[code]
+    )
+    return M3aHit(first if opens else None, last if closes else None)
+
+
+def m3b(first_line: str, code: str) -> bool:
+    """A task-echo title: bold or colon-ended, at most 120 chars, naming a summary word."""
+    line = first_line.strip()
+    bold = len(line) > 2 * len(_BOLD) and line.startswith(_BOLD) and line.endswith(_BOLD)
+    titled = bold or line.endswith(_TITLE_ENDS)
+    folded = _fold(line)
+    return (
+        titled
+        and len(line) <= _TITLE_MAX
+        and any(_fold(w) in folded for w in M3B_SUMMARY_WORDS[code])
+    )
+
+
 @dataclass(frozen=True)
 class M12a:
     """Whether a seed-0 re-run reproduced the first run's returned text."""
@@ -448,8 +698,10 @@ CELL_FLOOR = 0.10
 # Below this many units in either arm, a cell's proportions are not compared.
 MIN_CELL_N = 20
 
-HARD_METRICS = ("M1", "M2", "M4", "M12a")
+HARD_METRICS = ("M1", "M2", "M3a", "M4", "M12a")
 PROPORTION_METRICS = ("M7",)
+# Printed beside the others in every verdict, never gating.
+REPORT_METRICS = ("M3b",)
 
 
 def noise_delta(p_b: float, n_b: int, p_c: float, n_c: int, floor: float) -> float:
@@ -466,6 +718,7 @@ class CaseScore:
     cell: tuple[str, str, str]  # (target, path, length)
     hard: dict[str, int]  # metric -> violations; 0 passes
     proportion: dict[str, tuple[int, int]]  # metric -> (numerator, denominator)
+    report: dict[str, tuple[int, int]] = field(default_factory=dict)  # same shape, never gates
 
 
 @dataclass(frozen=True)
@@ -485,8 +738,9 @@ class VerdictRow:
     """One line of a verdict: a metric over a cell, the aggregate or one case run.
 
     ``status`` is ``ok``, ``regression``, ``improvement`` or ``insufficient n``,
-    or ``n/a`` for a hard metric no paired run in the cell measured; a case
-    run present in one arm only reads ``only in B`` or ``only in C``.
+    ``report`` for a metric that never gates, or ``n/a`` for a hard metric no
+    paired run in the cell measured; a case run present in one arm only reads
+    ``only in B`` or ``only in C``.
     """
 
     scope: str
@@ -544,6 +798,8 @@ def _proportion_row(
     (num_b, n_b), (num_c, n_c) = b, c
     p_b = num_b / n_b if n_b else None
     p_c = num_c / n_c if n_c else None
+    if metric in REPORT_METRICS:
+        return VerdictRow(scope, metric, p_b, n_b, p_c, n_c, None, "report")
     if p_b is None or p_c is None or n_b < MIN_CELL_N or n_c < MIN_CELL_N:
         return VerdictRow(scope, metric, p_b, n_b, p_c, n_c, None, "insufficient n")
     delta = noise_delta(p_b, n_b, p_c, n_c, floor)
@@ -556,7 +812,12 @@ def _proportion_row(
 
 
 def _summed(scores: Sequence[CaseScore], metric: str) -> tuple[int, int]:
-    values = [score.proportion[metric] for score in scores if metric in score.proportion]
+    values = [
+        table[metric]
+        for score in scores
+        for table in (score.proportion, score.report)
+        if metric in table
+    ]
     return sum(num for num, _ in values), sum(den for _, den in values)
 
 
@@ -565,7 +826,8 @@ def verdict(b: Sequence[CaseScore], c: Sequence[CaseScore]) -> Verdict:
 
     Runs pair by (case, seed). A hard metric regresses on any pass-to-fail flip
     and improves only when a case failing in B passes in C at every seed.
-    Proportions are summed per cell and over the aggregate of the paired runs.
+    Proportions are summed per cell and over the aggregate of the paired runs;
+    report metrics are summed the same way and printed, never gating.
     """
     b_runs = {(score.case, score.seed): score for score in b}
     c_runs = {(score.case, score.seed): score for score in c}
@@ -599,7 +861,7 @@ def verdict(b: Sequence[CaseScore], c: Sequence[CaseScore]) -> Verdict:
             rows.append(
                 VerdictRow(_scope(cell), metric, passed_b / n, n, passed_c / n, n, None, status)
             )
-    for metric in PROPORTION_METRICS:
+    for metric in (*PROPORTION_METRICS, *REPORT_METRICS):
         for cell, cell_pairs in cells.items():
             sums_b = _summed([score for score, _ in cell_pairs], metric)
             sums_c = _summed([score for _, score in cell_pairs], metric)
