@@ -407,13 +407,16 @@ class _AcquisitionJob:
     ``cancel`` is an event because the transfer polls it from its own helper
     thread. ``worker`` holds the running worker, so its signals outlive the call.
     A Repair is one job through all its steps: ``kind`` is ``download`` while
-    it transfers and ``repair`` while it moves the file.
+    it transfers and ``repair`` while it moves the file. ``restore`` is the map
+    from before a Repair's click while its first move still waits for the
+    slot: Cancel drops the job and shows that map again.
     """
 
     kind: Literal["download", "verify", "repair"]
     entry: ModelConfig
     cancel: threading.Event = field(default_factory=threading.Event)
     worker: DaemonWorker | None = None
+    restore: DownloadInfo | None = None
 
 
 class _LlamaRuntime(Protocol):
@@ -1179,6 +1182,7 @@ class ConsoleBridge(QObject):
         op: Callable[[], _T],
         *,
         on_done: Callable[[_T], None] | None = None,
+        should_run: Callable[[], bool] | None = None,
     ) -> bool:
         """Run ``op`` on a model file once nothing uses it; ``False`` = refused.
 
@@ -1186,6 +1190,8 @@ class ConsoleBridge(QObject):
         and nothing is emitted. The loaded file is unloaded first: a running
         call is stopped and ends before that. ``op`` runs off the GUI thread,
         holding the slot; ``on_done`` gets its result here once the slot is free.
+        ``should_run`` is asked here when the slot frees: ``False`` drops the
+        operation, and nothing unloads, runs or reports.
         """
         target = path.resolve()
         loading = (self._pending, self._inflight.request if self._inflight else None)
@@ -1204,6 +1210,8 @@ class ConsoleBridge(QObject):
                 on_done(result)
 
         def run() -> None:
+            if should_run is not None and not should_run():
+                return
             if unload:
                 self._unload()
             self._set_busy(busy=True)
@@ -1536,6 +1544,7 @@ class ConsoleBridge(QObject):
         if self._is_loaded(path):
             self._start_transfer(job, functools.partial(self._on_repair_transfer_done, job, before))
             return
+        job.restore = before
         self._repair_file_op(
             job,
             before,
@@ -1543,6 +1552,13 @@ class ConsoleBridge(QObject):
             functools.partial(_adopt, entry, models_dir, path),
             functools.partial(self._on_adopted, job, before),
         )
+
+    def _first_move_starts(self, job: _AcquisitionJob) -> bool:
+        """Whether Repair's first move may run now; Cancel dropped it while it waited if not."""
+        if self._acq is not job:
+            return False
+        job.restore = None  # from here the moves run to the end
+        return True
 
     def _repair_file_op(
         self,
@@ -1560,7 +1576,9 @@ class ConsoleBridge(QObject):
         """
         job.kind = "repair"
         self._acq = job
-        if self.run_model_file_op(path, op, on_done=on_done):
+        # A job that Cancel may still drop asks, when the slot frees, whether it was.
+        waits = None if job.restore is None else functools.partial(self._first_move_starts, job)
+        if self.run_model_file_op(path, op, on_done=on_done, should_run=waits):
             return
         self._acq = None
         text = _error_text("busy")
@@ -1691,10 +1709,18 @@ class ConsoleBridge(QObject):
         returns within seconds even from a stalled server. The job keeps the
         part's lock until then, so no other job is offered meanwhile. A Verify,
         or a Repair while it moves the file, is not a download and goes on;
-        Repair's transfer stops like any download, keeping the old file.
+        Repair's transfer stops like any download, keeping the old file. A
+        Repair still waiting for its first move has done nothing yet: it is
+        dropped, and the map from before its click comes back.
         """
         job = self._acq
         if job is None:
+            return
+        if job.restore is not None:
+            log_info(f"repair {job.entry.id}: cancelled before its first move")
+            self._acq = None
+            self._set_status("Repair cancelled", "ok")
+            self._set_download_info(job.restore)
             return
         if job.kind != "download":
             log_info(f"{job.kind} {job.entry.id}: not a download; cancel ignored")

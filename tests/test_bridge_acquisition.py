@@ -1011,9 +1011,10 @@ def _spy_file_ops(monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge) -> _Fi
         op: Callable[[], object],
         *,
         on_done: Callable[[object], None] | None = None,
+        should_run: Callable[[], bool] | None = None,
     ) -> bool:
         ops.log.append(("file_op", path.name))
-        ran = real_op(path, op, on_done=on_done)
+        ran = real_op(path, op, on_done=on_done, should_run=should_run)
         ops.answers.append(ran)
         return ran
 
@@ -1254,6 +1255,40 @@ def test_cancel_download_stops_only_a_transfer(
     assert cancelled == ("damaged", True)
     assert path.read_bytes() == model_bytes()
     assert (_info(bridge)["state"], bridge._acq) == ("verified", None)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_cancel_drops_a_repair_waiting_for_the_slot(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancel drops a Repair still waiting behind a summary: the map is back, nothing moves.
+
+    Fails if Cancel ignores the waiting Repair (the map stays ``downloading``
+    with a job nobody can stop), or if the dropped Repair still moves the file
+    and fetches once the slot frees.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    path = models_root.write_damaged(entry, smaller=False)
+    old = path.read_bytes()
+    bridge = make_bridge(_Factory())
+    ops = _spy_file_ops(monkeypatch, bridge)
+    fetched = _stub_download(monkeypatch, lambda _p: models_root.write_partial(entry, 1))
+    bridge._set_busy(busy=True)  # another model's summary holds the slot
+    before = _info(bridge)
+
+    bridge.beginDownload(entry.id)
+    waiting = (_info(bridge)["state"], bridge._acq is not None)
+    bridge.cancelDownload()
+    dropped = (_info(bridge), bridge._acq)
+    bridge._finish("Summary complete")  # the slot frees: the dropped move must not run
+
+    _LOG.info("waiting %s, file ops %s, fetched %s", waiting, ops.log, fetched)
+    assert before["state"] == "damaged"
+    assert waiting == ("downloading", True)
+    assert dropped == (before, None)
+    assert (_moves(ops), fetched, path.read_bytes() == old) == ([], [], True)
+    assert (_info(bridge), bridge._acq, bridge.property("busy")) == (before, None, False)
 
 
 @pytest.mark.usefixtures("qapp")
