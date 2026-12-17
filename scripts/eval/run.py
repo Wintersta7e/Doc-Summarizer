@@ -21,6 +21,7 @@ import logging
 import os
 import platform
 import random
+import re
 import shutil
 import statistics
 import subprocess
@@ -1882,7 +1883,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--checks",
         metavar="LIST",
         help=(
-            "comma-separated checks to run: runstats, budgets, inspect, model; re-run inspect"
+            "comma-separated checks to run: runstats, budgets, inspect, model, schema; re-run"
+            " inspect and schema"
             " on each model file when an architecture is added and after every"
             " llama-cpp-python version change"
         ),
@@ -3338,17 +3340,28 @@ def _runstats_leg(
     return failed
 
 
+@contextmanager
+def _check_summarizer(args: EvalArgs, model: Path) -> Generator[Summarizer, None, None]:
+    """A check's model, built by the app's load sequence and closed when the check ends.
+
+    Yields:
+        The summarizer, after a library set is selected (``_llama``).
+    """
+    build = ModelBuild(model, _file_sha256(model), args.n_ctx, args.threads, args.n_gpu_layers)
+    summarizer = build_summarizer(build).loaded.summarizer
+    try:
+        yield summarizer
+    finally:
+        summarizer.close()
+
+
 def check_runstats(args: EvalArgs) -> int:
     """The request counters against llama.cpp's own: blocking, streamed, and a prefix repeat."""
     if args.model is None or not args.model.is_file():
         print("runstats: needs --model <gguf>")
         return 2
     _ = _llama(args)
-    build = ModelBuild(
-        args.model, _file_sha256(args.model), args.n_ctx, args.threads, args.n_gpu_layers
-    )
-    summarizer = build_summarizer(build).loaded.summarizer
-    try:
+    with _check_summarizer(args, args.model) as summarizer:
         capture = capture_calls(summarizer)
         if summarizer.perf_snapshot() is None:
             print("Counters unavailable: llama_perf_context missing")
@@ -3365,8 +3378,6 @@ def check_runstats(args: EvalArgs) -> int:
             if not failed:
                 print(f"leg {name}: pass")
                 passed += 1
-    finally:
-        summarizer.close()
     print(f"runstats: {len(legs)} legs, {passed} passed")
     return 0 if passed == len(legs) else 1
 
@@ -3546,14 +3557,24 @@ class _VocabModel(Protocol):
 
 
 class _LlamaModule(Protocol):
-    """The members of ``llama_cpp`` the budget and render checks read.
+    """The members of ``llama_cpp`` the budget, render and schema checks read.
 
-    Importing the package binds its ``llama_chat_format`` submodule, so the
-    checks read it from the selected module instead of importing it again.
+    Importing the package binds its ``llama_chat_format`` and ``llama_grammar``
+    submodules, so the checks read them from the selected module instead of
+    importing them again.
     """
 
     Llama: Callable[..., object]
     llama_chat_format: object
+    llama_grammar: object
+
+
+class _GrammarModule(Protocol):
+    """The member of ``llama_cpp.llama_grammar`` the schema check reads."""
+
+    def json_schema_to_gbnf(self, schema: str) -> str:
+        """The grammar the runtime builds from a JSON schema's text."""
+        ...
 
 
 def _model_prompt_counter(model: Path, module: ModuleType) -> Callable[[list[dict[str, str]]], int]:
@@ -4076,11 +4097,133 @@ def check_model(args: EvalArgs) -> int:
     return items.exit_code()
 
 
+# The bound call asks for more points than its schema allows: only a grammar
+# that binds holds the raw answer to the schema's bound.
+SCHEMA_ASKED_POINTS = 5
+SCHEMA_BOUND = 2
+_GBNF_RULE = re.compile(r"^\S+ ::=", re.MULTILINE)
+
+
+def summary_schemas() -> list[tuple[str, dict[str, object]]]:
+    """Every JSON schema a summary request sends, labelled by the steps that send it.
+
+    J1 Detailed and the consolidations ask for one point count per document
+    size band. CG and CT share one builder, so their schemas carry both names.
+    """
+    from docsummarizer.model_manager import (
+        _POINT_COUNT_STEPS,
+        CONCLUSIONS_MAX,
+        MAP_CONCLUSIONS,
+        MAP_POINT_COUNT,
+        SUMMARY_TYPE_DETAILED,
+        SUMMARY_TYPE_STRUCTURED,
+        _consolidation_schema,
+        _json_schema,
+        detailed_point_count,
+    )
+
+    bands = [0, *(bound for bound, _ in _POINT_COUNT_STEPS)]
+    counts = sorted({detailed_point_count(tokens) for tokens in bands})
+    detailed, structured = SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED
+    return [
+        *((f"J1 Detailed N={n}", _json_schema(detailed, n, CONCLUSIONS_MAX)) for n in counts),
+        ("J1 Structured", _json_schema(structured, 0, CONCLUSIONS_MAX)),
+        (
+            f"JM Detailed N={MAP_POINT_COUNT}",
+            _json_schema(detailed, MAP_POINT_COUNT, MAP_CONCLUSIONS),
+        ),
+        ("JM Structured", _json_schema(structured, MAP_POINT_COUNT, MAP_CONCLUSIONS)),
+        *((f"CG/CT Detailed N={n}", _consolidation_schema(detailed, n)) for n in counts),
+        ("CG/CT Structured", _consolidation_schema(structured, CONCLUSIONS_MAX)),
+    ]
+
+
+def _conversion_failures(module: ModuleType) -> list[str]:
+    """Convert every summary schema as the runtime does; name each one that fails.
+
+    The runtime swaps a schema it cannot convert for plain JSON without a word,
+    so the conversion is called here directly, and each grammar's rule count
+    printed.
+    """
+    grammar = cast("_GrammarModule", cast("_LlamaModule", cast("object", module)).llama_grammar)
+    failures: list[str] = []
+    for label, schema in summary_schemas():
+        try:
+            gbnf = grammar.json_schema_to_gbnf(json.dumps(schema))
+        except Exception as error:
+            failures.append(
+                f"{label}: does not convert ({type(error).__name__}), runs as plain JSON"
+            )
+            continue
+        print(f"schema {label}: {len(_GBNF_RULE.findall(gbnf))} rules")
+    return failures
+
+
+def _bound_failures(summarizer: Summarizer) -> list[str]:
+    """One real J1 Detailed call asking for more points than its schema allows.
+
+    The points are counted on the raw answer, before the app caps them, which
+    would hide a grammar that does not bind.
+    """
+    from docsummarizer import hardware
+    from docsummarizer.model_manager import (
+        CONCLUSIONS_MAX,
+        SUMMARY_TYPE_DETAILED,
+        _fill_counts,
+        _json_instruction,
+        _json_schema,
+        _Request,
+    )
+
+    detailed = SUMMARY_TYPE_DETAILED
+    asked = _fill_counts(_json_instruction(detailed), SCHEMA_ASKED_POINTS)
+    schema = _json_schema(detailed, SCHEMA_BOUND, CONCLUSIONS_MAX)
+    request = _Request("English", point_count=SCHEMA_ASKED_POINTS)
+    with hardware.gpu_call_guard(summarizer.plan):
+        answer = summarizer._chat_json(
+            request, "J1", f"{asked}\n\nDocument:\n{CHECK_TEXT}", detailed, schema
+        )
+    if not isinstance(answer, dict):
+        return [f"bound call: no usable answer ({answer.cause})"]
+    points = answer.get("points")
+    if not isinstance(points, list):
+        return ["bound call: the answer holds no points list"]
+    count = len(cast("list[object]", points))
+    print(
+        f"schema bound: asked for {SCHEMA_ASKED_POINTS} points under maxItems {SCHEMA_BOUND},"
+        f" the raw answer holds {count}"
+    )
+    if count > SCHEMA_BOUND:
+        return [
+            f"bound call: {count} points under maxItems {SCHEMA_BOUND}, the grammar does not bind"
+        ]
+    return []
+
+
+def check_schema(args: EvalArgs) -> int:
+    """Every summary schema becomes a grammar, and the grammar binds a real call.
+
+    Converts each schema a request sends, printing its rule count, then makes
+    one call through the app's JSON step that must keep to a tight bound.
+    """
+    if args.model is None or not args.model.is_file():
+        print("schema: needs --model <gguf>")
+        return 2
+    failures = _conversion_failures(_llama(args))
+    with _check_summarizer(args, args.model) as summarizer:
+        failures += _bound_failures(summarizer)
+    for reason in failures:
+        print(f"schema: fail {reason}")
+    print(f"schema: {len(summary_schemas())} schemas, 1 bound call, {len(failures)} failed")
+    return 1 if failures else 0
+
+
 CHECKS: dict[str, Callable[[EvalArgs], int]] = {
     "runstats": check_runstats,
     "budgets": check_prompt_budgets,
     "inspect": check_inspect,
     "model": check_model,
+    "schema": check_schema,
 }
 
 

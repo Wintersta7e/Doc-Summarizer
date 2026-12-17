@@ -3072,3 +3072,108 @@ def test_checks_model_without_a_model_runs_nothing(
     code, out = _checked(tmp_path, capsys, "--checks", "model")
     assert code == 2
     assert "model: items run 0 (none), failed none" in out
+
+
+class _FakeGrammar:
+    """``llama_cpp.llama_grammar``: a two-rule grammar for every schema but ``refused``."""
+
+    def __init__(self) -> None:
+        self.refused: str | None = None
+        self.converted: list[str] = []
+
+    def json_schema_to_gbnf(self, schema: str) -> str:
+        self.converted.append(schema)
+        if schema == self.refused:
+            msg = "unsupported schema"
+            raise ValueError(msg)
+        return 'root ::= object\nobject ::= "{" ws\n  "}"\n'
+
+
+def _schema_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[_CheckedPackage, _FakeGrammar, Path]:
+    pkg, model = _model_check(monkeypatch, tmp_path)
+    grammar = _FakeGrammar()
+    monkeypatch.setattr(pkg, "llama_grammar", grammar, raising=False)
+    return pkg, grammar, model
+
+
+def test_checks_schema_flags_a_fallback_and_prints_rule_counts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every summary schema is converted and counted; one that fails names itself.
+
+    Catches a check that trusts the runtime, which swaps a schema it cannot
+    convert for plain JSON without a word.
+    """
+    _, grammar, model = _schema_check(monkeypatch, tmp_path)
+    argv = ("--checks", "schema", "--model", str(model))
+    code, out = _checked(tmp_path, capsys, *argv)
+    labels = [label for label, _ in run.summary_schemas()]
+    assert code == 0
+    assert len(labels) == 10
+    for label in labels:
+        assert f"schema {label}: 2 rules" in out
+    assert len(grammar.converted) == len(labels)
+    assert "schema: 10 schemas, 1 bound call, 0 failed" in out
+
+    consolidation = model_manager._consolidation_schema("structured", model_manager.CONCLUSIONS_MAX)
+    grammar.refused = json.dumps(consolidation)
+    code, out = _checked(tmp_path, capsys, *argv)
+    assert code == 1
+    assert "schema: fail CG/CT Structured: does not convert (ValueError)" in out
+    assert "schema CG/CT Structured:" not in out
+    assert "schema: 10 schemas, 1 bound call, 1 failed" in out
+
+
+def _points(count: int) -> _Respond:
+    def respond(messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]) -> str:
+        if "response_format" not in kwargs:
+            return _default_respond(messages, kwargs)
+        point = {"text": "The ferry runs every morning.", "quote": "The ferry runs."}
+        return json.dumps({"lead": "A ferry serves the village.", "points": [point] * count})
+
+    return respond
+
+
+def test_checks_schema_counts_raw_points(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The bound call's points are counted on the raw answer, under a schema of two.
+
+    Catches counting the capped result instead of the raw response: the cap
+    would hide a grammar that does not bind.
+    """
+    pkg, _, model = _schema_check(monkeypatch, tmp_path)
+    sent: list[object] = []
+
+    def five(messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]) -> str:
+        sent.append(kwargs.get("response_format"))
+        return _points(5)(messages, kwargs)
+
+    pkg.respond = five
+    argv = ("--checks", "schema", "--model", str(model))
+    code, out = _checked(tmp_path, capsys, *argv)
+    assert code == 1
+    assert "asked for 5 points under maxItems 2, the raw answer holds 5" in out
+    assert "schema: fail bound call: 5 points under maxItems 2, the grammar does not bind" in out
+    schema = cast("dict[str, dict[str, object]]", sent[-1])["schema"]
+    assert schema == model_manager._json_schema("detailed", 2, model_manager.CONCLUSIONS_MAX)
+
+    pkg.respond = _points(2)
+    code, out = _checked(tmp_path, capsys, *argv)
+    assert code == 0
+    assert "the raw answer holds 2" in out
+
+    pkg.respond = lambda _messages, _kwargs: "no json here"
+    code, out = _checked(tmp_path, capsys, *argv)
+    assert code == 1
+    assert "schema: fail bound call: no usable answer (parse)" in out
+
+
+def test_checks_schema_without_a_model_runs_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out = _checked(tmp_path, capsys, "--checks", "schema")
+    assert code == 2
+    assert out == "schema: needs --model <gguf>\n"
