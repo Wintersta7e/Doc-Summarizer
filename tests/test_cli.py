@@ -321,11 +321,10 @@ def test_printed_names_cannot_steer_the_terminal(
     assert crafted[0][1:2] == ["\\x1b[31mred\\tcell\\nrow"]
     assert crafted[0][3:4] == ["MIT\\u202edesrever"]
     assert len(refused.stderr.splitlines()) == 1
-    # The stream's own line ending is "\r\n" on Windows; only that "\r" is
-    # dropped. Never splitlines(): it splits on the very controls searched for.
+    # Never splitlines(): it splits on the very controls searched for.
     for text in (listed.stdout, listed.stderr, refused.stderr):
         for line in text.split("\n"):
-            assert _RAW_CONTROLS.search(line.removesuffix("\r")) is None
+            assert _RAW_CONTROLS.search(line) is None
 
 
 def test_refusal_writes_utf8_to_a_cp1252_stream() -> None:

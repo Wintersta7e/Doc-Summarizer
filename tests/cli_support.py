@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class CliResult:
-    """What one ``main`` call returned and wrote, each stream decoded as UTF-8."""
+    """What one ``main`` call returned and wrote, each stream decoded with LF line endings."""
 
     code: int | str | None
     stdout: str
@@ -89,7 +89,16 @@ def run_cli(
             code = exc.code
         out.flush()
         err.flush()
-    return CliResult(code, out_raw.getvalue().decode("utf-8"), err_raw.getvalue().decode("utf-8"))
+    return CliResult(code, _text(out_raw), _text(err_raw))
+
+
+def _text(raw: io.BytesIO) -> str:
+    """`raw` decoded, each line ending as LF whatever the platform wrote.
+
+    Windows writes CR LF; only that pair is folded, so a lone carriage return
+    that redraws a line still reaches the test.
+    """
+    return raw.getvalue().decode("utf-8").replace("\r\n", "\n")
 
 
 @dataclass
