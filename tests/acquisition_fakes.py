@@ -300,20 +300,37 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 
 
 def run_child(*args: str) -> subprocess.Popen[str]:
-    """Start this file as a child process in mode ``args[0]``; its stdout is a text pipe."""
+    """Start this file as a child in mode ``args[0]``; its stdin and stdout are text pipes."""
     env = {**os.environ, "PYTHONPATH": str(_SRC)}
     return subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), *args],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
         env=env,
     )
 
 
+def release_child(child: subprocess.Popen[str]) -> str:
+    """Ask a ``hold-lock`` child to let go; return its answer once it has exited.
+
+    Killing it is no release: on Windows ``sys.executable`` may be a venv
+    launcher, and the interpreter holding the lock outlives the killed launcher
+    for a moment. The child closes its lock before it answers.
+    """
+    assert child.stdin is not None
+    assert child.stdout is not None
+    child.stdin.close()  # end of input = the request
+    answer = cast("str", child.stdout.readline())  # a text pipe, typed IO[Any]
+    _ = child.wait()
+    return answer
+
+
 def main(argv: Sequence[str]) -> int:
     """Run a child mode.
 
-    ``hold-lock <models_dir> <stem>``: hold the part lock, say ``held``.
+    ``hold-lock <models_dir> <stem>``: hold the part lock, say ``held``; at a
+    line or the end of stdin, release it, say ``released`` and exit.
     ``download <url> <models_dir> <sha256> <size> <filename> <repo_id> <revision>``:
     download that entry from the hub at ``url``.
     """
@@ -337,7 +354,9 @@ def main(argv: Sequence[str]) -> int:
         with _PartLock(Path(models_dir), stem):
             _ = sys.stdout.write("held\n")
             _ = sys.stdout.flush()
-            time.sleep(60)
+            _ = sys.stdin.readline()
+        _ = sys.stdout.write("released\n")
+        _ = sys.stdout.flush()
         return 0
     msg = f"unknown child mode: {mode}"
     raise SystemExit(msg)

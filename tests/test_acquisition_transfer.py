@@ -998,8 +998,9 @@ def test_resume_across_instances(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         _ = _wait_until(_part_has(part, _STALL), 30.0)
         child.kill()
         _ = child.wait()
-        if child.stdout is not None:
-            child.stdout.close()
+        for pipe in (child.stdin, child.stdout):
+            if pipe is not None:
+                pipe.close()
         hub.release()
         outcome, waited = _fetch_when_free(_LONG_ENTRY, models, 5.0)
     served["killed"] = hub.bytes_served

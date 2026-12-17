@@ -45,6 +45,7 @@ from tests.acquisition_fakes import (
     entry_for,
     payload,
     refuse_connections,
+    release_child,
     run_child,
     snapshot,
 )
@@ -873,6 +874,7 @@ def test_discard_partial_held_elsewhere_is_locked(models_root: ModelsRoot) -> No
             assert child.stdout is not None
             assert child.stdout.readline() == "held\n"
             bridge.discardPartialDownload()
+            released = release_child(child)
         finally:
             child.kill()
             _ = child.wait()
@@ -883,6 +885,7 @@ def test_discard_partial_held_elsewhere_is_locked(models_root: ModelsRoot) -> No
     _LOG.info("while held: %s/%s, part kept %d bytes", held["state"], held["errorKind"], kept)
     assert (held["state"], held["errorKind"], kept) == ("failed", "locked", _UNIT)
     assert held["error"] == bridge_mod._error_text("locked")
+    assert released == "released\n"
     assert not part.exists()
     assert (_info(bridge)["state"], _info(bridge)["errorKind"]) == ("missing", "")
 
