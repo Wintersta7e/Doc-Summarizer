@@ -11,8 +11,12 @@ from __future__ import annotations
 
 import json
 import logging
+import signal
+import subprocess
+import sys
+import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, NoReturn, cast
 
 import pytest
 
@@ -34,12 +38,15 @@ from tests.cli_support import (
     fake_report,
     present_verified,
     run_cli,
+    start_driver,
     synthetic_catalog,
+    transfer_model,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+    from typing import IO
 
     from docsummarizer.acquisition import ErrorKind
     from docsummarizer.model_manager import ModelConfig
@@ -449,3 +456,57 @@ def test_unchecked_catalog_file_is_backfilled_once(
     assert blocks == 2
     assert acquisition.read_sidecar(setup.path) is None
     assert attempts == []
+
+
+# How long a child may take to write its first bytes, and to exit after Ctrl-C.
+_FIRST_BYTES_SECONDS = 10.0
+_PAUSE_SECONDS = 3.0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a child's Ctrl-C needs a console there")
+def test_ctrl_c_during_real_transfer_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ctrl-C pauses a real download against a stalled server; the same command resumes it.
+
+    The child's download stalls after its first bytes. Catches a download that
+    ignores the cancel flag (the child waits on the stalled server), a part
+    removed or emptied on the way out, and a resume that starts over.
+    """
+    entry, data = transfer_model()
+    models = model_files.resolve_models_dir(None)
+    part = acquisition.partial_path(entry, models)
+    hub = FakeHub({f"{entry.repo_id}/{entry.filename}": data})
+    hub.stall_at = 64 * 1024
+    hub.throttle = 0.01
+    with hub, start_driver("download", tmp_path, env={"HF_ENDPOINT": hub.url}) as child:
+        deadline = time.monotonic() + _FIRST_BYTES_SECONDS
+        while not (part.is_file() and part.stat().st_size) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        child.send_signal(signal.SIGINT)
+        sent = time.monotonic()
+        try:
+            code = child.wait(timeout=_FIRST_BYTES_SECONDS)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            code = None
+        elapsed = time.monotonic() - sent
+        stderr = cast("IO[str]", child.stderr).read()
+        hub.release()
+        paused_size = part.stat().st_size if part.is_file() else 0
+
+        monkeypatch.setattr(model_manager, "CATALOG", (entry,))
+        monkeypatch.setattr(model_manager, "DEFAULT_MODEL_ID", entry.id)
+        monkeypatch.setenv("HF_ENDPOINT", hub.url)
+        connections = count_connections(monkeypatch)
+        resumed = run_cli(["--download-only"])
+
+    _LOG.info("paused stderr=%r elapsed=%.3f part=%d", stderr, elapsed, paused_size)
+    assert code == cli.EXIT_INTERRUPTED, stderr
+    assert elapsed <= _PAUSE_SECONDS
+    assert 0 < paused_size < len(data)
+    assert f"({paused_size:,} of {len(data):,} bytes); run the same command to resume" in stderr
+    assert resumed.code == cli.EXIT_OK, resumed.stderr
+    assert connections != []
+    assert hub.requests[-1][1]["range"] == f"bytes={paused_size}-"
+    assert acquisition.file_status(models, entry, models / entry.filename) == "verified"

@@ -3,12 +3,19 @@
 
 ``run_cli`` hands ``main`` strict cp1252 streams, the code page of a Windows
 console, so a CLI that does not switch them to UTF-8 raises on the first
-character that code page cannot encode.
+character that code page cannot encode. Run as a module, this file is the
+child ``start_driver`` starts: ``cli.main`` on fakes, for tests that signal a
+whole process.
 """
 
 from __future__ import annotations
 
+import ctypes
 import io
+import os
+import subprocess
+import sys
+import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, cast
@@ -19,11 +26,12 @@ from typing_extensions import override
 from docsummarizer import acquisition, cli, hardware, model_files, model_manager, native
 from docsummarizer.model_manager import StructuredSummary, SummaryProgress
 from docsummarizer.settings import settings_path
-from tests.acquisition_fakes import entry_for
+from tests import render_fakes
+from tests.acquisition_fakes import entry_for, payload
 from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from docsummarizer.hardware import ComputePlan, HardwareReport
     from docsummarizer.model_manager import ModelConfig, ModelRecord
@@ -49,17 +57,22 @@ class _TtyStream(io.TextIOWrapper):
 
 
 class _Stdin:
-    """Standard input holding the lines a user would type, a console or not."""
+    """Standard input holding the lines a user would type, a console or not.
 
-    def __init__(self, lines: Sequence[str], *, tty: bool) -> None:
-        self._lines: list[str] = list(lines)
+    A line may be a function, called when the line is read: it can do what a
+    user does at the prompt, such as press Ctrl-C.
+    """
+
+    def __init__(self, lines: Sequence[str | Callable[[], str]], *, tty: bool) -> None:
+        self._lines: list[str | Callable[[], str]] = list(lines)
         self._tty: bool = tty
 
     def isatty(self) -> bool:
         return self._tty
 
     def readline(self) -> str:
-        return self._lines.pop(0) if self._lines else ""
+        line = self._lines.pop(0) if self._lines else ""
+        return line if isinstance(line, str) else line()
 
 
 def _stream(raw: io.BytesIO, *, tty: bool) -> io.TextIOWrapper:
@@ -68,7 +81,10 @@ def _stream(raw: io.BytesIO, *, tty: bool) -> io.TextIOWrapper:
 
 
 def run_cli(
-    argv: Sequence[str], *, stdin_lines: Sequence[str] | None = None, tty: bool = False
+    argv: Sequence[str],
+    *,
+    stdin_lines: Sequence[str | Callable[[], str]] | None = None,
+    tty: bool = False,
 ) -> CliResult:
     """Run ``cli.main(argv)`` on fresh streams; the code is its value or argparse's exit.
 
@@ -276,6 +292,8 @@ class FakeEngine:
         for step in range(factory.progress_steps):
             if on_progress is not None:
                 on_progress(SummaryProgress("reading", step, factory.progress_steps))
+        if factory.during_request is not None:
+            factory.during_request(self._plan, options)
         if factory.decode_code is not None and self._plan.device is not None:
             msg = f"llama_decode returned {factory.decode_code}"
             raise RuntimeError(msg)
@@ -308,6 +326,8 @@ class FakeFactory:
         raise_on_call: The exception the n-th request (from 1, over every model) raises.
         decode_code: The code every request on a GPU plan fails with, as llama's
             decode error; None for none.
+        during_request: Called with the model's plan and the request's keyword
+            options while each request runs; it may raise, as the model would.
     """
 
     calls: list[tuple[str, ComputePlan, int]] = field(default_factory=list)
@@ -319,6 +339,7 @@ class FakeFactory:
     result_fields: dict[str, object] = field(default_factory=dict)
     raise_on_call: dict[int, Exception] = field(default_factory=dict)
     decode_code: int | None = None
+    during_request: Callable[[ComputePlan, dict[str, object]], None] | None = None
 
     def __call__(self, record: ModelRecord, plan: ComputePlan, n_ctx: int) -> FakeEngine:
         """Build, or raise on a GPU plan when told to."""
@@ -333,3 +354,107 @@ class FakeFactory:
         """Make this the factory every build calls; return it."""
         monkeypatch.setattr(model_manager, "summarizer_factory", self)
         return self
+
+
+# The model file a child downloads: eight of the hub's 64 KiB units.
+_TRANSFER_BYTES = 8 * 64 * 1024
+
+
+def transfer_model() -> tuple[ModelConfig, bytes]:
+    """The catalog entry a child's ``--download-only`` fetches, and its file's bytes."""
+    data = payload(_TRANSFER_BYTES)
+    entry = entry_for(
+        data,
+        id="tiny-test-model",
+        name="Tiny test model",
+        repo_id="example/tiny",
+        filename="tiny-test-model.gguf",
+    )
+    return entry, data
+
+
+# The child's long native call: a C sort calling a short Python comparison
+# hundreds of times; each one sleeps until about ten seconds have gone by.
+# The comparison never looks at the cancel flag, so only a process exit can
+# end the call early.
+_SORTED_ITEMS = 400
+_COMPARE_SECONDS = 0.05
+_CALL_SECONDS = 10.0
+
+
+def _native_call_ignoring_stop(plan: ComputePlan, _options: dict[str, object]) -> None:
+    """Hold the GPU guard through a long native call that runs Python only in callbacks.
+
+    ``READY`` goes to stderr from the first callback, so a signal sent after
+    it lands inside the native call.
+    """
+    compare_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    deadline = time.monotonic() + _CALL_SECONDS
+    calls: list[None] = []
+
+    def compare(_left: int | None, _right: int | None) -> int:
+        if not calls:
+            _ = sys.stderr.write("READY\n")
+            _ = sys.stderr.flush()
+        calls.append(None)
+        if time.monotonic() < deadline:
+            time.sleep(_COMPARE_SECONDS)
+        return 0
+
+    native_qsort = ctypes.CDLL(None).qsort
+    native_qsort.restype = None
+    qsort = cast("Callable[[object, int, int, object], None]", native_qsort)
+    items = (ctypes.c_int * _SORTED_ITEMS)()
+    with hardware.gpu_call_guard(plan):
+        qsort(items, _SORTED_ITEMS, ctypes.sizeof(ctypes.c_int), compare_type(compare))
+
+
+def _drive(mode: str, workdir: Path) -> int:
+    """Run ``cli.main`` the way ``mode`` names, on fakes; return its exit code.
+
+    ``download``: ``--download-only`` of ``transfer_model()`` from the hub
+    ``HF_ENDPOINT`` names. ``gpu-summary``: a GPU run on one document whose
+    summary request is ``_native_call_ignoring_stop``.
+    """
+    mp = pytest.MonkeyPatch()
+    if mode == "download":
+        entry, _data = transfer_model()
+        mp.setattr(model_manager, "CATALOG", (entry,))
+        mp.setattr(model_manager, "DEFAULT_MODEL_ID", entry.id)
+        return cli.main(["--download-only"])
+    entry, data = synthetic_catalog(mp, workdir)
+    _ = present_verified(entry, data)
+    _ = fake_native(mp, fake_report(gpu=True), chat_format=render_fakes)
+    _ = FakeFactory(during_request=_native_call_ignoring_stop).install(mp)
+    document = workdir / "doc.txt"
+    _ = document.write_text("some text", encoding="utf-8")
+    return cli.main([str(document)])
+
+
+def start_driver(
+    mode: str, workdir: Path, *, env: Mapping[str, str] | None = None
+) -> subprocess.Popen[str]:
+    """Start a child interpreter running ``_drive(mode, workdir)``; its stderr is piped.
+
+    The child imports this checkout's sources, so a mutated copy runs its own
+    tree; it inherits the test's app-data folders.
+    """
+    root = Path(__file__).resolve().parents[1]
+    child_env = {
+        **os.environ,
+        **(env or {}),
+        "PYTHONPATH": os.pathsep.join((str(root / "src"), str(root))),
+    }
+    return subprocess.Popen(
+        [sys.executable, "-m", "tests.cli_support", mode, str(workdir)],
+        cwd=workdir,
+        env=child_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(_drive(sys.argv[1], Path(sys.argv[2])))

@@ -9,12 +9,16 @@ import argparse
 import io
 import os
 import re
+import signal
 import sys
+import threading
 import time
 from collections import Counter
-from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
+from types import FrameType
 from typing import Literal, NoReturn, Protocol, cast
 
 from docsummarizer import __version__, acquisition, hardware, model_files, model_manager, native
@@ -45,6 +49,7 @@ from docsummarizer.model_manager import (
     ModelConfig,
     ModelRecord,
     StructuredSummary,
+    SummarizationCancelledError,
     Summarizer,
     SummaryProgress,
     build_model_record,
@@ -104,7 +109,85 @@ def _utf8_streams() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 
-Outcome = Literal["written", "skipped", "failed"]
+Outcome = Literal["written", "skipped", "failed", "stopped"]
+
+
+class _Stop:
+    """Ctrl-C from the model step on: the first stops what can stop, a second ends the process.
+
+    While a summary request or a download runs, the first Ctrl-C sets `cancel`,
+    which that operation polls, so it ends at once and cleanly; anywhere else
+    it raises KeyboardInterrupt. A second Ctrl-C exits at once, even inside a
+    native call's callback, where a raised exception would be swallowed.
+    """
+
+    def __init__(self) -> None:
+        self.cancel: threading.Event = threading.Event()
+        self.cancellable: bool = False
+        self.hits: int = 0
+
+    def on_sigint(self, _signum: int, _frame: FrameType | None) -> None:
+        """Stop what can stop, else interrupt; on the second hit, exit with no cleanup."""
+        self.hits += 1
+        if self.hits > 1:
+            hardware.clear_inflight_marker()  # else the next launch would suspend the GPU
+            os._exit(EXIT_INTERRUPTED)
+        if not self.cancellable:
+            raise KeyboardInterrupt
+        self.cancel.set()
+
+    @contextmanager
+    def cancellable_section(self) -> Generator[None, None, None]:
+        """Let the first Ctrl-C only set `cancel` while the block runs."""
+        self.cancellable = True
+        try:
+            yield
+        finally:
+            self.cancellable = False
+
+    @contextmanager
+    def installed(self) -> Generator[None, None, None]:
+        """Handle Ctrl-C for the block; the previous handler comes back after it.
+
+        Off the main thread nothing is installed: Python runs signal handlers
+        only on the main thread, and refuses to install one from any other.
+        """
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        previous = signal.signal(signal.SIGINT, self.on_sigint)
+        try:
+            yield
+        finally:
+            _ = signal.signal(signal.SIGINT, previous)
+
+
+@dataclass(frozen=True)
+class _Interruptible:
+    """A model whose summary requests the first Ctrl-C stops instead of interrupting."""
+
+    summarizer: Summarizer
+    stop: _Stop
+
+    def summarize_structured(
+        self,
+        text: str,
+        summary_type: str,
+        /,
+        *,
+        language: str,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
+        should_cancel: Callable[[], bool] | None,
+    ) -> StructuredSummary:
+        """The model's summary of `text`, the first Ctrl-C setting the flag it polls."""
+        with self.stop.cancellable_section():
+            return self.summarizer.summarize_structured(
+                text,
+                summary_type,
+                should_cancel=should_cancel,
+                language=language,
+                on_progress=on_progress,
+            )
 
 
 @dataclass(frozen=True)
@@ -123,11 +206,18 @@ PlannedInput = tuple[Path, Path | None, bool]
 
 
 def _publisher(
-    source: Path, target: Path | None, options: RunOptions, *, separate: bool
+    source: Path,
+    target: Path | None,
+    options: RunOptions,
+    *,
+    separate: bool,
+    stopped: Callable[[], bool],
 ) -> Callable[[StructuredSummary], bool]:
-    """Write a result to `target`, or print it, in the run's format."""
+    """Write a result to `target`, or print it, in the run's format; nothing once `stopped`."""
 
     def publish(result: StructuredSummary) -> bool:
+        if stopped():  # a summary that finished just after Ctrl-C is not kept
+            raise SummarizationCancelledError
         if target is None:
             name = _terminal_safe(source.name)
             rendering = render_summary(result, source_name=name, fmt=options.fmt)
@@ -206,11 +296,12 @@ class _Processing:
 
     model: _Model
     options: RunOptions
-    counts: Counter[Outcome] = field(default_factory=Counter[Outcome])
+    stop: _Stop
+    counts: Counter[Outcome]
     printed: int = 0  # renderings on stdout so far; a blank line goes between two
 
     def run(self, plan: list[PlannedInput]) -> None:
-        """Process each planned input in order; a card lost under `--gpu` ends the run."""
+        """Process each planned input in order; a stop, or a card lost under `--gpu`, ends it."""
         for number, (source, target, exists) in enumerate(plan, start=1):
             _status(f"[{number}/{len(plan)}] {source.name}")
             if exists:
@@ -223,6 +314,8 @@ class _Processing:
                     self.counts["failed"] += 1
                     return
                 self.counts[outcome] += 1
+                if outcome == "stopped":
+                    return
             _status()
 
     def _summarize(self, position: str, source: Path, target: Path | None) -> Outcome:
@@ -233,15 +326,19 @@ class _Processing:
         """
         started = time.monotonic()
         steps = _StepLine()
-        publish = _publisher(source, target, self.options, separate=self.printed > 0)
+        cancelled = self.stop.cancel.is_set
+        publish = _publisher(
+            source, target, self.options, separate=self.printed > 0, stopped=cancelled
+        )
 
         def attempt() -> ItemOutcome:
             return summarize_item(
-                self.model.summarizer,
+                _Interruptible(self.model.summarizer, self.stop),
                 source,
                 summary_type=self.options.summary_type,
                 language=self.options.language,
                 publish=publish,
+                should_cancel=cancelled,
                 on_progress=steps,
                 fatal=self.model.lost_device,
             )
@@ -266,6 +363,9 @@ class _Processing:
         if outcome.status == "skipped":
             _status(f"  skipped ({outcome.reason})")
             return "skipped"
+        if outcome.status == "stopped":
+            _status("  stopped")
+            return "stopped"
         reason = outcome.reason or outcome.error_class or outcome.status
         if outcome.result is not None and target is not None:  # the summary ran; the write failed
             reason = f"could not write {target}: {reason}"
@@ -708,21 +808,33 @@ class _ProgressLine:
 
 
 def _fetch(
-    entry: ModelConfig, folder: Path, path: Path, status: acquisition.FileStatus, *, code: int
+    entry: ModelConfig, folder: Path, status: acquisition.FileStatus, *, code: int, stop: _Stop
 ) -> None:
-    """Download `entry`'s file to `path`, resuming a part and replacing a damaged file.
+    """Download `entry`'s file into `folder`, resuming a part and replacing a damaged file.
 
-    Exits `code` with the cause when the download stops.
+    Exits `code` with the cause when the download fails, and 130 when Ctrl-C
+    paused it: the part stays, so the same command resumes it.
     """
     progress = _ProgressLine()
     try:
         if status == "damaged":
-            _ = acquisition.adopt_interrupted(entry, folder, path)
-        placed = acquisition.download(
-            entry, folder, on_progress=progress, should_cancel=lambda: False
-        )
+            _ = acquisition.adopt_interrupted(entry, folder, folder / entry.filename)
+        with stop.cancellable_section():
+            placed = acquisition.download(
+                entry, folder, on_progress=progress, should_cancel=stop.cancel.is_set
+            )
         if placed == acquisition.partial_path(entry, folder):
             _ = acquisition.swap_in(entry, folder)
+    except acquisition.AcquisitionCancelledError:
+        progress.end()
+        part = acquisition.partial_path(entry, folder)
+        done = part.stat().st_size if part.is_file() else 0  # what a resume starts from
+        _stop(
+            EXIT_INTERRUPTED,
+            f"download paused at {done / 10**9:.1f} of {entry.size_bytes / 10**9:.1f} GB "
+            f"({done:,} of {entry.size_bytes:,} bytes); run the same command to resume",
+            label="Stopped",
+        )
     except acquisition.AcquisitionError as failed:
         progress.end()
         _stop(code, _transfer_line(failed, entry, folder))
@@ -780,7 +892,7 @@ def _run_target(model_id: str | None, active: str | None, folder: Path) -> Model
     return record
 
 
-def _choose_model(args: CliArgs, settings: Settings) -> ModelRecord:
+def _choose_model(args: CliArgs, settings: Settings, stop: _Stop) -> ModelRecord:
     """The model this run loads, on disk: `-m`'s, else the saved one, else the default.
 
     A catalog file from an earlier version is hashed once first. One that is
@@ -810,7 +922,7 @@ def _choose_model(args: CliArgs, settings: Settings) -> ModelRecord:
         _stop(EXIT_UNAVAILABLE, f"{entry.name} is no longer offered, and its file is {status}")
     hint = "docsummarizer-cli --download-only" + (f" -m {args.model}" if args.model else "")
     _ask_to_download(fetchable, folder, hint)
-    _fetch(fetchable, folder, record.path, status, code=EXIT_UNAVAILABLE)
+    _fetch(fetchable, folder, status, code=EXIT_UNAVAILABLE, stop=stop)
     return _run_target(entry.id, None, folder)
 
 
@@ -840,7 +952,7 @@ def _download_target(model_id: str | None, active: str | None, folder: Path) -> 
     return entry
 
 
-def _download_only(args: CliArgs) -> int:
+def _download_only(args: CliArgs, stop: _Stop) -> int:
     """Fetch, check or repair one catalog model's file; 0 only when it ends verified."""
     settings = load_settings()
     folder = model_files.resolve_models_dir(settings.models_dir)
@@ -854,7 +966,7 @@ def _download_only(args: CliArgs) -> int:
         fetchable = acquisition.downloadable_entry(entry.id, model_manager.CATALOG)
         if fetchable is None:
             _refuse(f"{entry.name} is no longer offered for download")
-        _fetch(fetchable, folder, path, status, code=EXIT_FAILED)
+        _fetch(fetchable, folder, status, code=EXIT_FAILED, stop=stop)
         status = acquisition.file_status(folder, entry, path)
     if status != "verified":
         _stop(EXIT_FAILED, f"{path} changed while it was checked; run the command again")
@@ -1028,17 +1140,38 @@ def _run(args: CliArgs) -> int:
     if args.list_models:
         return _list_models()
 
+    stop = _Stop()
     if args.input is None:  # --download-only: the model is all it asks for
-        return _download_only(args)
+        with stop.installed():
+            return _download_only(args, stop)
 
     summary_type = args.type or SUMMARY_TYPE_DETAILED
     checked = _check_run(args, Path(args.input), summary_type)
 
+    counts: Counter[Outcome] = Counter()
+    with stop.installed():  # from the model step on, Ctrl-C is the run's Stop
+        try:
+            return _summarize_all(args, checked, stop, counts)
+        except KeyboardInterrupt:
+            return _stopped(counts, len(checked.plan))
+
+
+def _stopped(counts: Counter[Outcome], total: int) -> int:
+    """Say how far a stopped run got; returns its exit code."""
+    done = counts["written"] + counts["skipped"] + counts["failed"]
+    _status(f"Stopped after {done}/{total} ({counts['written']} written)")
+    return EXIT_INTERRUPTED
+
+
+def _summarize_all(
+    args: CliArgs, checked: _CheckedRun, stop: _Stop, counts: Counter[Outcome]
+) -> int:
+    """Load the model, then summarize every planned input; returns the exit code."""
     settings = load_settings()
     language = _resolve_language(args, settings)
     report = _read_machine()
     guard = hardware.gpu_guard_check(__version__)
-    record = _choose_model(args, settings)
+    record = _choose_model(args, settings, stop)
     model = _load_summarizer(args, settings, report, guard, record)
 
     _status(f"Model loaded. Processing {len(checked.plan)} file(s)...")
@@ -1047,15 +1180,17 @@ def _run(args: CliArgs) -> int:
     )
     _status()
 
+    summary_type = args.type or SUMMARY_TYPE_DETAILED
     options = RunOptions(summary_type, language, checked.replace, checked.fmt)
-    processing = _Processing(model, options)
+    processing = _Processing(model, options, stop, counts)
     started = time.monotonic()
     try:
         processing.run(checked.plan)
     finally:
         model.summarizer.close()
 
-    counts = processing.counts
+    if counts["stopped"]:
+        return _stopped(counts, len(checked.plan))
     _status(
         f"Done: {counts['written']} written · {counts['skipped']} skipped · "
         f"{counts['failed']} failed of {len(checked.plan)} in "

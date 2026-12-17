@@ -239,6 +239,7 @@ extend-ignore-names = [
 "tests/test_selftest.py" = ["S603"]  # 1 hit: run.py in a child interpreter
 "tests/test_native_crash.py" = ["S603"]  # 1 hit: _launch starts a child script it wrote with sys.executable
 "tests/acquisition_fakes.py" = ["S603"]  # 1 hit: run_child starts this file's child modes with sys.executable
+"tests/cli_support.py" = ["S603"]  # 1 hit: start_driver starts this file's child modes with sys.executable
 "scripts/eval/run.py" = [
     "S603",  # 3 hits: fixed tool argv lists, never a shell
     # 38 hits: bootstrap() must pin sys.path and app data before any first-party
