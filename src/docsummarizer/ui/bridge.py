@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import functools
 import re
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -28,12 +29,16 @@ from docsummarizer.acquisition import (
     DISK_HEADROOM_BYTES,
     LOADABLE_STATUSES,
     MAX_ATTEMPTS,
+    AcquisitionCancelledError,
+    AcquisitionError,
     DownloadInfo,
     DownloadState,
     TransferProgress,
     disk_need,
+    download,
     download_host,
     download_url,
+    downloadable_entry,
     file_status,
     idle_download_info,
     is_offline,
@@ -76,9 +81,6 @@ from docsummarizer.model_manager import (
     SummarizationCancelledError,
     SummaryPoint,
     SummaryProgress,
-    build_model_record,
-    download_model,
-    get_model_path,
     local_n_ctx,
     normalize_language,
     resolve_n_ctx,
@@ -93,7 +95,7 @@ from docsummarizer.settings import (
     load_settings,
     save_settings,
 )
-from docsummarizer.ui.workers import Worker
+from docsummarizer.ui.workers import DaemonWorker, Worker
 
 
 class SummaryEngine(ItemSummarizer, Protocol):
@@ -369,13 +371,42 @@ def _ignore_post(_post: object) -> None:
     """Drop a post: the work behind ``_run`` reports only through its result."""
 
 
-def _default_record() -> ModelRecord:
-    """The default model's record; it reads the file's header, so not on the GUI thread.
+def _list_folder(models_dir: Path) -> list[ModelRecord] | OSError:
+    """The models folder's records, or why it could not be read; not on the GUI thread."""
+    try:
+        return list_models(models_dir, CATALOG, chat_format=_chat_format())
+    except OSError as exc:  # the folder exists but cannot be read
+        return exc
 
-    Its entry comes from the catalog the bridge lists against, as the load gate checks it.
+
+def _with_progress(info: DownloadInfo, progress: TransferProgress) -> DownloadInfo:
+    """``info`` with ``progress``'s counts, rate, time left, attempt and retry wait."""
+    info["bytesDone"] = float(progress.bytes_done)
+    info["bytesTotal"] = float(progress.bytes_total)
+    info["rate"] = progress.rate
+    info["etaSeconds"] = -1.0 if progress.eta_seconds is None else progress.eta_seconds
+    info["attempt"] = progress.attempt
+    info["retryInSeconds"] = progress.retry_in_seconds
+    return info
+
+
+def _gb(size: int) -> str:
+    """A byte count as the copy shows it."""
+    return f"{size / 1e9:.1f} GB"
+
+
+@dataclass
+class _AcquisitionJob:
+    """The one acquisition job: its kind, the catalog model it is for, and its Cancel flag.
+
+    ``cancel`` is an event because the transfer polls it from its own helper
+    thread. ``worker`` holds the running worker, so its signals outlive the call.
     """
-    entry = next(entry for entry in CATALOG if entry.id == DEFAULT_MODEL_ID)
-    return build_model_record(get_model_path(), entry)
+
+    kind: Literal["download"]
+    entry: ModelConfig
+    cancel: threading.Event = field(default_factory=threading.Event)
+    worker: DaemonWorker | None = None
 
 
 class _LlamaRuntime(Protocol):
@@ -511,7 +542,6 @@ class ConsoleBridge(QObject):
     computeChanged: Signal = Signal()
 
     # One-shot events.
-    progress: Signal = Signal(float, str)
     # "QVariant" so the marshalled dict reaches QML as a property-accessible map.
     summaryReady: Signal = Signal(_QVARIANT)
     summaryError: Signal = Signal(str)
@@ -565,8 +595,14 @@ class ConsoleBridge(QObject):
         self._current_file: str = ""
         self._extracted_text: str = ""
         self._summary_type: str = SUMMARY_TYPE_DETAILED
-        self._download_pct: float = 0.0
-        self._downloading: bool = False
+        # The one acquisition job (download, import, hash) running, if any.
+        self._acq: _AcquisitionJob | None = None
+        # A transfer may be on the network: from its start until its worker returns.
+        self._network_active: bool = False
+        # A download or import finished this session.
+        self._acquisition_succeeded: bool = False
+        # The last acquisition job failed: its model's id, error kind and words.
+        self._job_failure: tuple[str, tuple[str, str]] | None = None
         # Whether the map's subject is a catalog model a download may fetch.
         self._downloadable: bool = False
         # Nothing is known until the start-up listing publishes the real state;
@@ -650,9 +686,6 @@ class ConsoleBridge(QObject):
         self._pool.start(worker)
 
     def _on_worker_failed(self, message: str) -> None:
-        if self._downloading:
-            self._downloading = False
-            self._set_download_state("failed", error=message)
         self._finish(f"Error: {message}", "error")
         self.summaryError.emit(message)
 
@@ -861,13 +894,13 @@ class ConsoleBridge(QObject):
         """Store the download map; the model state re-derives when its state moved.
 
         ``allowed`` is derived here: a download click would start now. The
-        subject is a catalog model a download may fetch, no download or hash
-        runs, downloads are not turned off, and the folder exists with the
+        subject is a catalog model a download may fetch, no acquisition job or
+        hash runs, downloads are not turned off, and the folder exists with the
         space. A summary or a load holding the slot does not block it.
         """
         info["allowed"] = (
             self._downloadable
-            and not self._downloading
+            and self._acq is None
             and info["state"] != "verifying"
             and not is_offline()
             and self._models_dir().is_dir()
@@ -880,12 +913,6 @@ class ConsoleBridge(QObject):
         self.downloadChanged.emit()
         if moved:
             self.modelReadyChanged.emit()
-
-    def _set_download_state(self, state: DownloadState, *, error: str = "") -> None:
-        info = self._download_info.copy()
-        info["state"] = state
-        info["error"] = error
-        self._set_download_info(info)
 
     def _get_summarizer(self) -> SummaryEngine | None:
         self._mutex.lock()
@@ -948,15 +975,7 @@ class ConsoleBridge(QObject):
 
     def checkModel(self) -> None:
         """List the models folder off the GUI thread, then load the saved model or say why not."""
-        models_dir = self._models_dir()
-
-        def listing() -> list[ModelRecord] | OSError:
-            try:
-                return list_models(models_dir, CATALOG, chat_format=_chat_format())
-            except OSError as exc:  # the folder exists but cannot be read
-                return exc
-
-        self._run(listing, self._on_listing)
+        self._run(functools.partial(_list_folder, self._models_dir()), self._on_listing)
 
     def _on_listing(self, listing: list[ModelRecord] | OSError) -> None:
         """Resolve the saved model: load it, or keep it missing with nothing substituted."""
@@ -988,9 +1007,11 @@ class ConsoleBridge(QObject):
     def _subject(self) -> _Subject:
         """The model the download map describes.
 
-        The resolved model, else the missing one, else the default; a missing
-        local path has no file to look at.
+        The running job's model, else the resolved one, else the missing one,
+        else the default; a missing local path has no file to look at.
         """
+        if self._acq is not None:
+            return self._entry_subject(self._acq.entry)
         if self._active is not None:
             record = self._active
             return _Subject(record.key, record.name, record.config, record.path, record.size_bytes)
@@ -998,15 +1019,21 @@ class ConsoleBridge(QObject):
             key, config = self._active_missing.key, self._active_missing.config
             if config is None:
                 return _Subject(key, Path(key).name, None, None, 0)
-            path = self._models_dir() / config.filename
-            return _Subject(key, config.name, config, path, config.size_bytes)
-        entry = next(entry for entry in CATALOG if entry.id == DEFAULT_MODEL_ID)
+            return self._entry_subject(config)
+        return self._entry_subject(next(entry for entry in CATALOG if entry.id == DEFAULT_MODEL_ID))
+
+    def _entry_subject(self, entry: ModelConfig) -> _Subject:
         path = self._models_dir() / entry.filename
         return _Subject(entry.id, entry.name, entry, path, entry.size_bytes)
 
     def _refresh_download_info(self) -> None:
-        """Publish the download map for the current subject, read from its files on disk."""
-        subject = self._subject()
+        """Publish the download map for the current subject; a running job publishes its own."""
+        if self._acq is None:
+            self._set_download_info(self._rest_info())
+
+    def _rest_info(self, subject: _Subject | None = None) -> DownloadInfo:
+        """The download map for ``subject`` (by default the current one), read from its files."""
+        subject = subject or self._subject()
         models_dir = self._models_dir()
         entry = subject.config
         info = self._download_info.copy()
@@ -1032,10 +1059,11 @@ class ConsoleBridge(QObject):
         info["diskNeeded"] = float(needed)
         info["diskFree"] = float(free)
         failed = info["state"] == "failed"
-        failure = self._failure or (self._gate_failure if failed else None)
+        failure = self._failure or self._job_failure_of(subject)
+        failure = failure or (self._gate_failure if failed else None)
         info["errorKind"], info["error"] = failure or ("", "")
         self._downloadable = entry is not None and not entry.retired
-        self._set_download_info(info)
+        return info
 
     def _at_rest_state(self, subject: _Subject, models_dir: Path) -> DownloadState:
         """The subject's state with no job running: its last failure, else its file's status.
@@ -1044,7 +1072,7 @@ class ConsoleBridge(QObject):
         anything calls it good or bad, so ``unchecked`` never reaches the
         screens. One the gate's hash could not finish reads as ``failed``.
         """
-        if self._failure is not None:
+        if self._failure is not None or self._job_failure_of(subject) is not None:
             return "failed"
         if subject.path is None:
             return "missing"
@@ -1052,6 +1080,12 @@ class ConsoleBridge(QObject):
         if status == "unchecked":
             return "verifying" if self._gate_failure is None else "failed"
         return status
+
+    def _job_failure_of(self, subject: _Subject) -> tuple[str, str] | None:
+        """How the last acquisition job for ``subject`` failed, if it did."""
+        if self._job_failure is None or self._job_failure[0] != subject.model_id:
+            return None
+        return self._job_failure[1]
 
     def fallback_candidate(self) -> str | None:
         """After a failed load: the model the unset rule picks, when it is another, present one."""
@@ -1288,11 +1322,7 @@ class ConsoleBridge(QObject):
             info = self._download_info.copy()
             info["state"] = "verifying"
             progress = post.progress or TransferProgress(0, int(info["bytesTotal"]), 0.0, None)
-            info["bytesDone"] = float(progress.bytes_done)
-            info["bytesTotal"] = float(progress.bytes_total)
-            info["rate"] = progress.rate
-            info["etaSeconds"] = -1.0 if progress.eta_seconds is None else progress.eta_seconds
-            self._set_download_info(info)
+            self._set_download_info(_with_progress(info, progress))
         else:
             self._set_load_phase(cast("LoadPhase", post))
 
@@ -1391,48 +1421,149 @@ class ConsoleBridge(QObject):
             self.load_error = error
             self.modelReadyChanged.emit()
 
-    @Slot()
-    def beginDownload(self) -> None:
-        """Download the model off-thread, reporting progress, then request its load."""
-        if self._downloading:
+    @Slot(str)
+    def beginDownload(self, model_id: str) -> None:
+        """Download, resume or retry ``model_id`` (``""`` = the subject) on a daemon job.
+
+        An id outside the catalog, or retired, is refused before any check and
+        changes nothing. One acquisition job runs at a time: a click while one
+        runs is ignored. A file already present is left to the load's check.
+        The finished file loads only when no model is loaded, loading or waiting.
+        """
+        entry = downloadable_entry(model_id or self._subject().model_id, CATALOG)
+        if entry is None:
             return
-        self._downloading = True
-        self._download_pct = 0.0
+        if self._acq is not None:
+            log_info(f"download {entry.id}: ignored, a {self._acq.kind} job is running")
+            return
+        models_dir = self._models_dir()
+        status = file_status(models_dir, entry, models_dir / entry.filename)
+        if status not in {"missing", "partial"}:
+            log_info(f"download {entry.id}: the file is {status}; nothing to download")
+            return
+        job = _AcquisitionJob("download", entry)
+        self._job_failure = None
         self._set_status("Downloading model…", "ok")
-        info = self._download_info.copy()
+
+        def work(
+            post: Callable[[object], None],
+        ) -> Path | AcquisitionError | AcquisitionCancelledError:
+            try:
+                return download(
+                    entry, models_dir, on_progress=post, should_cancel=job.cancel.is_set
+                )
+            except (AcquisitionError, AcquisitionCancelledError) as exc:
+                return exc
+
+        self._set_network_active(active=True)
+        self._start_acquisition(
+            job, work, functools.partial(self._on_download_done, entry), self._on_transfer_post
+        )
+
+    def _start_acquisition(
+        self,
+        job: _AcquisitionJob,
+        work: Callable[[Callable[[object], None]], _T],
+        on_done: Callable[[_T], None],
+        on_post: Callable[[object], None],
+    ) -> None:
+        """Run ``job``'s ``work`` on a daemon thread (inline when synchronous).
+
+        The job never holds the slot a load or a summary takes, and quitting
+        never waits for it. The map shows the job's model while it runs;
+        ``on_done`` runs here once the job no longer counts as running.
+        """
+        self._acq = job
+        info = self._rest_info()
         info["state"] = "downloading"
-        info["bytesDone"] = 0.0
-        info["error"] = ""
+        info["errorKind"] = info["error"] = ""
         self._set_download_info(info)
 
-        def on_progress(pct: float, message: str) -> None:
-            self._download_pct = pct
-            progress = self._download_info.copy()
-            progress["bytesDone"] = pct * progress["bytesTotal"] / 100
-            self._set_download_info(progress)
-            self.progress.emit(pct, message)
+        def finish(result: _T) -> None:
+            self._acq = None
+            on_done(result)
 
-        def work() -> tuple[Path, str | None]:
-            return download_model(progress_callback=on_progress)
+        def done(result: object) -> None:
+            finish(cast("_T", result))  # the signal carries work()'s own result
 
-        def acquired(record: ModelRecord) -> None:
-            self.request_load(record if record.present else None, "acquired")
+        def crashed(message: str) -> None:
+            self._acq = None
+            self._set_network_active(active=False)
+            self._set_status(f"Error: {message}", "error")
+            self._refresh_download_info()
 
-        def done(result: tuple[Path, str | None]) -> None:
-            _path, error = result
-            self._downloading = False
-            self._set_download_state("failed" if error else "imported", error=error or "")
-            if error:
-                self._set_status(error, "error")
-                self.toast.emit("Download failed")
-                return
+        if self._synchronous:
+            finish(work(on_post))
+            return
+        worker = DaemonWorker(work)
+        job.worker = worker
+        _ = worker.signals.post.connect(on_post)
+        _ = worker.signals.done.connect(done)
+        _ = worker.signals.failed.connect(crashed)
+        worker.start()
+
+    def _on_transfer_post(self, post: object) -> None:
+        """Show a transfer's progress: its counts, rate, attempt and retry wait."""
+        self._set_download_info(
+            _with_progress(self._download_info.copy(), cast("TransferProgress", post))
+        )
+
+    def _set_network_active(self, *, active: bool) -> None:
+        """Whether a transfer may be on the network: from its start until its worker returns."""
+        self._network_active = active
+
+    def _on_download_done(
+        self, entry: ModelConfig, result: Path | AcquisitionError | AcquisitionCancelledError
+    ) -> None:
+        """Say why the download stopped, or list the folder again and load what arrived."""
+        self._set_network_active(active=False)
+        if isinstance(result, AcquisitionCancelledError):
+            log_info(f"download {entry.id}: cancelled")
+            self._set_status("Download cancelled", "ok")
+            self._set_download_info(self._rest_info(self._entry_subject(entry)))
+        elif isinstance(result, AcquisitionError):
+            text = self._job_error_text(entry, result)
+            log_warning(f"download {entry.id}: failed ({result.kind})")
+            self._job_failure = (entry.id, (result.kind, text))
+            self._set_status(text, "error")
+            self.toast.emit("Download failed")
+            self._set_download_info(self._rest_info(self._entry_subject(entry)))
+        else:
+            self._acquisition_succeeded = True
             self._set_status("Model downloaded", "ok")
-            self.modelReadyChanged.emit()
-            nothing_loaded = self._get_summarizer() is None
-            if nothing_loaded and self._inflight is None and self._pending is None:
-                self._run(_default_record, acquired)
+            models_dir = self._models_dir()
+            self._run(
+                functools.partial(_list_folder, models_dir),
+                functools.partial(self._on_acquired, entry),
+            )
 
-        self._run(work, done)
+    def _job_error_text(self, entry: ModelConfig, error: AcquisitionError) -> str:
+        """The words ``error`` shows, with the host, folder and space it may name."""
+        models_dir = self._models_dir()
+        needed, free = disk_need(entry, models_dir) if models_dir.is_dir() else (0, 0)
+        return _error_text(
+            error.kind,
+            error.reason,
+            host=download_host(),
+            folder=str(models_dir),
+            needed=_gb(needed),
+            free=_gb(free),
+        )
+
+    def _on_acquired(self, entry: ModelConfig, listing: list[ModelRecord] | OSError) -> None:
+        """Publish the new file's state; load it when nothing is loaded, loading or waiting."""
+        if isinstance(listing, OSError):
+            self._on_listing(listing)
+            return
+        self._records = listing
+        record = next((row for row in listing if row.key == entry.id and row.present), None)
+        idle = self._loaded is None and self._inflight is None and self._pending is None
+        if record is None or not idle:
+            self._refresh_download_info()
+            return
+        self._active, self._active_missing = record, None
+        self._refresh_download_info()
+        self.request_load(record, "acquired")
 
     # -- document + summary ------------------------------------------------- #
     @Slot(str, result=str)

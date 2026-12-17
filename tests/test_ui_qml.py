@@ -90,7 +90,7 @@ def test_component_compiles_and_instantiates(engine: QQmlApplicationEngine, name
 
 @pytest.mark.usefixtures("qapp")
 def test_removed_bridge_members_absent() -> None:
-    """Fails if either Property is re-added or a QML file still reads it.
+    """Fails if a removed Property or the percent signal is re-added, or QML still uses it.
 
     The scan covers the app's screens and every QML file under ``scripts``.
     """
@@ -100,11 +100,11 @@ def test_removed_bridge_members_absent() -> None:
     assert meta.propertyCount() > 0
     assert files
     assert [name for name in _REMOVED_BRIDGE_MEMBERS if meta.indexOfProperty(name) != -1] == []
-    reads = [
+    assert meta.indexOfSignal("progress(double,QString)") == -1
+    uses = [
         f"{path.name}:{number}"
         for path in files
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
-        for name in _REMOVED_BRIDGE_MEMBERS
-        if f"bridge.{name}" in line
+        if "onProgress" in line or any(f"bridge.{name}" in line for name in _REMOVED_BRIDGE_MEMBERS)
     ]
-    assert reads == []
+    assert uses == []

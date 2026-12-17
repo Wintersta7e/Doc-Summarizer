@@ -9,32 +9,49 @@ kilobytes, so a verified, missing or retired file costs nothing to set up.
 from __future__ import annotations
 
 import errno
+import functools
 import json
 import logging
+import re
+import shutil
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from PySide6.QtCore import QCoreApplication
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QSignalSpy
 
 from docsummarizer import acquisition, native
-from docsummarizer.acquisition import DISK_HEADROOM_BYTES, ERROR_KINDS, read_sidecar
+from docsummarizer.acquisition import (
+    DISK_HEADROOM_BYTES,
+    ERROR_KINDS,
+    AcquisitionError,
+    TransferProgress,
+    file_status,
+    read_sidecar,
+)
 from docsummarizer.model_manager import DEFAULT_MODEL_ID
 from docsummarizer.settings import settings_path
 from docsummarizer.ui import bridge as bridge_mod
-from tests.acquisition_fakes import refuse_connections, snapshot
-from tests.acquisition_support import ModelsRoot, make_bridge, model_entry
+from tests.acquisition_fakes import FakeHub, count_connections, refuse_connections, snapshot
+from tests.acquisition_support import (
+    ModelsRoot,
+    default_twin,
+    make_bridge,
+    model_bytes,
+    model_entry,
+)
 from tests.gguf_writer import write_model_gguf
 from tests.test_load_entry import _Factory
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
     from types import ModuleType
 
-    from docsummarizer.acquisition import FileStatus, TransferProgress
+    from docsummarizer.acquisition import ErrorKind, FileStatus
     from docsummarizer.model_manager import ModelConfig
     from docsummarizer.ui.bridge import ConsoleBridge
     from tests.fake_llama import FakeLlamaPackage
@@ -44,10 +61,15 @@ pytestmark = pytest.mark.usefixtures("download_state_spy")
 
 _LOG = logging.getLogger(__name__)
 
+_SRC = Path(__file__).resolve().parents[1] / "src"
+
 # An async start-up gets this many event-loop spins of up to this long to load;
 # each spin ends early on the model state moving. A loaded host is slow.
 _SPINS = 65
 _SPIN_MS = 1000
+# An acquisition job gets this long to end, then this many rounds of the pool's work.
+_JOB_WAIT_S = 60.0
+_SETTLE_ROUNDS = 10
 
 # Captured at import, before the shared fixture swaps it for "no runtime".
 _REAL_CHAT_FORMAT = bridge_mod._chat_format
@@ -84,10 +106,10 @@ def _downloads(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     """Count calls to the bridge's download function; none may run at start-up."""
     calls: list[object] = []
 
-    def download(**kwargs: object) -> None:
-        calls.append(kwargs)
+    def download(*args: object, **kwargs: object) -> None:
+        calls.append((args, kwargs))
 
-    monkeypatch.setattr(bridge_mod, "download_model", download)
+    monkeypatch.setattr(bridge_mod, "download", download)
     return calls
 
 
@@ -566,3 +588,294 @@ def test_interrupted_gate_hash_writes_no_sidecar(
     assert (info["state"], info["errorKind"], _state(bridge)) == ("failed", "source", "failed")
     assert bridge.load_error is not None
     assert bridge.load_error[0] == "load-failed"
+
+
+def _settle(bridge: ConsoleBridge, done: Callable[[], bool]) -> None:
+    """Let the acquisition thread end, then run the pool and queued signals until ``done()``."""
+    job = bridge._acq
+    if job is not None and job.worker is not None:
+        job.worker.thread.join(_JOB_WAIT_S)
+        assert not job.worker.thread.is_alive()
+    for _ in range(_SETTLE_ROUNDS):
+        QCoreApplication.processEvents()
+        if done():
+            return
+        assert bridge._pool.waitForDone(_SPIN_MS * _SPINS)
+    pytest.fail(f"never done; download map {_info(bridge)}")
+
+
+def _end_job(bridge: ConsoleBridge) -> None:
+    """Cancel a job a failed test left running, so it never outlives the loopback hub."""
+    job = bridge._acq
+    if job is not None and job.worker is not None:
+        job.cancel.set()
+        job.worker.thread.join(_JOB_WAIT_S)
+
+
+def _stub_download(
+    monkeypatch: pytest.MonkeyPatch, step: Callable[[Callable[[TransferProgress], None]], Path]
+) -> list[str]:
+    """Replace the transfer with ``step(on_progress)``; return the id of every call."""
+    calls: list[str] = []
+
+    def download(
+        entry: ModelConfig,
+        _models_dir: Path,
+        *,
+        on_progress: Callable[[TransferProgress], None],
+        should_cancel: Callable[[], bool],
+    ) -> Path:
+        assert not should_cancel()
+        calls.append(entry.id)
+        return step(on_progress)
+
+    monkeypatch.setattr(bridge_mod, "download", download)
+    return calls
+
+
+# A transfer that ran out of attempts.
+_NETWORK_FAILURE = AcquisitionError("network")
+
+
+def _fail(error: Exception) -> Callable[[Callable[[TransferProgress], None]], Path]:
+    def step(_on_progress: Callable[[TransferProgress], None]) -> Path:
+        raise error
+
+    return step
+
+
+@pytest.mark.usefixtures("qapp")
+def test_begin_download_refuses_unknown_or_retired(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An id outside the catalog, or retired, opens nothing and changes nothing.
+
+    Mutation caught: the retired check dropped, so the transfer connects.
+    """
+    live = model_entry("new-model")
+    retired = model_entry("old-model", retired=True, seed=1)
+    models_root.use_catalog(live, retired)
+    monkeypatch.setenv("HF_ENDPOINT", _ENDPOINT)
+    connections = count_connections(monkeypatch)
+    bridge = make_bridge(_Factory())
+    before = _info(bridge)
+
+    for model_id in ("no-such-model", retired.id):
+        bridge.beginDownload(model_id)
+
+    _LOG.info("connections %s, map before %r after %r", connections, before, _info(bridge))
+    assert connections == []
+    assert _info(bridge) == before
+    assert bridge._acq is None
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("cause", ["offline", "disk"])
+def test_preflight_refusal_sets_failed(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, cause: str
+) -> None:
+    """A transfer refused before it connects says why, with the facts its words name."""
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    monkeypatch.setenv("HF_ENDPOINT", _ENDPOINT)
+    connections = count_connections(monkeypatch)
+    bridge = make_bridge(_Factory())
+    if cause == "offline":
+        monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    else:
+        usage = shutil.disk_usage(models_root.path)
+
+        def nearly_full(_path: object) -> object:
+            return usage._replace(free=1000)
+
+        monkeypatch.setattr(shutil, "disk_usage", nearly_full)
+
+    bridge.beginDownload("")
+
+    info = _info(bridge)
+    _LOG.info("cause %s: connections %s, map %r", cause, connections, info)
+    assert connections == []
+    assert (info["state"], info["errorKind"], info["allowed"]) == ("failed", cause, False)
+    assert _state(bridge) == "missing"
+    if cause == "disk":
+        needed = f"{(entry.size_bytes + DISK_HEADROOM_BYTES) / 1e9:.1f} GB"
+        assert info["error"] == bridge_mod._error_text("disk", needed=needed, free="0.0 GB")
+    else:
+        assert info["error"] == bridge_mod._error_text("offline")
+
+
+def _listed_and_ready(bridge: ConsoleBridge, entry: ModelConfig) -> bool:
+    """Listed again with ``entry``'s new file, and a model ready: nothing building or waiting."""
+    listed = any(row.key == entry.id and row.present for row in bridge._records)
+    return listed and _state(bridge) == "ready"
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("loaded", [False, True])
+def test_acquired_trigger(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, *, loaded: bool
+) -> None:
+    """A finished download loads only when no model is loaded, loading or waiting.
+
+    It runs on the acquisition worker against a loopback hub. Mutation caught:
+    the load requested on every success, building over the loaded model.
+    """
+    entry = model_entry("new-model")
+    twin = default_twin()
+    models_root.use_catalog(*((twin, entry) if loaded else (entry,)))
+    if loaded:
+        _ = models_root.write_verified(twin)
+    factory = _Factory()
+    bridge = make_bridge(factory, synchronous=False)
+    _settle(bridge, lambda: _state(bridge) == ("ready" if loaded else "missing"))
+    phases: list[str] = []
+    _ = bridge.modelReadyChanged.connect(lambda: phases.append(bridge.load_phase))
+
+    with FakeHub({f"{entry.repo_id}/{entry.filename}": model_bytes()}) as hub:
+        monkeypatch.setenv("HF_ENDPOINT", hub.url)
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv("all_proxy", raising=False)
+        try:
+            bridge.beginDownload(entry.id)
+            _settle(bridge, functools.partial(_listed_and_ready, bridge, entry))
+        finally:
+            _end_job(bridge)
+
+    distinct = [phase for i, phase in enumerate(phases) if i == 0 or phases[i - 1] != phase]
+    _LOG.info("loaded first %s: builds %d, phases %s", loaded, factory.builds, distinct)
+    assert file_status(models_root.path, entry, models_root.file(entry)) == "verified"
+    assert bridge._acq is None
+    if loaded:
+        assert (factory.builds, _loaded_key(bridge)) == (1, twin.id)
+        assert "building" not in distinct
+    else:
+        assert (factory.builds, _loaded_key(bridge)) == (1, entry.id)
+        assert _info(bridge)["state"] == "verified"
+        assert "building" in distinct
+        assert distinct[-1] == "idle"
+
+
+@pytest.mark.usefixtures("qapp")
+def test_one_acquisition_job_at_a_time(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A click while a job runs starts nothing, and the map does not offer one."""
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    bridge = make_bridge(_Factory())
+    offered: list[object] = []
+
+    def step(_on_progress: Callable[[TransferProgress], None]) -> Path:
+        offered.append(_info(bridge)["allowed"])
+        bridge.beginDownload("")
+        bridge.beginDownload(entry.id)
+        raise _NETWORK_FAILURE
+
+    calls = _stub_download(monkeypatch, step)
+
+    bridge.beginDownload("")
+
+    _LOG.info("transfers %s, offered while running %s", calls, offered)
+    assert calls == [entry.id]
+    assert offered == [False]
+
+
+def test_bridge_has_no_legacy_acquisition_calls() -> None:
+    """The bridge acquires only through the pinned transfer, never the old hub helpers."""
+    text = (_SRC / "docsummarizer" / "ui" / "bridge.py").read_text(encoding="utf-8")
+    names = (
+        "is_model_downloaded",
+        "download_model",
+        "get_model_path",
+        "get_models_directory",
+        "hf_hub_download",
+    )
+    found = {name: len(re.findall(rf"\b{name}\b", text)) for name in names}
+    _LOG.info("bridge.py: %d bytes, occurrences %s", len(text), found)
+    assert len(text) > 0
+    assert found == dict.fromkeys(names, 0)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_backoff_reaches_download_info(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retry's attempt and wait reach the map as they are; a failure resets them."""
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    bridge = make_bridge(_Factory())
+    seen: list[tuple[object, object]] = []
+
+    def step(on_progress: Callable[[TransferProgress], None]) -> Path:
+        size = entry.size_bytes
+        for wait in (4.0, None):
+            on_progress(TransferProgress(10, size, 0.0, None, attempt=2, retry_in_seconds=wait))
+            info = _info(bridge)
+            seen.append((info["attempt"], info["retryInSeconds"]))
+        raise _NETWORK_FAILURE
+
+    _ = _stub_download(monkeypatch, step)
+
+    bridge.beginDownload("")
+
+    info = _info(bridge)
+    _LOG.info("while running %s, after the failure %r", seen, info)
+    assert seen == [(2, 4.0), (2, None)]
+    assert (info["state"], info["attempt"], info["retryInSeconds"]) == ("failed", 1, None)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_connect_failures_publish_their_copy(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refused certificate or an unreachable host shows its own words, one transfer a click.
+
+    Mutation caught: the bridge retrying what the transfer already gave up on.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    bridge = make_bridge(_Factory())
+    host = acquisition.download_host()
+    shown: list[tuple[object, object, int]] = []
+    causes: tuple[tuple[ErrorKind, str], ...] = (
+        ("tls", "clock"),
+        ("tls", "unverified"),
+        ("unreachable", ""),
+    )
+    for kind, reason in causes:
+        calls = _stub_download(monkeypatch, _fail(AcquisitionError(kind, reason)))
+        bridge.beginDownload("")
+        info = _info(bridge)
+        shown.append((info["errorKind"], info["error"], len(calls)))
+        assert info["state"] == "failed"
+        assert info["error"] == bridge_mod._error_text(kind, reason, host=host)
+
+    _LOG.info("kind, copy, transfers per click: %s", shown)
+    assert [(kind, count) for kind, _text, count in shown] == [
+        ("tls", 1),
+        ("tls", 1),
+        ("unreachable", 1),
+    ]
+    assert shown[0][1] != shown[1][1]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_unexpected_job_error_frees_the_job(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transfer that breaks unexpectedly ends the job: the map is at rest, a click works."""
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    bridge = make_bridge(_Factory(), synchronous=False)
+    _settle(bridge, lambda: _info(bridge)["modelId"] == entry.id)
+    _ = _stub_download(monkeypatch, _fail(ValueError("broken")))
+
+    bridge.beginDownload("")
+    _settle(bridge, lambda: bridge._acq is None)
+
+    info = _info(bridge)
+    status = cast("str", bridge.property("statusText"))
+    _LOG.info("after the crash: status %r, map %r", status, info)
+    assert (info["state"], info["allowed"]) == ("missing", True)
+    assert bridge._network_active is False

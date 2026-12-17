@@ -202,13 +202,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 464 hits: a test's name states the behaviour it checks; a docstring that
+    # 463 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
     # 219 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 268 hits: white-box tests of module-private helpers and bridge state;
+    # 280 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -326,7 +326,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 335 hits: white-box tests of module-private helpers and bridge state; making
+# 347 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
@@ -519,6 +519,7 @@ pytest_add_cli_args = [
     "--deselect=tests/test_summarizer_factory.py::test_no_summarizer_construction_outside_factory",
     "--deselect=tests/test_summarizer_llama.py::test_one_llama_scan",
     "--deselect=tests/test_thread_defaults.py::test_no_halved_cpu_count_in_src",
+    "--deselect=tests/test_bridge_acquisition.py::test_bridge_has_no_legacy_acquisition_calls",
     "--ignore=tests/test_release_claims.py",
 ]
 

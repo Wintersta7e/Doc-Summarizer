@@ -274,23 +274,6 @@ def test_startup_still_reports_load_complete() -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_acquired_loads_only_when_nothing_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
-    def download(**_options: object) -> tuple[Path, str | None]:
-        return install_verified(), None
-
-    monkeypatch.setattr(bridge_mod, "download_model", download)
-    factory = _Factory()
-    bridge = _bridge(factory)
-
-    bridge.beginDownload()
-    assert factory.builds == 1
-    assert bridge.property("modelReady") is True
-
-    bridge.beginDownload()
-    assert factory.builds == 1
-
-
-@pytest.mark.usefixtures("qapp")
 def test_reload_frees_before_building() -> None:
     """Catches a reload that builds the new model while the old one still holds memory."""
     factory = _Factory()

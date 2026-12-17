@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import itertools
 import logging
-from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -18,7 +17,13 @@ from PySide6.QtCore import QByteArray
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlComponent, QQmlEngine
 
-from docsummarizer.acquisition import DOWNLOAD_STATES, DownloadInfo, idle_download_info
+from docsummarizer.acquisition import (
+    DOWNLOAD_STATES,
+    AcquisitionError,
+    DownloadInfo,
+    TransferProgress,
+    idle_download_info,
+)
 from docsummarizer.model_manager import DEFAULT_MODEL, DEFAULT_MODEL_ID
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.bridge import ConsoleBridge, LoadError, LoadPhase, model_state
@@ -27,8 +32,10 @@ from tests.test_load_entry import _Factory
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from docsummarizer.acquisition import DownloadState
+    from docsummarizer.model_manager import ModelConfig
 
 _LOG = logging.getLogger(__name__)
 
@@ -153,15 +160,22 @@ def test_bridge_publishes_model_state() -> None:
 
 
 def _download_stub(
-    bridge: ConsoleBridge, seen: list[DownloadInfo], error: str | None
-) -> Callable[..., tuple[Path, str | None]]:
-    def download(*, progress_callback: Callable[[float, str], None]) -> tuple[Path, str | None]:
+    bridge: ConsoleBridge, seen: list[DownloadInfo], error: AcquisitionError | None
+) -> Callable[..., Path]:
+    def download(
+        entry: ModelConfig,
+        _models_dir: Path,
+        *,
+        on_progress: Callable[[TransferProgress], None],
+        should_cancel: Callable[[], bool],
+    ) -> Path:
+        assert not should_cancel()
         seen.append(_info(bridge))
-        progress_callback(50.0, "half")
+        on_progress(TransferProgress(entry.size_bytes // 2, entry.size_bytes, 1.0, 2.0))
         seen.append(_info(bridge))
         if error is not None:
-            return Path(), error
-        return install_verified(), None
+            raise error
+        return install_verified()
 
     return download
 
@@ -199,28 +213,30 @@ def test_download_info_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     assert info["bytesTotal"] == twin.size_bytes
     assert info["allowed"] is True
 
+    failed_seen: list[DownloadInfo] = []
+    monkeypatch.setattr(
+        bridge_mod, "download", _download_stub(bridge, failed_seen, AcquisitionError("network"))
+    )
+    bridge.beginDownload("")
+    failed = _info(bridge)
+    assert (failed["state"], failed["errorKind"], failed["allowed"]) == ("failed", "network", True)
+    assert failed["error"] == bridge_mod._error_text("network")
+
     building: list[bool] = []
     factory.during_build = lambda: building.append(_info(bridge)["allowed"])
     seen: list[DownloadInfo] = []
-    monkeypatch.setattr(bridge_mod, "download_model", _download_stub(bridge, seen, None))
-    bridge.beginDownload()
-    assert [(i["state"], i["bytesDone"], i["allowed"]) for i in seen] == [
-        ("downloading", 0.0, False),
-        ("downloading", twin.size_bytes / 2, False),
+    monkeypatch.setattr(bridge_mod, "download", _download_stub(bridge, seen, None))
+    bridge.beginDownload("")
+    half = float(twin.size_bytes // 2)
+    assert [(i["state"], i["bytesDone"], i["allowed"], i["error"]) for i in seen] == [
+        ("downloading", 0.0, False, ""),
+        ("downloading", half, False, ""),
     ]
     # A load holds the slot, not a download: the download stays on offer.
     assert building == [True]
     done = _info(bridge)
     # The load that follows publishes the file's gate verdict.
     assert (done["state"], done["allowed"], done["error"]) == ("verified", True, "")
-
-    failed_seen: list[DownloadInfo] = []
-    monkeypatch.setattr(
-        bridge_mod, "download_model", _download_stub(bridge, failed_seen, "disk full")
-    )
-    bridge.beginDownload()
-    failed = _info(bridge)
-    assert (failed["state"], failed["error"], failed["allowed"]) == ("failed", "disk full", True)
 
 
 @pytest.mark.usefixtures("qapp")

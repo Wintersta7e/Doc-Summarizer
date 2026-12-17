@@ -55,13 +55,6 @@ Item {
         }
     }
 
-    Connections {
-        target: screen.bridge
-        function onProgress(pct, msg) {
-            screen.statusLine = msg;
-        }
-    }
-
     // Full-bleed dimming scrim. Swallows clicks so the console behind stays
     // inert while the overlay is up.
     Rectangle {
@@ -195,7 +188,7 @@ Item {
                 onClicked: {
                     if (!screen.started) {
                         screen.started = true;
-                        screen.bridge.beginDownload();
+                        screen.bridge.beginDownload("");
                     } else if (screen.pct >= 100) {
                         screen.enter();
                     }
