@@ -858,12 +858,12 @@ def _id_items(bound: int) -> dict[str, object]:
     return {"type": "array", "maxItems": bound, "items": {"type": "integer"}}
 
 
-def _consolidation_schema(summary_type: str, points: int) -> dict[str, object]:
+def _consolidation_schema(summary_type: str, points: int, conclusion_max: int) -> dict[str, object]:
     """A consolidation's ``response_format`` schema: every key required, arrays bounded.
 
     Detailed: a lead and at most ``points`` ids. Structured: at most
     ``SECTION_POINT_MAX`` ids per quoted section and 1 to ``CONCLUSIONS_MAX``
-    conclusions.
+    conclusions, each at most ``conclusion_max`` characters.
     """
     if summary_type == SUMMARY_TYPE_DETAILED:
         properties: dict[str, object] = {"lead": {"type": "string"}, "select": _id_items(points)}
@@ -873,7 +873,7 @@ def _consolidation_schema(summary_type: str, points: int) -> dict[str, object]:
         "type": "array",
         "minItems": 1,
         "maxItems": CONCLUSIONS_MAX,
-        "items": {"type": "string"},
+        "items": _string(conclusion_max),
     }
     properties = {
         "sections": {"type": "object", "properties": sections, "required": list(sections)},
@@ -2518,7 +2518,12 @@ class Summarizer:
         else:
             instruction = _fill_counts(_STRUCTURED_CONSOLIDATION_INSTRUCTION, n)
         prompt = f"{instruction}\n\nPoints:\n{_render_pool(pool)}"
-        schema = _consolidation_schema(summary_type, n)
+        # The conclusions are written from the points, so with no language
+        # named their script is the points' script, not the document's (nor
+        # the rendering's Latin section labels).
+        points_text = " ".join(entry.point.text for entry in pool.entries)
+        conclusion_max = _field_caps(req.language, points_text).conclusion
+        schema = _consolidation_schema(summary_type, n, conclusion_max)
         answer = self._chat_json(req, step, prompt, summary_type, schema)
         result: StructuredSummary | None = None
         if isinstance(answer, _Unusable):

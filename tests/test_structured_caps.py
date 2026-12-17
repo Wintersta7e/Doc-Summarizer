@@ -20,10 +20,13 @@ from docsummarizer.model_manager import (
 )
 from docsummarizer.provenance import locate_quote
 from tests.pipeline_fakes import (
+    DETAILED_CT_REPLY,
     DETAILED_REPLY,
+    STRUCTURED_CT_REPLY,
     STRUCTURED_REPLY,
     ScriptLLM,
     answer,
+    consolidate,
     document,
     long_document,
     make_summarizer,
@@ -176,3 +179,62 @@ def test_a_capped_answer_parses_and_its_quote_prefix_still_links() -> None:
     span = locate_quote(_LONG_SENTENCE[: LATIN[1]], text)
     assert span is not None
     assert text[span.start : span.end] == _LONG_SENTENCE
+
+
+# A map answer written in CJK, quoting the CJK document's first sentence.
+_CJK_REPLY = json.dumps(
+    {
+        "sections": {
+            "PURPOSE": [{"text": "它记录磨坊的工作。", "quote": _cjk_document(1)}],
+            "METHOD": [{"text": "它每天清点麻袋。", "quote": _cjk_document(1)}],
+            "RESULTS": [{"text": "磨坊磨了大麦。", "quote": _cjk_document(1)}],
+            "CONCLUSIONS": [{"text": "磨坊很忙。"}],
+        }
+    }
+)
+
+
+def _consolidation_caps(text: str, map_reply: str, language: str = "auto") -> set[object]:
+    """The conclusion ``maxLength`` of every consolidation call of one Structured run."""
+    llm = ScriptLLM(consolidate(map_reply, STRUCTURED_CT_REPLY))
+    _ = make_summarizer(llm, 4096).summarize_structured(
+        text, SUMMARY_TYPE_STRUCTURED, language=language
+    )
+    schemas = [_schema(call) for call in llm.calls if "response_format" in call.kwargs]
+    found = {
+        cast("dict[str, object]", _props(schema)["conclusions"]["items"]).get("maxLength")
+        for schema in schemas
+        if "conclusions" in _props(schema)
+    }
+    assert found, "no consolidation ran"
+    return found
+
+
+def test_consolidation_conclusions_are_capped_by_script(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A consolidation writes its conclusions itself: they carry the conclusion cap too.
+
+    They follow the named language's script, or with none the script of the
+    points they are written from. Mutation caught: an uncapped conclusion
+    string, a cap from the wrong script, or, when no language is named, a
+    script read from the document or from the pool's Latin section labels
+    instead of the points' own text.
+    """
+    latin, cjk = long_document(), _cjk_document(400)
+    assert _consolidation_caps(latin, STRUCTURED_REPLY) == {LATIN[2]}
+    assert _consolidation_caps(cjk, _CJK_REPLY) == {CJK[2]}
+    assert _consolidation_caps(latin, STRUCTURED_REPLY, "Chinese") == {CJK[2]}
+    assert _consolidation_caps(cjk, _CJK_REPLY, "English") == {LATIN[2]}
+    monkeypatch.setattr(language_module, "detect_language", _undetected)
+    assert _consolidation_caps(cjk, _CJK_REPLY) == {CJK[2]}
+    # An undetected CJK document answered in another script: the points decide.
+    assert _consolidation_caps(cjk, STRUCTURED_REPLY) == {LATIN[2]}
+
+
+def test_a_detailed_consolidation_lead_stays_unbounded() -> None:
+    """Only Structured strings are capped; a Detailed consolidation's lead is not."""
+    llm = ScriptLLM(consolidate(DETAILED_REPLY, DETAILED_CT_REPLY))
+    _ = make_summarizer(llm, 4096).summarize_structured(long_document(), SUMMARY_TYPE_DETAILED)
+    schemas = [_schema(call) for call in llm.calls if "response_format" in call.kwargs]
+    leads = [schema for schema in schemas if "select" in _props(schema)]
+    assert leads, "no consolidation ran"
+    assert all("maxLength" not in json.dumps(schema) for schema in leads)
