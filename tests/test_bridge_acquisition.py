@@ -12,11 +12,12 @@ import errno
 import functools
 import json
 import logging
+import os
 import re
 import shutil
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -984,3 +985,454 @@ def test_unexpected_job_error_frees_the_job(
     _LOG.info("after the crash: status %r, map %r", status, info)
     assert (info["state"], info["allowed"]) == ("missing", True)
     assert bridge._network_active is False
+
+
+# -- Verify and Repair ------------------------------------------------------- #
+
+
+@dataclass
+class _FileOps:
+    """Each ``run_model_file_op`` call (its file) and each move with whether the slot was held."""
+
+    log: list[tuple[str, object]] = field(default_factory=list)
+    answers: list[bool] = field(default_factory=list)
+
+
+def _spy_file_ops(monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge) -> _FileOps:
+    """Record Repair's file operations; a move made with the slot free went around them."""
+    ops = _FileOps()
+    real_op = bridge.run_model_file_op
+
+    def run_model_file_op(
+        path: Path,
+        op: Callable[[], object],
+        *,
+        on_done: Callable[[object], None] | None = None,
+    ) -> bool:
+        ops.log.append(("file_op", path.name))
+        ran = real_op(path, op, on_done=on_done)
+        ops.answers.append(ran)
+        return ran
+
+    def mover(name: str, real: Callable[..., object]) -> Callable[..., object]:
+        def move(*args: object, **kwargs: object) -> object:
+            ops.log.append((name, bridge.property("busy")))
+            return real(*args, **kwargs)
+
+        return move
+
+    monkeypatch.setattr(bridge, "run_model_file_op", run_model_file_op)
+    monkeypatch.setattr(
+        bridge_mod, "adopt_interrupted", mover("adopt_interrupted", acquisition.adopt_interrupted)
+    )
+    monkeypatch.setattr(bridge_mod, "swap_in", mover("swap_in", acquisition.swap_in))
+    return ops
+
+
+def _moves(ops: _FileOps) -> list[str]:
+    return [name for name, _ in ops.log if name != "file_op"]
+
+
+def _corrupt(path: Path) -> bytes:
+    """Overwrite the model at ``path`` with as many other bytes; return them."""
+    data = bytes(byte ^ 0xFF for byte in model_bytes())
+    _ = path.write_bytes(data)
+    return data
+
+
+def _hub_for(entry: ModelConfig) -> FakeHub:
+    return FakeHub({f"{entry.repo_id}/{entry.filename}": model_bytes()})
+
+
+# What a refused file op may change in the map; every other key stays as before the click.
+_REFUSAL_KEYS = ("state", "errorKind", "error")
+
+
+def _check_busy_refusal(before: dict[str, object], after: dict[str, object]) -> None:
+    assert (after["state"], after["errorKind"]) == ("failed", "busy")
+    assert after["error"] == bridge_mod._error_text("busy")
+    kept = {key: value for key, value in before.items() if key not in _REFUSAL_KEYS}
+    assert {key: value for key, value in after.items() if key not in _REFUSAL_KEYS} == kept
+
+
+@pytest.mark.usefixtures("qapp")
+def test_file_op_refused_for_pending_target(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Repair whose file is about to load says so, changes nothing else and frees the job.
+
+    Fails if a refused file op is treated as running — the panel then shows
+    ``downloading`` with no job and Repair stays disabled.
+    """
+    entry = model_entry("new-model")
+    other = model_entry("other-model", seed=1)
+    models_root.use_catalog(entry, other)
+    monkeypatch.setenv("HF_ENDPOINT", _ENDPOINT)
+    dest = models_root.write_damaged(entry)
+    _ = models_root.write_verified(other)
+    _write_settings({"active_model": entry.id})
+    factory = _Factory()
+    bridge = make_bridge(factory)  # the damaged file is the active model; its load failed
+    connections = count_connections(monkeypatch)
+    ops = _spy_file_ops(monkeypatch, bridge)
+    target = bridge._active
+    assert target is not None
+    clicks: list[tuple[dict[str, object], dict[str, object], object]] = []
+
+    def click() -> None:
+        before = _info(bridge)
+        bridge.beginDownload(entry.id)
+        clicks.append((before, _info(bridge), bridge._acq))
+
+    # Step 1: another model's build holds the slot, the damaged file waits for it.
+    def hold() -> None:
+        bridge.request_load(target, "switch")
+        click()
+
+    factory.during_build = hold
+    bridge.request_load(next(row for row in bridge._records if row.key == other.id), "switch")
+    factory.during_build = lambda: None
+    first_moves = _moves(ops)
+
+    # Step 3: the part verified while a summary held the slot and the file was asked for.
+    def fetched(_on_progress: Callable[[TransferProgress], None]) -> Path:
+        part = models_root.write_partial(entry, entry.size_bytes)
+        bridge._set_busy(busy=True)
+        bridge.request_load(target, "switch")
+        return part
+
+    _ = _stub_download(monkeypatch, fetched)
+    status_before = file_status(models_root.path, entry, dest)
+    click()
+    status_after = file_status(models_root.path, entry, dest)
+    second_moves = _moves(ops)
+    bridge._finish("Summary complete")  # the slot frees; the waiting load is refused by the gate
+
+    # The next click swaps the complete part in: no request, then the load.
+    monkeypatch.setattr(bridge_mod, "download", acquisition.download)
+    bridge.beginDownload(entry.id)
+
+    for before, after, job in clicks:
+        _LOG.info("map before %r, after %r, job %r", before, after, job)
+    _LOG.info("file ops %s, answers %s", ops.log, ops.answers)
+    assert [job for _, _, job in clicks] == [None, None]
+    for before, after, _job in clicks:
+        _check_busy_refusal(before, after)
+    assert first_moves == []
+    assert second_moves == ["adopt_interrupted"]
+    # A move nested in another answers first: step 3's answer precedes step 1's.
+    assert ops.answers == [False, False, True, True, True]
+    assert status_before == status_after == "damaged"
+    assert partial_path(entry, models_root.path).exists() is False  # swapped in at last
+    assert _moves(ops)[-1] == "swap_in"
+    assert connections == []
+    assert (_info(bridge)["state"], _loaded_key(bridge)) == ("verified", entry.id)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_verify_is_network_free(models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify hashes the loaded model's file with no connection and no rebuild.
+
+    A good file toasts once; a damaged one says so and the model stays
+    loaded; one the disk cannot read fails with that reason. Mutation caught:
+    a Verify that reloads, or that reads the stored record instead of hashing.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    path = models_root.write_verified(entry)
+    factory = _Factory()
+    bridge = make_bridge(factory)
+    connections = count_connections(monkeypatch)
+    toasts: list[str] = []
+    _ = bridge.toast.connect(toasts.append)
+    seen = _availability(bridge)
+
+    bridge.verifyModel()
+    good = (_info(bridge)["state"], len(toasts))
+    _ = _corrupt(path)
+    bridge.verifyModel()
+    bad = (_info(bridge)["state"], _state(bridge), len(toasts))
+
+    def unreadable(*_args: object, **_kwargs: object) -> str:
+        raise OSError(errno.EIO, "read failed")
+
+    monkeypatch.setattr(acquisition, "_hash_file", unreadable)
+    _ = path.write_bytes(model_bytes())
+    bridge.verifyModel()
+
+    info = _info(bridge)
+    _LOG.info("good %s, damaged %s, unreadable %r, published %s", good, bad, info, seen)
+    assert good == ("verified", 1)
+    assert ("verifying", False) in seen
+    assert bad == ("damaged", "ready", 1)
+    assert (info["state"], info["errorKind"]) == ("failed", "source")
+    assert (factory.builds, connections) == (1, [])
+    assert bridge._acq is None
+
+
+@pytest.mark.usefixtures("qapp")
+def test_verify_skips_a_local_model(models_root: ModelsRoot) -> None:
+    """A model with no published hash has nothing to verify against: the click changes nothing."""
+    _local(models_root, default_twin())
+    bridge = make_bridge(_Factory())
+    before = _info(bridge)
+
+    bridge.verifyModel()
+
+    assert _info(bridge) == before
+    assert bridge._acq is None
+
+
+@pytest.mark.usefixtures("qapp")
+def test_cancel_download_stops_only_a_transfer(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancel never stops a Verify or a Repair's file move; Repair's transfer stops like a download.
+
+    Mutation caught: ``cancelDownload`` setting the flag of whatever job runs.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    path = models_root.write_damaged(entry, smaller=False)
+    old = path.read_bytes()
+    bridge = make_bridge(_Factory())
+    flags: list[tuple[str, bool]] = []
+
+    def cancel_during(name: str, real: Callable[..., object]) -> Callable[..., object]:
+        def call(*args: object, **kwargs: object) -> object:
+            bridge.cancelDownload()
+            bridge.verifyModel()  # one job at a time: ignored
+            job = bridge._acq
+            assert job is not None
+            flags.append((name, job.cancel.is_set()))
+            return real(*args, **kwargs)
+
+        return call
+
+    for name, real in (
+        ("verify", acquisition.verify),
+        ("adopt_interrupted", acquisition.adopt_interrupted),
+        ("swap_in", acquisition.swap_in),
+    ):
+        monkeypatch.setattr(bridge_mod, name, cancel_during(name, real))
+
+    def download(
+        _entry: ModelConfig,
+        _models_dir: Path,
+        *,
+        on_progress: Callable[[TransferProgress], None],
+        should_cancel: Callable[[], bool],
+    ) -> Path:
+        del on_progress
+        first = all(name != "download" for name, _ in flags)
+        if first:
+            bridge.cancelDownload()
+        flags.append(("download", should_cancel()))
+        if first:
+            raise acquisition.AcquisitionCancelledError
+        return models_root.write_partial(entry, entry.size_bytes)
+
+    monkeypatch.setattr(bridge_mod, "download", download)
+
+    bridge.verifyModel()
+    bridge.beginDownload(entry.id)
+    cancelled = (_info(bridge)["state"], path.read_bytes() == old)
+    bridge.beginDownload(entry.id)
+
+    _LOG.info("cancel flags %s, after the cancelled transfer %s", flags, cancelled)
+    assert flags == [
+        ("verify", False),
+        ("adopt_interrupted", False),
+        ("download", True),
+        ("adopt_interrupted", False),
+        ("download", False),
+        ("swap_in", False),
+    ]
+    assert cancelled == ("damaged", True)
+    assert path.read_bytes() == model_bytes()
+    assert (_info(bridge)["state"], bridge._acq) == ("verified", None)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_repair_keeps_old_file(models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repair leaves the damaged file byte for byte until the fresh copy verifies, then loads it.
+
+    Mutation caught: a Repair that writes the fresh bytes over the old file.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    path = models_root.write_verified(entry)
+    old = _corrupt(path)
+    factory = _Factory()
+    bridge = make_bridge(factory)  # the gate hashes the changed file: damaged, nothing built
+    connections = count_connections(monkeypatch)
+    bridge.verifyModel()
+    verified = (_info(bridge)["state"], list(connections))
+    seen: list[tuple[str, bool]] = []
+
+    def record() -> None:
+        seen.append((cast("str", _info(bridge)["state"]), path.read_bytes() == old))
+
+    _ = bridge.downloadChanged.connect(record)
+
+    with _hub_for(entry) as hub:
+        _use_hub(monkeypatch, hub)
+        bridge.beginDownload(entry.id)
+
+    during = [intact for state, intact in seen if state == "downloading"]
+    requests = len(hub.requests)
+    _LOG.info("verify %s; old file intact per event %s; %d requests", verified, seen, requests)
+    assert verified == ("damaged", [])
+    assert during
+    assert all(during)
+    assert path.read_bytes() == model_bytes()
+    assert requests == 1
+    assert (_info(bridge)["state"], _loaded_key(bridge), factory.builds) == (
+        "verified",
+        entry.id,
+        1,
+    )
+
+
+@pytest.mark.usefixtures("qapp")
+def test_repair_keeps_old_file_while_loaded(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A model running from the damaged file runs on through the transfer; the swap stops it once.
+
+    Mutation caught: the swap made outside the load entry point — no Stop,
+    or the old model still alive when the new one builds.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    path = models_root.write_verified(entry)
+    factory = _Factory()
+    bridge = make_bridge(factory)
+    old = _corrupt(path)
+    bridge.verifyModel()
+    stops: list[str] = []
+    real_cancel = bridge.cancelSummarize
+
+    def cancel() -> None:
+        stops.append(cast("str", _info(bridge)["state"]))
+        real_cancel()
+
+    monkeypatch.setattr(bridge, "cancelSummarize", cancel)
+    doc = tmp_path / "d.txt"
+    _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
+    bridge.loadDocument(str(doc))
+    model = factory.models[0]
+    at_return: list[tuple[bool, object]] = []
+
+    def during_call() -> None:
+        bridge.beginDownload(entry.id)
+        job = bridge._acq
+        at_return.append((path.read_bytes() == old, None if job is None else job.kind))
+
+    model.during_call = during_call
+
+    with _hub_for(entry) as hub:
+        _use_hub(monkeypatch, hub)
+        bridge.summarize()
+
+    _LOG.info(
+        "stops %s, at return %s, builds %d, live at build %s",
+        stops,
+        at_return,
+        factory.builds,
+        factory.live_at_build,
+    )
+    assert at_return == [(True, "repair")]  # the swap waits for the running call
+    assert stops == ["downloading"]
+    assert (factory.builds, max(factory.live_at_build)) == (2, 0)
+    assert (model.closed, model.closed_in_call) == (True, False)
+    assert path.read_bytes() == model_bytes()
+    assert (_info(bridge)["state"], _loaded_key(bridge)) == ("verified", entry.id)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_repair_keeps_old_file_when_held(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refused swap keeps the fresh part; the next Repair swaps it in with no connection."""
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    path = models_root.write_damaged(entry, smaller=False)
+    old = path.read_bytes()
+    bridge = make_bridge(_Factory())
+    part = partial_path(entry, models_root.path)
+    real_replace = os.replace
+
+    def held(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(src) == part:
+            raise PermissionError(errno.EACCES, "held open")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", held)
+    with _hub_for(entry) as hub:
+        _use_hub(monkeypatch, hub)
+        bridge.beginDownload(entry.id)
+    info = _info(bridge)
+    refused = (info["state"], info["errorKind"], part.stat().st_size, path.read_bytes() == old)
+    monkeypatch.setattr(os, "replace", real_replace)
+    connections = count_connections(monkeypatch)
+
+    bridge.beginDownload(entry.id)
+
+    _LOG.info("refused %s (%r), then connections %s", refused, info["error"], connections)
+    assert refused == ("failed", "in_use", entry.size_bytes, True)
+    assert info["error"] == bridge_mod._error_text("in_use")
+    assert connections == []
+    assert path.read_bytes() == model_bytes()
+    assert not part.exists()
+    assert _info(bridge)["state"] == "verified"
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("smaller", [True, False])
+def test_repair_moves_smaller_file_through_file_op(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, *, smaller: bool
+) -> None:
+    """Both of Repair's moves go through the load entry point, holding the slot.
+
+    The app's own interrupted download moves back into the part and resumes,
+    so no swap follows; a full-size damaged file is fetched beside and
+    swapped in. Mutation caught: a move made outside ``run_model_file_op``.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    path = models_root.file(entry)
+    if smaller:  # the app's own download, cut short after it was placed
+        _ = models_root.write_partial(entry, entry.size_bytes)
+        _ = acquisition.swap_in(entry, models_root.path)
+        _ = path.write_bytes(model_bytes()[:_PART])
+    else:
+        _ = models_root.write_damaged(entry, smaller=False)
+    factory = _Factory()
+    bridge = make_bridge(factory)
+    ops = _spy_file_ops(monkeypatch, bridge)
+
+    with _hub_for(entry) as hub:
+        _use_hub(monkeypatch, hub)
+        bridge.beginDownload(entry.id)
+
+    ranges = [headers.get("range") for _path, headers in hub.requests]
+    _LOG.info("smaller %s: file ops %s, ranges %s", smaller, ops.log, ranges)
+    if smaller:
+        assert ops.log == [("file_op", path.name), ("adopt_interrupted", True)]
+        assert ranges == [f"bytes={_PART}-"]
+    else:
+        assert ops.log == [
+            ("file_op", path.name),
+            ("adopt_interrupted", True),
+            ("file_op", path.name),
+            ("swap_in", True),
+        ]
+        assert ranges == [None]
+    assert ops.answers == [True] * len(ops.answers)
+    assert path.read_bytes() == model_bytes()
+    assert (_info(bridge)["state"], _loaded_key(bridge), factory.builds) == (
+        "verified",
+        entry.id,
+        1,
+    )

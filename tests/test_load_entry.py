@@ -28,6 +28,7 @@ from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.model_manager import DEFAULT_MODEL, ModelRecord, build_model_record
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.bridge import ConsoleBridge, LoadError
+from tests.acquisition_fakes import count_connections
 from tests.acquisition_support import default_twin, install_verified
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
 from tests.gguf_writer import write_model_gguf
@@ -512,6 +513,29 @@ def test_file_op_on_loaded_file_waits_for_a_running_call(tmp_path: Path) -> None
 
     assert seen == ["stop=True closed=False", "op"]
     assert model.closed_in_call is False
+
+
+@pytest.mark.usefixtures("qapp")
+def test_repair_journey_builds_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start-up, Verify, then the model check again: one build and no connection.
+
+    The unfixed journey builds 3: the start-up check, the download's success
+    and the panel's own check each loaded the model.
+    """
+    connections = count_connections(monkeypatch)
+    factory = _Factory()
+    _ = install_verified()
+    bridge = _bridge(factory)
+
+    bridge.checkModel()
+    bridge.verifyModel()
+    bridge.checkModel()
+
+    info = cast("dict[str, object]", bridge.property("downloadInfo"))
+    _LOG.info("builds %d, connections %s, state %s", factory.builds, connections, info["state"])
+    assert (factory.builds, connections) == (1, [])
+    assert info["state"] == "verified"
+    assert bridge.property("modelReady") is True
 
 
 @pytest.mark.usefixtures("qapp")
