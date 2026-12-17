@@ -8,6 +8,7 @@ milliseconds. ``models_root`` points the bridge's catalog at them.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import hashlib
@@ -18,6 +19,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
+import shiboken6
+from PySide6.QtCore import QEventLoop, QTimer, QUrl
+from PySide6.QtQuick import QQuickItem, QQuickView, QQuickWindow
 
 from docsummarizer import acquisition, hardware
 from docsummarizer.model_files import resolve_models_dir
@@ -28,7 +32,7 @@ from tests.acquisition_fakes import entry_for, payload
 from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator, Iterator
 
     from docsummarizer.model_manager import ModelConfig
 
@@ -200,3 +204,53 @@ def download_state_spy(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
     yield seen
     _LOG.info("download states published: %s", sorted(set(seen)))
     assert set(seen) <= set(acquisition.DOWNLOAD_STATES), seen
+
+
+_QML_DIR = Path(__file__).resolve().parents[1] / "src" / "docsummarizer" / "ui" / "qml"
+# The smallest window every screen must fit or scroll in.
+SMALL_WINDOW = (1000, 520)
+# How long a freshly shown view runs before a test reads it.
+_SETTLE_MS = 50
+
+
+@contextlib.contextmanager
+def screen_view(bridge: ConsoleBridge, qml: str) -> Generator[QQuickView, None, None]:
+    """``qml``, one file of the app's QML module, alone around ``bridge`` in the smallest window.
+
+    Yields:
+        The shown view.
+    """
+    view = QQuickView()
+    try:
+        view.engine().addImportPath(str(_QML_DIR))
+        view.setInitialProperties({"bridge": bridge})
+        view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+        view.resize(*SMALL_WINDOW)
+        view.setSource(QUrl.fromLocalFile(str(_QML_DIR / "App" / qml)))
+        assert view.status() == QQuickView.Status.Ready, view.errors()
+        view.show()
+        loop = QEventLoop()
+        QTimer.singleShot(_SETTLE_MS, loop.quit)
+        _ = loop.exec()
+        yield view
+    finally:
+        _ = view.close()
+        shiboken6.delete(view)
+
+
+def items_of(window: QQuickWindow, root: QQuickItem | None = None) -> Iterator[QQuickItem]:
+    """Every item under ``root`` (default: the window's content), shown or not."""
+    stack = [root or window.contentItem()]
+    while stack:
+        item = stack.pop()
+        yield item
+        stack.extend(item.childItems())
+
+
+def shown_texts(window: QQuickWindow, root: QQuickItem | None = None) -> list[str]:
+    """Every text on show under ``root``, labels and fields alike."""
+    return [
+        cast("str", item.property("text"))
+        for item in items_of(window, root)
+        if item.isVisible() and (item.inherits("QQuickText") or item.inherits("QQuickTextInput"))
+    ]

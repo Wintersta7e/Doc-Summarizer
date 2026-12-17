@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls.Basic
+import QtQuick.Dialogs
 import App
 
 // Config view, one column: model core status, summary language, performance
@@ -15,10 +16,66 @@ Item {
 
     // The ConsoleBridge, passed down from Main.qml.
     required property var bridge
-    // The model file is on disk and checked: verified, or imported as is.
-    readonly property bool modelOnDisk: screen.bridge.downloadInfo.state === "verified" || screen.bridge.downloadInfo.state === "imported"
+    readonly property var modelInfo: screen.bridge.downloadInfo
+    // The one control the model file's status allows: Verify, Repair, Resume or none.
+    // A Verify or copy that found no verdict ("source") offers Verify again.
+    readonly property string modelAction: {
+        switch (screen.modelInfo.state) {
+        case "verified":
+            return "Verify";
+        case "damaged":
+            return "Repair";
+        case "partial":
+            return "Resume";
+        case "failed":
+            return screen.modelInfo.errorKind === "source" && screen.modelInfo.sha256 !== "" ? "Verify" : "";
+        default:
+            return "";
+        }
+    }
 
-    signal reinitialize
+    function gb(bytes: real): string {
+        return (bytes / 1e9).toFixed(1);
+    }
+
+    // The model file's last result. VERIFIED means it matched the published
+    // model when last hashed, never that every load checks it.
+    function modelStatus(): string {
+        const info = screen.modelInfo;
+        switch (info.state) {
+        case "verified":
+            return "● VERIFIED" + (info.hashedAt !== "" ? " · hashed " + info.hashedAt.slice(0, 10) : "");
+        case "imported":
+            return "● IMPORTED · not tested by DocSummarizer";
+        case "damaged":
+            return "● DAMAGED · does not match the published model";
+        case "partial":
+            return "● PARTIAL · " + screen.gb(info.bytesDone) + " of " + screen.gb(info.bytesTotal) + " GB";
+        case "verifying":
+            return "● VERIFYING…";
+        case "downloading":
+            return "● DOWNLOADING · " + screen.gb(info.bytesDone) + " of " + screen.gb(info.bytesTotal) + " GB";
+        case "importing":
+            return "● COPYING A MODEL FILE…";
+        case "failed":
+            return info.error !== "" ? info.error : "● FAILED";
+        default:
+            return "● NOT DOWNLOADED";
+        }
+    }
+
+    function modelStatusColor(): color {
+        switch (screen.modelInfo.state) {
+        case "verified":
+        case "imported":
+            return Theme.accent;
+        case "damaged":
+        case "failed":
+            return Theme.statusError;
+        default:
+            return Theme.brass;
+        }
+    }
 
     function flashSaved() {
         savedBadge.opacity = 1;
@@ -149,15 +206,59 @@ Item {
                         wrapMode: Text.WordWrap
                     }
                     Text {
-                        text: screen.modelOnDisk ? "● DOWNLOADED · VERIFIED" : "● NOT DOWNLOADED"
-                        color: screen.modelOnDisk ? Theme.accent : Theme.brass
+                        objectName: "configModelStatus"
+                        Layout.fillWidth: true
+                        text: screen.modelStatus()
+                        color: screen.modelStatusColor()
                         font.family: Theme.mono
                         font.pixelSize: 10
                         font.letterSpacing: 1
+                        wrapMode: Text.WordWrap
                     }
-                    Button {
-                        text: "Re-initialize"
-                        onClicked: screen.reinitialize()
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        ConsoleButton {
+                            objectName: "configModelAction"
+                            visible: screen.modelAction !== ""
+                            // Repair and Resume download; Verify only reads the file.
+                            enabled: screen.modelAction === "Verify" ? screen.modelInfo.state !== "verifying" : screen.modelInfo.allowed
+                            text: screen.modelAction
+                            onClicked: screen.modelAction === "Verify" ? screen.bridge.verifyModel() : screen.bridge.beginDownload(screen.modelInfo.modelId)
+                        }
+                        ConsoleButton {
+                            objectName: "configImport"
+                            text: "Use a model file I already have…"
+                            onClicked: importDialog.open()
+                        }
+                        Item {
+                            Layout.fillWidth: true
+                        }
+                    }
+                    Text {
+                        objectName: "configModelNote"
+                        Layout.fillWidth: true
+                        visible: text !== ""
+                        // What a download click fetches, said before any byte moves.
+                        text: {
+                            const info = screen.modelInfo;
+                            if (screen.modelAction === "Repair")
+                                return "Downloads " + screen.gb(info.bytesTotal) + " GB from " + info.host;
+                            if (screen.modelAction === "Resume")
+                                return screen.gb(info.bytesDone) + " of " + screen.gb(info.bytesTotal) + " GB downloaded";
+                            return "";
+                        }
+                        color: Theme.faint
+                        font.family: Theme.mono
+                        font.pixelSize: 10
+                        font.letterSpacing: 0.6
+                        wrapMode: Text.WordWrap
+                    }
+                    FileDialog {
+                        id: importDialog
+                        title: "Choose a model file"
+                        nameFilters: ["GGUF model (*.gguf)"]
+                        onAccepted: screen.bridge.importModelFile(selectedFile.toString())
                     }
                 }
             }

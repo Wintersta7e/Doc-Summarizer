@@ -56,9 +56,11 @@ from tests.acquisition_fakes import (
 from tests.acquisition_support import (
     ModelsRoot,
     default_twin,
+    items_of,
     make_bridge,
     model_bytes,
     model_entry,
+    screen_view,
 )
 from tests.gguf_writer import write_model_gguf
 from tests.test_load_entry import _Factory
@@ -1177,9 +1179,10 @@ def test_file_op_refused_for_pending_target(
 def test_verify_is_network_free(models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify hashes the loaded model's file with no connection and no rebuild.
 
-    A good file toasts once; a damaged one says so and the model stays
-    loaded; one the disk cannot read fails with that reason. Mutation caught:
-    a Verify that reloads, or that reads the stored record instead of hashing.
+    A good file toasts once; a damaged one says so, Config's control turns
+    to Repair, and the model stays loaded; one the disk cannot read fails
+    with that reason. Mutation caught: a Verify that reloads, or that reads
+    the stored record instead of hashing.
     """
     entry = model_entry("new-model")
     models_root.use_catalog(entry)
@@ -1196,6 +1199,9 @@ def test_verify_is_network_free(models_root: ModelsRoot, monkeypatch: pytest.Mon
     _ = _corrupt(path)
     bridge.verifyModel()
     bad = (_info(bridge)["state"], _state(bridge), len(toasts))
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        (action,) = [item for item in items_of(view) if item.objectName() == "configModelAction"]
+        control = (action.isVisible(), action.property("text"))
 
     def unreadable(*_args: object, **_kwargs: object) -> str:
         raise OSError(errno.EIO, "read failed")
@@ -1209,6 +1215,7 @@ def test_verify_is_network_free(models_root: ModelsRoot, monkeypatch: pytest.Mon
     assert good == ("verified", 1)
     assert ("verifying", False) in seen
     assert bad == ("damaged", "ready", 1)
+    assert control == (True, "Repair")
     assert (info["state"], info["errorKind"]) == ("failed", "source")
     assert (factory.builds, connections) == (1, [])
     assert bridge._acq is None

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
 import logging
 import re
 import socket
@@ -36,12 +37,22 @@ from tests.acquisition_fakes import FakeHub, count_connections
 from tests.acquisition_support import (
     ModelsRoot,
     fake_report,
+    items_of,
     make_bridge,
     model_bytes,
     model_entry,
+    screen_view,
+    shown_texts,
 )
 from tests.qml_fit import fit_report
-from tests.test_bridge_acquisition import _fail, _info, _loaded_key, _settle, _stub_download
+from tests.test_bridge_acquisition import (
+    _STATUS_CASES,
+    _fail,
+    _info,
+    _loaded_key,
+    _settle,
+    _stub_download,
+)
 from tests.test_load_entry import _Factory
 
 if TYPE_CHECKING:
@@ -362,51 +373,26 @@ def _panel_view(bridge: ConsoleBridge) -> Generator[QQuickView, None, None]:
     Yields:
         The shown view.
     """
-    view = QQuickView()
-    try:
-        view.engine().addImportPath(str(_QML_DIR))
-        view.setInitialProperties({"bridge": bridge})
-        view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
-        view.resize(_WIDTH, _HEIGHT)
-        view.setSource(QUrl.fromLocalFile(str(_QML_DIR / "App" / "FirstRunOverlay.qml")))
-        assert view.status() == QQuickView.Status.Ready, view.errors()
-        view.show()
-        _spin(50)
+    with screen_view(bridge, "FirstRunOverlay.qml") as view:
         yield view
-    finally:
-        _ = view.close()
-        shiboken6.delete(view)
 
 
-def _items(window: QQuickWindow) -> Generator[QQuickItem, None, None]:
-    stack = [window.contentItem()]
-    while stack:
-        item = stack.pop()
-        yield item
-        stack.extend(item.childItems())
-
-
-def _item(window: QQuickWindow, name: str) -> QQuickItem:
-    (item,) = [item for item in _items(window) if item.objectName() == name]
+def _item(window: QQuickWindow, name: str, root: QQuickItem | None = None) -> QQuickItem:
+    """The item named ``name`` under ``root``; of the panel's and the strip's, the one on show."""
+    found = [item for item in items_of(window, root) if item.objectName() == name]
+    if len(found) > 1:
+        found = [item for item in found if item.isVisible()]
+    (item,) = found
     return item
 
 
-def _offered(window: QQuickWindow) -> set[str]:
-    """The panel's actions and fields on show."""
+def _offered(window: QQuickWindow, root: QQuickItem | None = None) -> set[str]:
+    """The actions and fields on show under ``root``."""
     return {
         item.objectName()
-        for item in _items(window)
+        for item in items_of(window, root)
         if item.objectName().startswith("acq") and item.isVisible()
     }
-
-
-def _texts(window: QQuickWindow) -> list[str]:
-    """Every text on show, labels and fields alike."""
-    return [
-        cast("str", item.property("text"))
-        for item in _items(window)
-        if item.isVisible() and (item.inherits("QQuickText") or item.inherits("QQuickTextInput"))
-    ]
 
 
 def _click(window: QQuickWindow, button: QQuickItem) -> bool:
@@ -492,7 +478,7 @@ def test_byte_counts_above_2_31_render(state: str) -> None:
         _state(bridge, state)
         if state == "downloading":
             _seed(bridge, bytesDone=2.2e9)
-        texts = _texts(view)
+        texts = shown_texts(view)
 
     _LOG.info("%s: %s", state, texts)
     assert any("2.5 GB" in text for text in texts)
@@ -509,7 +495,7 @@ def test_backoff_line_shows_attempt_and_wait() -> None:
         line = _item(view, "acqRetrying")
         waiting = (line.isVisible(), cast("str", line.property("text")))
         _seed(bridge, attempt=1, retryInSeconds=None)
-        idle = (line.isVisible(), _texts(view))
+        idle = (line.isVisible(), shown_texts(view))
 
     _LOG.info("waiting: %s; idle: %s", waiting, idle)
     shown, text = waiting
@@ -664,8 +650,9 @@ def test_tls_failure_shows_manual_route(
 ) -> None:
     """A failed panel names the file to fetch another way: address, exact size, SHA-256.
 
-    Fails if a failed panel names no file to import, or keeps Retry primary
-    when retrying cannot help. A wrong clock says to correct it and Retry,
+    After Not now the Summary screen's strip names the same file and puts the
+    same action first. Fails if a failed panel names no file to import, or
+    keeps Retry primary when retrying cannot help. A wrong clock says to correct it and Retry,
     and Retry is there.
     """
     entry = model_entry("T-S")
@@ -685,10 +672,21 @@ def test_tls_failure_shows_manual_route(
         retry, use_file = _item(window, "acqRetry"), _item(window, "acqUseFile")
         primary = (retry.property("primary"), use_file.property("primary"))
         retry_live = (retry.isVisible(), retry.isEnabled())
-        texts = _texts(window)
+        texts = shown_texts(window)
         offered = _offered(window)
+        bridge.dismissFirstRun()
+        _spin()
+        bar = _item(window, "modelStrip")
+        strip_fields = {
+            name: cast("str", _item(window, name, bar).property("text")) for name in fields
+        }
+        strip_primary = tuple(
+            _item(window, name, bar).property("primary") for name in ("acqRetry", "acqUseFile")
+        )
 
     _LOG.info("%s/%s: fields %s, primary (retry, file) %s", kind, reason, fields, primary)
+    _LOG.info("strip: fields %s, primary %s", strip_fields, strip_primary)
+    assert (strip_fields, strip_primary) == (fields, primary)
     assert set(fields) <= offered
     assert fields["acqUrl"] == _info(bridge)["url"]
     assert fields["acqUrl"] == (
@@ -796,29 +794,208 @@ def _block(source: list[str], name: str) -> str:
 
 @pytest.mark.usefixtures("qapp", "models_root")
 def test_first_run_controls_take_tab_focus() -> None:
-    """Tab reaches every action and, on a failure, every field of the file's facts.
+    """Tab reaches every action and field of the panel, the strip and Config's model section.
 
-    The actions file holds no bare mouse area, and each field has a name a
-    screen reader reads.
+    On a failure that includes every field of the file's facts. Neither the
+    actions file nor the strip holds a bare mouse area, and each field has a
+    name a screen reader reads.
     """
     bridge = make_bridge(_Factory())
     walks: dict[str, tuple[set[str], list[str]]] = {}
-    with _panel_view(bridge) as view:
-        for state in ("missing", "partial", "failed"):
-            _state(bridge, state)
-            if state == "failed":
-                _seed(bridge, errorKind="tls")
-            walks[state] = (_offered(view), _tab_walk(view))
-    source = (_QML_DIR / "App" / "AcquisitionActions.qml").read_text(encoding="utf-8")
+    for qml in ("FirstRunOverlay.qml", "SummaryScreen.qml"):
+        if qml == "SummaryScreen.qml":
+            bridge.dismissFirstRun()  # the strip shows once the panel is gone
+        with screen_view(bridge, qml) as view:
+            for state in ("missing", "partial", "failed"):
+                _state(bridge, state)
+                if state == "failed":
+                    _seed(bridge, errorKind="tls")
+                walks[f"{qml} {state}"] = (_offered(view), _tab_walk(view))
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        _seed(bridge, state="verified")
+        walks["ConfigScreen.qml"] = ({"configModelAction", "configImport"}, _tab_walk(view))
+    sources = {
+        name: (_QML_DIR / "App" / name).read_text(encoding="utf-8")
+        for name in ("AcquisitionActions.qml", "ModelStrip.qml")
+    }
     fields = ("acqUrl", "acqSize", "acqSha256")
-    named = [name for name in fields if "Accessible.name:" in _block(source.splitlines(), name)]
+    actions = sources["AcquisitionActions.qml"].splitlines()
+    named = [name for name in fields if "Accessible.name:" in _block(actions, name)]
 
-    for state, (offered, order) in walks.items():
-        _LOG.info("%s: offered %s, Tab order %s", state, sorted(offered), order)
-    _LOG.info("mouse areas %d, named fields %s", source.count("MouseArea"), named)
-    assert source
-    assert source.count("MouseArea") == 0
+    for where, (offered, order) in walks.items():
+        _LOG.info("%s: offered %s, Tab order %s", where, sorted(offered), order)
+    mouse_areas = {name: source.count("MouseArea") for name, source in sources.items()}
+    _LOG.info("mouse areas %s, named fields %s", mouse_areas, named)
+    assert all(sources.values())
+    assert mouse_areas == dict.fromkeys(sources, 0)
     assert named == list(fields)
+    assert {"acqUrl", "acqUseFile"} <= walks["SummaryScreen.qml failed"][0]
     for offered, order in walks.values():
         assert order
         assert offered <= set(order)
+
+
+# -- Config's model section and the Summary screen's model strip ------------ #
+
+# Config's model control per file status: its text, None where it is absent.
+_CONFIG_CONTROL: dict[str, str | None] = {
+    "missing": None,
+    "partial": "Resume",
+    "verified": "Verify",
+    "damaged": "Repair",
+    "local": None,
+}
+# A word each status line must carry.
+_CONFIG_STATUS: dict[str, str] = {
+    "missing": "NOT DOWNLOADED",
+    "partial": "PARTIAL",
+    "verified": "VERIFIED",
+    "damaged": "DAMAGED",
+    "local": "IMPORTED",
+}
+
+
+def _config_model(view: QQuickView) -> tuple[str, str | None, list[str]]:
+    """Config's model status line, its control's text (None when absent) and every text shown."""
+    status = cast("str", _item(view, "configModelStatus").property("text"))
+    action = _item(view, "configModelAction")
+    shown = cast("str", action.property("text")) if action.isVisible() else None
+    return status, shown, shown_texts(view, _item(view, "configModel"))
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("case", list(_CONFIG_CONTROL))
+def test_config_model_control_per_state(
+    case: str, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Config shows the model file's last result and the one control that result allows.
+
+    Verified offers Verify, damaged Repair with the bytes and the host it
+    downloads from, partial Resume, a local or a missing file nothing; a
+    model file can always be chosen. Only a verified file reads VERIFIED,
+    with the day it was hashed. Repair and Resume download the map's model.
+    """
+    monkeypatch.setenv("HF_ENDPOINT", "http://127.0.0.1:9")
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    setup, _ = _STATUS_CASES[case]
+    setup(models_root, entry)
+    calls = _stub_download(monkeypatch, _fail(AcquisitionError("network")))
+    bridge = make_bridge(_Factory())
+    info = _info(bridge)
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        status, shown, texts = _config_model(view)
+        note = cast("str", _item(view, "configModelNote").property("text"))
+        importable = _item(view, "configImport").isVisible()
+        if shown in {"Repair", "Resume"}:
+            assert _click(view, _item(view, "configModelAction"))
+            _settle(bridge, lambda: _info(bridge)["state"] == "failed")
+
+    _LOG.info("%s: status %r, control %r, note %r; texts %s", case, status, shown, note, texts)
+    assert shown == _CONFIG_CONTROL[case]
+    assert _CONFIG_STATUS[case] in status
+    assert [text for text in texts if "VERIFIED" in text] == (
+        [status] if case == "verified" else []
+    )
+    assert "every load" not in status
+    assert importable
+    if case == "verified":
+        assert cast("str", info["hashedAt"])[:10] in status
+    if case == "damaged":
+        assert cast("str", info["host"]) in note
+        assert "GB" in note
+    assert calls == ([info["modelId"]] if shown in {"Repair", "Resume"} else [])
+
+
+@pytest.mark.usefixtures("qapp")
+def test_config_after_verify_without_verdict(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Verify that could not read the file says why in Config and offers Verify again.
+
+    The model stays loaded and the strip stays away; the second Verify,
+    with the file readable, ends verified.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    _ = models_root.write_verified(entry)
+    bridge = make_bridge(_Factory())
+
+    def unreadable(*_args: object, **_kwargs: object) -> str:
+        raise OSError(errno.EIO, "read failed")
+
+    real_hash = acquisition._hash_file
+    monkeypatch.setattr(acquisition, "_hash_file", unreadable)
+    bridge.verifyModel()
+    failure = _info(bridge)
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        status, shown, _texts = _config_model(view)
+        monkeypatch.setattr(acquisition, "_hash_file", real_hash)
+        assert _click(view, _item(view, "configModelAction"))
+        _settle(bridge, lambda: _info(bridge)["state"] == "verified")
+        after, _, _ = _config_model(view)
+
+    _LOG.info("no verdict: %r, status %r, control %r; after %r", failure, status, shown, after)
+    assert (failure["state"], failure["errorKind"]) == ("failed", "source")
+    assert bridge.property("modelState") == "ready"
+    assert status == failure["error"]
+    assert shown == "Verify"
+    assert "VERIFIED" in after
+
+
+@pytest.mark.usefixtures("qapp")
+def test_strip_matches_panel_after_not_now(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """After Not now the Summary screen's strip offers the panel's actions, less its dismissals.
+
+    It fits the smallest window with the longest failure shown, and a
+    document opens while the download runs.
+    """
+    entry = model_entry("T-S", seed=1)  # the bytes the gated transfer writes
+    models_root.use_catalog(entry)
+    bridge = make_bridge(_Factory(), synchronous=False)  # the download must run beside the test
+    _settle(bridge, lambda: _first_run(bridge)["visible"] is True)
+    at_rest = _info(bridge)
+    panel: dict[str, set[str]] = {}
+    strip: dict[str, set[str]] = {}
+    release, started = threading.Event(), threading.Event()
+    _gated_download(monkeypatch, release, started)
+    document = tmp_path / "notes.txt"
+    _ = document.write_text("A short note.", encoding="utf-8")
+    with _main_window(bridge) as window:
+        assert window.setProperty("minimumHeight", _HEIGHT)
+        window.resize(_WIDTH, _HEIGHT)
+        overlay, bar = _item(window, "firstRunOverlay"), _item(window, "modelStrip")
+        for state in _PANEL_ROWS:
+            _state(bridge, state)
+            panel[state] = _offered(window, overlay)
+        hidden_under_panel = bar.isVisible()
+        bridge.dismissFirstRun()
+        for state in _PANEL_ROWS:
+            _state(bridge, state)
+            strip[state] = _offered(window, bar)
+        _state(bridge, "failed")
+        _seed(bridge, errorKind="tls")  # the longest strip: the file's facts on show
+        report = fit_report(window, _item(window, "summaryScreen"))
+        _seed(bridge, **at_rest)
+        assert _click(window, _item(window, "acqDownload", bar))
+        try:
+            assert started.wait(_WAIT_S)
+            bridge.loadDocument(document.as_uri())
+            _until(lambda: bridge.property("hasDoc") is True, "a document while downloading")
+            downloading = (_info(bridge)["state"], bar.isVisible())
+        finally:
+            release.set()
+        _settle(bridge, lambda: _loaded_key(bridge) is not None)
+        _spin()
+        ready = bar.isVisible()
+
+    _LOG.info("panel %s; strip %s; fit %s; downloading %s", panel, strip, report, downloading)
+    assert hidden_under_panel is False
+    dismissals = {"acqNotNow", "acqContinue"}
+    assert strip == {state: offered - dismissals for state, offered in panel.items()}
+    assert report.controls >= len(strip["failed"])
+    assert report.offenders == ()
+    assert downloading == ("downloading", True)
+    assert ready is False

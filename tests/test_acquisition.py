@@ -82,7 +82,15 @@ from tests.acquisition_fakes import (
     run_child,
     snapshot,
 )
-from tests.acquisition_support import ModelsRoot, make_bridge, model_bytes, model_entry
+from tests.acquisition_support import (
+    ModelsRoot,
+    items_of,
+    make_bridge,
+    model_bytes,
+    model_entry,
+    screen_view,
+    shown_texts,
+)
 from tests.test_load_entry import _Factory
 
 if TYPE_CHECKING:
@@ -1093,8 +1101,9 @@ def test_truncated_file_is_damaged(
 ) -> None:
     """A catalog file whose size is not the pin's is damaged, and start-up never builds it.
 
-    Fails if the gate builds from a file whose size differs from the pin, or
-    ``file_status`` treats presence as verified.
+    Config's model section says damaged, never VERIFIED. Fails if the gate
+    builds from a file whose size differs from the pin, ``file_status`` treats
+    presence as verified, or Config calls every present file verified.
     """
     _ = QGuiApplication.instance() or QGuiApplication([])
     entry = model_entry("new-model")
@@ -1104,8 +1113,15 @@ def test_truncated_file_is_damaged(
     factory = _Factory()
 
     bridge = make_bridge(factory)
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        (section,) = [item for item in items_of(view) if item.objectName() == "configModel"]
+        texts = shown_texts(view, section)
 
     _LOG.info("%s: builds %d, states %s", name, factory.builds, download_state_spy)
+    _LOG.info("%s: Config's model section reads %s", name, texts)
+    assert texts
+    assert [text for text in texts if "VERIFIED" in text] == []
+    assert any("DAMAGED" in text for text in texts)
     assert file_status(models_root.path, entry, path) == "damaged"
     assert factory.builds == 0
     assert bridge.property("modelState") == "failed"

@@ -53,6 +53,8 @@ THEMES = ("dark", "light")
 SETTLE_MS = 600
 # The free space the first-run still shows, whatever disk renders it.
 _PREVIEW_DISK_FREE = 40e9
+# When the config still's model file was last hashed, whatever disk renders it.
+_PREVIEW_HASHED_AT = "2026-01-15T09:30:00Z"
 # The machine every still shows, whatever renders it: 8 CPUs (so 4 threads), no GPU.
 _PREVIEW_MACHINE = HardwareReport(
     cpu_logical=8,
@@ -162,6 +164,20 @@ class _PreviewBridge(ConsoleBridge):
         self._download_info = info
         self.downloadChanged.emit()
 
+    def seed_model_file(self) -> None:
+        """Show the picked model as verified on a fixed day, so no still reads this disk."""
+        tier = self._tier
+        if tier is None:
+            msg = "seed_machine picks the model; call it first"
+            raise RuntimeError(msg)
+        entry = next(entry for entry in CATALOG if entry.id == tier.entry_id)
+        info = idle_download_info(
+            state="verified", model_id=entry.id, name=entry.name, bytes_total=entry.size_bytes
+        )
+        info["hashedAt"] = _PREVIEW_HASHED_AT
+        self._download_info = info
+        self.downloadChanged.emit()
+
 
 class _Args(argparse.Namespace):
     """The parsed command line."""
@@ -201,6 +217,8 @@ def load_preview(screen: str, theme: str) -> QQuickView:
     bridge.seed_document("spiral-vane-pump.pdf", SAMPLE_SOURCE)
     if screen == "firstrun":
         bridge.seed_first_run()
+    if screen == "config":
+        bridge.seed_model_file()
     view.engine().addImportPath(str(_QML_DIR))
     view.setInitialProperties({"bridge": bridge})
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)

@@ -9,6 +9,7 @@ import App
 // two-pane view (source + distilled summary with click-to-trace provenance).
 Item {
     id: screen
+    objectName: "summaryScreen"
 
     // The ConsoleBridge, passed down from Main.qml.
     required property var bridge
@@ -108,7 +109,10 @@ Item {
     //  Empty / file-drop state
     // ====================================================================== //
     DropArea {
-        anchors.fill: parent
+        anchors.top: strip.visible ? strip.bottom : parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
         enabled: !screen.bridge.hasDoc
         onEntered: dropZone.dragging = true
         onExited: dropZone.dragging = false
@@ -123,7 +127,8 @@ Item {
             visible: !screen.bridge.hasDoc
             anchors.centerIn: parent
             width: 540
-            height: 320
+            // Shorter only when the strip above leaves less room.
+            height: Math.min(320, parent.height - 16)
             radius: 3
             color: dragging ? Theme.navOnBg : "transparent"
             border.width: 1
@@ -200,7 +205,10 @@ Item {
     //  Loaded state
     // ====================================================================== //
     ColumnLayout {
-        anchors.fill: parent
+        anchors.top: strip.visible ? strip.bottom : parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
         anchors.margins: 24
         spacing: 14
         visible: screen.bridge.hasDoc
@@ -638,5 +646,21 @@ Item {
         defaultSuffix: "txt"  // so a name typed without an extension still saves
         nameFilters: ["Text (*.txt)", "Word document (*.docx)"]
         onAccepted: screen.bridge.saveSummary(selectedFile.toString())
+    }
+
+    // ====================================================================== //
+    //  Model strip: the model's download state and actions until it is ready.
+    //  Declared last so Tab reaches Select File first.
+    // ====================================================================== //
+    ModelStrip {
+        id: strip
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.margins: 16
+        height: strip.implicitHeight
+        maxHeight: Math.max(120, screen.height * 0.45)
+        bridge: screen.bridge
+        visible: screen.bridge.modelState !== "ready" && !screen.bridge.firstRun.visible
     }
 }
