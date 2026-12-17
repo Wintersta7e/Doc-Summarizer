@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: MIT
+"""The offline promise in the GUI: only a download the user clicked may reach the network.
+
+Each flow runs the production window around a bridge started as the app
+starts it, with every connect and name lookup refused and recorded, and the
+variables a download would read (endpoint, proxy, token) pointing at a host
+outside this machine. The CLI's flows are audited in their own file.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING, cast
+
+import pytest
+from PySide6.QtGui import QGuiApplication
+
+from tests.acquisition_fakes import refuse_connections
+from tests.acquisition_support import ModelsRoot, make_bridge, model_entry
+from tests.test_bridge_acquisition import _info, _settle
+from tests.test_first_run import _first_run, _main_window
+from tests.test_load_entry import _Factory
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from docsummarizer.model_manager import ModelConfig
+    from docsummarizer.ui.bridge import ConsoleBridge
+
+_LOG = logging.getLogger(__name__)
+
+# What a download would read, each naming a host a lookup would have to resolve.
+_DOWNLOAD_ENV = {
+    "HF_ENDPOINT": "https://models.example.invalid",
+    "HTTPS_PROXY": "http://proxy.example.invalid:3128",
+    "HF_TOKEN": "test-token",
+}
+
+
+@pytest.fixture(scope="session")
+def qapp() -> QGuiApplication:
+    app = QGuiApplication.instance() or QGuiApplication([])
+    assert isinstance(app, QGuiApplication)
+    return app
+
+
+def _state(bridge: ConsoleBridge) -> str:
+    return cast("str", bridge.property("modelState"))
+
+
+def _idle(bridge: ConsoleBridge) -> bool:
+    return bridge._acq is None and not bridge.property("busy")
+
+
+def _no_file(_root: ModelsRoot, _entry: ModelConfig) -> None:
+    """Nothing on disk: the first-run panel opens and waits for a click."""
+
+
+def _verified(root: ModelsRoot, entry: ModelConfig) -> None:
+    _ = root.write_verified(entry)
+
+
+def _unchecked(root: ModelsRoot, entry: ModelConfig) -> None:
+    _ = root.write_unchecked(entry)
+
+
+_STARTS: dict[str, Callable[[ModelsRoot, ModelConfig], None]] = {
+    "verified": _verified,
+    "unchecked": _unchecked,
+    "missing": _no_file,
+}
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("start", list(_STARTS))
+def test_gui_no_click_flows_open_no_socket(
+    start: str, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Start-up, opening a document, summarizing and Verify make no connection attempt.
+
+    Start-up runs with the model's file verified, unchecked (hashed on first
+    load) and missing (the first-run panel shown, nothing clicked). Fails if
+    ``checkModel`` starts a download for a missing model.
+    """
+    for name, value in _DOWNLOAD_ENV.items():
+        monkeypatch.setenv(name, value)
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    _STARTS[start](models_root, entry)
+    attempts = refuse_connections(monkeypatch)
+    doc = tmp_path / "d.txt"
+    _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
+    summaries: list[object] = []
+    per_flow: dict[str, list[str]] = {}
+
+    def flow(name: str, act: Callable[[], None], done: Callable[[], bool]) -> None:
+        seen = len(attempts)
+        act()
+        _settle(bridge, lambda: _idle(bridge) and done())
+        per_flow[name] = attempts[seen:]
+        _LOG.info(
+            "%s / %s: %d connection attempts %s", start, name, len(per_flow[name]), per_flow[name]
+        )
+
+    bridge = make_bridge(_Factory(), synchronous=False)
+    _ = bridge.summaryReady.connect(summaries.append)
+    with _main_window(bridge):
+        flow(
+            "start-up",
+            lambda: None,
+            lambda: _state(bridge) == "ready" or _first_run(bridge)["visible"] is True,
+        )
+        flow("open a document", lambda: bridge.loadDocument(str(doc)), lambda: True)
+        if start != "missing":
+            flow("summarize", bridge.summarize, lambda: bool(summaries))
+            flow("verify", bridge.verifyModel, lambda: _info(bridge)["state"] == "verified")
+
+    expected = ["start-up", "open a document"]
+    if start != "missing":
+        expected += ["summarize", "verify"]
+    assert list(per_flow) == expected
+    assert bridge.property("hasDoc") is True
+    if start == "missing":
+        assert (_info(bridge)["state"], _first_run(bridge)["visible"]) == ("missing", True)
+    else:
+        assert (_state(bridge), _info(bridge)["state"], len(summaries)) == ("ready", "verified", 1)
+    assert {name: len(found) for name, found in per_flow.items()} == dict.fromkeys(expected, 0)
+    assert attempts == []
