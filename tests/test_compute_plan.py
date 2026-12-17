@@ -7,16 +7,14 @@ import ast
 import logging
 from dataclasses import replace
 from pathlib import Path
-
-import pytest
+from typing import TYPE_CHECKING
 
 from docsummarizer import hardware
-from docsummarizer.hardware import (
-    ComputePlan,
-    plan_from_layers,
-    plan_from_request,
-)
+from docsummarizer.hardware import plan_from_layers
 from tests.test_thread_defaults import HYBRID_8P_16E, SMALL_2C_4T
+
+if TYPE_CHECKING:
+    import pytest
 
 _LOG = logging.getLogger(__name__)
 
@@ -56,33 +54,6 @@ def test_threads_default_and_passthrough(monkeypatch: pytest.MonkeyPatch) -> Non
     assert plan_from_layers(0, None, request="off", reason="user_off").n_threads == 2
     assert plan_from_layers(0, 0, request="off", reason="user_off").n_threads == 0
     assert plan_from_layers(0, 3, request="off", reason="user_off").n_threads == 3
-
-
-@pytest.mark.parametrize(
-    ("request_", "supported", "layers", "reason"),
-    [
-        ("off", True, 0, "user_off"),
-        ("require", False, -1, "gpu_full"),
-        ("auto", True, -1, "gpu_full"),
-        ("auto", False, 0, "gpu_runtime_unavailable"),
-    ],
-    ids=["off", "require", "auto-offload", "auto-cpu-only"],
-)
-def test_plan_from_request_mapping(
-    request_: str, *, supported: bool, layers: int, reason: str
-) -> None:
-    plan: ComputePlan = plan_from_request(request_, 5, offload_supported=supported)
-    assert (plan.n_gpu_layers, plan.reason, plan.request, plan.n_threads) == (
-        layers,
-        reason,
-        request_,
-        5,
-    )
-
-
-def test_plan_from_request_rejects_unknown() -> None:
-    with pytest.raises(ValueError, match="sometimes"):
-        _ = plan_from_request("sometimes", None, offload_supported=True)
 
 
 def _imported_names(node: ast.AST) -> list[str]:

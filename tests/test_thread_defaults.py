@@ -126,7 +126,7 @@ def test_auto_threads_is_default_threads(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_interim_constructors_use_default_threads(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Both plan constructors take the default from ``default_threads``; a number passes.
+    """The plan constructor takes the default from ``default_threads``; a number passes.
 
     Catches a constructor that keeps ``max(4, cpu_count // 2)`` (12 here, not 8).
     """
@@ -134,5 +134,4 @@ def test_interim_constructors_use_default_threads(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(os, "cpu_count", lambda: 24)
 
     assert hardware.plan_from_layers(0, None, request="off", reason="user_off").n_threads == 8
-    assert hardware.plan_from_request("off", None, offload_supported=False).n_threads == 8
     assert hardware.plan_from_layers(0, 3, request="off", reason="user_off").n_threads == 3
