@@ -11,7 +11,9 @@ after ``main`` returns.
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import multiprocessing.context
 import signal
 import subprocess
 import sys
@@ -151,6 +153,99 @@ def test_first_ctrl_c_stops_the_summary(
     assert "  stopped" in result.stderr.splitlines()
     assert "Stopped after 0/1 (0 written)" in result.stderr
     assert "Done:" not in result.stderr
+    assert attempts == []
+
+
+def _ctrl_c_in_a_native_callback() -> None:
+    """Ctrl-C inside a callback a C function makes, where a raised exception cannot get out."""
+    callback = ctypes.CFUNCTYPE(None)(lambda: signal.raise_signal(signal.SIGINT))
+    callback()
+
+
+@pytest.mark.parametrize("when", ["load", "cpu-rebuild"])
+def test_first_ctrl_c_in_a_native_load_stops_the_run_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorder: _Recorder, when: str
+) -> None:
+    """A Ctrl-C while the model loads stops the run once the load returns: no summary starts.
+
+    The load is one native call whose Python runs only in callbacks (llama's
+    log), and the handler runs inside one. `cpu-rebuild` is the build onto
+    the processor after the graphics card failed a request. Catches a first
+    hit that raises there: the callback swallows the KeyboardInterrupt and
+    the run goes on to summarize.
+    """
+    attempts = _ready(tmp_path, monkeypatch)
+    target = tmp_path / "summary.txt"
+    markers = app_data_dir("config")
+    held: list[bool] = []
+    unraisable: list[object] = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+
+    def build(plan: ComputePlan) -> None:
+        if (plan.device is None) == (when == "cpu-rebuild"):
+            held.append(any(markers.glob(_MARKERS)))
+            _ctrl_c_in_a_native_callback()
+
+    factory = FakeFactory(during_build=build, decode_code=-3 if when == "cpu-rebuild" else None)
+    with pytest.MonkeyPatch.context() as mp:
+        _ = fake_native(mp, fake_report(gpu=True), chat_format=render_fakes)
+        _ = factory.install(mp)
+        result = run_cli([str(tmp_path / _DOC), "-o", str(target)])
+
+    _LOG.info("stderr=%r", result.stderr)
+    assert result.code == cli.EXIT_INTERRUPTED, result.stderr
+    assert held == [when == "load"]
+    assert unraisable == []
+    assert recorder.hits == 0
+    assert len(factory.requests) == (when == "cpu-rebuild")
+    assert factory.closed == len(factory.calls)
+    assert "Stopped after 0/1 (0 written)" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert not target.exists()
+    assert sorted(markers.glob(_MARKERS)) == []
+    assert attempts == []
+
+
+@pytest.mark.parametrize("argv", [[_DOC], ["--list-models"]], ids=["run", "list-models"])
+def test_ctrl_c_as_a_check_process_starts_leaves_none_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    """Ctrl-C right as a chat-template check process starts: every one has ended by the exit.
+
+    Catches a KeyboardInterrupt raised out of the start, before the check can
+    end its process: the orphan outlives the run and prints a traceback when
+    it finds its parent gone.
+    """
+    attempts = _ready(tmp_path, monkeypatch)
+    started: list[multiprocessing.context.SpawnProcess] = []
+    start = multiprocessing.context.SpawnProcess.start
+
+    def start_then_ctrl_c(process: multiprocessing.context.SpawnProcess) -> None:
+        start(process)
+        started.append(process)
+        if len(started) == 1:
+            signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(multiprocessing.context.SpawnProcess, "start", start_then_ctrl_c)
+    factory = FakeFactory()
+    with pytest.MonkeyPatch.context() as mp:
+        _ = fake_native(mp, fake_report(gpu=False), chat_format=render_fakes)
+        _ = factory.install(mp)
+        argv = [str(tmp_path / arg) if arg == _DOC else arg for arg in argv]
+        result = run_cli(argv)
+    running = [process for process in started if process.is_alive()]
+    for process in running:
+        process.terminate()
+        process.join()
+
+    _LOG.info("stderr=%r stdout=%r", result.stderr, result.stdout)
+    assert started, "no check process started"
+    assert running == []
+    assert [process.exitcode for process in started] == [0] * len(started)
+    assert result.code == cli.EXIT_INTERRUPTED, result.stderr
+    assert result.stdout == ""
+    assert factory.calls == []
+    assert "Traceback" not in result.stderr
     assert attempts == []
 
 

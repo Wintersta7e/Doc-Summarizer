@@ -17,9 +17,10 @@ from collections import Counter
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from types import FrameType
-from typing import Literal, NoReturn, Protocol, cast
+from typing import Literal, NoReturn, Protocol, TypeVar, cast
 
 from docsummarizer import __version__, acquisition, hardware, model_files, model_manager, native
 from docsummarizer.document_parser import SUPPORTED_EXTENSION_SET, find_documents
@@ -110,15 +111,18 @@ def _utf8_streams() -> None:
 
 
 Outcome = Literal["written", "skipped", "failed", "stopped"]
+_T = TypeVar("_T")
 
 
 class _Stop:
     """Ctrl-C from the model step on: the first stops what can stop, a second ends the process.
 
     While a summary request or a download runs, the first Ctrl-C sets `cancel`,
-    which that operation polls, so it ends at once and cleanly; anywhere else
-    it raises KeyboardInterrupt. A second Ctrl-C exits at once, even inside a
-    native call's callback, where a raised exception would be swallowed.
+    which that operation polls, so it ends at once and cleanly. While a block
+    run through `uninterrupted` runs, it sets `cancel` too, and the run stops
+    once the block returns. Anywhere else it raises KeyboardInterrupt. A
+    second Ctrl-C exits at once, even inside a native call's callback, where a
+    raised exception would be swallowed.
     """
 
     def __init__(self) -> None:
@@ -144,6 +148,23 @@ class _Stop:
             yield
         finally:
             self.cancellable = False
+
+    def uninterrupted(
+        self, call: Callable[[], _T], *, discard: Callable[[_T], None] | None = None
+    ) -> _T:
+        """`call()`; a Ctrl-C during it stops the run once it returns, `discard` given its result.
+
+        A native call runs Python only in its callbacks, which swallow a raised
+        KeyboardInterrupt, and a check process interrupted as it starts is
+        never ended; so in here the first Ctrl-C only sets `cancel`.
+        """
+        with self.cancellable_section():
+            result = call()
+        if self.cancel.is_set():
+            if discard is not None:
+                discard(result)
+            raise KeyboardInterrupt
+        return result
 
     @contextmanager
     def installed(self) -> Generator[None, None, None]:
@@ -350,7 +371,7 @@ class _Processing:
             if not self.model.automatic:
                 _failed(position, "the graphics card failed; --gpu runs on nothing else", lost)
                 raise _DeviceLostError from lost
-            self.model.move_to_cpu()
+            self.stop.uninterrupted(self.model.move_to_cpu)
             outcome = attempt()
         steps.end()
         if outcome.status == "written":
@@ -915,9 +936,9 @@ def _choose_model(args: CliArgs, settings: Settings, stop: _Stop) -> ModelRecord
     run exits 3.
     """
     if args.model is not None and _is_model_path(args.model):
-        return _model_file(args.model)
+        return stop.uninterrupted(partial(_model_file, args.model))
     folder = model_files.resolve_models_dir(settings.models_dir)
-    record = _run_target(args.model, settings.active_model, folder)
+    record = stop.uninterrupted(partial(_run_target, args.model, settings.active_model, folder))
     status = acquisition.load_gate(
         record.config,
         record.path,
@@ -938,7 +959,7 @@ def _choose_model(args: CliArgs, settings: Settings, stop: _Stop) -> ModelRecord
     hint = "docsummarizer-cli --download-only" + (f" -m {args.model}" if args.model else "")
     _ask_to_download(fetchable, folder, hint)
     _fetch(fetchable, folder, status, code=EXIT_UNAVAILABLE, stop=stop)
-    return _run_target(entry.id, None, folder)
+    return stop.uninterrupted(partial(_run_target, entry.id, None, folder))
 
 
 def _download_target(model_id: str | None, active: str | None, folder: Path) -> ModelConfig:
@@ -1130,7 +1151,7 @@ def _verdict(record: ModelRecord) -> str:
     return "not-checked" if record.render is None else "compatible"
 
 
-def _list_models() -> int:
+def _list_models(stop: _Stop) -> int:
     """Print one tab-separated line per model the app lists, the saved one marked `*`.
 
     Reads the settings and file headers only: it writes no setting, hashes no
@@ -1138,7 +1159,11 @@ def _list_models() -> int:
     """
     settings = load_settings()
     models_dir = model_files.resolve_models_dir(settings.models_dir)
-    records = model_files.list_models(models_dir, model_manager.CATALOG, chat_format=_chat_format())
+    records = stop.uninterrupted(
+        lambda: model_files.list_models(
+            models_dir, model_manager.CATALOG, chat_format=_chat_format()
+        )
+    )
     resolution = model_files.resolve_active_model(settings.active_model, records)
     active = resolution.record.key if isinstance(resolution, model_files.Resolved) else None
     for record in records:
@@ -1152,10 +1177,11 @@ def _list_models() -> int:
 
 def _run(args: CliArgs) -> int:
     """Carry out a parsed command line; returns the exit code."""
-    if args.list_models:
-        return _list_models()
-
     stop = _Stop()
+    if args.list_models:
+        with stop.installed():
+            return _list_models(stop)
+
     if args.input is None:  # --download-only: the model is all it asks for
         with stop.installed():
             return _download_only(args, stop)
@@ -1184,10 +1210,13 @@ def _summarize_all(
     """Load the model, then summarize every planned input; returns the exit code."""
     settings = load_settings()
     language = _resolve_language(args, settings)
-    report = _read_machine()
+    report = stop.uninterrupted(_read_machine)
     guard = hardware.gpu_guard_check(__version__)
     record = _choose_model(args, settings, stop)
-    model = _load_summarizer(args, settings, report, guard, record)
+    model = stop.uninterrupted(
+        partial(_load_summarizer, args, settings, report, guard, record),
+        discard=lambda built: built.summarizer.close(),
+    )
 
     _status(f"Model loaded. Processing {len(checked.plan)} file(s)...")
     _status(

@@ -328,6 +328,8 @@ class FakeFactory:
             decode error; None for none.
         during_request: Called with the model's plan and the request's keyword
             options while each request runs; it may raise, as the model would.
+        during_build: Called with the plan while each build runs, as the
+            native load would run its callbacks.
     """
 
     calls: list[tuple[str, ComputePlan, int]] = field(default_factory=list)
@@ -340,6 +342,7 @@ class FakeFactory:
     raise_on_call: dict[int, Exception] = field(default_factory=dict)
     decode_code: int | None = None
     during_request: Callable[[ComputePlan, dict[str, object]], None] | None = None
+    during_build: Callable[[ComputePlan], None] | None = None
 
     def __call__(self, record: ModelRecord, plan: ComputePlan, n_ctx: int) -> FakeEngine:
         """Build, or raise on a GPU plan when told to."""
@@ -348,6 +351,8 @@ class FakeFactory:
         if self.fail_on_gpu and plan.device is not None:
             msg = "device lost"
             raise RuntimeError(msg)
+        if self.during_build is not None:
+            self.during_build(plan)
         return FakeEngine(self, plan)
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> FakeFactory:
