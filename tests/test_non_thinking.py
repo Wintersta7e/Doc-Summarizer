@@ -11,8 +11,11 @@ import multiprocessing
 import multiprocessing.context
 import os
 import signal
+import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, final, get_args
@@ -487,6 +490,47 @@ def test_render_process_ignores_ctrl_c_all_its_life(
     _LOG.info("stderr=%r", err)
     assert outcomes == ["ok"]
     assert "Traceback" not in err
+
+
+# Windows' CREATE_NEW_PROCESS_GROUP, spelled out: the value the system reads.
+_NEW_PROCESS_GROUP = 0x200
+
+
+@pytest.mark.windows
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' process creation flags")
+def test_render_process_starts_in_a_new_process_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the starting thread's process starts in a new process group, which has Ctrl-C off.
+
+    Catches the flag dropped, and a swap no process start goes through any more
+    (a CPython that stops looking up ``_winapi.CreateProcess`` by name): either
+    way a console's Ctrl-C reaches the render process again. Catches too the
+    flag leaking to a process another thread starts meanwhile.
+    """
+    assert sys.platform == "win32"
+    import _winapi
+
+    create = _winapi.CreateProcess
+    starter = threading.get_ident()
+    started: list[tuple[bool, int]] = []
+
+    def record(*args: object) -> tuple[int, int, int, int]:
+        started.append((threading.get_ident() == starter, cast("int", args[5])))
+        return create(*cast("non_thinking._CreateProcessArgs", args))
+
+    monkeypatch.setattr(_winapi, "CreateProcess", record)
+    spawn = multiprocessing.get_context("spawn")
+    with non_thinking._deaf_to_ctrl_c(), ThreadPoolExecutor(max_workers=1) as other:
+        process = spawn.Process()
+        process.start()
+        meanwhile = other.submit(subprocess.run, [sys.executable, "-c", ""], check=True)
+        _ = meanwhile.result()
+    process.join(timeout=60)
+    _LOG.info("process starts (starting thread, flags): %r", started)
+    assert process.exitcode == 0
+    assert [(mine, flags & _NEW_PROCESS_GROUP) for mine, flags in started] == [
+        (True, _NEW_PROCESS_GROUP),
+        (False, 0),
+    ]
 
 
 @final
