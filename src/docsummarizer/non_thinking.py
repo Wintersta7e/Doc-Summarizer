@@ -30,6 +30,7 @@ import multiprocessing
 import signal
 import sys
 import threading
+import time
 from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, cast, final
 
 from docsummarizer.gguf import N_CTX_FLOOR, IncompatibleModelError
@@ -510,6 +511,18 @@ class _RenderProcessLostError(Exception):
         self.kind: str = kind
 
 
+def _poll(conn: Connection | PipeConnection, timeout: float) -> bool:
+    """``conn.poll(timeout)``, waiting on through a signal handled meanwhile.
+
+    On Windows a Ctrl-C ends a pipe wait on the main thread with
+    InterruptedError even when its handler raised nothing.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        with contextlib.suppress(InterruptedError):
+            return conn.poll(max(0.0, deadline - time.monotonic()))
+
+
 def _exchange(conn: Connection | PipeConnection, message: object, timeout: float) -> object:
     """Send ``message`` unless ``None``, then wait ``timeout`` for the reply.
 
@@ -519,7 +532,7 @@ def _exchange(conn: Connection | PipeConnection, message: object, timeout: float
     try:
         if message is not None:
             conn.send(message)
-        if not conn.poll(timeout):
+        if not _poll(conn, timeout):
             raise _RenderProcessLostError(_TIMED_OUT)
         return cast("object", conn.recv())
     except (EOFError, OSError) as exc:

@@ -38,6 +38,7 @@ from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+    from multiprocessing.connection import Connection
     from multiprocessing.process import BaseProcess
 
     from docsummarizer.gguf import GgufFacts
@@ -506,6 +507,37 @@ class _StubbornProcess:
 
     def kill(self) -> None:
         self.calls.append("kill")
+
+
+@final
+class _InterruptedOnce:
+    """A connection whose first wait a handled signal ends, as a Windows pipe wait does."""
+
+    def __init__(self) -> None:
+        self.waits: list[float] = []
+
+    def poll(self, timeout: float) -> bool:
+        self.waits.append(timeout)
+        if len(self.waits) == 1:
+            raise InterruptedError
+        return True
+
+    def recv(self) -> object:
+        return ("ready", 1)
+
+
+def test_exchange_waits_on_through_a_handled_signal() -> None:
+    """Catches a wait a Ctrl-C cut short read as a lost process.
+
+    On Windows a pipe wait on the main thread ends with InterruptedError on
+    Ctrl-C even when the handler raised nothing; read as an exit, the check
+    stops a sound process and calls its template broken.
+    """
+    conn = _InterruptedOnce()
+    reply = non_thinking._exchange(cast("Connection", cast("object", conn)), None, 5.0)
+    assert reply == ("ready", 1)
+    assert len(conn.waits) == 2
+    assert 0 < conn.waits[1] <= 5.0
 
 
 def test_stop_kills_a_process_that_ignores_terminate() -> None:
