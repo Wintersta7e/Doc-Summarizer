@@ -10,8 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import socket
 import sys
+from fractions import Fraction
 from typing import TYPE_CHECKING, NoReturn, cast
 
 import pytest
@@ -19,7 +21,16 @@ from typing_extensions import override
 
 from docsummarizer import hardware, model_manager, native, provenance
 from eval import judge, metrics, run
-from tests.test_eval_runner import _built, _corpus, _EvalLLM, _fake_llama, _shell
+from tests.test_eval_runner import (
+    _COMPARE_CASES,
+    _built,
+    _compare_file,
+    _compared,
+    _corpus,
+    _EvalLLM,
+    _fake_llama,
+    _shell,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -474,3 +485,239 @@ def test_judge_marks_over_window_claims_unjudged_and_never_resets(
     m9 = [line for line in _judged(eval_dir) if line["kind"] == "m9"]
     assert sum(cast("int", line["unjudged"]) for line in m9) == 3
     assert "unjudged 3" in out
+
+
+# --------------------------------------------------------------------------- #
+# run.py --calibrate, kappa and M9's calibrated gating
+# --------------------------------------------------------------------------- #
+
+_S, _U = "SUPPORTED", "UNSUPPORTED"  # the two verdicts and labels
+
+
+def _agreement(both_s: int, both_u: int, a_only_s: int, b_only_s: int) -> tuple[list[str], ...]:
+    """Two raters' labels from a 2x2 table's named cells."""
+    a = [_S] * both_s + [_U] * both_u + [_S] * a_only_s + [_U] * b_only_s
+    b = [_S] * both_s + [_U] * both_u + [_U] * a_only_s + [_S] * b_only_s
+    return a, b
+
+
+def test_kappa_values() -> None:
+    """Catches a float kappa: 0.6 must gate exactly, never land at 0.5999."""
+    gates = metrics.cohen_kappa(*_agreement(8, 8, 2, 2))
+    short = metrics.cohen_kappa(*_agreement(7, 8, 3, 2))
+    _LOG.info("8/8/2/2 -> %s, 7/8/3/2 -> %s", gates, short)
+    assert gates is not None
+    assert short is not None
+    assert math.isclose(gates, 0.6)
+    assert gates == Fraction(3, 5)
+    assert gates >= metrics.KAPPA_BAR
+    assert short == Fraction(1, 2)
+    assert short < metrics.KAPPA_BAR
+    assert metrics.cohen_kappa([_S] * 4, [_S] * 4) is None
+    assert metrics.cohen_kappa([], []) is None
+
+
+def _rows(mo_u: int, mo_s: int, written_u: int) -> list[tuple[str, str]]:
+    return (
+        [(_U, "model-output")] * mo_u
+        + [(_S, "model-output")] * mo_s
+        + [(_U, "written")] * written_u
+    )
+
+
+def test_written_rows_never_count_toward_the_bar() -> None:
+    """Catches written rows counted: 9 + 5 UNSUPPORTED rows would reach the bar of 10."""
+    short = _rows(9, 10, 5)
+    enough = _rows(10, 10, 5)
+    results = {
+        len(labels): metrics.calibrate(
+            labels, {judge: [label for label, _ in labels] for judge in ("j1", "j2")}
+        )
+        for labels in (short, enough)
+    }
+    _LOG.info("calibrations: %s", results)
+    assert not results[len(short)].accepted
+    assert not results[len(short)].gating
+    assert results[len(enough)].accepted
+    assert results[len(enough)].gating
+
+
+def _label(claim: str, label: str, origin: str, labeller: str = "human") -> dict[str, object]:
+    return {
+        "claim": claim,
+        "document": _DOC_ID,
+        "label": label,
+        "labeller": labeller,
+        "origin": origin,
+        "source_range": [0, 10],
+    }
+
+
+def _label_file(eval_dir: Path, rows: Sequence[Mapping[str, object]]) -> Path:
+    folder = eval_dir / "calibration"
+    folder.mkdir(exist_ok=True)
+    path = folder / "en.jsonl"
+    _ = path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def _calibrate(eval_dir: Path, labels: Path, models: Sequence[Path]) -> int:
+    argv = ["--eval-dir", str(eval_dir), "--calibrate", str(labels)]
+    for model in models:
+        argv += ["--judge-model", str(model)]
+    return run.main(argv)
+
+
+def _easy_errors_only(messages: Sequence[Mapping[str, str]], _kwargs: Mapping[str, object]) -> str:
+    """Rejects every written claim and accepts every claim a summary made."""
+    return _U if "Written" in _claim_of(messages) else _S
+
+
+def test_calibration_gates_on_recall_not_accuracy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Catches gating on accuracy: 50 of 60 right (83 %) while missing every real error."""
+    built = _judges(monkeypatch, _easy_errors_only)
+    eval_dir, _ = _stored_run(tmp_path)
+    models = _judge_files(tmp_path, eval_dir)
+    rows = (
+        [
+            _label(f"Model claim {i}: the ferry sails at noon.", _U, "model-output")
+            for i in range(10)
+        ]
+        + [
+            _label(f"Model claim {i}: the ferry sails at six.", _S, "model-output")
+            for i in range(10)
+        ]
+        + [_label(f"Written claim {i}: the ferry flies.", _U, "written") for i in range(40)]
+        + [_label("Model claim: the ferry is wooden.", "MAYBE", "model-output")]
+    )
+    labels = _label_file(eval_dir, rows)
+
+    code = _calibrate(eval_dir, labels.parent, models)
+    out = capsys.readouterr().out
+    _LOG.info("%s", out)
+    assert code == 0
+    assert len([option for fake in built for option in fake.options]) == 2 * 60
+    assert "invalid: en.jsonl line 61: label 'MAYBE'" in out
+    folder = eval_dir / "calibration"
+    record = cast("dict[str, object]", json.loads((folder / "calibration.json").read_text()))
+    assert len(list(folder.glob("calibration-*.json"))) == 1
+    shas = [hashlib.sha256(model.read_bytes()).hexdigest() for model in models]
+    assert [entry["sha256"] for entry in cast("list[dict[str, str]]", record["judges"])] == shas
+    assert record["judge_prompt_hash"] == judge.judge_prompt_hash()
+    en = cast("dict[str, dict[str, object]]", record["languages"])["en"]
+    _LOG.info("en: %s", en)
+    assert en["accepted"] is True
+    assert en["gating"] is False
+    assert en["kappa"] == 1.0
+    assert en["n"] == {
+        "model_output_unsupported": 10,
+        "model_output_supported": 10,
+        "written": 40,
+        "kappa": 60,
+    }
+    recalls = cast("dict[str, dict[str, float]]", en["recalls"])
+    assert recalls[shas[0]] == {"unsupported": 0.0, "supported": 1.0, "written": 1.0}
+    assert "M9 advisory" in out
+
+    # The same set judged by judges that catch the real errors does gate.
+    truth = [cast("str", row["label"]) for row in rows[:60]]
+    good = metrics.calibrate(
+        [(cast("str", row["label"]), cast("str", row["origin"])) for row in rows[:60]],
+        {"j1": truth, "j2": truth},
+    )
+    assert good.gating
+
+
+def test_calibration_refuses_self_labelled_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ = _judges(monkeypatch, _easy_errors_only)
+    eval_dir, _ = _stored_run(tmp_path)
+    models = _judge_files(tmp_path, eval_dir)
+    sha = hashlib.sha256(models[1].read_bytes()).hexdigest()
+    codes: list[int] = []
+    for labeller in ("model:G1", f"model:{sha.upper()}"):
+        rows = [
+            _label("Model claim: the ferry sails at six.", _S, "model-output"),
+            _label("Model claim: the ferry sails at noon.", _U, "model-output", labeller),
+        ]
+        codes.append(_calibrate(eval_dir, _label_file(eval_dir, rows), models))
+    out = capsys.readouterr().out
+    _LOG.info("%s", out)
+    assert codes == [2, 2]
+    assert out.count("a judge never labels its own calibration set") == 2
+    assert _BUILD_EVENTS == []
+    assert not (eval_dir / "calibration" / "calibration.json").exists()
+
+
+_JUDGE_A, _JUDGE_B = "a" * 64, "b" * 64
+
+
+def _judged_compare_file(path: Path, supported: int, judges: Sequence[str]) -> Path:
+    """A compare file whose every case run has two judged claims per judge."""
+    judged = {
+        "judges": [{"sha256": sha, "family": "f"} for sha in judges],
+        "prompt_hash": judge.judge_prompt_hash(),
+    }
+    _ = _compare_file(path, fields={"judged": judged})
+    with path.open("a", encoding="utf-8") as fh:
+        for case in _COMPARE_CASES:
+            for sha in judges:
+                score = {"supported": supported, "judged": 2, "unparsed": 0, "unjudged": 0}
+                run.write_line(fh, {"kind": "m9", "case": case, "seed": 0, "judge": sha, **score})
+    return path
+
+
+def _calibration(eval_dir: Path, languages: Mapping[str, bool], judges: Sequence[str]) -> None:
+    folder = eval_dir / "calibration"
+    folder.mkdir(exist_ok=True)
+    record = {
+        "judges": [{"sha256": sha, "family": "f"} for sha in judges],
+        "judge_prompt_hash": judge.judge_prompt_hash(),
+        "languages": {
+            language: {"gating": gating, "primary": _JUDGE_A}
+            for language, gating in languages.items()
+        },
+    }
+    _ = (folder / "calibration.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_m9_gates_only_in_calibrated_languages(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Catches M9 gating where no calibration holds, or ignoring one that does."""
+    pair = (_JUDGE_A, _JUDGE_B)
+    b = _judged_compare_file(tmp_path / "b.jsonl", 2, pair)
+    c = _judged_compare_file(tmp_path / "c.jsonl", 1, pair)
+    primary, secondary = metrics.m9_name(_JUDGE_A), metrics.m9_name(_JUDGE_B)
+
+    _calibration(tmp_path, {"en": True}, pair)
+    gated_code, gated = _compared(tmp_path, b, c, capsys)
+    _calibration(tmp_path, {"en": False, "de": True}, pair)
+    advisory_code, advisory = _compared(tmp_path, b, c, capsys)
+    _calibration(tmp_path, {"en": True}, (_JUDGE_A, "c" * 64))
+    other_code, other = _compared(tmp_path, b, c, capsys)
+    unjudged = _compare_file(tmp_path / "plain.jsonl")
+    refused_code, refused = _compared(tmp_path, b, unjudged, capsys)
+
+    def row(out: str, metric: str) -> str:
+        return next(
+            line
+            for line in out.splitlines()
+            if line.startswith("en/json/single") and f" {metric} " in line
+        )
+
+    assert gated_code == 1
+    assert "M9 gates in: en" in gated
+    assert row(gated, primary).endswith("regression")
+    assert row(gated, secondary).endswith("report")
+    assert advisory_code == 0
+    assert "M9 gates in: de" in advisory
+    assert row(advisory, primary).endswith("report")
+    assert other_code == 0
+    assert "differ from calibration.json" in other
+    assert row(other, primary).endswith("report")
+    assert refused_code == 2
+    assert "M9 needs both arms judged; arm C is not" in refused

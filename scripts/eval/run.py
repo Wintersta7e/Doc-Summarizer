@@ -30,7 +30,7 @@ import tempfile
 import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import (
@@ -50,6 +50,7 @@ from typing_extensions import override
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+    from fractions import Fraction
     from types import ModuleType
 
     from docsummarizer.gguf import GgufFacts
@@ -73,7 +74,7 @@ if TYPE_CHECKING:
     from docsummarizer.non_thinking import ChatFormatModule, ChatPrompt, Formatter
     from eval.cases import Case
     from eval.judge import Claim, Evidence
-    from eval.metrics import CaseScore, M11Run, Target
+    from eval.metrics import CaseScore, LanguageCalibration, M11Run, Recall, Target
 
     # A step builder the budget check drives on its shell, with one request.
     _BudgetStep = Callable[[Summarizer, _Request], object]
@@ -1856,6 +1857,7 @@ class EvalArgs(argparse.Namespace):
     self_test: list[str] | None = None
     contention: float | None = None
     judge: Path | None = None
+    calibrate: Path | None = None
     eval_dir: Path | None = None
     model: Path | None = None
     threads: int | None = None
@@ -1920,6 +1922,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="R",
         help="judge the claims of results file R with each --judge-model",
     )
+    _ = mode.add_argument(
+        "--calibrate",
+        type=Path,
+        metavar="L",
+        help="calibrate two --judge-model files on labelled claims: <lang>.jsonl or a dir of them",
+    )
     _ = parser.add_argument("--eval-dir", type=Path, help="holds corpus/, results/ and appdata/")
     _ = parser.add_argument(
         "--judge-model",
@@ -1927,7 +1935,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=[],
         metavar="GGUF",
-        help="a judge model listed in <eval-dir>/judges/judges.json; once or twice",
+        help="a judge model listed in <eval-dir>/judges/judges.json; once, or twice",
     )
     _ = parser.add_argument("--model", type=Path, help="the GGUF model file")
     _ = parser.add_argument("--threads", type=int, help="CPU threads (default: the app's plan)")
@@ -1994,11 +2002,12 @@ def write_line(fh: IO[str], record: Mapping[str, object]) -> None:
 
 @dataclass(frozen=True)
 class Results:
-    """A results file: its header, call lines and case-run lines."""
+    """A results file: its header, call lines, case-run lines and a judged file's M9 lines."""
 
     header: dict[str, object]
     calls: list[CallLine]
     case_runs: list[CaseRunLine]
+    m9: list[dict[str, object]] = field(default_factory=list)
 
 
 def _kind(record: object) -> object:
@@ -2029,7 +2038,8 @@ def read_results(path: Path) -> Results:
     pairs = list(zip(lines, kinds, strict=True))
     calls = [cast("CallLine", line) for line, kind in pairs if kind == "call"]
     case_runs = [cast("CaseRunLine", line) for line, kind in pairs if kind == "case_run"]
-    return Results(cast("dict[str, object]", lines[0]), calls, case_runs)
+    m9 = [cast("dict[str, object]", line) for line, kind in pairs if kind == "m9"]
+    return Results(cast("dict[str, object]", lines[0]), calls, case_runs, m9)
 
 
 def _share(num: int, den: int) -> str:
@@ -3081,11 +3091,30 @@ def _unscored(base: Results, candidate: Results) -> set[str]:
     return unscored
 
 
-def _case_scores(case_runs: Sequence[CaseRunLine]) -> list[CaseScore]:
-    """A verdict's view of each repetition-0 case run; repetitions exist for timing only."""
+def _m9_by_run(
+    m9_lines: Sequence[Mapping[str, object]],
+) -> dict[tuple[str, int], dict[str, tuple[int, int]]]:
+    """A judged file's M9 lines: (case, seed) -> judge sha256 -> (supported, judged)."""
+    by_run: dict[tuple[str, int], dict[str, tuple[int, int]]] = {}
+    for line in m9_lines:
+        where = (str(line["case"]), cast("int", line["seed"]))
+        score = (cast("int", line["supported"]), cast("int", line["judged"]))
+        by_run.setdefault(where, {})[str(line["judge"])] = score
+    return by_run
+
+
+def _case_scores(
+    case_runs: Sequence[CaseRunLine], m9_lines: Sequence[Mapping[str, object]] = ()
+) -> list[CaseScore]:
+    """A verdict's view of each repetition-0 case run; repetitions exist for timing only.
+
+    Only repetition-0 runs are judged, so M9 (from a judged file's ``m9`` lines)
+    joins exactly those.
+    """
     from docsummarizer.model_manager import SUMMARY_TYPE_BRIEF
     from eval import metrics
 
+    m9 = _m9_by_run(m9_lines)
     scores: list[CaseScore] = []
     for line in case_runs:
         if line.get("repetition", 0) != 0:
@@ -3123,7 +3152,13 @@ def _case_scores(case_runs: Sequence[CaseRunLine]) -> list[CaseScore]:
         cell = scored["cell"]
         scores.append(
             metrics.CaseScore(
-                line["case"], line["seed"], (cell[0], cell[1], cell[2]), hard, proportion, report
+                line["case"],
+                line["seed"],
+                (cell[0], cell[1], cell[2]),
+                hard,
+                proportion,
+                report,
+                m9.get((line["case"], line["seed"]), {}),
             )
         )
     return scores
@@ -3169,6 +3204,70 @@ def _speed(base: Results, candidate: Results) -> bool:
     return regressed
 
 
+def _judge_shas(listed: object) -> frozenset[str]:
+    """The case-folded sha256s of a ``judges`` list."""
+    entries = cast("list[object]", listed) if isinstance(listed, list) else []
+    return frozenset(
+        str((_object_dict(entry) or {}).get("sha256", "")).casefold() for entry in entries
+    )
+
+
+def _judged_block(results: Results) -> tuple[frozenset[str], object] | None:
+    """A judged file's judge sha256s and prompt hash; ``None`` for a file never judged."""
+    judged = _object_dict(results.header.get("judged"))
+    if judged is None:
+        return None
+    return _judge_shas(judged.get("judges")), judged.get("prompt_hash")
+
+
+def _read_calibration(eval_dir: Path) -> dict[str, object] | None:
+    """``<eval-dir>/calibration/calibration.json``; ``None`` when absent."""
+    path = eval_dir / _CALIBRATION_DIR / _CALIBRATION_FILE
+    if not path.exists():
+        return None
+    try:
+        record = _object_dict(cast("object", json.loads(path.read_text(encoding="utf-8"))))
+    except (OSError, ValueError) as exc:
+        msg = f"{path}: {exc}"
+        raise _RefusedError(msg) from exc
+    if record is None:
+        msg = f"{path}: not a JSON object"
+        raise _RefusedError(msg)
+    return record
+
+
+def _m9_gating(eval_dir: Path | None, base: Results, candidate: Results) -> dict[str, str]:
+    """Each target language where M9 gates, mapped to its primary judge's sha256.
+
+    M9 gates a language only when ``calibration.json`` marks it gating and the
+    calibration's judges and prompt hash equal both arms' ``judged`` blocks;
+    anywhere else M9 is printed and decides nothing.
+    """
+    blocks = [_judged_block(arm) for arm in (base, candidate)]
+    if blocks[0] is None and blocks[1] is None:
+        return {}
+    if blocks[0] is None or blocks[1] is None:
+        arm = "B" if blocks[0] is None else "C"
+        msg = f"M9 needs both arms judged; arm {arm} is not: run --judge on it"
+        raise _RefusedError(msg)
+    record = _read_calibration(eval_dir) if eval_dir is not None else None
+    if record is None:
+        print("M9 advisory: no calibration.json")
+        return {}
+    calibrated = (_judge_shas(record.get("judges")), record.get("judge_prompt_hash"))
+    if not calibrated[0] or blocks[0] != calibrated or blocks[1] != calibrated:
+        print("M9 advisory: the arms' judges or judge prompt differ from calibration.json's")
+        return {}
+    languages = _object_dict(record.get("languages")) or {}
+    gating = {
+        language: str(entry["primary"]).casefold()
+        for language, value in languages.items()
+        if (entry := _object_dict(value)) is not None and entry.get("gating") is True
+    }
+    print(f"M9 gates in: {', '.join(sorted(gating)) or 'no language'}")
+    return gating
+
+
 def compare(eval_dir: Path | None, b: Path, c: Path) -> int:
     """Compare candidate ``c`` with baseline ``b``: 2 when not comparable, 1 on a regression.
 
@@ -3210,7 +3309,7 @@ def compare(eval_dir: Path | None, b: Path, c: Path) -> int:
                 hard={k: v for k, v in score.hard.items() if k not in unscored},
                 proportion={k: v for k, v in score.proportion.items() if k not in unscored},
             )
-            for score in _case_scores(results.case_runs)
+            for score in _case_scores(results.case_runs, results.m9)
         ]
         for results in (base, candidate)
     )
@@ -3218,7 +3317,7 @@ def compare(eval_dir: Path | None, b: Path, c: Path) -> int:
         msg = "zero case runs"
         raise _RefusedError(msg)
 
-    full = metrics.verdict(b_scores, c_scores)
+    full = metrics.verdict(b_scores, c_scores, m9_gating=_m9_gating(eval_dir, base, candidate))
     outcome = replace(full, rows=[row for row in full.rows if row.metric not in unscored])
     print(f"verdict: B {len(b_scores)} case runs, C {len(c_scores)} case runs (repetition 0)")
     print(f"{'scope':<34} {'metric':<9} {'B':>6} {'n':>5} {'C':>6} {'n':>5} {'delta':>6}  status")
@@ -4602,9 +4701,11 @@ def _ask_judge(
 
 
 def _judge_with(
-    args: EvalArgs, model: _Judge, runs: Sequence[_JudgedRun]
+    args: EvalArgs, model: _Judge, items: Sequence[tuple[tuple[int, int], str, str]]
 ) -> dict[tuple[int, int], tuple[str, str | None]]:
     """Every claim's verdict by one judge, built at the judge window and closed after.
+
+    ``items`` are (key, evidence, claim) in asking order; the verdicts are keyed alike.
 
     Calls go through the completion choke point as a prose step, greedy, inside
     the GPU call guard an entry point would enter; the model is never reset
@@ -4621,10 +4722,8 @@ def _judge_with(
         patch.dict(model_manager._PROSE_SAMPLING, greedy),
     ):
         req = model_manager._Request(model_manager.LANGUAGE_AUTO)
-        for judged in runs:
-            for claim, evidence in judged.pairs:
-                messages = judge.judge_messages(evidence.text, claim.text)
-                verdicts[judged.line["run"], claim.index] = _ask_judge(s, req, messages)
+        for key, evidence, claim in items:
+            verdicts[key] = _ask_judge(s, req, judge.judge_messages(evidence, claim))
     return verdicts
 
 
@@ -4692,7 +4791,12 @@ def judge_results(args: EvalArgs) -> int:
         print("judge: zero claims")
         return 2
     _ = _llama(args)
-    verdicts = {model.sha256: _judge_with(args, model, runs) for model in judges}
+    items = [
+        ((judged.line["run"], claim.index), evidence.text, claim.text)
+        for judged in runs
+        for claim, evidence in judged.pairs
+    ]
+    verdicts = {model.sha256: _judge_with(args, model, items) for model in judges}
 
     git = git_state(_REPO)
     header = {
@@ -4721,7 +4825,15 @@ def judge_results(args: EvalArgs) -> int:
     return 2 if idle else 0
 
 
-def _print_judge(model: _Judge, verdicts: Mapping[tuple[int, int], tuple[str, str | None]]) -> int:
+def _run_claim(key: tuple[int, int]) -> str:
+    return f"run {key[0]} claim {key[1]}"
+
+
+def _print_judge(
+    model: _Judge,
+    verdicts: Mapping[tuple[int, int], tuple[str, str | None]],
+    where: Callable[[tuple[int, int]], str] = _run_claim,
+) -> int:
     """Print one judge's counts and every answer it gave that did not parse; its judged count."""
     kinds = [verdict for verdict, _ in verdicts.values()]
     unjudged, unparsed = kinds.count(_UNJUDGED), kinds.count(_UNPARSED)
@@ -4730,10 +4842,306 @@ def _print_judge(model: _Judge, verdicts: Mapping[tuple[int, int], tuple[str, st
         f"judge {model.sha256[:12]} ({model.family}): claims {len(kinds)}, judged {judged}, "
         f"unjudged {unjudged}, unparsed {unparsed}"
     )
-    for (run_index, claim_index), (verdict, answer) in verdicts.items():
+    for key, (verdict, answer) in verdicts.items():
         if verdict == _UNPARSED:
-            print(f"unparsed: run {run_index} claim {claim_index}: {answer!r}")
+            print(f"unparsed: {where(key)}: {answer!r}")
     return judged
+
+
+# --------------------------------------------------------------------------- #
+# Calibrate: two judges against labelled claims, per language
+# --------------------------------------------------------------------------- #
+
+_CALIBRATION_DIR = "calibration"
+_CALIBRATION_FILE = "calibration.json"
+_LABELS = ("SUPPORTED", "UNSUPPORTED")
+_ORIGINS = ("model-output", "written")
+_HUMAN = "human"
+_MODEL_LABELLER = "model:"
+_RANGE_ENDS = 2  # source_range is [start, end]
+
+
+@dataclass(frozen=True)
+class _LabelRow:
+    """One valid calibration row and the evidence M9 would judge its claim against."""
+
+    line: int
+    claim: str
+    label: str
+    labeller: str
+    origin: str
+    evidence: str
+
+
+@dataclass(frozen=True)
+class _LabelSet:
+    """One ``<lang>.jsonl`` file's valid rows; ``lang`` is a verdict cell's target."""
+
+    language: str
+    rows: list[_LabelRow]
+    invalid: int
+
+
+def _calibration_language(stem: str) -> bool:
+    """Whether a label file's stem names a cell's target: ``en``, ``zh-Simplified``, ..."""
+    from eval import metrics
+
+    code, _, script = stem.partition("-")
+    if code not in metrics.LANGUAGE_CODES.values():
+        return False
+    return script in _SCRIPTS if code == "zh" else not script
+
+
+def _label_files(given: Path) -> list[Path]:
+    """The ``<lang>.jsonl`` files ``--calibrate`` names: one file, or every one in a directory."""
+    files = sorted(given.glob("*.jsonl")) if given.is_dir() else [given] if given.is_file() else []
+    if not files:
+        msg = f"--calibrate {given}: no <lang>.jsonl file"
+        raise _RefusedError(msg)
+    for path in files:
+        if path.suffix != ".jsonl" or not _calibration_language(path.stem):
+            msg = f"--calibrate {path.name}: not a <lang>.jsonl file (en, zh-Simplified, ...)"
+            raise _RefusedError(msg)
+    return files
+
+
+def _label_records(path: Path) -> list[tuple[int, dict[str, object] | None]]:
+    """Each non-blank line's 1-based number and its object; ``None`` when it is not one."""
+    records: list[tuple[int, dict[str, object] | None]] = []
+    for number, text in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not text.strip():
+            continue
+        try:
+            record = _object_dict(cast("object", json.loads(text)))
+        except ValueError:
+            record = None
+        records.append((number, record))
+    return records
+
+
+def _label_problem(record: Mapping[str, object] | None, texts: Mapping[str, str]) -> str | None:
+    """Why a calibration row cannot be used; ``None`` when it can."""
+    if record is None:
+        return "not a JSON object"
+    claim, document = record.get("claim"), record.get("document")
+    labeller, ends = record.get("labeller"), record.get("source_range")
+    text = texts.get(document) if isinstance(document, str) else None
+    span = cast("list[object]", ends) if isinstance(ends, list) else []
+    checks = (
+        (isinstance(claim, str) and bool(claim.strip()), "no claim"),
+        (text is not None, f"document {document!r} is not in the manifest"),
+        (record.get("label") in _LABELS, f"label {record.get('label')!r}"),
+        (
+            labeller == _HUMAN
+            or (
+                isinstance(labeller, str)
+                and labeller.startswith(_MODEL_LABELLER)
+                and len(labeller) > len(_MODEL_LABELLER)
+            ),
+            f"labeller {labeller!r}",
+        ),
+        (record.get("origin") in _ORIGINS, f"origin {record.get('origin')!r}"),
+        (
+            text is not None
+            and len(span) == _RANGE_ENDS
+            and isinstance(start := span[0], int)
+            and isinstance(end := span[-1], int)
+            and 0 <= start < end <= len(text),
+            f"source_range {ends!r} is not inside the document",
+        ),
+    )
+    return next((reason for ok, reason in checks if not ok), None)
+
+
+def _label_sets(eval_dir: Path, given: Path) -> list[_LabelSet]:
+    """Every label file's valid rows, each with its evidence; invalid rows printed."""
+    from eval import judge
+
+    records = {path: _label_records(path) for path in _label_files(given)}
+    manifest = load_manifest(eval_dir)
+    named = {
+        doc
+        for rows in records.values()
+        for _, record in rows
+        if record is not None and isinstance(doc := record.get("document"), str)
+    }
+    documents = [manifest[doc_id] for doc_id in sorted(named) if doc_id in manifest]
+    verify_documents(documents)
+    texts = {doc.id: doc.path.read_text(encoding="utf-8") for doc in documents}
+    sets: list[_LabelSet] = []
+    for path, rows in records.items():
+        code = path.stem.partition("-")[0]
+        valid: list[_LabelRow] = []
+        for number, record in rows:
+            problem = _label_problem(record, texts)
+            if record is None or problem is not None:
+                print(f"invalid: {path.name} line {number}: {problem}")
+                continue
+            claim, doc = cast("str", record["claim"]), manifest[cast("str", record["document"])]
+            whole = judge.needs_whole(claim, doc.label, cross_language=code != doc.label)
+            evidence = judge.evidence_for(claim, texts[doc.id], citation=None, whole=whole)
+            valid.append(
+                _LabelRow(
+                    number,
+                    claim,
+                    cast("str", record["label"]),
+                    cast("str", record["labeller"]),
+                    cast("str", record["origin"]),
+                    evidence.text,
+                )
+            )
+        sets.append(_LabelSet(path.stem, valid, len(rows) - len(valid)))
+    return sets
+
+
+def _refuse_self_labelled(
+    sets: Sequence[_LabelSet], judges: Sequence[_Judge], given: Sequence[Path]
+) -> None:
+    """Refuse a row labelled ``model:<id>`` where the id is a judge's sha256 or file name stem."""
+    ids = {judge.sha256.casefold() for judge in judges}
+    ids |= {path.stem.casefold() for path in (*given, *(judge.path for judge in judges))}
+    for label_set in sets:
+        for row in label_set.rows:
+            labeller = row.labeller.removeprefix(_MODEL_LABELLER)
+            if labeller != row.labeller and labeller.casefold() in ids:
+                msg = (
+                    f"{label_set.language}.jsonl line {row.line}: labelled by a judge "
+                    f"({row.labeller}); a judge never labels its own calibration set"
+                )
+                raise _RefusedError(msg)
+
+
+def _fraction_value(value: Fraction | None) -> float | None:
+    return None if value is None else float(value)
+
+
+def _recall_text(recall: Recall) -> str:
+    return f"{recall.hits}/{recall.rows} {_share_text(_fraction_value(recall.share))}"
+
+
+def _print_calibration(label_set: _LabelSet, result: LanguageCalibration) -> None:
+    """One language's row counts, each judge's recalls, kappa and whether M9 gates there."""
+    some = next(iter(result.recalls.values()))
+    print(
+        f"calibrate {label_set.language}: {len(label_set.rows)} valid rows, "
+        f"{label_set.invalid} invalid; model-output UNSUPPORTED {some.unsupported.rows}, "
+        f"SUPPORTED {some.supported.rows}; written {some.written.rows} (never counted); "
+        + ("accepted" if result.accepted else "not accepted")
+    )
+    for sha, recall in result.recalls.items():
+        print(
+            f"  judge {sha[:12]}: UNSUPPORTED recall {_recall_text(recall.unsupported)}, "
+            f"SUPPORTED recall {_recall_text(recall.supported)}; "
+            f"written {_recall_text(recall.written)}"
+        )
+    print(
+        f"  kappa {_share_text(_fraction_value(result.kappa))} "
+        f"over {result.kappa_rows} rows both judges parsed"
+    )
+    print(f"  M9 {'gating' if result.gating else 'advisory'}; primary judge {result.primary[:12]}")
+
+
+def _calibration_entry(result: LanguageCalibration) -> dict[str, object]:
+    some = next(iter(result.recalls.values()))
+    return {
+        "gating": result.gating,
+        "accepted": result.accepted,
+        "primary": result.primary,
+        "recalls": {
+            sha: {
+                "unsupported": _fraction_value(recall.unsupported.share),
+                "supported": _fraction_value(recall.supported.share),
+                "written": _fraction_value(recall.written.share),
+            }
+            for sha, recall in result.recalls.items()
+        },
+        "kappa": _fraction_value(result.kappa),
+        "n": {
+            "model_output_unsupported": some.unsupported.rows,
+            "model_output_supported": some.supported.rows,
+            "written": some.written.rows,
+            "kappa": result.kappa_rows,
+        },
+    }
+
+
+def _write_calibration(eval_dir: Path, record: Mapping[str, object]) -> Path:
+    """``calibration.json`` plus a timestamped copy that is never overwritten."""
+    folder = eval_dir / _CALIBRATION_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(record, ensure_ascii=False, indent=2) + "\n"
+    # Microseconds: two calibrations within one second keep both copies.
+    stamped = folder / f"calibration-{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}.json"
+    with stamped.open("x", encoding="utf-8") as out:
+        _ = out.write(text)
+    current = folder / _CALIBRATION_FILE
+    _ = current.write_text(text, encoding="utf-8")
+    return current
+
+
+def calibrate_judges(args: EvalArgs) -> int:
+    """Calibrate two judges on labelled claims, per language, and record where M9 may gate.
+
+    Each row's claim is judged against the evidence M9 would give it, by each
+    judge in turn through the same load as ``--judge``. Writes
+    ``<eval-dir>/calibration/calibration.json`` (and a timestamped copy): per
+    language whether M9 gates, its primary judge, recalls and kappa, with the
+    judges' sha256s and the judge prompt's hash, so a changed judge or prompt
+    voids it. 2 when nothing can be calibrated.
+    """
+    from eval import judge, metrics
+
+    if args.eval_dir is None or args.calibrate is None:
+        msg = "--calibrate needs --eval-dir"
+        raise _RefusedError(msg)
+    given = args.judge_model
+    if len(given) != _MAX_JUDGES or len({path.resolve() for path in given}) != _MAX_JUDGES:
+        msg = "--calibrate needs two distinct --judge-model files"
+        raise _RefusedError(msg)
+    eval_dir = args.eval_dir
+    judges = _listed_judges(eval_dir, given)
+    sets = _label_sets(eval_dir, args.calibrate)
+    _refuse_self_labelled(sets, judges, given)
+    total = sum(len(label_set.rows) for label_set in sets)
+    print(f"calibrate: {len(sets)} languages, {total} valid rows, {len(judges)} judges")
+    if not total:
+        print("calibrate: zero valid rows")
+        return 2
+    _ = _llama(args)
+    items = [
+        ((index, row_index), row.evidence, row.claim)
+        for index, label_set in enumerate(sets)
+        for row_index, row in enumerate(label_set.rows)
+    ]
+    verdicts = {model.sha256: _judge_with(args, model, items) for model in judges}
+
+    def where(key: tuple[int, int]) -> str:
+        return f"{sets[key[0]].language}.jsonl line {sets[key[0]].rows[key[1]].line}"
+
+    idle = [model for model in judges if not _print_judge(model, verdicts[model.sha256], where)]
+    languages: dict[str, object] = {}
+    for index, label_set in enumerate(sets):
+        said = {
+            model.sha256: [
+                verdict if (verdict := verdicts[model.sha256][index, row][0]) in _LABELS else None
+                for row in range(len(label_set.rows))
+            ]
+            for model in judges
+        }
+        result = metrics.calibrate([(row.label, row.origin) for row in label_set.rows], said)
+        _print_calibration(label_set, result)
+        languages[label_set.language] = _calibration_entry(result)
+    record = {
+        "kind": "calibration",
+        "judges": [{"sha256": model.sha256, "family": model.family} for model in judges],
+        "judge_prompt_hash": judge.judge_prompt_hash(),
+        "languages": languages,
+        **_scored_by(git_state(_REPO)),
+    }
+    print(f"calibration: {_write_calibration(eval_dir, record)}")
+    for model in idle:
+        print(f"judge {model.sha256[:12]}: judged zero rows")
+    return 2 if idle else 0
 
 
 def _run_mode(args: EvalArgs) -> int:
@@ -4749,6 +5157,13 @@ def _run_mode(args: EvalArgs) -> int:
         return run_self_test(args.self_test, args)
     if args.contention is not None:
         return contention_report(args.contention)
+    return _judge_or_tier(args)
+
+
+def _judge_or_tier(args: EvalArgs) -> int:
+    """``--calibrate``, ``--judge``, or a tier run when no mode is."""
+    if args.calibrate is not None:
+        return calibrate_judges(args)
     return judge_results(args) if args.judge is not None else _run_tier(args)
 
 

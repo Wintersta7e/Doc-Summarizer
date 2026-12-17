@@ -20,6 +20,7 @@ import statistics
 import sys
 import unicodedata
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import TYPE_CHECKING, Protocol, cast
 
 from docsummarizer import model_manager, provenance
@@ -29,7 +30,11 @@ if TYPE_CHECKING:
 
     from py3langid.langid import LanguageIdentifier
 
-METRIC_VERSION: int = 7
+METRIC_VERSION: int = 8
+
+# A judge pair's calibration bars, exact: a float kappa can land at 0.5999...
+KAPPA_BAR = Fraction(3, 5)
+RECALL_BAR = Fraction(4, 5)
 
 # Each output language a run can name, mapped to the classifier's code. The
 # names are the GUI picker's, plus Traditional Chinese.
@@ -1004,6 +1009,141 @@ def m9(verdicts: Sequence[str | None], unjudged: int) -> M9Score:
     )
 
 
+_UNSUPPORTED = "UNSUPPORTED"
+MODEL_OUTPUT = "model-output"  # a calibration row's origin: a claim a summary really made
+CALIBRATION_MIN_ROWS = 10  # model-output rows of each label a language's set needs
+_JUDGE_PAIR = 2  # kappa is between two judges
+
+
+def cohen_kappa(a: Sequence[str], b: Sequence[str]) -> Fraction | None:
+    """Cohen's kappa between two raters' labels on the same rows, exact.
+
+    ``None`` with no rows, or when chance agreement is 1: both raters gave one
+    and the same label throughout, so agreement says nothing.
+    """
+    n = len(a)
+    if n == 0:
+        return None
+    observed = Fraction(sum(1 for x, y in zip(a, b, strict=True) if x == y), n)
+    chance = sum(
+        (Fraction(a.count(label) * b.count(label), n * n) for label in set(a) | set(b)),
+        start=Fraction(0),
+    )
+    if chance == 1:
+        return None
+    return (observed - chance) / (1 - chance)
+
+
+@dataclass(frozen=True)
+class Recall:
+    """A judge's verdicts that equal the label, over a group of calibration rows."""
+
+    hits: int
+    rows: int
+
+    @property
+    def share(self) -> Fraction | None:
+        """Hits over rows; ``None`` with no rows."""
+        return Fraction(self.hits, self.rows) if self.rows else None
+
+
+@dataclass(frozen=True)
+class JudgeRecalls:
+    """One judge's recalls on a language's set; an unparsed verdict is a miss."""
+
+    unsupported: Recall  # model-output UNSUPPORTED rows
+    supported: Recall  # model-output SUPPORTED rows
+    written: Recall  # written rows: printed, never counted toward the bar
+
+    @property
+    def passes(self) -> bool:
+        """Both model-output recalls reach the bar."""
+        return all(
+            (share := recall.share) is not None and share >= RECALL_BAR
+            for recall in (self.unsupported, self.supported)
+        )
+
+
+@dataclass(frozen=True)
+class LanguageCalibration:
+    """A judge pair on one language's labelled set, and whether M9 may gate there."""
+
+    accepted: bool
+    gating: bool
+    primary: str
+    recalls: dict[str, JudgeRecalls]
+    kappa: Fraction | None
+    kappa_rows: int  # rows both judges parsed
+
+
+def _recall(
+    labels: Sequence[tuple[str, str]], said: Sequence[str | None], label: str | None
+) -> Recall:
+    """Hits over model-output rows labelled ``label``, or over written rows when ``None``."""
+    picked = [
+        (row_label, verdict)
+        for (row_label, origin), verdict in zip(labels, said, strict=True)
+        if (origin == MODEL_OUTPUT and row_label == label)
+        or (label is None and origin != MODEL_OUTPUT)
+    ]
+    return Recall(sum(1 for row_label, verdict in picked if verdict == row_label), len(picked))
+
+
+def calibrate(
+    labels: Sequence[tuple[str, str]], verdicts: Mapping[str, Sequence[str | None]]
+) -> LanguageCalibration:
+    """Calibrate two judges on one language's labelled set.
+
+    The set is accepted with at least 10 model-output rows of each label;
+    written rows never count. M9 gates iff the set is accepted, kappa over the
+    rows both judges parsed is at least 0.6, and every judge's recall on
+    model-output UNSUPPORTED and on model-output SUPPORTED rows is at least 0.8.
+    Plain accuracy decides nothing: a judge agreeing with easy written errors
+    can still accept every real one.
+
+    Args:
+        labels: Each row's (label, origin).
+        verdicts: Each judge's verdict per row, in row order; ``None`` is an
+            unparsed or unjudged answer. The first judge wins a primary tie.
+
+    Returns:
+        The calibration; the primary judge has the higher model-output
+        UNSUPPORTED recall.
+
+    Raises:
+        ValueError: Not exactly two judges.
+    """
+    if len(verdicts) != _JUDGE_PAIR:
+        msg = f"calibration needs two judges, got {len(verdicts)}"
+        raise ValueError(msg)
+    recalls = {
+        judge: JudgeRecalls(
+            _recall(labels, said, _UNSUPPORTED),
+            _recall(labels, said, _SUPPORTED),
+            _recall(labels, said, None),
+        )
+        for judge, said in verdicts.items()
+    }
+    first, second = verdicts.values()
+    both = [(x, y) for x, y in zip(first, second, strict=True) if x is not None and y is not None]
+    kappa = cohen_kappa([x for x, _ in both], [y for _, y in both])
+    some = next(iter(recalls.values()))
+    accepted = min(some.unsupported.rows, some.supported.rows) >= CALIBRATION_MIN_ROWS
+    gating = (
+        accepted
+        and kappa is not None
+        and kappa >= KAPPA_BAR
+        and all(recall.passes for recall in recalls.values())
+    )
+    primary = max(
+        recalls,
+        key=lambda judge: (
+            share if (share := recalls[judge].unsupported.share) is not None else Fraction(-1)
+        ),
+    )
+    return LanguageCalibration(accepted, gating, primary, recalls, kappa, len(both))
+
+
 # The noise band's floors: on the corpus aggregate and per cell.
 AGG_FLOOR = 0.05
 CELL_FLOOR = 0.10
@@ -1013,9 +1153,9 @@ MIN_CELL_N = 20
 HARD_METRICS = ("M1", "M2", "M3a", "M4", "M8", "M10", "M12a")
 # M10range: Brief inside its sentence range; M10target: Detailed at exactly its count.
 PROPORTION_METRICS = ("M5", "M6", "M7", "M10range", "M10target")
-# Printed beside the others in every verdict, never gating. M9 stays here until
-# a calibrated judge pair may gate it.
-REPORT_METRICS = ("M3b", "M9")
+# Printed beside the others in every verdict, never gating. M9 is not here: it
+# is scored per judge, and gates by calibration (`verdict`'s ``m9_gating``).
+REPORT_METRICS = ("M3b",)
 # Hard, but scored by a check, never by a case run: any failure is a regression.
 # M12d: the model's raw completions with its reasoning off (`--checks model`).
 HARD_CHECKS = ("M12d",)
@@ -1036,6 +1176,8 @@ class CaseScore:
     hard: dict[str, int]  # metric -> violations; 0 passes
     proportion: dict[str, tuple[int, int]]  # metric -> (numerator, denominator)
     report: dict[str, tuple[int, int]] = field(default_factory=dict)  # same shape, never gates
+    # M9 per judge: judge sha256 -> (supported, judged).
+    m9: dict[str, tuple[int, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1109,14 +1251,20 @@ def _hard_flips(
     return regressions, improvements
 
 
+def _report_row(scope: str, metric: str, b: tuple[int, int], c: tuple[int, int]) -> VerdictRow:
+    """A row printed beside the others that never gates."""
+    (num_b, n_b), (num_c, n_c) = b, c
+    p_b = num_b / n_b if n_b else None
+    p_c = num_c / n_c if n_c else None
+    return VerdictRow(scope, metric, p_b, n_b, p_c, n_c, None, "report")
+
+
 def _proportion_row(
     scope: str, metric: str, b: tuple[int, int], c: tuple[int, int], floor: float
 ) -> VerdictRow:
     (num_b, n_b), (num_c, n_c) = b, c
     p_b = num_b / n_b if n_b else None
     p_c = num_c / n_c if n_c else None
-    if metric in REPORT_METRICS:
-        return VerdictRow(scope, metric, p_b, n_b, p_c, n_c, None, "report")
     if p_b is None or p_c is None or n_b < MIN_CELL_N or n_c < MIN_CELL_N:
         return VerdictRow(scope, metric, p_b, n_b, p_c, n_c, None, "insufficient n")
     delta = noise_delta(p_b, n_b, p_c, n_c, floor)
@@ -1128,23 +1276,66 @@ def _proportion_row(
     return VerdictRow(scope, metric, p_b, n_b, p_c, n_c, delta, status)
 
 
-def _summed(scores: Sequence[CaseScore], metric: str) -> tuple[int, int]:
-    values = [
-        table[metric]
-        for score in scores
-        for table in (score.proportion, score.report)
-        if metric in table
-    ]
+def _total(values: Sequence[tuple[int, int]]) -> tuple[int, int]:
     return sum(num for num, _ in values), sum(den for _, den in values)
 
 
-def verdict(b: Sequence[CaseScore], c: Sequence[CaseScore]) -> Verdict:
+def _summed(scores: Sequence[CaseScore], metric: str) -> tuple[int, int]:
+    return _total(
+        [
+            table[metric]
+            for score in scores
+            for table in (score.proportion, score.report)
+            if metric in table
+        ]
+    )
+
+
+def m9_name(judge: str) -> str:
+    """M9's row name for one judge: its sha256's first six characters."""
+    return f"M9 {judge[:6]}"
+
+
+def _m9_rows(
+    cells: Mapping[tuple[str, str, str], Sequence[tuple[CaseScore, CaseScore]]],
+    pairs: Sequence[tuple[CaseScore, CaseScore]],
+    gating: Mapping[str, str],
+) -> list[VerdictRow]:
+    """M9 per judge, per cell and over the aggregate.
+
+    A cell's row gates only for its target language's primary judge in
+    ``gating``; every other row, the aggregate included, is printed beside it.
+    """
+    rows: list[VerdictRow] = []
+    judges = dict.fromkeys(judge for pair in pairs for score in pair for judge in score.m9)
+    for judge in judges:
+        name = m9_name(judge)
+        for cell, cell_pairs in cells.items():
+            sums_b = _total([b.m9[judge] for b, _ in cell_pairs if judge in b.m9])
+            sums_c = _total([c.m9[judge] for _, c in cell_pairs if judge in c.m9])
+            rows.append(
+                _proportion_row(_scope(cell), name, sums_b, sums_c, CELL_FLOOR)
+                if gating.get(cell[0]) == judge
+                else _report_row(_scope(cell), name, sums_b, sums_c)
+            )
+        sums_b = _total([b.m9[judge] for b, _ in pairs if judge in b.m9])
+        sums_c = _total([c.m9[judge] for _, c in pairs if judge in c.m9])
+        rows.append(_report_row("aggregate", name, sums_b, sums_c))
+    return rows
+
+
+def verdict(
+    b: Sequence[CaseScore], c: Sequence[CaseScore], *, m9_gating: Mapping[str, str] | None = None
+) -> Verdict:
     """Compare two arms case run by case run, with hard flips and noise-banded proportions.
 
     Runs pair by (case, seed). A hard metric regresses on any pass-to-fail flip
     and improves only when a case failing in B passes in C at every seed.
     Proportions are summed per cell and over the aggregate of the paired runs;
-    report metrics are summed the same way and printed, never gating.
+    report metrics are summed the same way and printed, never gating. M9 is
+    summed per judge: in a cell whose target language ``m9_gating`` maps to a
+    judge's sha256, that judge's supported share gates like a proportion; every
+    other judge's row is printed beside it.
     """
     b_runs = {(score.case, score.seed): score for score in b}
     c_runs = {(score.case, score.seed): score for score in c}
@@ -1179,11 +1370,16 @@ def verdict(b: Sequence[CaseScore], c: Sequence[CaseScore]) -> Verdict:
                 VerdictRow(_scope(cell), metric, passed_b / n, n, passed_c / n, n, None, status)
             )
     for metric in (*PROPORTION_METRICS, *REPORT_METRICS):
-        for cell, cell_pairs in cells.items():
-            sums_b = _summed([score for score, _ in cell_pairs], metric)
-            sums_c = _summed([score for _, score in cell_pairs], metric)
-            rows.append(_proportion_row(_scope(cell), metric, sums_b, sums_c, CELL_FLOOR))
-        sums_b = _summed([score for score, _ in pairs], metric)
-        sums_c = _summed([score for _, score in pairs], metric)
-        rows.append(_proportion_row("aggregate", metric, sums_b, sums_c, AGG_FLOOR))
+        for scope, scored, floor in (
+            *((_scope(cell), cell_pairs, CELL_FLOOR) for cell, cell_pairs in cells.items()),
+            ("aggregate", pairs, AGG_FLOOR),
+        ):
+            sums_b = _summed([score for score, _ in scored], metric)
+            sums_c = _summed([score for _, score in scored], metric)
+            rows.append(
+                _report_row(scope, metric, sums_b, sums_c)
+                if metric in REPORT_METRICS
+                else _proportion_row(scope, metric, sums_b, sums_c, floor)
+            )
+    rows.extend(_m9_rows(cells, pairs, m9_gating or {}))
     return Verdict(regressions, improvements, rows)

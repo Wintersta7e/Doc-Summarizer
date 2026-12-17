@@ -1081,6 +1081,7 @@ def test_m9_scores_supported_over_judged() -> None:
     assert score == metrics.M9Score(supported=2, judged=3, unparsed=1, unjudged=2)
     assert score.share == 2 / 3
     assert empty.share is None
-    assert "M9" in metrics.REPORT_METRICS
+    # Scored per judge, gated only by calibration through the verdict's m9_gating.
+    assert "M9" not in metrics.REPORT_METRICS
     assert "M9" not in metrics.PROPORTION_METRICS
     assert "M9" not in metrics.HARD_METRICS
