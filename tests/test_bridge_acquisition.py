@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, cast
 import pytest
 from PySide6.QtCore import QCoreApplication, QUrl
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtTest import QSignalSpy
 
 from docsummarizer import acquisition, model_files, native, non_thinking
 from docsummarizer.acquisition import (
@@ -511,13 +510,12 @@ def _spy_hashes(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 
 
 def _wait_for_model(bridge: ConsoleBridge) -> None:
-    """Spin the event loop until the start-up's load has an outcome, or give up."""
-    spy = QSignalSpy(bridge.modelReadyChanged)
-    for _ in range(_SPINS):
-        if _state(bridge) in {"ready", "failed"}:
-            return
-        _ = spy.wait(_SPIN_MS)
-    pytest.fail(f"no load outcome; model state {_state(bridge)}")
+    """Run the pool and queued signals until the start-up's load has an outcome, or give up.
+
+    The pool's wait, not a signal wait: a ``QSignalSpy`` wait holds the GIL
+    the listing and the load need, so on Windows they crawl a slice per spin.
+    """
+    _settle(bridge, lambda: _state(bridge) in {"ready", "failed"})
 
 
 def _availability(bridge: ConsoleBridge) -> list[tuple[str, bool]]:
