@@ -6,6 +6,7 @@ line goes to stderr, so a summary can be piped or redirected on its own.
 """
 
 import argparse
+import ctypes
 import io
 import os
 import re
@@ -113,6 +114,72 @@ def _utf8_streams() -> None:
 Outcome = Literal["written", "skipped", "failed", "stopped"]
 _T = TypeVar("_T")
 
+# The console events a Windows console control handler is called with.
+_CTRL_C_EVENT = 0
+_CTRL_BREAK_EVENT = 1
+
+
+def _exit_interrupted() -> NoReturn:
+    """End the process at once with 130, no cleanup run but the GPU marker's removal."""
+    hardware.clear_inflight_marker()  # else the next launch would suspend the GPU
+    os._exit(EXIT_INTERRUPTED)
+
+
+def _read_presses(read_end: int, on_press: Callable[[], None]) -> None:
+    """Call `on_press` for each SIGINT byte the wakeup pipe carries, until it is closed."""
+    while chunk := os.read(read_end, 64):
+        for _ in range(chunk.count(signal.SIGINT)):
+            on_press()
+
+
+if sys.platform == "win32":
+
+    def _console_handler(on_press: Callable[[], None]) -> Callable[[int], int]:
+        """A console control handler that reports each Ctrl-C to `on_press`, then passes it on."""
+
+        def handle(event: int) -> int:
+            if event == _CTRL_C_EVENT:
+                on_press()
+            return 0  # not handled: Python's own signal handler still gets it
+
+        return ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)(handle)
+
+
+@contextmanager
+def _watch_presses(on_press: Callable[[], None]) -> Generator[None, None, None]:
+    """Call `on_press` off the main thread for each Ctrl-C while the block runs.
+
+    Python runs its signal handler only when the main thread runs Python, so
+    presses during a native call reach it late, and as one call. Each press
+    is seen here as it arrives: on Windows the system calls a console control
+    handler on a thread of its own; elsewhere Python's C-level handler writes
+    a byte per signal to the wakeup fd, read by a daemon thread. The previous
+    wakeup fd comes back after the block. Main thread only.
+    """
+    if sys.platform == "win32":
+        handler = _console_handler(on_press)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _ = cast("int", kernel32.SetConsoleCtrlHandler(handler, 1))
+        try:
+            yield
+        finally:
+            _ = cast("int", kernel32.SetConsoleCtrlHandler(handler, 0))
+        return
+    read_end, write_end = os.pipe()
+    os.set_blocking(write_end, False)  # the C-level handler must never block
+    previous = signal.set_wakeup_fd(write_end, warn_on_full_buffer=False)
+    reader = threading.Thread(
+        target=_read_presses, args=(read_end, on_press), name="ctrl-c-presses", daemon=True
+    )
+    reader.start()
+    try:
+        yield
+    finally:
+        _ = signal.set_wakeup_fd(previous)
+        os.close(write_end)  # the reader sees the end of the pipe and returns
+        reader.join()
+        os.close(read_end)
+
 
 class _Stop:
     """Ctrl-C from the model step on: the first stops what can stop, a second ends the process.
@@ -121,24 +188,34 @@ class _Stop:
     which that operation polls, so it ends at once and cleanly. While a block
     run through `uninterrupted` runs, it sets `cancel` too, and the run stops
     once the block returns. Anywhere else it raises KeyboardInterrupt. A
-    second Ctrl-C exits at once, even inside a native call's callback, where a
-    raised exception would be swallowed.
+    second Ctrl-C exits at once, from a thread that counts each press as it
+    arrives: even while the main thread is inside a native call that runs no
+    Python, where the handler would see the two presses late and as one.
     """
 
     def __init__(self) -> None:
         self.cancel: threading.Event = threading.Event()
         self.cancellable: bool = False
         self.hits: int = 0
+        self.presses: int = 0
+        self._presses_lock: threading.Lock = threading.Lock()
 
     def on_sigint(self, _signum: int, _frame: FrameType | None) -> None:
         """Stop what can stop, else interrupt; on the second hit, exit with no cleanup."""
         self.hits += 1
         if self.hits > 1:
-            hardware.clear_inflight_marker()  # else the next launch would suspend the GPU
-            os._exit(EXIT_INTERRUPTED)
+            _exit_interrupted()
         if not self.cancellable:
             raise KeyboardInterrupt
         self.cancel.set()
+
+    def on_press(self) -> None:
+        """Count one Ctrl-C as it arrives, off the main thread; the second exits at once."""
+        with self._presses_lock:
+            self.presses += 1
+            again = self.presses > 1
+        if again:
+            _exit_interrupted()
 
     @contextmanager
     def cancellable_section(self) -> Generator[None, None, None]:
@@ -168,7 +245,7 @@ class _Stop:
 
     @contextmanager
     def installed(self) -> Generator[None, None, None]:
-        """Handle Ctrl-C for the block; the previous handler comes back after it.
+        """Handle and count Ctrl-C for the block; the previous handler comes back after it.
 
         Off the main thread nothing is installed: Python runs signal handlers
         only on the main thread, and refuses to install one from any other.
@@ -178,7 +255,8 @@ class _Stop:
             return
         previous = signal.signal(signal.SIGINT, self.on_sigint)
         try:
-            yield
+            with _watch_presses(self.on_press):
+                yield
         finally:
             _ = signal.signal(signal.SIGINT, previous)
 

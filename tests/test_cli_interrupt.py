@@ -14,6 +14,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import multiprocessing.context
+import os
 import signal
 import subprocess
 import sys
@@ -250,24 +251,32 @@ def test_ctrl_c_as_a_check_process_starts_leaves_none_running(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a child's Ctrl-C needs a console there")
-def test_second_ctrl_c_exits_at_once(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("mode", "gap"),
+    [("gpu-summary", 0.2), ("gpu-load", 0.05)],
+    ids=["in-a-callback", "no-python-running"],
+)
+def test_second_ctrl_c_exits_at_once(tmp_path: Path, mode: str, gap: float) -> None:
     """A second Ctrl-C ends the process within a second and leaves no GPU in-flight marker.
 
-    The child's summary holds the GPU guard through a native call whose
-    Python runs only in callbacks and ignores the flag, as llama's can.
-    Catches a second hit that raises KeyboardInterrupt (ctypes swallows it in
-    the callback, and the run ends about ten seconds later) and one that skips
-    the marker removal (the next launch would suspend the GPU).
+    The child holds the GPU guard through a native call: in a summary whose
+    Python runs only in callbacks and ignores the flag, as llama's can; or in
+    a model load that runs no Python at all, where both signals reach the
+    Python handler as one call once it returns. Catches a second hit that
+    raises KeyboardInterrupt (ctypes swallows it in the callback, and the run
+    ends about ten seconds later), one that skips the marker removal (the
+    next launch would suspend the GPU), and presses counted by the Python
+    handler alone (the load's two count as one).
     """
     config = app_data_dir("config")
-    with start_driver("gpu-summary", tmp_path) as child:
+    with start_driver(mode, tmp_path) as child:
         stderr = cast("IO[str]", child.stderr)
         lines: list[str] = []
         while (line := stderr.readline()) and line.strip() != "READY":
             lines.append(line)
         held = sorted(config.glob(_MARKERS))
         child.send_signal(signal.SIGINT)
-        time.sleep(0.2)
+        time.sleep(gap)
         child.send_signal(signal.SIGINT)
         sent = time.monotonic()
         try:
@@ -280,10 +289,56 @@ def test_second_ctrl_c_exits_at_once(tmp_path: Path) -> None:
 
     _LOG.info("before=%r after=%r elapsed=%.3f", lines, rest, elapsed)
     assert line.strip() == "READY", lines
-    assert held, "the summary did not hold the GPU guard"
+    assert held, "the native call did not hold the GPU guard"
     assert code == cli.EXIT_INTERRUPTED, rest
     assert elapsed < 1.0
     assert sorted(config.glob(_MARKERS)) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows counts presses through the console")
+def test_each_ctrl_c_is_counted_off_the_main_thread(recorder: _Recorder) -> None:
+    """Each SIGINT reaches the counter as it arrives; the block then gives back the wakeup fd.
+
+    Catches a press counted only when the main thread runs Python again, and
+    a block that leaves its wakeup fd or its reading thread behind.
+    """
+    read_end, write_end = os.pipe()
+    os.set_blocking(write_end, False)
+    presses: list[str] = []
+    previous = signal.set_wakeup_fd(write_end)
+    try:
+        with cli._watch_presses(lambda: presses.append(threading.current_thread().name)):
+            signal.raise_signal(signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
+            counted = _wait_for(lambda: len(presses) == 2)
+        restored = signal.set_wakeup_fd(previous)
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+    readers = [thread for thread in threading.enumerate() if thread.name in presses]
+
+    assert counted, presses
+    assert recorder.hits == 2
+    assert threading.main_thread().name not in presses
+    assert restored == write_end
+    assert readers == []
+
+
+def test_console_ctrl_c_reaches_the_counter() -> None:
+    """A console Ctrl-C reaches the counter and is passed on; Ctrl-Break is only passed on.
+
+    Catches a console handler that swallows the event (Python's own handler
+    would never see it) or counts the wrong one.
+    """
+    if sys.platform != "win32":
+        pytest.skip("the console handler is Windows'")
+    presses: list[None] = []
+    handler = cli._console_handler(lambda: presses.append(None))
+
+    assert handler(cli._CTRL_BREAK_EVENT) == 0
+    assert presses == []
+    assert handler(cli._CTRL_C_EVENT) == 0
+    assert presses == [None]
 
 
 @pytest.mark.parametrize("argv", [[_DOC], ["--download-only"]], ids=["run", "download-only"])

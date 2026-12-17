@@ -13,6 +13,7 @@ from __future__ import annotations
 import ctypes
 import io
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -414,12 +415,31 @@ def _native_call_ignoring_stop(plan: ComputePlan, _options: dict[str, object]) -
         qsort(items, _SORTED_ITEMS, ctypes.sizeof(ctypes.c_int), compare_type(compare))
 
 
+def _native_load_running_no_python(_plan: ComputePlan) -> None:
+    """Hold the GPU guard through a native call that runs no Python until it returns.
+
+    A model load can spend seconds like this. SIGINT is blocked on this thread
+    first: on POSIX a signal would end the sleep early and let Python run,
+    which a Windows console's Ctrl-C never does; the signal lands on another
+    thread instead, as a console's always does. ``READY`` goes to stderr
+    right before the call.
+    """
+    _ = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    _ = sys.stderr.write("READY\n")
+    _ = sys.stderr.flush()
+    native_sleep = ctypes.CDLL(None).sleep
+    native_sleep.argtypes = (ctypes.c_uint,)
+    sleep = cast("Callable[[int], int]", native_sleep)
+    _ = sleep(int(_CALL_SECONDS))
+
+
 def _drive(mode: str, workdir: Path) -> int:
     """Run ``cli.main`` the way ``mode`` names, on fakes; return its exit code.
 
     ``download``: ``--download-only`` of ``transfer_model()`` from the hub
     ``HF_ENDPOINT`` names. ``gpu-summary``: a GPU run on one document whose
-    summary request is ``_native_call_ignoring_stop``.
+    summary request is ``_native_call_ignoring_stop``. ``gpu-load``: the same
+    run, its model build ``_native_load_running_no_python``.
     """
     mp = pytest.MonkeyPatch()
     if mode == "download":
@@ -430,7 +450,11 @@ def _drive(mode: str, workdir: Path) -> int:
     entry, data = synthetic_catalog(mp, workdir)
     _ = present_verified(entry, data)
     _ = fake_native(mp, fake_report(gpu=True), chat_format=render_fakes)
-    _ = FakeFactory(during_request=_native_call_ignoring_stop).install(mp)
+    if mode == "gpu-load":
+        factory = FakeFactory(during_build=_native_load_running_no_python)
+    else:
+        factory = FakeFactory(during_request=_native_call_ignoring_stop)
+    _ = factory.install(mp)
     document = workdir / "doc.txt"
     _ = document.write_text("some text", encoding="utf-8")
     return cli.main([str(document)])
