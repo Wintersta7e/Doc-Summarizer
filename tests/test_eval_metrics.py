@@ -544,7 +544,9 @@ _GOOD_JSON = json.dumps(
 
 
 def _detailed_schema() -> dict[str, object]:
-    return model_manager._json_schema(model_manager.SUMMARY_TYPE_DETAILED, 5, 0)
+    return model_manager._json_schema(
+        model_manager.SUMMARY_TYPE_DETAILED, 5, 0, model_manager._FIELD_CAPS["other"]
+    )
 
 
 def _case_run_line(case: str, scores: object, calls: int = 0) -> run.CaseRunLine:

@@ -3104,26 +3104,39 @@ def test_checks_schema_flags_a_fallback_and_prints_rule_counts(
     """Every summary schema is converted and counted; one that fails names itself.
 
     Catches a check that trusts the runtime, which swaps a schema it cannot
-    convert for plain JSON without a word.
+    convert for plain JSON without a word, and one that converts a Structured
+    schema without the string caps a request sends.
     """
     _, grammar, model = _schema_check(monkeypatch, tmp_path)
     argv = ("--checks", "schema", "--model", str(model))
     code, out = _checked(tmp_path, capsys, *argv)
     labels = [label for label, _ in run.summary_schemas()]
     assert code == 0
-    assert len(labels) == 10
+    assert len(labels) == 13
+    structured = {label for label in labels if "Structured" in label}
+    assert structured == {
+        f"{step} Structured {script}"
+        for step in ("J1", "JM", "CG/CT")
+        for script in ("cjk", "other")
+    }
+    caps = model_manager._FIELD_CAPS["other"]
+    assert dict(run.summary_schemas())["JM Structured other"] == model_manager._json_schema(
+        "structured", model_manager.MAP_POINT_COUNT, model_manager.MAP_CONCLUSIONS, caps
+    )
     for label in labels:
         assert f"schema {label}: 2 rules" in out
     assert len(grammar.converted) == len(labels)
-    assert "schema: 10 schemas, 1 bound call, 0 failed" in out
+    assert "schema: 13 schemas, 1 bound call, 0 failed" in out
 
-    consolidation = model_manager._consolidation_schema("structured", model_manager.CONCLUSIONS_MAX)
+    consolidation = model_manager._consolidation_schema(
+        "structured", model_manager.CONCLUSIONS_MAX, caps.conclusion
+    )
     grammar.refused = json.dumps(consolidation)
     code, out = _checked(tmp_path, capsys, *argv)
     assert code == 1
-    assert "schema: fail CG/CT Structured: does not convert (ValueError)" in out
-    assert "schema CG/CT Structured:" not in out
-    assert "schema: 10 schemas, 1 bound call, 1 failed" in out
+    assert "schema: fail CG/CT Structured other: does not convert (ValueError)" in out
+    assert "schema CG/CT Structured other:" not in out
+    assert "schema: 13 schemas, 1 bound call, 1 failed" in out
 
 
 def _points(count: int) -> _Respond:
@@ -3158,7 +3171,8 @@ def test_checks_schema_counts_raw_points(
     assert "asked for 5 points under maxItems 2, the raw answer holds 5" in out
     assert "schema: fail bound call: 5 points under maxItems 2, the grammar does not bind" in out
     schema = cast("dict[str, dict[str, object]]", sent[-1])["schema"]
-    assert schema == model_manager._json_schema("detailed", 2, model_manager.CONCLUSIONS_MAX)
+    caps = model_manager._field_caps("English", run.CHECK_TEXT)
+    assert schema == model_manager._json_schema("detailed", 2, model_manager.CONCLUSIONS_MAX, caps)
 
     pkg.respond = _points(2)
     code, out = _checked(tmp_path, capsys, *argv)

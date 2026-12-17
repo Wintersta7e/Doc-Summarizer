@@ -211,7 +211,7 @@ extend-ignore-names = [
     # 241 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 351 hits: white-box tests of module-private helpers and bridge state;
+    # 355 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -344,7 +344,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 442 hits: white-box tests of module-private helpers and bridge state; making
+# 446 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
@@ -352,7 +352,7 @@ reportPrivateUsage = false
 [[tool.basedpyright.executionEnvironments]]
 root = "scripts/eval"
 extraPaths = ["src", "scripts"]
-# 28 hits, 27 in run.py: the budget check drives the Summarizer's private step
+# 30 hits, 29 in run.py: the budget check drives the Summarizer's private step
 # builders with a private request so it never re-types a prompt and reads the
 # scaffold budgets they must fit; a case run counts its parts at the private
 # part cutter and records each call's step at the private completion choke point;
