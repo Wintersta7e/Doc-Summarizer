@@ -264,6 +264,9 @@ extend-ignore-names = [
     # is never logged.
     "BLE001",
 ]
+# 1 hit: a Structured summary's claims follow the app's private section order,
+# the one its rendered text uses, never a copy of it.
+"scripts/eval/judge.py" = ["SLF001"]
 # 2 hits: the self-test fails one check, or one module of the import check,
 # on whatever it raises, so the report is still written; it keeps the error's
 # class, and a check's message, never document text.
@@ -346,7 +349,7 @@ reportPrivateUsage = false
 [[tool.basedpyright.executionEnvironments]]
 root = "scripts/eval"
 extraPaths = ["src", "scripts"]
-# 23 hits, all in run.py: the budget check drives the Summarizer's private step
+# 24 hits, 23 in run.py: the budget check drives the Summarizer's private step
 # builders with a private request so it never re-types a prompt and reads the
 # scaffold budgets they must fit; a case run counts its parts at the private
 # part cutter and records each call's step at the private completion choke point;
@@ -355,7 +358,8 @@ extraPaths = ["src", "scripts"]
 # builds every summary schema and its bound call with the app's own private
 # schema, text and request builders and JSON step, so it checks what is sent;
 # the cut_short check forces the private Brief step budgets for one request and
-# reads the finish reason each private completion hands back.
+# reads the finish reason each private completion hands back. 1 in judge.py: a
+# Structured summary's claims follow the app's private section order.
 reportPrivateUsage = false
 
 # --------------------------------------------------------------------------- #

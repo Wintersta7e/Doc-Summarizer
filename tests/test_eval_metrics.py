@@ -1065,3 +1065,22 @@ def test_m12d_is_hard() -> None:
     assert "M12d" in metrics.HARD_CHECKS
     assert "M12d" not in metrics.HARD_METRICS
     assert "M12d" not in metrics.PROPORTION_METRICS
+
+
+def test_cjk_share_counts_letters_only() -> None:
+    shares = {text: metrics.cjk_share(text) for text in ("船夫 boat", "绳子。", "12 ab", "")}
+    _LOG.info("shares: %s", shares)
+    assert shares == {"船夫 boat": 2 / 6, "绳子。": 1.0, "12 ab": 0.0, "": 0.0}
+
+
+def test_m9_scores_supported_over_judged() -> None:
+    """Unparsed answers and unjudged claims are counted, never in the denominator."""
+    score = metrics.m9(["SUPPORTED", "UNSUPPORTED", None, "SUPPORTED"], unjudged=2)
+    empty = metrics.m9([None], unjudged=1)
+    _LOG.info("score %s share %s; empty %s share %s", score, score.share, empty, empty.share)
+    assert score == metrics.M9Score(supported=2, judged=3, unparsed=1, unjudged=2)
+    assert score.share == 2 / 3
+    assert empty.share is None
+    assert "M9" in metrics.REPORT_METRICS
+    assert "M9" not in metrics.PROPORTION_METRICS
+    assert "M9" not in metrics.HARD_METRICS

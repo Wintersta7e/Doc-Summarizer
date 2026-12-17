@@ -3,8 +3,9 @@
 
 M1 output presence, M2 language compliance (per call and on the result), M3a
 conversational framing, M3b task-echo titles, M4 truncation, M5 JSON-call
-success, M6 degradation, M7 citation hit rate, M8 coverage across parts, M10 length
-against target, M11 speed and resources and M12a reproducibility, plus the verdict
+success, M6 degradation, M7 citation hit rate, M8 coverage across parts, M9
+faithfulness from a judge's verdicts, M10 length against target, M11 speed and
+resources and M12a reproducibility, plus the verdict
 between two runs and the speed rule between their cold repetitions. Every
 metric keeps what it counted, so a report can print numerator, denominator and each
 failing unit.
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
 
     from py3langid.langid import LanguageIdentifier
 
-METRIC_VERSION: int = 6
+METRIC_VERSION: int = 7
 
 # Each output language a run can name, mapped to the classifier's code. The
 # names are the GUI picker's, plus Traditional Chinese.
@@ -222,6 +223,12 @@ def _is_devanagari(c: str) -> bool:
 
 def _is_cjk(c: str) -> bool:
     return _is_han(c) or _is_kana(c) or _is_hangul(c)
+
+
+def cjk_share(text: str) -> float:
+    """The Han / kana / Hangul share of the text's alphabetic characters; 0 with none."""
+    alpha = [c for c in text if c.isalpha()]
+    return sum(1 for c in alpha if _is_cjk(c)) / len(alpha) if alpha else 0.0
 
 
 def split_units(text: str) -> list[str]:
@@ -964,6 +971,39 @@ def cold_runs(case_runs: Sequence[Mapping[str, object]]) -> dict[tuple[str, int]
     return runs
 
 
+_SUPPORTED = "SUPPORTED"
+
+
+@dataclass(frozen=True)
+class M9Score:
+    """M9: a judge's verdicts on one case run's claims.
+
+    Only parsed verdicts are judged; unparsed answers and unjudged claims are
+    counted beside the score, outside its denominator.
+    """
+
+    supported: int
+    judged: int
+    unparsed: int
+    unjudged: int
+
+    @property
+    def share(self) -> float | None:
+        """Supported over judged claims; ``None`` when no claim was judged."""
+        return self.supported / self.judged if self.judged else None
+
+
+def m9(verdicts: Sequence[str | None], unjudged: int) -> M9Score:
+    """Score a judge's verdicts: ``None`` is an answer that did not parse."""
+    parsed = [verdict for verdict in verdicts if verdict is not None]
+    return M9Score(
+        supported=sum(1 for verdict in parsed if verdict == _SUPPORTED),
+        judged=len(parsed),
+        unparsed=len(verdicts) - len(parsed),
+        unjudged=unjudged,
+    )
+
+
 # The noise band's floors: on the corpus aggregate and per cell.
 AGG_FLOOR = 0.05
 CELL_FLOOR = 0.10
@@ -973,8 +1013,9 @@ MIN_CELL_N = 20
 HARD_METRICS = ("M1", "M2", "M3a", "M4", "M8", "M10", "M12a")
 # M10range: Brief inside its sentence range; M10target: Detailed at exactly its count.
 PROPORTION_METRICS = ("M5", "M6", "M7", "M10range", "M10target")
-# Printed beside the others in every verdict, never gating.
-REPORT_METRICS = ("M3b",)
+# Printed beside the others in every verdict, never gating. M9 stays here until
+# a calibrated judge pair may gate it.
+REPORT_METRICS = ("M3b", "M9")
 # Hard, but scored by a check, never by a case run: any failure is a regression.
 # M12d: the model's raw completions with its reasoning off (`--checks model`).
 HARD_CHECKS = ("M12d",)
