@@ -142,13 +142,18 @@ The command line needs a source install ([Option B](#option-b--run-from-source))
 executable runs the desktop app only.
 
 ```bash
-docsummarizer-cli document.pdf                    # detailed summary to stdout
-docsummarizer-cli document.pdf -t structured      # brief | detailed | structured
-docsummarizer-cli document.pdf -o summary.txt     # write to a file
-docsummarizer-cli ./papers/ -o ./summaries/       # batch a folder → <name>.<type>.txt, skipping existing ones (--overwrite replaces)
-docsummarizer-cli --download-only                 # fetch the model, then exit
-docsummarizer-cli document.pdf --threads 8        # override CPU threads for this run
-docsummarizer-cli document.pdf -l Chinese         # write the summary in a given language
+docsummarizer-cli document.pdf                             # detailed summary to stdout
+docsummarizer-cli document.pdf -t structured               # brief | detailed | structured
+docsummarizer-cli document.pdf -o summary.txt              # write to a file; .txt, .md or .docx picks the format
+docsummarizer-cli document.pdf --format md | less          # Markdown to stdout, ready to pipe
+docsummarizer-cli ./papers/ -o ./summaries/                # batch a folder → <name>.<type>.txt, skipping existing ones
+docsummarizer-cli ./papers/ -o ./summaries/ -r --overwrite # include subfolders, replace existing summaries
+docsummarizer-cli document.pdf -l Chinese                  # write the summary in a given language
+docsummarizer-cli document.pdf --gpu                       # require the GPU; fail rather than run on the CPU
+docsummarizer-cli document.pdf --no-gpu --threads 8        # CPU only, with 8 threads, for this run
+docsummarizer-cli document.pdf -m ./my-model.gguf          # summarize with another GGUF model file
+docsummarizer-cli --list-models                            # the models here or downloadable; * marks the saved one
+docsummarizer-cli --download-only                          # fetch, verify or repair the model, then exit (a run without it asks first on a terminal, else exits 3)
 ```
 
 ### Summary modes

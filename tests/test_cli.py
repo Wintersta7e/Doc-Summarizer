@@ -18,6 +18,7 @@ import re
 import sys
 import tempfile
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
 import pytest
@@ -51,10 +52,28 @@ from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
     from docsummarizer.hardware import HardwareReport
     from tests.cli_support import CliResult
+
+# The README whose command-line examples must match the parser's.
+_README = Path(__file__).resolve().parents[1] / "README.md"
+
+# Every flag of a run, a listing or a download: each must show in some example.
+_CLI_FLAGS = (
+    "-t",
+    "-o",
+    "--format",
+    "--overwrite",
+    "-r",
+    "-l",
+    "--gpu",
+    "--no-gpu",
+    "--threads",
+    "-m",
+    "--list-models",
+    "--download-only",
+)
 
 # A saved settings file each refusal must leave byte for byte as it was.
 _SAVED_SETTINGS = b'{"gpu_mode": "off", "n_threads": 4, "output_language": "German"}\n'
@@ -651,3 +670,36 @@ def test_run_times_print_in_seconds_then_minutes() -> None:
     """
     shown = [cli._duration(seconds) for seconds in (0.4, 119.9, 120, 1080)]
     assert shown == ["0 s", "119 s", "2 min", "18 min"]
+
+
+def _readme_examples() -> list[str]:
+    """The commands of README's first bash block under "### Command line", comments cut."""
+    lines = _README.read_text(encoding="utf-8").splitlines()
+    fence = lines.index("```bash", lines.index("### Command line"))
+    end = lines.index("```", fence + 1)
+    return [line.split(" #", 1)[0].strip() for line in lines[fence + 1 : end]]
+
+
+def _epilog_examples() -> list[str]:
+    """The commands after the parser epilog's "Examples:", descriptions cut."""
+    lines = (_build_parser().epilog or "").splitlines()
+    listed = [line.strip() for line in lines[lines.index("Examples:") + 1 :] if line.strip()]
+    return [
+        re.split(r"\s{2,}", line)[0].replace("%(prog)s", "docsummarizer-cli") for line in listed
+    ]
+
+
+def test_readme_examples_match_epilog() -> None:
+    """README's CLI block and ``--help``'s examples list the same commands in the same order.
+
+    Every flag of a run, a listing or a download shows in at least one of them.
+    Catches an example added to one list only, and a flag no example shows.
+    """
+    readme = _readme_examples()
+    epilog = _epilog_examples()
+    _ = sys.stdout.write(f"examples={len(readme)}\n")
+    assert readme
+    assert readme == epilog
+    tokens = {token for command in readme for token in command.split()}
+    missing = [flag for flag in _CLI_FLAGS if flag not in tokens]
+    assert not missing, f"no example shows {missing}"

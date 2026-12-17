@@ -417,12 +417,18 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  %(prog)s document.pdf                     Summarize a single file
-  %(prog)s document.pdf -t structured       Use structured summary format
-  %(prog)s ./documents/ -o ./summaries/     Batch process a folder
-  %(prog)s report.docx -o summary.txt       Save to specific file
-  %(prog)s document.pdf --gpu               Require the GPU for this run
-  %(prog)s document.pdf -l English          Force the summary's language
+  %(prog)s document.pdf                               Detailed summary to stdout
+  %(prog)s document.pdf -t structured                 Pick brief, detailed or structured
+  %(prog)s document.pdf -o summary.txt                Write a file (.txt, .md or .docx by extension)
+  %(prog)s document.pdf --format md | less            Markdown to stdout, ready to pipe
+  %(prog)s ./papers/ -o ./summaries/                  Batch a folder, skipping existing summaries
+  %(prog)s ./papers/ -o ./summaries/ -r --overwrite   Include subfolders, replace existing summaries
+  %(prog)s document.pdf -l Chinese                    Write the summary in a given language
+  %(prog)s document.pdf --gpu                         Require the GPU; fail rather than use the CPU
+  %(prog)s document.pdf --no-gpu --threads 8          CPU only, 8 threads, for this run
+  %(prog)s document.pdf -m ./my-model.gguf            Summarize with another GGUF model file
+  %(prog)s --list-models                              List the models; * marks the saved one
+  %(prog)s --download-only                            Fetch, verify or repair the model, then exit
         """,
     )
 
@@ -439,7 +445,9 @@ Examples:
         help="List the models this machine has or can download, then exit",
     )
     _ = action.add_argument(
-        "--download-only", action="store_true", help="Only download the model, do not process files"
+        "--download-only",
+        action="store_true",
+        help="Download, verify or repair the model, then exit; no document is processed",
     )
     _ = parser.add_argument(
         "-t",
