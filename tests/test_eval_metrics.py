@@ -12,6 +12,7 @@ import json
 import logging
 import random
 import re
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import cast
 
@@ -145,6 +146,157 @@ def test_m12a_prints_first_differing_char() -> None:
     _LOG.info("m12a: %s", result)
     assert result == metrics.M12a(identical=False, first_diff=2)
     assert metrics.m12a("abc", "abcd") == metrics.M12a(identical=False, first_diff=3)
+
+
+# The Regenerate pairs: project-written, about the same village as the fixtures above.
+_FERRY_OPENING = (
+    "The ferry at the lower landing runs from the first light until the evening bell, and the "
+    "same two boatmen have worked it for thirty years. They check the ropes each morning, count "
+    "the passengers twice and never leave the bank while the fog is still on the water. "
+)
+_SAME_OPENING = (
+    _FERRY_OPENING + "In winter the crossing takes longer, so the school lends them a lantern and "
+    "a bell. Last spring the council paid for new planks, and the old ones became a bench by the "
+    "ticket hut. Farmers bring their eggs across on Fridays because the market on the far side "
+    "pays more.",
+    _FERRY_OPENING + "Nobody expected the bakery fire to change anything here. Yet with the oven "
+    "cold, half the village now rows over for bread before breakfast, queues in the rain, and "
+    "argues about who saw smoke first. A second boat has been ordered; its price is a quarrel of "
+    "its own.",
+)
+_ONE_WORD = (_SAME_OPENING[0], _SAME_OPENING[0].replace("thirty", "forty"))
+_REPORT_TITLE = (
+    "Summary of the yearly report on the village bakery, the river ferry and the school garden, "
+    "as read to the council at its autumn meeting in the old mill house beside the lower landing.\n"
+)
+_REWORDED = (
+    _REPORT_TITLE + "The bakery sold more bread than in any earlier year, mostly on weekends. "
+    "Repairs to the ferry used up the money that had been set aside for a new roof. "
+    "Pupils grew beans and carrots, and the kitchen cooked them for the autumn feast. "
+    "The council will vote on a second oven in spring.",
+    _REPORT_TITLE + "Weekend customers pushed loaf sales to a record. "
+    "A new roof must wait, since fixing the boat cost everything saved for it. "
+    "At the harvest feast everyone ate vegetables that the children had planted. "
+    "Whether to buy another oven is a question for the spring vote.",
+)
+_SWAPPED_WORDS = (
+    (
+        "The baker heats the oven at four and sets the bread on the stone at five. The first "
+        "loaves are sold at the door, the rest are sent to the school and the inn. On rest days "
+        "the oven is let to the hill farms, and then it is their bread that scents the lane."
+    ),
+    (
+        "The baker lights the oven at five and lays the bread on the stone at six. The best "
+        "loaves are sold at the gate, the rest are sent to the mill and the inn. On feast days "
+        "the oven is lent to the hill folk, and then it is their bread that fills the lane."
+    ),
+)
+
+
+def _ratio(a: str, b: str, *, autojunk: bool = False) -> float:
+    return SequenceMatcher(None, a, b, autojunk=autojunk).ratio()
+
+
+def test_m12b_rejects_near_copies() -> None:
+    """A Regenerate passes only with a new opening and a whole text at most 0.80 alike.
+
+    Each pair first shows that one rule alone decides it. Catches: the opening
+    rule dropped (the shared opening passes), the ratio rule dropped (the
+    one-word swap passes), the ratio read over the openings (the rewording under
+    a shared title fails), and difflib's default autojunk (the swapped words
+    read 0.51 alike instead of 0.87, and pass).
+    """
+    head = metrics.M12B_HEAD_CHARS
+    pairs = {
+        "same opening": _SAME_OPENING,
+        "one word": _ONE_WORD,
+        "reworded": _REWORDED,
+        "swapped words": _SWAPPED_WORDS,
+    }
+    got = {name: metrics.m12b_pair(*pair) for name, pair in pairs.items()}
+    _LOG.info("pairs: %s", got)
+    assert {name for name, pair in got.items() if pair.materially_different} == {"reworded"}
+
+    shown, regenerated = _SAME_OPENING
+    assert _ratio(shown, regenerated) <= metrics.M12B_MAX_RATIO
+    assert got["same opening"].head_identical
+    assert got["same opening"].first_diff == len(_FERRY_OPENING)
+
+    shown, regenerated = _ONE_WORD
+    assert shown[:head] != regenerated[:head]
+    assert not got["one word"].head_identical
+    assert got["one word"].first_diff == shown.index("thirty")
+
+    shown, regenerated = _REWORDED
+    assert 0.50 <= _ratio(shown, regenerated) <= 0.58
+    assert _ratio(shown[:head], regenerated[:head]) > metrics.M12B_MAX_RATIO
+
+    shown, regenerated = _SWAPPED_WORDS
+    assert min(len(shown), len(regenerated)) >= 200  # where autojunk starts
+    assert _ratio(shown, regenerated, autojunk=True) <= metrics.M12B_MAX_RATIO
+    assert got["swapped words"].ratio == _ratio(shown, regenerated)
+
+
+def test_m12b_accepts_a_ratio_at_the_bound() -> None:
+    """A ratio of exactly 0.80 still counts as different; identical texts never do.
+
+    Catches the bound read as exclusive.
+    """
+    at_bound = metrics.m12b_pair("aaaab", "caaaa")
+    same = metrics.m12b_pair("aaaab", "aaaab")
+    _LOG.info("at the bound %s; same %s", at_bound, same)
+    assert at_bound == metrics.M12bPair(
+        ratio=0.80, head_identical=False, first_diff=0, materially_different=True
+    )
+    assert same == metrics.M12bPair(
+        ratio=1.0, head_identical=True, first_diff=None, materially_different=False
+    )
+
+
+def _stored(lead: str | None, points: object, sections: object, text: str) -> dict[str, object]:
+    """A results line's result, with the fields the compared text reads."""
+    return {"lead": lead, "points": points, "sections": sections, "text": text}
+
+
+def test_m12b_comparable_text_follows_display_order() -> None:
+    """The compared text is what the reader sees: the lead, then the points in display order.
+
+    Catches sections read in the order the model wrote them, whitespace inside
+    a text normalized away, and a prose result compared by anything but its text.
+    """
+    points = [{"text": "First  point.", "citation": None}, {"text": "Second\tpoint. "}]
+    detailed = _stored(" The lead.", points, None, "rendered")
+    names = ("CONCLUSIONS", "RESULTS", "METHOD", "PURPOSE")
+    sections = {name: [{"text": f"{name} 1"}, {"text": f"{name} 2"}] for name in names}
+    structured = _stored(None, [], sections, "rendered")
+    prose = _stored("A  brief text.\n", [], None, "A  brief text.\n")
+    got = [metrics.comparable_text(result) for result in (detailed, structured, prose)]
+    _LOG.info("compared texts: %s", got)
+    shown = ("PURPOSE", "METHOD", "RESULTS", "CONCLUSIONS")
+    assert got == [
+        "The lead.\nFirst  point.\nSecond\tpoint.",
+        "\n".join(f"{name} {n}" for name in shown for n in (1, 2)),
+        "A  brief text.",
+    ]
+
+
+def test_m12b_case_pairs_are_consecutive() -> None:
+    """Each seed pairs with the one run right before it; a run without a text gives no score.
+
+    Catches every seed compared with seed 0, a failed run silently dropped from
+    the pairs, and seeds that do not follow each other paired up.
+    """
+    shown, regenerated = _REWORDED
+    pair = metrics.m12b_pair(shown, regenerated)
+    back = metrics.m12b_pair(regenerated, shown)
+    three = metrics.m12b_case_pairs([(0, shown), (1, regenerated), (2, shown)])
+    failed = metrics.m12b_case_pairs([(0, shown), (1, None), (2, shown)])
+    apart = metrics.m12b_case_pairs([(0, shown), (2, regenerated)])
+    backwards = metrics.m12b_case_pairs([(1, shown), (0, regenerated)])
+    _LOG.info("three %s; failed %s; apart %s; backwards %s", three, failed, apart, backwards)
+    assert three == [(0, 1, pair), (1, 2, back)]
+    assert failed == [(0, 1, None), (1, 2, None)]
+    assert apart == backwards == []
 
 
 def test_m2_fails_on_an_off_target_map_call() -> None:

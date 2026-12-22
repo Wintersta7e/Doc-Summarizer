@@ -207,7 +207,7 @@ extend-ignore-names = [
     # 474 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 254 hits: an assert compares against the literal the behaviour must
+    # 257 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
     # 482 hits: white-box tests of module-private helpers and bridge state;
@@ -270,6 +270,9 @@ extend-ignore-names = [
 # 1 hit: a Structured summary's claims follow the app's private section order,
 # the one its rendered text uses, never a copy of it.
 "scripts/eval/judge.py" = ["SLF001"]
+# 1 hit: a Regenerate is compared in the app's private section order, the one its
+# reader sees, never a copy of it.
+"scripts/eval/metrics.py" = ["SLF001"]
 # 2 hits: the self-test fails one check, or one module of the import check,
 # on whatever it raises, so the report is still written; it keeps the error's
 # class, and a check's message, never document text.
@@ -341,7 +344,7 @@ reportPrivateUsage = false
 [[tool.basedpyright.executionEnvironments]]
 root = "scripts/eval"
 extraPaths = ["src", "scripts"]
-# 30 hits, 29 in run.py: the budget check drives the Summarizer's private step
+# 31 hits, 29 in run.py: the budget check drives the Summarizer's private step
 # builders with a private request so it never re-types a prompt and reads the
 # scaffold budgets they must fit; a case run counts its parts at the private
 # part cutter and records each call's step at the private completion choke point;
@@ -354,7 +357,8 @@ extraPaths = ["src", "scripts"]
 # through the private completion choke point with a private request, its prompt
 # counted by the private token counter, under greedy private prose sampling. 1
 # in judge.py: a
-# Structured summary's claims follow the app's private section order.
+# Structured summary's claims follow the app's private section order. 1 in
+# metrics.py: a Regenerate is compared in that same order.
 reportPrivateUsage = false
 
 # --------------------------------------------------------------------------- #

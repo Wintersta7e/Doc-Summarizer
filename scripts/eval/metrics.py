@@ -5,7 +5,7 @@ M1 output presence, M2 language compliance (per call and on the result), M3a
 conversational framing, M3b task-echo titles, M4 truncation, M5 JSON-call
 success, M6 degradation, M7 citation hit rate, M8 coverage across parts, M9
 faithfulness from a judge's verdicts, M10 length against target, M11 speed and
-resources and M12a reproducibility, plus the verdict
+resources, M12a reproducibility and M12b Regenerate difference, plus the verdict
 between two runs and the speed rule between their cold repetitions. Every
 metric keeps what it counted, so a report can print numerator, denominator and each
 failing unit.
@@ -20,7 +20,9 @@ import statistics
 import sys
 import unicodedata
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from fractions import Fraction
+from itertools import pairwise
 from typing import TYPE_CHECKING, Protocol, cast
 
 from docsummarizer import model_manager, provenance
@@ -638,6 +640,70 @@ def m12a(first: str, rerun: str) -> M12a:
         if a != b:
             return M12a(identical=False, first_diff=index)
     return M12a(identical=False, first_diff=min(len(first), len(rerun)))
+
+
+M12B_HEAD_CHARS = 200
+M12B_MAX_RATIO = 0.80
+
+
+@dataclass(frozen=True)
+class M12bPair:
+    """A Regenerate against the summary it replaced."""
+
+    ratio: float
+    head_identical: bool
+    first_diff: int | None
+    materially_different: bool
+
+
+def comparable_text(result: Mapping[str, object]) -> str:
+    """A stored result as its reader sees it: the lead, then each point's text, one per line.
+
+    Points come in display order: Structured's by the app's section order. A
+    result without points is prose, compared by its text. Only the ends are
+    stripped.
+    """
+    sections = _object(result.get("sections")) or {}
+    listed = [result.get("points")]
+    listed += [sections.get(name) for name in model_manager._STRUCTURED_SECTIONS]
+    points = [_object(point) or {} for group in listed for point in _array(group) or []]
+    if not points:
+        return str(result.get("text") or "").strip()
+    texts = [result.get("lead"), *(point.get("text") for point in points)]
+    return "\n".join(str(text or "") for text in texts).strip()
+
+
+def m12b_pair(shown: str, regenerated: str) -> M12bPair:
+    """Whether ``regenerated`` reads as another summary than ``shown``.
+
+    Both must hold: the openings differ, and the whole texts are at most
+    ``M12B_MAX_RATIO`` alike. An opening alone misses a one-word swap; a ratio
+    alone misses a new tail under the old opening. Autojunk is off: past 200
+    characters it drops the common letters and reads near copies as different.
+    """
+    head_identical = shown[:M12B_HEAD_CHARS] == regenerated[:M12B_HEAD_CHARS]
+    ratio = SequenceMatcher(None, shown, regenerated, autojunk=False).ratio()
+    return M12bPair(
+        ratio=ratio,
+        head_identical=head_identical,
+        first_diff=m12a(shown, regenerated).first_diff,
+        materially_different=not head_identical and ratio <= M12B_MAX_RATIO,
+    )
+
+
+def m12b_case_pairs(
+    texts: Sequence[tuple[int, str | None]],
+) -> list[tuple[int, int, M12bPair | None]]:
+    """One case's ``(seed, compared text)`` runs, in run order, as ``(k - 1, k)`` pairs.
+
+    Only a run right after its previous seed pairs with it: that is what a
+    Regenerate replaces. A pair with a missing text is kept, unscored.
+    """
+    return [
+        (before, seed, None if shown is None or text is None else m12b_pair(shown, text))
+        for (before, shown), (seed, text) in pairwise(texts)
+        if seed == before + 1
+    ]
 
 
 class _SpanLike(Protocol):
