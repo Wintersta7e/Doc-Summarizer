@@ -83,6 +83,7 @@ def _as_variant(value: object) -> _SummaryVariant:
 class _FakeSummarizer(SummaryEngine):
     def __init__(self) -> None:
         self.closed: bool = False
+        self.n_ctx: int = 4096
         # Last output language the bridge asked for, so tests can assert the
         # saved setting actually reaches inference.
         self.language: str | None = None

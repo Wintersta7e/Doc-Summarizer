@@ -182,14 +182,14 @@ notice-rgx = "SPDX-License-Identifier: MIT"
 # Qt overrides and the bridge's QML-facing signals, properties and slots: QML
 # binds these exact camelCase names.
 extend-ignore-names = [
-    "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRows", "batchRowsChanged", "beginDownload",
+    "activeModelChanged", "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRows", "batchRowsChanged", "beginDownload",
     "busyChanged", "canSummarize", "cancelSummarize", "checkModel", "computeChanged", "computeLabel", "contextSize",
     "cancelDownload", "cpuCount", "createRequest", "currentFileName", "discardPartialDownload", "dismissFirstRun",
     "docChanged", "firstRun", "firstRunChanged",
     "downloadAttempts", "downloadChanged", "downloadPercent",
     "extractedText", "gpuMode", "hasDoc", "importModelFile", "loadComplete", "loadDocument",
     "downloadInfo", "modelDownloadable", "modelDownloaded", "modelName", "modelQuant", "modelReady", "modelReadyChanged",
-    "modelSizeGb", "modelState", "outgoingData", "outputLanguage", "outputLanguages", "resumeGpu",
+    "modelSizeGb", "modelState", "modelsChanged", "outgoingData", "outputLanguage", "outputLanguages", "resumeGpu",
     "saveSummary", "savedFlash", "setAppearance", "setGpuMode", "setOutputLanguage", "setSummaryType", "setThreads",
     "settingsChanged", "statusChanged", "statusColor", "statusText", "summaryError", "summaryReady",
     "summaryType", "summaryTypeChanged", "summaryTypes", "threadsAuto", "unloadDocument", "urlToPath",
@@ -203,13 +203,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 459 hits: a test's name states the behaviour it checks; a docstring that
+    # 460 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 247 hits: an assert compares against the literal the behaviour must
+    # 248 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 376 hits: white-box tests of module-private helpers and bridge state;
+    # 381 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -332,7 +332,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 475 hits: white-box tests of module-private helpers and bridge state; making
+# 481 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false

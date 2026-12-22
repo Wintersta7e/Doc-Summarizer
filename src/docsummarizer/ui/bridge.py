@@ -6,9 +6,10 @@ CustomTkinter ``DocSummarizerApp``. It owns the document/summary state and a
 lock-guarded ``Summarizer``, runs long operations on a ``QThreadPool``, and
 surfaces everything to QML as properties (with NOTIFY signals) and slots.
 
-Model metadata (name/size/quant) is read live from ``DEFAULT_MODEL`` so the UI
-can never drift from the actual model. Structured summaries are marshalled to a
-plain dict (a ``QVariant`` map) since QML cannot consume a frozen dataclass.
+Model metadata (name/size/quant) is read from the resolved active model and the
+context size from the loaded one, so the UI can never drift from the actual
+model. Structured summaries are marshalled to a plain dict (a ``QVariant`` map)
+since QML cannot consume a frozen dataclass.
 """
 
 from __future__ import annotations
@@ -83,7 +84,6 @@ from docsummarizer.model_files import (
 )
 from docsummarizer.model_manager import (
     CATALOG,
-    DEFAULT_MODEL,
     DEFAULT_MODEL_ID,
     OUTPUT_LANGUAGES,
     SUMMARY_TYPE_DETAILED,
@@ -113,6 +113,9 @@ from docsummarizer.ui.workers import DaemonWorker, Worker
 
 class SummaryEngine(ItemSummarizer, Protocol):
     """The part of ``Summarizer`` the bridge calls; previews and tests pass stand-ins."""
+
+    # The context window the model was built with, in tokens.
+    n_ctx: int
 
     def warm_up(self) -> None:
         """Run one content-free completion, so the first summary starts warm."""
@@ -294,6 +297,17 @@ class _Subject:
     config: ModelConfig | None
     path: Path | None
     size_bytes: int
+
+
+@dataclass(frozen=True)
+class _ActiveFacts:
+    """What the screens show of the active model and the loaded context size."""
+
+    key: str = ""
+    path: Path | None = None
+    name: str = ""
+    size_bytes: int = 0
+    n_ctx: int = 0
 
 
 @dataclass(frozen=True)
@@ -646,6 +660,10 @@ class ConsoleBridge(QObject):
     downloadChanged: Signal = Signal()
     firstRunChanged: Signal = Signal()
     computeChanged: Signal = Signal()
+    # The active model's facts or the loaded context size changed.
+    activeModelChanged: Signal = Signal()
+    # A model's row changed: which one is active, for a start.
+    modelsChanged: Signal = Signal()
 
     # One-shot events.
     # "QVariant" so the marshalled dict reaches QML as a property-accessible map.
@@ -657,6 +675,9 @@ class ConsoleBridge(QObject):
     batchProgress: Signal = Signal(int, int, str)
     batchComplete: Signal = Signal(int, int, list, str)
     batchRowsChanged: Signal = Signal()
+
+    # What the screens were last told about the active model.
+    _published_model: _ActiveFacts = _ActiveFacts()
 
     def __init__(
         self,
@@ -820,24 +841,26 @@ class ConsoleBridge(QObject):
     modelReady: Property = Property(bool, _get_model_ready, notify=modelReadyChanged)
 
     def _get_model_name(self) -> str:
-        return DEFAULT_MODEL.name
+        return "" if self._active is None else self._active.name
 
-    modelName: Property = Property(str, _get_model_name, constant=True)
+    modelName: Property = Property(str, _get_model_name, notify=activeModelChanged)
 
     def _get_model_size(self) -> float:
-        return DEFAULT_MODEL.size_gb
+        return 0.0 if self._active is None else round(self._active.size_bytes / 1e9, 1)
 
-    modelSizeGb: Property = Property(float, _get_model_size, constant=True)
+    modelSizeGb: Property = Property(float, _get_model_size, notify=activeModelChanged)
 
     def _get_model_quant(self) -> str:
-        return _quant_label(DEFAULT_MODEL.filename)
+        return "" if self._active is None else _quant_label(self._active.path.name)
 
-    modelQuant: Property = Property(str, _get_model_quant, constant=True)
+    modelQuant: Property = Property(str, _get_model_quant, notify=activeModelChanged)
 
     def _get_context_size(self) -> int:
-        return DEFAULT_MODEL.n_ctx
+        summarizer = self._get_summarizer()
+        return 0 if summarizer is None else summarizer.n_ctx
 
-    contextSize: Property = Property(int, _get_context_size, constant=True)
+    # The loaded model's own window; 0 while none is loaded.
+    contextSize: Property = Property(int, _get_context_size, notify=activeModelChanged)
 
     def _get_download_attempts(self) -> int:
         return MAX_ATTEMPTS
@@ -1084,6 +1107,23 @@ class ConsoleBridge(QObject):
         if moved:
             self.modelReadyChanged.emit()
 
+    def _publish_active(self) -> None:
+        """Tell the screens when the active model or the loaded context size changed."""
+        record = self._active
+        n_ctx = self._get_context_size()
+        facts = (
+            _ActiveFacts(n_ctx=n_ctx)
+            if record is None
+            else _ActiveFacts(record.key, record.path, record.name, record.size_bytes, n_ctx)
+        )
+        before = self._published_model
+        if facts == before:
+            return
+        self._published_model = facts
+        self.activeModelChanged.emit()
+        if facts.key != before.key:
+            self.modelsChanged.emit()
+
     def _get_summarizer(self) -> SummaryEngine | None:
         self._mutex.lock()
         try:
@@ -1166,6 +1206,7 @@ class ConsoleBridge(QObject):
             log_warning(f"models folder unreadable ({type(listing).__name__})")
             self._records = []
             self._failure = folder_error
+            self._publish_active()
             self._refresh_download_info()
             self._publish_first_run()
             return
@@ -1184,6 +1225,7 @@ class ConsoleBridge(QObject):
                 self._set_status(f"{self._subject().name} not downloaded", "warn")
             case Unset():
                 self._set_status(f"{self._subject().name} not downloaded", "warn")
+        self._publish_active()
         self._refresh_download_info()
         self._publish_first_run()
 
@@ -1415,6 +1457,7 @@ class ConsoleBridge(QObject):
         self._loaded = None
         self._loaded_plan = None
         self._set_summarizer(None)
+        self._publish_active()
         self.computeChanged.emit()
 
     def _set_pending_switch(self, *, pending: bool) -> None:
@@ -1553,6 +1596,7 @@ class ConsoleBridge(QObject):
             return
         if loaded is not None:
             self._keep_loaded(job, loaded)
+            self._publish_active()
             self._persist_active_model(job.request.record)
         self._failed_key = None if error is None else job.request.record.key
         self._set_load_error(error)
@@ -1807,6 +1851,7 @@ class ConsoleBridge(QObject):
             self._refresh_download_info()
             return
         self._active = record
+        self._publish_active()
         self._refresh_download_info()
         if self._loaded is None:
             self.request_load(record, "acquired")
@@ -2141,6 +2186,7 @@ class ConsoleBridge(QObject):
             self._refresh_download_info()
             return
         self._active, self._active_missing = record, None
+        self._publish_active()
         self._refresh_download_info()
         self.request_load(record, "acquired")
 

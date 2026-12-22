@@ -36,7 +36,14 @@ from docsummarizer.acquisition import (
     idle_download_info,
 )
 from docsummarizer.hardware import HardwareReport, recommend_tier
-from docsummarizer.model_manager import CATALOG, ModelRecord, StructuredSummary, SummaryPoint
+from docsummarizer.model_manager import (
+    CATALOG,
+    DEFAULT_MODEL,
+    ModelRecord,
+    StructuredSummary,
+    SummaryPoint,
+    build_model_record,
+)
 from docsummarizer.provenance import SourceSpan
 from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
 from docsummarizer.ui.fonts import register_fonts
@@ -107,6 +114,9 @@ def _sample_summary() -> StructuredSummary:
 
 
 class _FakeSummarizer:
+    def __init__(self, n_ctx: int) -> None:
+        self.n_ctx: int = n_ctx
+
     def summarize_structured(
         self, _text: str, _summary_type: str, /, **_options: object
     ) -> StructuredSummary:
@@ -122,8 +132,8 @@ class _FakeSummarizer:
         pass
 
 
-def _fake_factory(_record: ModelRecord, _plan: ComputePlan, _n_ctx: int) -> _FakeSummarizer:
-    return _FakeSummarizer()
+def _fake_factory(_record: ModelRecord, _plan: ComputePlan, n_ctx: int) -> _FakeSummarizer:
+    return _FakeSummarizer(n_ctx)
 
 
 @final
@@ -131,7 +141,9 @@ class _PreviewBridge(ConsoleBridge):
     """A bridge seeded with a machine, a ready model, a document and batch rows, for a still."""
 
     def seed_document(self, name: str, text: str) -> None:
-        self._summarizer = _FakeSummarizer()  # mark model-ready
+        # The default model, loaded; its record needs only the file's name.
+        self._active = build_model_record(Path(DEFAULT_MODEL.filename), DEFAULT_MODEL)
+        self._summarizer = _FakeSummarizer(DEFAULT_MODEL.n_ctx)
         self._current_file = name
         self._extracted_text = text
 

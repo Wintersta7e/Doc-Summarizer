@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 _CASES = Path(__file__).resolve().parents[1] / "scripts" / "eval" / "cases.py"
+_SRC = Path(__file__).resolve().parents[1] / "src" / "docsummarizer"
 
 
 @pytest.mark.parametrize(
@@ -87,3 +89,43 @@ def test_split_pass_runs_at_the_floor() -> None:
     assert len(values) == 1
     assert isinstance(values[0], ast.Name), "SPLIT_N_CTX is not bound to a name"
     assert values[0].id == "N_CTX_FLOOR"
+
+
+def _catalog_lines(source: str) -> range:
+    """The lines of ``source``'s ``CATALOG`` literal."""
+    (node,) = [
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.AnnAssign) and ast.unparse(node.target) == "CATALOG"
+    ]
+    assert node.end_lineno is not None
+    return range(node.lineno, node.end_lineno + 1)
+
+
+def test_8192_only_in_context_constants() -> None:
+    """The number 8192 stands in the source only as a catalog window or ``LOCAL_N_CTX``.
+
+    Mutation caught: a context default typed anywhere else, such as a screen's own
+    constant that the model was never loaded with.
+    """
+    sources = sorted(_SRC.rglob("*.py"))
+    catalog = _catalog_lines((_SRC / "model_manager.py").read_text(encoding="utf-8"))
+    hits: list[str] = []
+    stray: list[str] = []
+    for path in sources:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for number, line in enumerate(lines, start=1):
+            if re.search(r"\b8192\b", line) is None:
+                continue
+            hit = f"{path.relative_to(_SRC).as_posix()}:{number}: {line.strip()}"
+            hits.append(hit)
+            allowed = path.name == "model_manager.py" and (
+                re.search(r"\bLOCAL_N_CTX\b[^=]*=\s*8192\b", line) is not None
+                or (number in catalog and re.search(r"\bn_ctx\s*=\s*8192\b", line) is not None)
+            )
+            if not allowed:
+                stray.append(hit)
+    _LOG.info("files scanned: %d, hits: %s", len(sources), hits)
+    assert sources
+    assert hits
+    assert stray == []

@@ -94,6 +94,7 @@ class _Recording:
         self.entries: list[_Entry] = entries
         self.llm: ScriptLLM = llm
         self.inner: Summarizer = make_summarizer(llm, _N_CTX)
+        self.n_ctx: int = _N_CTX
 
     def summarize_structured(
         self, text: str, summary_type: str = SUMMARY_TYPE_DETAILED, **options: Unpack[_Options]
@@ -125,6 +126,7 @@ class _Fixed:
         steps: int = 1,
         error: Exception | None = None,
     ) -> None:
+        self.n_ctx: int = _N_CTX
         self.results: Mapping[str, StructuredSummary] = results
         self.steps: int = steps
         self.error: Exception | None = error
