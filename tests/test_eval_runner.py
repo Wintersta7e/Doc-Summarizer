@@ -50,6 +50,7 @@ from tests.fake_llama import (
     shell,
 )
 from tests.gguf_writer import write_model_gguf
+from tests.test_eval_metrics import _REWORDED
 from tests.test_gguf import _qwen35_hybrid
 
 if TYPE_CHECKING:
@@ -1144,6 +1145,31 @@ def test_m12a_rerun_compares_with_the_first_run(monkeypatch: pytest.MonkeyPatch)
     assert m12a["violations"] == 1
 
 
+def test_m12b_pairs_stay_within_one_case(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run at seed 1 pairs with the same case's seed 0, never with another case's run.
+
+    Catches: neighbours paired by seed alone, which scores one document's summary
+    against another's, or an M12a re-run taken for the summary a reader was shown.
+    """
+    monkeypatch.setattr(run, "snapshot_now", _empty_snapshot)
+    own = cases.Case("one", SUMMARY_TYPE_BRIEF, "auto")
+    specs = [
+        run.RunSpec(cases.Case("two", SUMMARY_TYPE_BRIEF, "auto"), 0),
+        run.RunSpec(own, 1),
+        run.RunSpec(dataclasses.replace(own, m12a=True), 0),
+        run.RunSpec(own, 1),
+        run.RunSpec(own, 2),
+    ]
+    texts = {"one": _SINGLE_TEXT, "two": _SINGLE_TEXT}
+    targets = {spec.case.id: metrics.Target("en", None) for spec in specs}
+    runs = run.run_cases(_shell(_EvalLLM(), 4096), specs, texts, targets)
+    scores = [case_run.metrics["M12b"] for case_run in runs]
+    _LOG.info("scores: %s", scores)
+    assert scores[:4] == [None] * 4
+    assert scores[4] is not None
+    assert scores[4]["seed_pair"] == [1, 2]
+
+
 # --------------------------------------------------------------------------- #
 # The tier CLI
 # --------------------------------------------------------------------------- #
@@ -1503,6 +1529,157 @@ def test_cli_seeds_run_each_seed_at_its_own_seed(
     assert all(run_seed == call_seed for _, run_seed, call_seed in sent)
 
 
+_SHOWN, _REGENERATED = _REWORDED
+# The regenerated text with one word changed far past its opening.
+_NEAR_COPY = _REGENERATED.replace("spring vote", "autumn vote")
+
+
+def _seeded_respond(texts: Mapping[int, str]) -> _Respond:
+    """Answers each completion with its seed's text: the lead of a JSON step, else the prose."""
+
+    def respond(messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]) -> str:
+        text = texts[cast("int", kwargs["seed"])]
+        if "response_format" not in kwargs:
+            return text
+        parsed = cast("dict[str, object]", json.loads(_default_respond(messages, kwargs)))
+        return json.dumps({**parsed, "lead": text})
+
+    return respond
+
+
+def _m12b_of(line: run.CaseRunLine) -> run.M12bScore:
+    score = line["metrics"]["M12b"]
+    assert score is not None, (line["case"], line["seed"])
+    return score
+
+
+def _regenerate_run(tmp_path: Path, *flags: str) -> tuple[int, Path]:
+    """The smoke tier on the one English document; its exit code and eval dir."""
+    eval_dir = _corpus(tmp_path / "eval", ("en-lit-s",))
+    argv = ["--eval-dir", str(eval_dir), "--model", str(_gguf(tmp_path)), "--tier", "smoke"]
+    return run.main([*argv, "--n-ctx", "4096", *flags]), eval_dir
+
+
+def test_m12b_pairs_follow_consecutive_seeds(
+    eval_llm: _EvalLLM, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each later seed is scored against the seed before it, on its own line and in print.
+
+    Catches: every seed compared with seed 0, which passes a second Regenerate
+    that only repeats the first.
+    """
+    eval_llm.respond = _seeded_respond({0: _SHOWN, 1: _REGENERATED, 2: _NEAR_COPY})
+    brief, detailed = "en-lit-s/brief/auto", "en-lit-s/detailed/auto"
+    selection = ["--case", brief, "--case", detailed, "--seeds", "0,1,2"]
+    code, eval_dir = _regenerate_run(tmp_path, *selection)
+    out = capsys.readouterr().out
+    _LOG.info("%s", out)
+    assert code == 0
+
+    lines = {(line["case"], line["seed"]): line for line in _case_runs(_results(eval_dir))}
+    assert set(lines) == {(case, seed) for case in (brief, detailed) for seed in (0, 1, 2)}
+    for case in (brief, detailed):
+        assert lines[case, 0]["metrics"]["M12b"] is None
+        first, second = _m12b_of(lines[case, 1]), _m12b_of(lines[case, 2])
+        _LOG.info("%s: %s, %s", case, first, second)
+        assert (first["seed_pair"], second["seed_pair"]) == ([0, 1], [1, 2])
+        assert (first["head_identical"], first["verdict"], first["violations"]) == (
+            False,
+            "accept",
+            0,
+        )
+        assert (second["head_identical"], second["verdict"], second["violations"]) == (
+            True,
+            "reject",
+            1,
+        )
+        assert first["ratio"] < metrics.M12B_MAX_RATIO < second["ratio"]
+        assert second["first_diff"] == _REGENERATED.index("spring vote")
+        kind = case.split("/")[1]
+        for score, head in ((first, "no"), (second, "yes")):
+            before, seed = score["seed_pair"]
+            line = (
+                f"M12b {case}: {kind} seeds {before}->{seed} (seed {before} rep 0) "
+                f"ratio={score['ratio']:.3f} head_identical={head} {score['verdict']}"
+            )
+            assert out.count(line) == 1
+    assert "m12b pairs=4" in out
+
+
+def test_seeds_of_a_case_run_consecutively(
+    eval_llm: _EvalLLM, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """All seeds of a case run before the next case; seed 1 pairs with seed 0's last repetition.
+
+    The first repetition's text is a near copy of seed 1's, the second's is not,
+    so the pair's verdict says which one was read. Catches: pairing with
+    repetition 0, a summary no longer on screen, two repetitions of one seed
+    paired, and a rescore that rebuilds other pairs than the run made.
+    """
+    answers = {0: [_NEAR_COPY, _SHOWN], 1: [_REGENERATED], 2: [_SHOWN]}
+    asked: list[int] = []
+
+    def respond(_messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]) -> str:
+        seed = cast("int", kwargs["seed"])
+        asked.append(seed)
+        texts = answers[seed]
+        return texts[(asked.count(seed) - 1) % len(texts)]
+
+    eval_llm.respond = respond
+    eval_dir = _corpus(tmp_path / "eval", ("de-lit-s", "en-lit-s"))
+    argv = ["--case", "de-lit-s/brief/auto", "--case", "en-lit-s/brief/auto"]
+    source = _source(eval_dir, _gguf(tmp_path), *argv, "--seeds", "0,1,2", "--repeat", "2")
+    lines = run.read_results(source).case_runs
+    order = [(line["case"], line["seed"], line["repetition"]) for line in lines]
+    _LOG.info("order: %s; seeds asked: %s", order, asked)
+    assert asked == [0, 0, 1, 2] * 2
+    assert order == [
+        (f"{doc}/brief/auto", seed, repetition)
+        for doc in ("de-lit-s", "en-lit-s")
+        for seed, repetition in ((0, 0), (0, 1), (1, 0), (2, 0))
+    ]
+
+    _ = capsys.readouterr()
+    code, _out = _rescore(eval_dir, source, capsys)
+    assert code == 0
+    for made in (lines, run.read_results(_rescored(eval_dir)).case_runs):
+        scores = [line["metrics"]["M12b"] for line in made]
+        _LOG.info("scores: %s", scores)
+        for first, repeated, regenerated, again in (scores[:4], scores[4:]):
+            assert first is None
+            assert repeated is None
+            assert regenerated is not None
+            assert (regenerated["seed_pair"], regenerated["repetition"]) == ([0, 1], 1)
+            assert regenerated["verdict"] == "accept"
+            assert again is not None
+            assert (again["seed_pair"], again["repetition"]) == ([1, 2], 0)
+
+
+@pytest.mark.parametrize(("seeds", "code"), [("0,1", 2), ("0,2", 0)])
+def test_m12b_zero_pairs_exits_2(
+    eval_llm: _EvalLLM, tmp_path: Path, capsys: pytest.CaptureFixture[str], seeds: str, code: int
+) -> None:
+    """A run asked for a Regenerate that scored none fails; seeds holding no such pair do not.
+
+    Catches: a run whose every later seed failed reported as a clean measurement.
+    """
+
+    def respond(_messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]) -> str:
+        if kwargs["seed"] == 1:
+            msg = "no answer at this seed"
+            raise RuntimeError(msg)
+        return _SHOWN
+
+    eval_llm.respond = respond
+    got, eval_dir = _regenerate_run(tmp_path, "--case", "en-lit-s/brief/auto", "--seeds", seeds)
+    out = capsys.readouterr().out
+    lines = _case_runs(_results(eval_dir))
+    _LOG.info("exit %s, errors %s\n%s", got, [line["error"] for line in lines], out)
+    assert got == code
+    assert [line["metrics"]["M12b"] for line in lines] == [None, None]
+    assert ("m12b pairs=0" in out) == (code == 2)
+
+
 def test_lang_tier_runs_the_split_pass(
     eval_llm: _EvalLLM, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1795,6 +1972,48 @@ def test_rescore_reproduces_every_metric(
     assert f"replayed case_runs=17 calls={len(before.calls)}" in out
 
 
+def test_rescore_recomputes_m12b(
+    eval_llm: _EvalLLM, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A rescore scores the stored answers again: an edited answer changes the verdict.
+
+    Catches: a rescore that copies the stored M12b, which would keep an old
+    rule's verdict in every file scored before a rule change.
+    """
+    eval_llm.respond = _seeded_respond({0: _SHOWN, 1: _REGENERATED})
+    selection = ["--case", "en-lit-s/brief/auto", "--seeds", "0,1"]
+    eval_dir = _corpus(tmp_path / "eval", ("en-lit-s",))
+    source = _source(eval_dir, _gguf(tmp_path), *selection)
+    stored = _m12b_of(run.read_results(source).case_runs[1])
+    records = _json_lines(source)
+    copied = [r for r in records if r["kind"] == "call" and r["seed"] == 1]
+    assert len(copied) == 1
+    copied[0]["content"] = _SHOWN
+    edited = tmp_path / "edited.jsonl"
+    _ = edited.write_text("".join(f"{json.dumps(r)}\n" for r in records), encoding="utf-8")
+    _ = capsys.readouterr()
+
+    scores: list[run.M12bScore] = []
+    for path in (source, edited):
+        code, _out = _rescore(eval_dir, path, capsys)
+        assert code == 0
+        rescored = _rescored(eval_dir)
+        scores.append(_m12b_of(run.read_results(rescored).case_runs[1]))
+        rescored.unlink()
+    _LOG.info("stored %s, rescored %s, edited %s", stored, *scores)
+    assert stored["verdict"] == "accept"
+    assert scores[0] == stored
+    assert scores[1] == {
+        "seed_pair": [0, 1],
+        "repetition": 0,
+        "ratio": 1.0,
+        "head_identical": True,
+        "first_diff": None,
+        "verdict": "reject",
+        "violations": 1,
+    }
+
+
 _PART_KEYS = ("parts_total", "parts_failed", "cut_short", "degraded_reason")
 
 
@@ -2063,7 +2282,9 @@ _DIFFERENT: dict[str, object] = {
 }
 
 
-def _scored_line(case: str, m4: int, repetition: int) -> dict[str, object]:
+def _scored_line(
+    case: str, m4: int, repetition: int, *, seed: int = 0, m12b: int | None = None
+) -> dict[str, object]:
     scores: dict[str, object] = {
         "cell": ["en", "json", "single"],
         "M1": {"violations": 0},
@@ -2071,11 +2292,12 @@ def _scored_line(case: str, m4: int, repetition: int) -> dict[str, object]:
         "M4": {"violations": m4},
         "M7": {"tight": 2, "points": 3},
         "M12a": None,
+        "M12b": None if m12b is None else {"violations": m12b},
     }
     line: dict[str, object] = {
         "kind": "case_run",
         "case": case,
-        "seed": 0,
+        "seed": seed,
         "repetition": repetition,
     }
     return {**line, "metrics": scores}
@@ -2182,6 +2404,28 @@ def test_m11_threads_differ_decides_nothing(
     assert code == 0
     assert "M11 threads differ: B 8, C 4; speed decides nothing" in out
     assert "cold wall" not in out
+
+
+def test_compare_flags_an_m12b_flip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A Regenerate that B reworded and C only repeated is a regression, at its own seed.
+
+    Catches: M12b left out of what ``--compare`` reads as hard.
+    """
+    case = _COMPARE_CASES[0]
+
+    def regenerated(name: str, violations: int) -> Path:
+        path = _compare_file(tmp_path / name, cases_=(case,), fields={"seeds": [0, 1]})
+        with path.open("a", encoding="utf-8") as fh:
+            run.write_line(fh, _scored_line(case, 0, 0, seed=1, m12b=violations))
+        return path
+
+    b = regenerated("b.jsonl", 0)
+    code, out = _compared(tmp_path, b, regenerated("c.jsonl", 1), capsys)
+    assert code == 1
+    assert f"regression: {case} seed 1 M12b" in out
+    code, out = _compared(tmp_path, b, regenerated("same.jsonl", 0), capsys)
+    assert code == 0
+    assert re.search(r"^en/json/single +M12b +1\.000 +1 +1\.000 +1 .* ok$", out, re.MULTILINE)
 
 
 def _with_call_line(path: Path, *, kwargs: bool) -> Path:
@@ -2508,6 +2752,9 @@ def test_record_types_mirror_the_records_they_store() -> None:
     assert list(run.M7Score.__annotations__) == [*_field_names(metrics.M7), "hit_rate"]
     m12a = [*_field_names(metrics.M12a), "violations", "first"]
     assert list(run.M12aScore.__annotations__) == m12a
+    measured = [n for n in _field_names(metrics.M12bPair) if n != "materially_different"]
+    m12b = ["seed_pair", "repetition", *measured, "verdict", "violations"]
+    assert list(run.M12bScore.__annotations__) == m12b
     where = ["kind", "run", "case", "seed", "repetition"]
     assert list(run.CallLine.__annotations__) == [*where, *_field_names(run.CallRecord)]
     assert list(run.CaseRunLine.__annotations__) == ["kind", "run", *_field_names(run.CaseRun)]

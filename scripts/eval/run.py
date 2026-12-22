@@ -32,6 +32,7 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import (
     IO,
@@ -284,6 +285,18 @@ class M12aScore(TypedDict):
     first: str
 
 
+class M12bScore(TypedDict):
+    """M12b: a later seed's text against the run right before it, the one it replaced."""
+
+    seed_pair: list[int]
+    repetition: int  # of the earlier run
+    ratio: float
+    head_identical: bool
+    first_diff: int | None
+    verdict: Literal["accept", "reject"]
+    violations: int
+
+
 class CaseMetrics(TypedDict):
     """Every score of one case run, and the cell it counts toward."""
 
@@ -300,6 +313,7 @@ class CaseMetrics(TypedDict):
     M10: M10Score | None
     M11: dict[str, object] | None  # metrics.M11Run's fields
     M12a: M12aScore | None
+    M12b: M12bScore | None
 
 
 class CallLine(TypedDict):
@@ -1507,6 +1521,7 @@ def score_case_run(
         "M10": _m10(result, result_units, asked.document_tokens),
         "M11": None,
         "M12a": None,
+        "M12b": None,
     }
 
 
@@ -1528,6 +1543,36 @@ def _m12a(first: CaseRun | None, rerun: CaseRun) -> M12aScore | None:
         "first_diff": outcome.first_diff,
         "violations": 0 if outcome.identical else 1,
         "first": first.case,
+    }
+
+
+def _m12b(case_run: CaseRun, done: Sequence[CaseRun]) -> M12bScore | None:
+    """M12b against the last of ``done``, the summary on screen when a Regenerate starts.
+
+    ``None`` unless that run is the same case at the previous seed and both
+    returned a summary.
+    """
+    from eval import metrics
+
+    if not done or done[-1].case != case_run.case:
+        return None
+    shown = done[-1]
+    pairs = metrics.m12b_case_pairs(
+        [
+            (r.seed, None if r.result is None else metrics.comparable_text(r.result))
+            for r in (shown, case_run)
+        ]
+    )
+    if not pairs or (pair := pairs[0][2]) is None:
+        return None
+    return {
+        "seed_pair": [shown.seed, case_run.seed],
+        "repetition": shown.repetition,
+        "ratio": pair.ratio,
+        "head_identical": pair.head_identical,
+        "first_diff": pair.first_diff,
+        "verdict": "accept" if pair.materially_different else "reject",
+        "violations": 0 if pair.materially_different else 1,
     }
 
 
@@ -1712,10 +1757,11 @@ def run_cases(
     targets: Mapping[str, Target],
     on_run: Callable[[CaseRun], None] | None = None,
 ) -> list[CaseRun]:
-    """Run each spec in order from a reset model and its seed, capturing every call.
+    """Run each spec in order at its own seed, capturing every call.
 
     ``texts`` is keyed by document id and ``targets`` by case id. A case flagged
-    ``m12a`` is compared with repetition 0 of the same case without the flag.
+    ``m12a`` is compared with repetition 0 of the same case without the flag, and
+    a later seed with the run right before it.
     ``on_run`` sees each case run as soon as it is scored. A runner build as
     ``source`` also gives each case run its load time and, on a GPU plan, the
     card memory it used; a bare summarizer leaves both ``None``.
@@ -1762,6 +1808,7 @@ def run_cases(
         case_run.metrics["M11"] = _m11(case_run)
         if case.m12a:
             case_run.metrics["M12a"] = _m12a(_first_run_of(case, spec.seed, done), case_run)
+        case_run.metrics["M12b"] = _m12b(case_run, done)
         done.append(case_run)
         if on_run is not None:
             on_run(case_run)
@@ -2160,14 +2207,28 @@ def _print_m11(case_runs: Sequence[CaseRunLine]) -> None:
             )
 
 
+def _print_m12b(case_runs: Sequence[CaseRunLine]) -> None:
+    """One line per scored Regenerate pair, naming the repetition it was compared with."""
+    for run in case_runs:
+        m12b = run["metrics"].get("M12b")
+        if m12b is None:
+            continue
+        before, seed = m12b["seed_pair"]
+        print(
+            f"M12b {run['case']}: {_case_of(run['case']).summary_type} seeds {before}->{seed} "
+            f"(seed {before} rep {m12b['repetition']}) ratio={m12b['ratio']:.3f} "
+            f"head_identical={'yes' if m12b['head_identical'] else 'no'} {m12b['verdict']}"
+        )
+
+
 def print_table(case_runs: Sequence[CaseRunLine]) -> None:
     """One row per cell and an aggregate row, read from repetition 0; then the counts.
 
     M3a and M3b read hits / case runs scored; M6 reads json-path runs not
     degraded; M10t reads Brief runs inside their sentence range and Detailed runs
-    at their count; the other columns read passes. Each json cell's M5 failure
-    counts and M6 degraded runs follow the table, then each case run's M8 and M10,
-    then M11 over every repetition.
+    at their count; the other columns read passes. The Regenerate pairs follow the
+    table, then each json cell's M5 failure counts and M6 degraded runs, then each
+    case run's M8 and M10, then M11 over every repetition.
     """
     first = [run for run in case_runs if run.get("repetition", 0) == 0]
     cells: dict[str, list[CaseRunLine]] = {}
@@ -2180,6 +2241,7 @@ def print_table(case_runs: Sequence[CaseRunLine]) -> None:
     for name in sorted(cells):
         print(_table_row(name, cells[name]))
     print(_table_row("aggregate", first))
+    _print_m12b(case_runs)
     _print_json_counts(cells)
     _print_length_counts(first)
     for run in first:
@@ -2486,6 +2548,17 @@ def _run_passes(
     return lines, builds
 
 
+def _tier_exit(seeds: Sequence[int], lines: Sequence[CaseRunLine]) -> int:
+    """2 when the tier measured nothing: no call, or no pair where the seeds ask for one."""
+    if sum(line["calls"] for line in lines) == 0:
+        return 2
+    if all(seed != before + 1 for before, seed in pairwise(seeds)):
+        return 0
+    scored = sum(line["metrics"]["M12b"] is not None for line in lines)
+    print(f"m12b pairs={scored}")
+    return 0 if scored else 2
+
+
 def _run_tier(args: EvalArgs) -> int:
     from eval import cases, metrics
 
@@ -2589,8 +2662,7 @@ def _run_tier(args: EvalArgs) -> int:
     print(f"results: {final}")
     print_table(lines)
     print_pipeline(lines, read_results(final).calls)
-    calls = sum(line["calls"] for line in lines)
-    return 2 if not lines or calls == 0 else 0
+    return _tier_exit(seeds, lines)
 
 
 # --------------------------------------------------------------------------- #
@@ -2941,6 +3013,7 @@ def _rescore_one(
     case_run.metrics["M11"] = _m11(case_run)
     if case.m12a:
         case_run.metrics["M12a"] = _m12a(_first_run_of(case, case_run.seed, done), case_run)
+    case_run.metrics["M12b"] = _m12b(case_run, done)
     return case_run, coverage_m7
 
 
@@ -3124,6 +3197,7 @@ def _case_scores(
             if (m10 := scored.get("M10")) and m10["summary_type"] != SUMMARY_TYPE_BRIEF
             else None,
             "M12a": scored.get("M12a"),
+            "M12b": scored.get("M12b"),
         }
         hard = {
             name: int(score["violations"])

@@ -8,6 +8,7 @@ ferry, one per language the classifier must tell apart.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 import logging
 import random
@@ -1207,6 +1208,24 @@ def test_m3a_is_hard_and_m3b_reports() -> None:
     assert (cell.p_b, cell.n_b, cell.p_c, cell.n_c) == (1.0, 1, 0.0, 1)
     assert "M3b" not in metrics.HARD_METRICS
     assert "M3b" not in metrics.PROPORTION_METRICS
+
+
+def test_m12b_is_hard() -> None:
+    """One Regenerate flipping into a near copy regresses; a seed-0 run has no pair to judge.
+
+    Catches: M12b scored and printed, but left out of what gates.
+    """
+    case = "de-lit-s/detailed/auto"
+    first, later = _score(case, 0), _score(case, 1)
+    reworded, repeated = (
+        dataclasses.replace(later, hard={**later.hard, "M12b": violations}) for violations in (0, 1)
+    )
+    result = metrics.verdict([first, reworded], [first, repeated])
+    rows = [row for row in result.rows if row.metric == "M12b"]
+    _LOG.info("regressions %s, rows %s", result.regressions, rows)
+    assert result.regressions == [metrics.Flip(case, 1, "M12b")]
+    assert [(row.n_b, row.n_c, row.status) for row in rows] == [(1, 1, "regression")]
+    assert not metrics.verdict([first, reworded], [first, reworded]).regressed
 
 
 def test_m12d_is_hard() -> None:
