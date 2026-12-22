@@ -295,7 +295,7 @@ def test_saved_unknown_model_is_never_replaced(models_root: ModelsRoot) -> None:
     bridge = make_bridge(factory)
     assert factory.builds == 0
 
-    bridge.request_load(bridge._records[0], "switch")
+    bridge.request_load(bridge._models.rows[0], "switch")
 
     _LOG.info("builds %d, settings before %r after %r", factory.builds, before, _settings_bytes())
     assert factory.builds == 1
@@ -757,7 +757,7 @@ def test_preflight_refusal_sets_failed(
 
 def _listed_and_ready(bridge: ConsoleBridge, entry: ModelConfig) -> bool:
     """Listed again with ``entry``'s new file, and a model ready: nothing building or waiting."""
-    listed = any(row.key == entry.id and row.present for row in bridge._records)
+    listed = any(row.key == entry.id and row.present for row in bridge._models.rows)
     return listed and _state(bridge) == "ready"
 
 
@@ -1119,7 +1119,7 @@ def test_file_op_refused_for_pending_target(
         click()
 
     factory.during_build = hold
-    bridge.request_load(next(row for row in bridge._records if row.key == other.id), "switch")
+    bridge.request_load(next(row for row in bridge._models.rows if row.key == other.id), "switch")
     factory.during_build = lambda: None
     first_moves = _moves(ops)
 
@@ -1830,7 +1830,7 @@ def test_import_reinspects_copy(
     assert len(inspected) == 2
     assert (info["state"], info["errorKind"]) == ("failed", "incompatible")
     assert info["error"] == refusal_message(reason, source.name)
-    assert all(row.path.name != source.name for row in bridge._records)
+    assert all(row.path.name != source.name for row in bridge._models.rows)
     assert sorted(path.name for path in models_root.path.glob("*.gguf")) == []
     assert _fingerprint(source) == original
 
@@ -1957,7 +1957,7 @@ def test_import_swap_refused_for_pending_target(
         seen.append((before, _info(bridge), bridge._acq))
 
     factory.during_build = hold
-    bridge.request_load(next(row for row in bridge._records if row.key == other.id), "switch")
+    bridge.request_load(next(row for row in bridge._models.rows if row.key == other.id), "switch")
     factory.during_build = lambda: None
     refused = (dest.read_bytes() == old, partial_path(entry, models_root.path).stat().st_size)
 

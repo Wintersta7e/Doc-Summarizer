@@ -401,12 +401,52 @@ def _ignore_post(_post: object) -> None:
     """Drop a post: the work behind ``_run`` reports only through its result."""
 
 
-def _list_folder(models_dir: Path) -> list[ModelRecord] | OSError:
-    """The models folder's records, or why it could not be read; not on the GUI thread."""
+@dataclass(frozen=True)
+class _Listing:
+    """One read of the models folder: its rows, and each row's file status by key."""
+
+    rows: list[ModelRecord]
+    statuses: dict[str, FileStatus]
+
+
+@dataclass
+class _ModelList:
+    """The models folder as the screens show it."""
+
+    rows: list[ModelRecord] = field(default_factory=list)
+    # Each row's file status, by key.
+    statuses: dict[str, FileStatus] = field(default_factory=dict)
+    # Why a row's last load failed this session, by key; never saved.
+    last_errors: dict[str, str] = field(default_factory=dict)
+    # Listings are numbered as they start: the last one started, and the one shown.
+    started: int = 0
+    shown: int = 0
+    # The maps the screens were last told about.
+    published: list[dict[str, object]] = field(default_factory=list)
+
+    def keep(self, number: int, listing: _Listing) -> None:
+        """Show ``listing``, unless one that started after it is already shown."""
+        if number > self.shown:
+            self.shown = number
+            self.rows, self.statuses = listing.rows, listing.statuses
+
+
+def _row_status(record: ModelRecord, models_dir: Path) -> FileStatus:
+    """``record``'s file status; a file that cannot be read has not been checked."""
     try:
-        return list_models(models_dir, CATALOG, chat_format=_chat_format())
+        return file_status(models_dir, record.config, record.path)
+    except OSError as exc:
+        log_warning(f"model file unreadable ({type(exc).__name__}): {record.path.name}")
+        return "unchecked"
+
+
+def _list_folder(models_dir: Path) -> _Listing | OSError:
+    """The models folder's rows, or why it could not be read; not on the GUI thread."""
+    try:
+        rows = list_models(models_dir, CATALOG, chat_format=_chat_format())
     except OSError as exc:  # the folder exists but cannot be read
         return exc
+    return _Listing(rows, {row.key: _row_status(row, models_dir) for row in rows})
 
 
 def _with_progress(info: DownloadInfo, progress: TransferProgress) -> DownloadInfo:
@@ -642,6 +682,8 @@ def _publish_txt(item: PlannedOutput, result: StructuredSummary) -> bool:
     )
 
 
+_GIB = 2**30
+
 # Qt takes a C++ type name where the stub types Signal's arguments as Python
 # types; through ``object``, since a string and a type share no members.
 _QVARIANT = cast("type", cast("object", "QVariant"))
@@ -662,7 +704,7 @@ class ConsoleBridge(QObject):
     computeChanged: Signal = Signal()
     # The active model's facts or the loaded context size changed.
     activeModelChanged: Signal = Signal()
-    # A model's row changed: which one is active, for a start.
+    # A model's row changed: its file, its status, or which one is active.
     modelsChanged: Signal = Signal()
 
     # One-shot events.
@@ -741,8 +783,8 @@ class ConsoleBridge(QObject):
             state="verifying", model_id="", name="", bytes_total=0.0
         )
         self._download_info["allowed"] = False
-        # The models folder's listing at the last check, and what it resolved to.
-        self._records: list[ModelRecord] = []
+        # The models folder's last listing, and what it resolved to.
+        self._models: _ModelList = _ModelList()
         self._active: ModelRecord | None = None
         self._active_missing: Missing | None = None
         # The listing's failure: its error kind and the words the screen shows.
@@ -772,20 +814,33 @@ class ConsoleBridge(QObject):
         _ = self.modelReadyChanged.connect(self.docChanged)
 
     # -- threading seam ----------------------------------------------------- #
-    def _run(self, work: Callable[[], _T], on_done: Callable[[_T], None]) -> None:
+    def _run(
+        self,
+        work: Callable[[], _T],
+        on_done: Callable[[_T], None],
+        *,
+        on_failed: Callable[[str], None] | None = None,
+        op: str = "",
+    ) -> None:
         """Run ``work`` off-thread (or inline in synchronous/test mode).
 
         Logs the operation's start, completion (with duration), and failure —
-        keyed off the current status text (never document content) — so a silent
-        hang shows up in the log as a "started" with no matching "done".
+        keyed off ``op``, by default the current status text (never document
+        content) — so a silent hang shows up in the log as a "started" with no
+        matching "done". A worker's exception goes to ``on_failed``; without one
+        it ends the running operation and frees the slot, so work that does not
+        hold the slot passes its own.
         """
-        self._run_posting(lambda _post: work(), on_done, _ignore_post)
+        self._run_posting(lambda _post: work(), on_done, _ignore_post, on_failed=on_failed, op=op)
 
     def _run_posting(
         self,
         work: Callable[[Callable[[object], None]], _T],
         on_done: Callable[[_T], None],
         on_post: Callable[[object], None],
+        *,
+        on_failed: Callable[[str], None] | None = None,
+        op: str = "",
     ) -> None:
         """As ``_run``; ``work`` gets a ``post`` whose values reach ``on_post`` on this thread.
 
@@ -794,7 +849,7 @@ class ConsoleBridge(QObject):
         if self._synchronous:
             on_done(work(on_post))
             return
-        op = self._status_text or "operation"
+        op = op or self._status_text or "operation"
         started = time.monotonic()
         worker = Worker(lambda: work(worker.signals.post.emit))
         self._active_workers.add(worker)  # keep alive until run() finishes
@@ -808,7 +863,7 @@ class ConsoleBridge(QObject):
         def on_failure(message: str) -> None:
             self._active_workers.discard(worker)
             log_error(f"{op}: failed after {time.monotonic() - started:.2f}s — {message}")
-            self._on_worker_failed(message)
+            (on_failed or self._on_worker_failed)(message)
 
         _ = worker.signals.post.connect(on_post)
         _ = worker.signals.done.connect(on_success)
@@ -861,6 +916,55 @@ class ConsoleBridge(QObject):
 
     # The loaded model's own window; 0 while none is loaded.
     contextSize: Property = Property(int, _get_context_size, notify=activeModelChanged)
+
+    def _get_models(self) -> list[dict[str, object]]:
+        """The model list: catalog rows in catalog order, then the folder's other files.
+
+        Memory is in GiB, as the requirements are; ``-1`` stands for a
+        requirement nobody rated, a machine not read yet or no discrete card.
+        """
+        report = self._report
+        ram = vram = -1.0
+        if report is not None:
+            ram = report.ram_total / _GIB
+            cards = [gpu.vram_total for gpu in report.gpus if gpu.kind == hardware.KIND_DISCRETE]
+            vram = max(cards) / _GIB if cards else vram
+        return [self._model_row(record, ram, vram) for record in self._models.rows]
+
+    def _model_row(self, record: ModelRecord, ram: float, vram: float) -> dict[str, object]:
+        """``record`` as the screens read it, on a machine with ``ram`` and ``vram`` GiB."""
+        config, reason = record.config, record.refusal or ""
+        min_vram = None if config is None else config.min_vram_gb
+        return {
+            "key": record.key,
+            "name": record.name,
+            "source": "local" if config is None else "catalog",
+            "path": str(record.path),
+            "present": record.present,
+            "sizeBytes": float(record.size_bytes),
+            "quant": _quant_label(record.path.name),
+            "license": record.license or "",
+            "status": self._models.statuses[record.key],
+            "active": self._active is not None and self._active.key == record.key,
+            "recommended": self._tier is not None and self._tier.entry_id == record.key,
+            "retired": config is not None and config.retired,
+            "compatible": record.present and not reason,
+            "reason": reason,
+            "reasonText": refusal_message(reason, record.path.name) if reason else "",
+            "minRamGb": -1.0 if config is None else config.min_ram_gb,
+            "minVramGb": -1.0 if min_vram is None else min_vram,
+            "ramTotalGb": ram,
+            "vramTotalGb": vram,
+            "lastError": self._models.last_errors.get(record.key, ""),
+        }
+
+    models: Property = Property(list, _get_models, notify=modelsChanged)
+
+    def _get_models_dir(self) -> str:
+        return str(self._models_dir())
+
+    # The folder in use; it need not exist.
+    modelsDir: Property = Property(str, _get_models_dir, notify=settingsChanged)
 
     def _get_download_attempts(self) -> int:
         return MAX_ATTEMPTS
@@ -1116,12 +1220,16 @@ class ConsoleBridge(QObject):
             if record is None
             else _ActiveFacts(record.key, record.path, record.name, record.size_bytes, n_ctx)
         )
-        before = self._published_model
-        if facts == before:
-            return
-        self._published_model = facts
-        self.activeModelChanged.emit()
-        if facts.key != before.key:
+        if facts != self._published_model:
+            self._published_model = facts
+            self.activeModelChanged.emit()
+        self._publish_models()
+
+    def _publish_models(self) -> None:
+        """Re-read the model list; tell the screens when it changed."""
+        rows = self._get_models()
+        if rows != self._models.published:
+            self._models.published = rows
             self.modelsChanged.emit()
 
     def _get_summarizer(self) -> SummaryEngine | None:
@@ -1166,11 +1274,26 @@ class ConsoleBridge(QObject):
         names the recommended model.
         """
         self._keep_report(report)
+        self._pick_model()
+        self.checkModel()
+
+    def _pick_model(self) -> None:
+        """Pick the model this machine fits under the graphics mode and crash guard as they are.
+
+        Every screen that recommends a model reads this one pick. With no model
+        to describe, the download map describes the pick, so it moves along.
+        """
+        report = self._report
+        if report is None:  # the start-up read picks
+            return
+        before = self._subject().model_id
         self._tier = recommend_tier(
             report, CATALOG, self._settings.gpu_mode, guard_suspended=self._guard_suspended()
         )
         self._publish_first_run()
-        self.checkModel()
+        self._publish_models()
+        if self._models.shown and self._subject().model_id != before:
+            self._refresh_download_info()
 
     def _keep_report(self, report: HardwareReport | None) -> None:
         """Store a machine report; ``None`` (nothing new was read) keeps the stored one."""
@@ -1193,27 +1316,98 @@ class ConsoleBridge(QObject):
 
     def checkModel(self) -> None:
         """List the models folder off the GUI thread, then load the saved model or say why not."""
-        self._run(functools.partial(_list_folder, self._models_dir()), self._on_listing)
+        self._list_models(self._on_listing)
 
-    def _on_listing(self, listing: list[ModelRecord] | OSError) -> None:
+    def _list_models(
+        self,
+        then: Callable[[_Listing | OSError], None],
+        *,
+        on_failed: Callable[[str], None] | None = None,
+    ) -> None:
+        """List the models folder off the GUI thread, keep the rows, then call ``then``.
+
+        ``then`` always runs, since it may start a load; only the rows of a
+        listing that a newer one overtook are dropped.
+        """
+        self._models.started += 1
+        number = self._models.started
+
+        def done(listing: _Listing | OSError) -> None:
+            if isinstance(listing, _Listing):
+                self._models.keep(number, listing)
+            then(listing)
+            self._publish_models()
+
+        work = functools.partial(_list_folder, self._models_dir())
+        self._run(work, done, on_failed=on_failed, op="Listing the models")
+
+    @Slot()
+    def refreshModels(self) -> None:
+        """List the models folder again; loads nothing."""
+        self._relist()
+
+    def _relist(self) -> None:
+        """List the folder for the screens only: no load, no status text, and never the slot."""
+
+        def failed(_message: str) -> None:  # the class and message are logged already
+            log_warning("The model list was not refreshed; the last one stays")
+
+        self._list_models(self._on_relisted, on_failed=failed)
+
+    def _on_relisted(self, listing: _Listing | OSError) -> None:
+        """Find the active model in the rows now shown; an unreadable folder changes nothing.
+
+        A model loaded, loading or waiting stays the active one, whatever is
+        saved and even when its file is gone.
+        """
+        if isinstance(listing, OSError):
+            log_warning(f"models folder unreadable ({type(listing).__name__}); the last list stays")
+            return
+        current = self._current_request()
+        if current is not None:
+            record = current.record
+            rows = (row for row in self._models.rows if row.key == record.key)
+            self._active, self._active_missing = next(rows, record), None
+            stale, self._failure = self._failure is not None, None
+        elif self._acq is not None or self._models.shown != self._models.started:
+            return  # a job may have the file mid-move, or a newer listing is on its way
+        else:
+            resolution = resolve_active_model(self._settings.active_model, self._models.rows)
+            found = resolution.record if isinstance(resolution, Resolved) else None
+            stale = self._active is not None and found is None
+            self._active = found
+            self._active_missing = resolution if isinstance(resolution, Missing) else None
+        self._publish_active()
+        if stale:  # the download map still names the lost model, or the folder's old failure
+            self._refresh_download_info()
+
+    def _refresh_status(self, key: str) -> None:
+        """Read row ``key``'s file status again; the listing holds the rest."""
+        row = next((row for row in self._models.rows if row.key == key), None)
+        if row is not None:
+            self._models.statuses[key] = _row_status(row, self._models_dir())
+        self._publish_models()
+
+    def _folder_error(self) -> tuple[str, str]:
+        """The failure an unreadable models folder shows: its kind and words."""
+        return ("folder", _error_text("folder", folder=str(self._models_dir())))
+
+    def _on_listing(self, listing: _Listing | OSError) -> None:
         """Resolve the saved model: load it, or keep it missing with nothing substituted."""
         self._active = None
         self._active_missing = None
         self._first_run.unset = False
-        models_dir = self._models_dir()
-        folder_error = ("folder", _error_text("folder", folder=str(models_dir)))
         if isinstance(listing, OSError):
             log_warning(f"models folder unreadable ({type(listing).__name__})")
-            self._records = []
-            self._failure = folder_error
+            self._models.rows = []
+            self._failure = self._folder_error()
             self._publish_active()
             self._refresh_download_info()
             self._publish_first_run()
             return
         # A chosen folder that is gone lists every model absent; say why.
-        self._failure = None if models_dir.is_dir() else folder_error
-        self._records = listing
-        resolution = resolve_active_model(self._settings.active_model, listing)
+        self._failure = None if self._models_dir().is_dir() else self._folder_error()
+        resolution = resolve_active_model(self._settings.active_model, listing.rows)
         self._first_run.unset = isinstance(resolution, Unset)
         match resolution:
             case Resolved(record):
@@ -1321,7 +1515,7 @@ class ConsoleBridge(QObject):
         """After a failed load: the model the unset rule picks, when it is another, present one."""
         if self._failed_key is None:
             return None
-        resolution = resolve_active_model(None, self._records)
+        resolution = resolve_active_model(None, self._models.rows)
         if isinstance(resolution, Resolved) and resolution.record.key != self._failed_key:
             return resolution.record.key
         return None
@@ -1353,11 +1547,7 @@ class ConsoleBridge(QObject):
         if self._quitting:
             return
         if target is None:
-            current = (
-                self._pending
-                or (self._inflight.request if self._inflight else None)
-                or (self._loaded.request if self._loaded else None)
-            )
+            current = self._current_request()
             if current is None:
                 log_debug(f"load ({trigger}): nothing to load")
                 return
@@ -1372,6 +1562,14 @@ class ConsoleBridge(QObject):
             self._drain()
         elif stop:
             self.cancelSummarize()
+
+    def _current_request(self) -> _LoadRequest | None:
+        """The load that is waiting, else the one building, else the one loaded."""
+        return (
+            self._pending
+            or (self._inflight.request if self._inflight else None)
+            or (self._loaded.request if self._loaded else None)
+        )
 
     def release_model(self) -> None:
         """Free the loaded model as soon as no call holds it."""
@@ -1602,6 +1800,7 @@ class ConsoleBridge(QObject):
         self._set_load_error(error)
         self._gate_failure = ("source", _error_text("source", "gate")) if done.unhashed else None
         self._refresh_download_info()  # the gate may have hashed the file
+        self._refresh_status(job.request.record.key)
         self._set_load_phase("idle")
         self.computeChanged.emit()
         request = job.request
@@ -1837,16 +2036,16 @@ class ConsoleBridge(QObject):
             return
         self._relist_after(entry.id, "Model repaired", self._on_repaired)
 
-    def _on_repaired(self, key: str, listing: list[ModelRecord] | OSError) -> None:
+    def _on_repaired(self, key: str, listing: _Listing | OSError) -> None:
         """Publish the repaired file; load it when it is the active model and nothing is loaded.
 
         A model that ran from the old file was unloaded for the swap, so it loads again.
         """
         if isinstance(listing, OSError):
-            self._on_listing(listing)
+            self._on_job_listing_failed(listing)
             return
-        self._records = listing
-        record = next((row for row in listing if row.key == key and row.present), None)
+        self._failure = None  # the folder reads again
+        record = next((row for row in listing.rows if row.key == key and row.present), None)
         if record is None or self._active is None or self._active.key != key:
             self._refresh_download_info()
             return
@@ -1904,6 +2103,7 @@ class ConsoleBridge(QObject):
             self._job_failure = (entry.id, ("source", text))
             self._set_status(text, "error")
         self._set_download_info(self._rest_info(self._entry_subject(entry)))
+        self._relist()
 
     @Slot(str)
     def importModelFile(self, url: str) -> None:
@@ -1966,6 +2166,7 @@ class ConsoleBridge(QObject):
             log_info("import: cancelled")
             self._set_status("Import cancelled", "ok")
             self._refresh_download_info()
+            self._relist()
             return
         self._job_failure = None
         if isinstance(result, AcquisitionError):
@@ -2010,6 +2211,7 @@ class ConsoleBridge(QObject):
         self._set_status(text, "error")
         self.toast.emit("Import failed")
         self._refresh_download_info()
+        self._relist()
 
     @Slot()
     def cancelDownload(self) -> None:
@@ -2063,6 +2265,7 @@ class ConsoleBridge(QObject):
             log_info(f"discard partial {entry.id}: deleted")
             self._job_failure = None
         self._refresh_download_info()
+        self._refresh_status(entry.id)
 
     def _show_job(self, job: _AcquisitionJob | _ImportJob, state: DownloadState) -> None:
         """Make ``job`` the running one; the map shows its model in ``state``."""
@@ -2101,6 +2304,7 @@ class ConsoleBridge(QObject):
             self._set_network_active(active=False)
             self._set_status(f"Error: {message}", "error")
             self._refresh_download_info()
+            self._relist()
 
         if self._synchronous:
             finish(work(on_post))
@@ -2131,6 +2335,7 @@ class ConsoleBridge(QObject):
             log_info(f"download {entry.id}: cancelled")
             self._set_status("Download cancelled", "ok")
             self._set_download_info(self._rest_info(self._entry_subject(entry)))
+            self._relist()
         elif isinstance(result, AcquisitionError):
             self._fail_job(entry, result, "download")
         else:
@@ -2144,18 +2349,32 @@ class ConsoleBridge(QObject):
         self._set_status(text, "error")
         self.toast.emit(f"{what.capitalize()} failed")
         self._set_download_info(self._rest_info(self._entry_subject(entry)))
+        self._relist()
 
     def _relist_after(
         self,
         key: str,
         status: str,
-        then: Callable[[str, list[ModelRecord] | OSError], None],
+        then: Callable[[str, _Listing | OSError], None],
     ) -> None:
         """A job placed row ``key``'s file: list the folder off the GUI thread, then ``then``."""
         self._acquisition_succeeded = True
         self._publish_first_run()
         self._set_status(status, "ok")
-        self._run(functools.partial(_list_folder, self._models_dir()), functools.partial(then, key))
+        self._list_models(functools.partial(then, key))
+
+    def _on_job_listing_failed(self, error: OSError) -> None:
+        """A job ended but the folder could not be listed: show it on the download map.
+
+        A model loaded, loading or waiting stays named, with the last list;
+        with none, the failure is the model check's.
+        """
+        if self._current_request() is None:
+            self._on_listing(error)
+            return
+        log_warning(f"models folder unreadable ({type(error).__name__}); the last list stays")
+        self._failure = self._folder_error()
+        self._refresh_download_info()
 
     def _job_error_text(self, entry: ModelConfig, error: AcquisitionError) -> str:
         """The words ``error`` shows for ``entry``'s file."""
@@ -2174,15 +2393,14 @@ class ConsoleBridge(QObject):
             free=_gb(free),
         )
 
-    def _on_acquired(self, key: str, listing: list[ModelRecord] | OSError) -> None:
+    def _on_acquired(self, key: str, listing: _Listing | OSError) -> None:
         """Publish the new file's state; load it when nothing is loaded, loading or waiting."""
         if isinstance(listing, OSError):
-            self._on_listing(listing)
+            self._on_job_listing_failed(listing)
             return
-        self._records = listing
-        record = next((row for row in listing if row.key == key and row.present), None)
-        idle = self._loaded is None and self._inflight is None and self._pending is None
-        if record is None or not idle:
+        self._failure = None  # the folder reads again
+        record = next((row for row in listing.rows if row.key == key and row.present), None)
+        if record is None or self._current_request() is not None:
             self._refresh_download_info()
             return
         self._active, self._active_missing = record, None
@@ -2353,6 +2571,7 @@ class ConsoleBridge(QObject):
         else:
             self._post_issue("settings-save-failed", {"field": "gpu_mode"})
         self.settingsChanged.emit()
+        self._pick_model()
         self._graphics_changed()
 
     @Slot()
@@ -2363,7 +2582,9 @@ class ConsoleBridge(QObject):
         on it; otherwise the GPU comes back at the next launch.
         """
         report = self._report or self._cpu_report
-        if hardware.resume_gpu(report, rearm=native.rearm_vulkan_probe):
+        restart = hardware.resume_gpu(report, rearm=native.rearm_vulkan_probe)
+        self._pick_model()
+        if restart:
             self._restart_needed = True
             self.computeChanged.emit()
         else:
