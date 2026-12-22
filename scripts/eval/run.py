@@ -42,6 +42,7 @@ from typing import (
     NotRequired,
     Protocol,
     TypedDict,
+    TypeVar,
     cast,
     overload,
 )
@@ -84,6 +85,7 @@ if TYPE_CHECKING:
         StopMeasurement,
         Target,
     )
+    from eval.verdict import CatalogRow, ModelEvidence, ResourceRecord, Verdict
 
     # Whether a model process had the CPU too; ``unknown`` when the host could not be read.
     MachineState = Literal["clear", "contended", "unknown"]
@@ -482,6 +484,8 @@ def _record(value: RunStats | Contention) -> dict[str, object]:
     record: dict[str, object] = asdict(value)
     return record
 
+
+_T = TypeVar("_T")
 
 _REPO = Path(__file__).resolve().parents[2]
 _PACKAGE = "docsummarizer"
@@ -2345,6 +2349,7 @@ class EvalArgs(argparse.Namespace):
     contention: float | None = None
     judge: Path | None = None
     calibrate: Path | None = None
+    verdict: Path | None = None
     eval_dir: Path | None = None
     model: Path | None = None
     threads: int | None = None
@@ -2414,6 +2419,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         metavar="L",
         help="calibrate two --judge-model files on labelled claims: <lang>.jsonl or a dir of them",
+    )
+    _ = mode.add_argument(
+        "--verdict",
+        type=Path,
+        metavar="MANIFEST",
+        help="apply the default-model rules to the finished runs MANIFEST names",
     )
     _ = parser.add_argument("--eval-dir", type=Path, help="holds corpus/, results/ and appdata/")
     _ = parser.add_argument(
@@ -2535,6 +2546,13 @@ def read_results(path: Path) -> Results:
     m9 = [cast("dict[str, object]", line) for line, kind in pairs if kind == "m9"]
     stops = [cast("StopLine", line) for line, kind in pairs if kind == "stop"]
     return Results(cast("dict[str, object]", lines[0]), calls, case_runs, m9, stops)
+
+
+def _stored_file(eval_dir: Path | None, given: Path) -> Path:
+    """``given``, or ``<eval-dir>/results/<given>`` for a bare name that is not here."""
+    if not given.exists() and eval_dir is not None and given.name == str(given):
+        return eval_dir / "results" / given
+    return given
 
 
 def _share(num: int, den: int) -> str:
@@ -3843,9 +3861,7 @@ def compare(eval_dir: Path | None, b: Path, c: Path) -> int:
 
     arms: list[Results] = []
     for given in (b, c):
-        path = given  # the file actually read
-        if not given.exists() and eval_dir is not None and given.name == str(given):
-            path = eval_dir / "results" / given
+        path = _stored_file(eval_dir, given)  # the file actually read
         try:
             arms.append(read_results(path))
         except (OSError, ValueError) as exc:
@@ -3903,6 +3919,337 @@ def compare(eval_dir: Path | None, b: Path, c: Path) -> int:
     print("A hard flip blocks a merge unless a recorded reader marks it spurious.")
     slower = _speed(base, candidate)
     return 1 if outcome.regressed or slower else 0
+
+
+# --------------------------------------------------------------------------- #
+# Verdict: the default-model rules, applied to the finished runs a manifest names
+# --------------------------------------------------------------------------- #
+
+# What the maintainer weighs before a small-machine model replaces the default there.
+_APPROVAL_METRICS = ("M7", "M8", "M9")
+
+
+@dataclass(frozen=True)
+class _NamedFile:
+    """One results file as the manifest names it: whose run it is, and which."""
+
+    label: str
+    run: str  # a run's key, or a leg's name
+    name: str
+
+
+@dataclass(frozen=True)
+class _Decision:
+    """A verdict with everything it was read from."""
+
+    manifest: dict[str, object]
+    p1_sha: str
+    files: list[_NamedFile]
+    results: dict[str, Results]
+    counts: dict[str, int]
+    gating: dict[str, str]
+    evidence: list[ModelEvidence]
+    resources: dict[str, ResourceRecord]
+    outcome: Verdict
+
+    @property
+    def incumbent(self) -> str:
+        """The incumbent's label."""
+        return next(model.label for model in self.evidence if model.role == "incumbent")
+
+    def stops(self, label: str) -> list[StopLine]:
+        """The Stops of a model's full run."""
+        return [
+            stop
+            for file in self.files
+            if (file.label, file.run) == (label, "gpu_full")
+            for stop in self.results[file.name].stops
+        ]
+
+
+def _json_object(path: Path) -> dict[str, object]:
+    record = _object_dict(cast("object", json.loads(path.read_text(encoding="utf-8"))))
+    if record is None:
+        msg = "not a JSON object"
+        raise ValueError(msg)
+    return record
+
+
+def _load_named(name: str, path: Path, read: Callable[[Path], _T]) -> _T | None:
+    """``read(path)``, or ``None`` once it is printed that ``name`` is missing or unreadable."""
+    if not path.exists():
+        print(f"missing: {name}")
+        return None
+    try:
+        return read(path)
+    except (OSError, ValueError) as exc:
+        print(f"unreadable: {name}: {exc}")
+        return None
+
+
+def _named_files(manifest: Mapping[str, object]) -> list[_NamedFile]:
+    """Every results file the manifest names; a malformed entry is refused where it is used."""
+    listed = manifest.get("models")
+    files: list[tuple[object, str, object]] = []
+    for value in cast("list[object]", listed) if isinstance(listed, list) else []:
+        entry = _object_dict(value) or {}
+        runs = _object_dict(entry.get("runs")) or {}
+        legs = _object_dict(runs.get("legs")) or {}
+        files += [(entry.get("label"), run, name) for run, name in runs.items() if run != "legs"]
+        files += [
+            (entry.get("label"), leg, (_object_dict(record) or {}).get("results"))
+            for leg, record in legs.items()
+        ]
+    return [
+        _NamedFile(str(label), run, name) for label, run, name in files if isinstance(name, str)
+    ]
+
+
+def _refuse_unscored(results: Mapping[str, Results]) -> None:
+    """Refuse a file without a raw field some metric reads: the rules would miss that metric."""
+    for name, stored in results.items():
+        for metric, (kind, wanted) in METRIC_FIELDS.items():
+            lines = stored.calls if kind == "call" else stored.case_runs
+            if any(wanted not in line for line in lines):
+                msg = f"{name}: {metric} needs the {kind} lines' {wanted}; run it with this runner"
+                raise _RefusedError(msg)
+
+
+def _verdict_terms(manifest: Mapping[str, object]) -> tuple[str, bool, list[str]]:
+    """The manifest's ``p1_sha``, ``ships_v`` and ``required_legs``."""
+    p1_sha, ships_v, listed = (manifest.get(k) for k in ("p1_sha", "ships_v", "required_legs"))
+    legs = cast("list[object]", listed) if isinstance(listed, list) else [None]
+    required = [leg for leg in legs if isinstance(leg, str)]
+    if not isinstance(p1_sha, str) or not isinstance(ships_v, bool) or len(required) < len(legs):
+        msg = "the manifest needs p1_sha (text), ships_v (true or false), required_legs (names)"
+        raise _RefusedError(msg)
+    return p1_sha, ships_v, required
+
+
+def _verdict_gating(
+    eval_dir: Path, files: Sequence[_NamedFile], results: Mapping[str, Results]
+) -> dict[str, str]:
+    """Where M9 gates for every compared file at once; nowhere when two pairs disagree."""
+    compared = [file.name for file in files if file.run in ("gpu_full", "gpu_full_base")]
+    found: list[dict[str, str]] = []
+    for name in compared[1:]:
+        print(f"M9 of B {compared[0]} and C {name}:")
+        found.append(_m9_gating(eval_dir, results[compared[0]], results[name]))
+    if any(gating != found[0] for gating in found):
+        print("M9 advisory everywhere: it does not gate the same languages in the files above")
+        return {}
+    return found[0] if found else {}
+
+
+def _catalog_fields(rows: Sequence[CatalogRow]) -> list[dict[str, object]]:
+    """Each decided entry's fields, beside this tree's catalog entry of the same id."""
+    from docsummarizer.model_manager import CATALOG
+
+    tree = {entry.id: cast("dict[str, object]", asdict(entry)) for entry in CATALOG}
+    fields: list[dict[str, object]] = []
+    for row in rows:
+        entry = tree.get(row.id)
+        for name, value in cast("dict[str, object]", asdict(row)).items():
+            here = None if entry is None else entry[name]
+            state = "absent" if entry is None else "=" if here == value else "!="
+            fields.append(
+                {"id": row.id, "field": name, "value": value, "tree": here, "state": state}
+            )
+    return fields
+
+
+def _verdict_record(decision: _Decision) -> dict[str, object]:
+    """The verdict as its results file keeps it."""
+    return {
+        "kind": "verdict",
+        **_scored_by(git_state(_REPO)),
+        "p1_sha": decision.p1_sha,
+        "manifest": decision.manifest,
+        "counts": decision.counts,
+        "runs": {
+            name: {
+                "commit": stored.header.get("commit"),
+                "gated_hash": stored.header.get("gated_hash"),
+                "stops": [stop["m12c"] for stop in stored.stops],
+            }
+            for name, stored in decision.results.items()
+        },
+        "m9_gating": decision.gating,
+        "evidence": [cast("object", asdict(model)) for model in decision.evidence],
+        "resources": {
+            label: cast("object", asdict(record)) for label, record in decision.resources.items()
+        },
+        "verdict": cast("object", asdict(decision.outcome)),
+        "catalog": _catalog_fields(decision.outcome.catalog),
+    }
+
+
+def _print_against(decision: _Decision, base: str) -> None:
+    """Every other model's rows against ``base``, both arms as passed/measured."""
+    for model in decision.evidence:
+        if model.label == base:
+            continue
+        print(f"table: {model.label} against {base}")
+        print(f"  {'cell':<36} {'metric':<10} {base:>14} {model.label:>14}  outcome")
+        for row in model.compare[base]:
+            print(
+                f"  {row.cell:<36} {row.metric:<10} {_ratio(row.base):>14} "
+                f"{_ratio(row.cand):>14}  {row.outcome}"
+            )
+        shares = [_ratio(_stops_passed(decision.stops(label))) for label in (base, model.label)]
+        print(f"  {'en/stop/prompt':<36} {'M12c':<10} {shares[0]:>14} {shares[1]:>14}  advisory")
+
+
+def _ratio(counts: tuple[int, int]) -> str:
+    return f"{counts[0]}/{counts[1]}"
+
+
+def _stops_passed(stops: Sequence[StopLine]) -> tuple[int, int]:
+    return sum(1 for stop in stops if stop["m12c"]["passed"]), len(stops)
+
+
+def _print_sources(decision: _Decision) -> None:
+    """What the figures rest on: runs of another commit, a reader's clearances, every Stop."""
+    for name, stored in decision.results.items():
+        commit = stored.header.get("commit")
+        if commit != decision.p1_sha:
+            print(f"commit {name}: {commit}, not p1_sha {decision.p1_sha}")
+    listed = cast("list[dict[str, object]]", decision.manifest.get("spurious", []))
+    for entry in listed:
+        print("spurious: " + " ".join(f"{key}={value}" for key, value in entry.items()))
+    for file in decision.files:
+        for stop in decision.results[file.name].stops:
+            _print_stop(f"M12c {file.label} {file.run}", stop)
+
+
+def _print_small_machine(decision: _Decision) -> None:
+    """The small-machine candidate beside the default, and its gap to the incumbent."""
+    from eval import verdict
+
+    small = next((model for model in decision.evidence if model.role == "t-l"), None)
+    if small is None:
+        print("T-L: no candidate")
+        return
+    outcome = decision.outcome
+    chosen = "needs the maintainer's approval" if outcome.tl_needs_approval else "not chosen"
+    print(f"T-L {small.label} beside {outcome.default}: {chosen}")
+    for row in small.compare[outcome.default]:
+        if row.metric.partition(" ")[0] in verdict.PRIMARY_METRICS:
+            print(f"  {row.cell} {row.metric}: {_ratio(row.cand)} beside {_ratio(row.base)}")
+    for row in small.compare[decision.incumbent]:
+        if row.cell == verdict.AGGREGATE and row.metric in _APPROVAL_METRICS:
+            (num_b, n_b), (num_c, n_c) = row.base, row.cand
+            gap = f"{100 * (num_c / n_c - num_b / n_b):+.1f} points" if n_b and n_c else "n/a"
+            print(f"  gap to {decision.incumbent} {row.metric}: {gap} ({row.outcome})")
+
+
+def _print_resources(decision: _Decision) -> None:
+    """Each model's times and memory, then what supports its context window."""
+    from eval import verdict
+
+    for label, record in decision.resources.items():
+        for name, value in cast("dict[str, object]", asdict(record)).items():
+            if name in ("label", "n_ctx_evidence"):
+                continue
+            by_key = _object_dict(value)
+            for key, figure in ({"": value} if by_key is None else by_key).items():
+                shown = f"{figure:.2f}" if isinstance(figure, float) else figure
+                print(f"resources {label} {name}{key and f' {key}'}: {shown}")
+    for label, record in decision.resources.items():
+        found = record.n_ctx_evidence
+        if found.rss_after_load_mib is None:
+            print(f"n_ctx {label}: none above {verdict.N_CTX_BASE} proposed")
+            continue
+        print(
+            f"n_ctx {label}: {found.n_ctx}; RSS after load {found.rss_after_load_mib} MiB "
+            f"(ceiling {verdict.N_CTX_RSS_CEILING_MIB}); full at {found.n_ctx} vs "
+            f"{verdict.N_CTX_BASE}: {found.base_regressions} regressions"
+        )
+
+
+def _print_verdict(decision: _Decision) -> None:
+    """The tables, the checks, the figures behind them, the catalog values and the decision."""
+    outcome = decision.outcome
+    _print_sources(decision)
+    for base in dict.fromkeys((decision.incumbent, outcome.default)):
+        _print_against(decision, base)
+    for label, checks in outcome.checks.items():
+        for check in checks:
+            state = "pass" if check.passed else "FAIL"
+            print(f"check {label} {check.gate}: {state}  {check.detail}")
+    _print_small_machine(decision)
+    _print_resources(decision)
+    for entry in _catalog_fields(outcome.catalog):
+        differs = f" {entry['tree']}" if entry["state"] == "!=" else ""
+        print(f"catalog {entry['id']} {entry['field']}: {entry['value']} {entry['state']}{differs}")
+    print(f"decision: {outcome.decision}")
+
+
+def decide_default(eval_dir: Path | None, path: Path) -> int:
+    """Apply the default-model rules to the runs the manifest at ``path`` names.
+
+    Prints every comparison, check and figure, the catalog values the decision
+    implies and the decision, and keeps them all in
+    ``<eval-dir>/results/<UTC>-verdict-<sha>.json``. 0 once decided, whoever
+    wins; 2, with nothing written, when a file is missing or unreadable or
+    cannot carry its figure.
+    """
+    from eval import verdict
+
+    if eval_dir is None:
+        msg = "--verdict needs --eval-dir"
+        raise _RefusedError(msg)
+    manifest = _load_named(str(path), path, _json_object)
+    if manifest is None:
+        return 2
+    files = _named_files(manifest)
+    names = list(dict.fromkeys(file.name for file in files))
+    loaded = {n: _load_named(n, _stored_file(eval_dir, Path(n)), read_results) for n in names}
+    results = {name: stored for name, stored in loaded.items() if stored is not None}
+    if len(results) < len(names):
+        return 2
+    _refuse_unscored(results)
+    runs = {
+        name: verdict.RunEvidence(
+            stored.header,
+            stored.calls,
+            stored.case_runs,
+            _case_scores(stored.case_runs, stored.m9),
+            stored.stops,
+        )
+        for name, stored in results.items()
+    }
+    counts = {
+        "models": len({file.label for file in files}),
+        "cells": len({score.cell for run in runs.values() for score in run.scores}),
+        "case_runs": sum(len(stored.case_runs) for stored in results.values()),
+    }
+    print("verdict: " + " ".join(f"{name}={count}" for name, count in counts.items()))
+    if not all(counts.values()):
+        print("verdict: nothing to decide on")
+        return 2
+    p1_sha, ships_v, required_legs = _verdict_terms(manifest)
+    gating = _verdict_gating(eval_dir, files, results)
+    try:
+        evidence, resources = verdict.evidence_from_runs(
+            manifest, runs, m9_gating=gating, compare_fields=COMPARE_FIELDS
+        )
+        outcome = verdict.decide(evidence, required_legs=required_legs, ships_v=ships_v)
+    except ValueError as exc:
+        msg = f"--verdict {path}: {exc}"
+        raise _RefusedError(msg) from exc
+    decision = _Decision(
+        manifest, p1_sha, files, results, counts, gating, evidence, resources, outcome
+    )
+    record = _verdict_record(decision)
+    sha = str(record["commit"] or "unknown")[:12]
+    final = results_path(eval_dir, "verdict", sha, datetime.now(UTC)).with_suffix(".json")
+    final.parent.mkdir(parents=True, exist_ok=True)
+    with final.open("x", encoding="utf-8") as out:
+        _ = out.write(json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+    print(f"results: {final}")
+    _print_verdict(decision)
+    return 0
 
 
 # --------------------------------------------------------------------------- #
@@ -5430,9 +5777,7 @@ def judge_results(args: EvalArgs) -> int:
         raise _RefusedError(msg)
     eval_dir = args.eval_dir
     judges = _listed_judges(eval_dir, args.judge_model)
-    source = args.judge
-    if not source.exists() and source.name == str(source):
-        source = eval_dir / "results" / source
+    source = _stored_file(eval_dir, args.judge)
     try:
         results = read_results(source)
     except (OSError, ValueError) as exc:
@@ -5815,9 +6160,11 @@ def _run_mode(args: EvalArgs) -> int:
 
 
 def _judge_or_tier(args: EvalArgs) -> int:
-    """``--calibrate``, ``--judge``, or a tier run when no mode is."""
+    """``--calibrate``, ``--verdict``, ``--judge``, or a tier run when no mode is."""
     if args.calibrate is not None:
         return calibrate_judges(args)
+    if args.verdict is not None:
+        return decide_default(args.eval_dir, args.verdict)
     return judge_results(args) if args.judge is not None else _run_tier(args)
 
 

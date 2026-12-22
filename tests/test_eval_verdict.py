@@ -9,6 +9,7 @@ runner's own writer and read back with its own reader.
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 from typing import TYPE_CHECKING, cast
 
@@ -589,6 +590,8 @@ def _line(
         "repetition": repetition,
         "n_ctx": n_ctx,
         "parts": 2,
+        "document_chars": 9000,
+        "document_tokens": 2400,
         "run_stats": {
             "calls": 2,
             "prompt_evaluated": 400,
@@ -662,7 +665,7 @@ def _file(label: str, lines: list[dict[str, object]], **header: object) -> _File
         "n_ctx": 8192,
         "peak_rss_bytes": 5 * _GIB + 1,
     }
-    call: dict[str, object] = {"kind": "call", "content": "a clean answer"}
+    call: dict[str, object] = {"kind": "call", "content": "a clean answer", "kwargs": {}}
     return _File({**fields, **header}, lines, [dict(call) for _ in lines], [_stop()])
 
 
@@ -683,6 +686,17 @@ def _cpu4_lines(
     ]
     extra = [_line(_SLOW, seed=1, wall=500.0), _line(f"{_SLOW}#m12a", wall=900.0)]
     return [*timed, _line(_ONCE, wall=4.0), *extra]
+
+
+def _command(eval_dir: Path, manifest: Path, capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
+    code = run.main(["--eval-dir", str(eval_dir), "--verdict", str(manifest)])
+    out = capsys.readouterr().out
+    _LOG.info("--verdict -> %s\n%s", code, out)
+    return code, out
+
+
+def _records(eval_dir: Path) -> list[Path]:
+    return list((eval_dir / "results").glob("*-verdict-*.json"))
 
 
 @dataclasses.dataclass
@@ -760,17 +774,39 @@ class _Campaign:
             }
         )
 
+    def write(self, folder: Path) -> None:
+        """Write every file with the runner's own writer."""
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, file in self.files.items():
+            with (folder / name).open("w", encoding="utf-8") as fh:
+                for record in (file.header, *file.calls, *file.lines, *file.stops, *file.m9):
+                    run.write_line(fh, record)
+
+    def command(
+        self, eval_dir: Path, capsys: pytest.CaptureFixture[str], **terms: object
+    ) -> tuple[int, str]:
+        """Write the campaign as an eval folder and run the command on it."""
+        self.write(eval_dir / "results")
+        manifest = {
+            "p1_sha": _P1_SHA,
+            "ships_v": False,
+            "required_legs": ["windows-legacy"],
+            "spurious": self.spurious,
+            "models": list(self.models.values()),
+            **terms,
+        }
+        path = eval_dir / "manifest.json"
+        _ = path.write_text(json.dumps(manifest), encoding="utf-8")
+        return _command(eval_dir, path, capsys)
+
     def read(
         self, folder: Path
     ) -> tuple[dict[str, verdict.ModelEvidence], dict[str, verdict.ResourceRecord]]:
         """Write every file, read each back and build the evidence, by label."""
+        self.write(folder)
         stored: dict[str, verdict.RunEvidence] = {}
-        for name, file in self.files.items():
-            path = folder / f"{name}.jsonl"
-            with path.open("w", encoding="utf-8") as fh:
-                for record in (file.header, *file.calls, *file.lines, *file.stops, *file.m9):
-                    run.write_line(fh, record)
-            results = run.read_results(path)
+        for name in self.files:
+            results = run.read_results(folder / name)
             stored[name] = verdict.RunEvidence(
                 results.header,
                 results.calls,
@@ -1335,3 +1371,262 @@ def test_unknown_comparison_status_is_refused() -> None:
     row = metrics.VerdictRow("en/json/multi", "M4", 1.0, 5, 1.0, 5, None, "undecided")
     with pytest.raises(verdict.VoidEvidenceError, match="unknown status 'undecided'"):
         _ = verdict._compare_row(row)
+
+
+# --------------------------------------------------------------------------- #
+# The command
+# --------------------------------------------------------------------------- #
+
+
+def test_verdict_command_prints_table_decision_and_writes_record(
+    wide: _Campaign, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A decided verdict exits 0, prints counts, tables, checks and figures, and keeps them.
+
+    Catches a table without both arms' counts, a missing context line, and a
+    decision that is printed and never stored.
+    """
+    code, out = wide.command(tmp_path, capsys)
+    lines = out.splitlines()
+    assert code == 0
+    runs = sum(len(file.lines) for file in wide.files.values())
+    assert f"verdict: models=2 cells=2 case_runs={runs}" in lines
+    row = next(line for line in lines if line.split()[:2] == ["en/json/multi", "M7"])
+    assert row.split()[2:] == ["96/120", "96/120", "tie"]
+    row = next(line for line in lines if line.split()[:2] == ["en/stop/prompt", "M12c"])
+    assert row.split()[2:] == ["1/1", "1/1", "advisory"]
+    assert "table: new against inc" in lines
+    assert "table: inc against new" not in lines
+    assert any(line.startswith("check new R3: FAIL") for line in lines)
+    assert any(line.startswith("check inc E1: pass") for line in lines)
+    assert f"resources new wall_s cpu4_ref:{_SLOW}: 20.00" in lines
+    assert "resources new peak_rss_mib: 5121" in lines
+    assert "n_ctx inc: none above 8192 proposed" in lines
+    assert (
+        "n_ctx new: 16384; RSS after load 5800 MiB (ceiling 5800); "
+        "full at 16384 vs 8192: 0 regressions"
+    ) in lines
+    assert "T-L: no candidate" in lines
+    assert "catalog inc-q4_k_m n_ctx: 8192 absent" in lines
+    assert lines[-1].startswith("decision: default inc, ")
+
+    (path,) = _records(tmp_path)
+    record = cast("dict[str, object]", json.loads(path.read_text(encoding="utf-8")))
+    assert record["p1_sha"] == _P1_SHA
+    assert {"commit", "dirty", "gated_hash", "evidence", "resources", "catalog"} <= record.keys()
+    assert cast("dict[str, object]", record["manifest"])["models"] == list(wide.models.values())
+    assert cast("dict[str, object]", record["verdict"])["decision"] == lines[-1].partition(": ")[2]
+
+
+def test_verdict_command_shows_a_new_default_beside_every_model(
+    campaign: _Campaign, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A changed default gets its own table; catches one that only reads the old default."""
+    for case in _FULL_CASES[:12]:
+        campaign.files["inc-full"].score(case, "M8", {"violations": 1})
+    code, out = campaign.command(tmp_path, capsys)
+    assert code == 0
+    assert "decision: default new, " in out
+    assert "table: new against inc" in out
+    assert "table: inc against new" in out
+
+
+def test_verdict_command_names_what_the_figures_rest_on(
+    campaign: _Campaign, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Another commit, a reader's clearance and a failed Stop are printed, never swallowed.
+
+    The Stop still fails its leg on a busy machine; the machine is only named.
+    """
+    campaign.files["new-cpu4"].header["commit"] = "c3" * 20
+    campaign.files["new-legacy"].stops = [_stop("latency", machine="contended")]
+    campaign.files["new-full"].stops = [_stop("tokens-at-flag")]
+    campaign.files["new-full"].score(_FULL_CASES[0], "M4", {"violations": 1})
+    campaign.clear(_FULL_CASES[0], "M4", note="a quoted heading")
+    code, out = campaign.command(tmp_path, capsys)
+    assert code == 0
+    assert out.count("not p1_sha") == 1
+    assert f"commit new-cpu4: {'c3' * 20}, not p1_sha {_P1_SHA}" in out
+    assert f"metric=M4 case={_FULL_CASES[0]} seed=0 note=a quoted heading" in out
+    stop = next(line for line in out.splitlines() if line.startswith("M12c new windows-legacy:"))
+    assert stop.endswith("verdict=FAIL machine=contended reasons=latency")
+    assert "check new E8: FAIL" in out
+    row = next(line for line in out.splitlines() if line.split()[:1] == ["en/stop/prompt"])
+    assert row.split()[2:] == ["1/1", "0/1", "advisory"]
+    (path,) = _records(tmp_path)
+    record = cast("dict[str, dict[str, dict[str, object]]]", json.loads(path.read_text("utf-8")))
+    assert record["runs"]["new-cpu4"]["commit"] == "c3" * 20
+
+
+@pytest.mark.parametrize("peak_mib", [4096, 4097])
+def test_verdict_command_shows_the_small_machine_candidate(
+    campaign: _Campaign, tmp_path: Path, capsys: pytest.CaptureFixture[str], peak_mib: int
+) -> None:
+    """Its primary metrics stand beside the default's, with the gap a person must accept.
+
+    Catches a candidate offered without saying that somebody has to approve it.
+    """
+    campaign.add("small", "t-l")
+    campaign.files["small-peak"].header["peak_rss_bytes"] = peak_mib * 1024**2
+    for case in _FULL_CASES:
+        campaign.files["small-full"].score(case, "M7", {"tight": 7, "points": 10})
+    code, out = campaign.command(tmp_path, capsys)
+    assert code == 0
+    chosen = "needs the maintainer's approval" if peak_mib == 4096 else "not chosen"
+    assert f"T-L small beside inc: {chosen}" in out
+    assert "  en/json/multi M7: 84/120 beside 96/120" in out
+    assert "  gap to inc M7: -10.0 points (regression)" in out
+    assert "  gap to inc M9: n/a (advisory)" in out
+
+
+def test_verdict_command_checks_catalog_values(
+    campaign: _Campaign, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The shipped entry's own values match in every field, and one altered hash shows.
+
+    Catches a comparison that skips a field or reads both sides from one place.
+    """
+    entry = model_manager.DEFAULT_MODEL
+    pins = {
+        name: cast("object", getattr(entry, name))
+        for name in ("name", "repo_id", "filename", "revision", "sha256", "size_bytes", "n_ctx")
+    }
+    licences = dict.fromkeys(("licence_base", "licence_gguf"), entry.license)
+    campaign.models["inc"] |= {**pins, **licences, "lfs_oid": entry.sha256}
+    for name in ("inc-full", "inc-cpu4", "inc-peak", "inc-legacy"):
+        header = campaign.files[name].header
+        header |= {"model_sha256": entry.sha256, "model_size": entry.size_bytes}
+    campaign.files["inc-peak"].header["peak_rss_bytes"] = entry.peak_rss_mb * 1024**2
+    code, out = campaign.command(tmp_path / "same", capsys)
+    shown = [line for line in out.splitlines() if line.startswith(f"catalog {entry.id} ")]
+    assert code == 0
+    assert len(shown) == len(dataclasses.fields(model_manager.ModelConfig))
+    assert all(line.endswith(" =") for line in shown)
+
+    campaign.models["inc"]["sha256"] = "e5" * 32
+    code, out = campaign.command(tmp_path / "altered", capsys)
+    assert code == 0
+    assert f"catalog {entry.id} sha256: {'e5' * 32} != {entry.sha256}" in out
+
+
+def test_verdict_command_exits_2_on_zero_models(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An empty manifest decides nothing; catches exit 0 on a table with no rows."""
+    code, out = _Campaign().command(tmp_path, capsys)
+    assert code == 2
+    assert "verdict: models=0 cells=0 case_runs=0" in out
+    assert "nothing to decide on" in out
+    assert _records(tmp_path) == []
+
+
+def test_verdict_command_absent_and_unreadable_differ(
+    campaign: _Campaign, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A file that is not there and one that cannot be read say so, by name, and write nothing.
+
+    Catches a reader that treats a parse error as absent, and one that stops at
+    the first bad file.
+    """
+    manifest = tmp_path / "manifest.json"
+    code, out = _command(tmp_path, manifest, capsys)
+    assert (code, f"missing: {manifest}" in out) == (2, True)
+    _ = manifest.write_text("[1]", encoding="utf-8")
+    code, out = _command(tmp_path, manifest, capsys)
+    assert (code, f"unreadable: {manifest}: not a JSON object" in out) == (2, True)
+
+    broken = tmp_path / "broken.jsonl"
+    _ = broken.write_text('{"kind": "header"}\nnot json\n', encoding="utf-8")
+    campaign.runs_of("new")["gpu_full"] = str(broken)
+    del campaign.files["new-peak"]
+    code, out = campaign.command(tmp_path, capsys)
+    assert code == 2
+    assert "missing: new-peak" in out
+    assert f"unreadable: {broken}: Expecting value" in out
+    assert f"missing: {broken}" not in out
+    assert _records(tmp_path) == []
+
+
+def test_verdict_command_exits_2_on_void_evidence(
+    campaign: _Campaign, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Evidence that cannot carry its figure is refused with its reason, not decided on."""
+    campaign.files["new-cpu4"].lines[0]["contended"] = True
+    code, out = campaign.command(tmp_path, capsys)
+    assert code == 2
+    assert f"refused: --verdict {tmp_path / 'manifest.json'}: new cpu4_ref: {_SLOW}" in out
+    assert "was contended" in out
+    del campaign.files["new-peak"].lines[0]["document_chars"]
+    code, out = campaign.command(tmp_path, capsys)
+    assert code == 2
+    assert "new-peak: M8 needs the case_run lines' document_chars" in out
+    assert _records(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "terms",
+    [
+        {"p1_sha": None},
+        {"ships_v": "false"},
+        {"required_legs": "windows-legacy"},
+        {"required_legs": ["windows-legacy", 1]},
+    ],
+)
+def test_verdict_command_refuses_malformed_terms(
+    campaign: _Campaign,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    terms: dict[str, object],
+) -> None:
+    """A quoted ``false`` is not false; catches it read as a shipped graphics set."""
+    code, out = campaign.command(tmp_path, capsys, **terms)
+    assert code == 2
+    assert "the manifest needs p1_sha (text), ships_v (true or false)" in out
+
+
+def test_verdict_command_gates_faithfulness_for_every_file_or_none(
+    wide: _Campaign, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Calibrated judges gate when every compared file used them; one other file ends that.
+
+    Catches the gate read from one pair, and a lost gate nobody is told about.
+    """
+    wide.judge({"inc": 8, "new": 8})
+    wide.files["new-base"].m9 = list(wide.files["new-full"].m9)
+    judges = [{"sha256": _JUDGE}]
+    for name in ("inc-full", "new-full", "new-base"):
+        wide.files[name].header["judged"] = {"judges": judges, "prompt_hash": "asked"}
+    calibration = {
+        "judges": judges,
+        "judge_prompt_hash": "asked",
+        "languages": {"en": {"gating": True, "primary": _JUDGE}},
+    }
+    for name in ("alike", "mixed"):
+        folder = tmp_path / name / "calibration"
+        folder.mkdir(parents=True)
+        _ = (folder / "calibration.json").write_text(json.dumps(calibration), "utf-8")
+
+    def corpus_row(out: str) -> list[str]:
+        rows = [line.split() for line in out.splitlines()]
+        # The row the rules read; each judge's own row carries its sha256 as well.
+        return next(row[2:] for row in rows if row[:2] == ["aggregate", "M9"] and len(row) == 5)
+
+    code, out = wide.command(tmp_path / "alike", capsys)
+    assert (code, corpus_row(out)) == (0, ["96/120", "96/120", "tie"])
+    assert "M9 of B inc-full and C new-base:" in out
+    wide.files["new-base"].header["judged"] = {"judges": judges, "prompt_hash": "reworded"}
+    code, out = wide.command(tmp_path / "mixed", capsys)
+    assert (code, corpus_row(out)) == (0, ["0/0", "0/0", "advisory"])
+    assert "M9 advisory everywhere" in out
+
+
+def test_verdict_command_is_a_mode_of_its_own(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """It never runs beside another mode, and needs the folder it writes to."""
+    argv = ["--verdict", str(tmp_path / "manifest.json")]
+    with pytest.raises(SystemExit):
+        _ = run.main([*argv, "--tier", "smoke"])
+    assert "--tier: not allowed with argument --verdict" in capsys.readouterr().err
+    assert run.main(argv) == 2
+    assert "refused: --verdict needs --eval-dir" in capsys.readouterr().out
