@@ -17,7 +17,7 @@ from dataclasses import fields
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from docsummarizer import model_manager
+from docsummarizer.model_files import resolve_models_dir
 from docsummarizer.model_manager import (
     CATALOG,
     DEFAULT_MODEL,
@@ -101,7 +101,7 @@ def test_size_display_is_rounded() -> None:
 
 def test_build_model_record(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """An absent or damaged file carries no facts; a present one carries its header's."""
-    absent = build_model_record(model_manager.get_model_path(), DEFAULT_MODEL)
+    absent = build_model_record(resolve_models_dir(None) / DEFAULT_MODEL.filename, DEFAULT_MODEL)
     assert absent.key == DEFAULT_MODEL_ID
     assert not absent.present
     assert absent.facts is None

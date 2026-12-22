@@ -79,8 +79,6 @@ a = Analysis(
         "docx",
         "striprtf",
         "chardet",
-        "huggingface_hub",
-        "tqdm",
         "psutil",
         "py3langid",
     ],

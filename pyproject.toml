@@ -35,9 +35,7 @@ dependencies = [
     "python-docx>=1.2,<2",
     "striprtf>=0.0.32",
     "chardet>=7.4,<8",
-    # Utilities. tqdm <4.66.3 has CVE-2024-34062.
-    "huggingface-hub>=1.21,<3",
-    "tqdm>=4.68,<5",
+    # Utilities.
     "psutil>=7.2,<8",
     # Model download: the HTTP client and the OS certificate store.
     "httpx>=0.28,<1",
@@ -175,7 +173,6 @@ banned-module-level-imports = [
     "pypdf",
     "resource",
     "striprtf",
-    "tqdm",
 ]
 
 [tool.ruff.lint.flake8-copyright]
@@ -206,13 +203,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 466 hits: a test's name states the behaviour it checks; a docstring that
+    # 459 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
     # 247 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 378 hits: white-box tests of module-private helpers and bridge state;
+    # 376 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -335,7 +332,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 472 hits: white-box tests of module-private helpers and bridge state; making
+# 475 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
@@ -538,7 +535,6 @@ pytest_add_cli_args = [
     "--deselect=tests/test_summarizer_factory.py::test_no_summarizer_construction_outside_factory",
     "--deselect=tests/test_summarizer_llama.py::test_one_llama_scan",
     "--deselect=tests/test_thread_defaults.py::test_no_halved_cpu_count_in_src",
-    "--deselect=tests/test_bridge_acquisition.py::test_bridge_has_no_legacy_acquisition_calls",
     "--ignore=tests/test_release_claims.py",
 ]
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import inspect
 import os
 import re
 import socket
@@ -18,9 +19,10 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, Self, cast
+from typing import TYPE_CHECKING, NamedTuple, NoReturn, Self, cast
 
 from typing_extensions import override
 
@@ -86,13 +88,30 @@ def entry_for(data: bytes, **changes: object) -> ModelConfig:
     return dataclasses.replace(CATALOG[0], **fields)
 
 
-def count_connections(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Record every ``socket.socket.connect`` (its address) and let it through."""
-    seen: list[str] = []
+class Connection(NamedTuple):
+    """One recorded connect: its address and the package module that opened it."""
+
+    address: str
+    # "" when no frame of the package is on the connecting thread's stack.
+    owner: str
+
+
+def _innermost_package_module() -> str:
+    """The module of the innermost ``docsummarizer.*`` frame on this thread's stack."""
+    for frame, _line in traceback.walk_stack(inspect.currentframe()):
+        name = cast("str", frame.f_globals.get("__name__", ""))
+        if name.startswith("docsummarizer."):
+            return name
+    return ""
+
+
+def count_connections(monkeypatch: pytest.MonkeyPatch) -> list[Connection]:
+    """Record every ``socket.socket.connect`` (its address and owner) and let it through."""
+    seen: list[Connection] = []
     real = socket.socket.connect
 
     def connect(sock: socket.socket, address: object) -> None:
-        seen.append(repr(address))
+        seen.append(Connection(repr(address), _innermost_package_module()))
         real(sock, cast("tuple[str, int]", address))
 
     monkeypatch.setattr(socket.socket, "connect", connect)

@@ -1,24 +1,21 @@
 # SPDX-License-Identifier: MIT
 """Tests for `docsummarizer.model_manager`.
 
-Path resolution, model existence checks, and the tqdm progress wrapper are
-exercised directly. The summarization logic (chunking + chat completion) is
-exercised against a fake ``llm`` object, so we never need llama-cpp-python
-installed: the instance is built without ``Summarizer.__init__``, which loads
-the runtime.
+The summarization logic (chunking + chat completion) is exercised against a
+fake ``llm`` object, so we never need llama-cpp-python installed: the instance
+is built without ``Summarizer.__init__``, which loads the runtime.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import io
 import json
 import logging
 import re
 import types
 from dataclasses import FrozenInstanceError
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import pytest
 from typing_extensions import override
@@ -46,16 +43,9 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 
-_MB = 1024 * 1024
-
-
-@pytest.fixture
-def default_model_filename() -> str:
-    return model_manager.DEFAULT_MODEL.filename
-
 
 # --------------------------------------------------------------------------- #
-# Model metadata / path resolution
+# Model metadata
 # --------------------------------------------------------------------------- #
 def test_default_model_is_dataclass() -> None:
     assert isinstance(model_manager.DEFAULT_MODEL, ModelConfig)
@@ -75,133 +65,6 @@ def test_default_model_points_at_qwen3_gguf() -> None:
 
 def test_summary_types_tuple_matches_constants() -> None:
     assert SUMMARY_TYPES == (SUMMARY_TYPE_BRIEF, SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED)
-
-
-def test_models_directory_uses_isolated_path(tmp_path: Path) -> None:
-    """The resolved models dir lands under the isolated tmp_path.
-
-    `conftest._isolated_app_dirs` redirects the platform env vars there.
-    """
-    d = model_manager.get_models_directory()
-    assert str(d).startswith(str(tmp_path))
-    assert d.name == "models"
-    assert d.exists()
-
-
-def test_is_model_downloaded_when_missing() -> None:
-    assert model_manager.is_model_downloaded() is False
-
-
-def test_is_model_downloaded_when_present(default_model_filename: str) -> None:
-    models_dir = model_manager.get_models_directory()
-    _ = (models_dir / default_model_filename).write_bytes(b"fake gguf payload")
-    assert model_manager.is_model_downloaded() is True
-
-
-def test_get_model_path_default(default_model_filename: str) -> None:
-    p = model_manager.get_model_path()
-    assert p.name == default_model_filename
-    assert p.parent == model_manager.get_models_directory()
-
-
-def test_get_model_path_with_custom_config() -> None:
-    custom = ModelConfig(
-        id="custom-model",
-        name="custom",
-        repo_id="organization/irrelevant",
-        filename="custom-model.gguf",
-        revision="0" * 40,
-        sha256="0" * 64,
-        size_bytes=1_000_000_000,
-        license="MIT",
-        n_ctx=8192,
-        min_ram_gb=7.0,
-        min_vram_gb=None,
-        peak_rss_mb=4096,
-        retired=False,
-    )
-    p = model_manager.get_model_path(custom)
-    assert p.name == "custom-model.gguf"
-
-
-# --------------------------------------------------------------------------- #
-# Download short-circuit + progress wrapper
-# --------------------------------------------------------------------------- #
-def test_download_model_short_circuits_when_file_exists(
-    monkeypatch: pytest.MonkeyPatch, default_model_filename: str
-) -> None:
-    """A model file already present reports success without a download.
-
-    download_model must not call hf_hub_download.
-    """
-    models_dir = model_manager.get_models_directory()
-    _ = (models_dir / default_model_filename).write_bytes(b"fake")
-
-    def _fake_download(**_kwargs: object) -> NoReturn:
-        pytest.fail("hf_hub_download must not be invoked when the file exists")
-
-    monkeypatch.setattr(model_manager, "hf_hub_download", _fake_download)
-
-    progress_log: list[tuple[float, str]] = []
-    path, error = model_manager.download_model(
-        progress_callback=lambda pct, msg: progress_log.append((pct, msg))
-    )
-
-    assert error is None
-    assert path.name == default_model_filename
-    assert progress_log == [(100.0, "Model already downloaded")]
-
-
-def test_download_model_short_circuit_fires_progress_callback(
-    monkeypatch: pytest.MonkeyPatch, default_model_filename: str
-) -> None:
-    """The 100% sentinel still goes out so the GUI can hide its spinner."""
-    models_dir = model_manager.get_models_directory()
-    _ = (models_dir / default_model_filename).write_bytes(b"fake")
-
-    def _no_download(**_kwargs: object) -> NoReturn:
-        pytest.fail("must not be called")
-
-    monkeypatch.setattr(model_manager, "hf_hub_download", _no_download)
-
-    calls: list[tuple[float, str]] = []
-    _ = model_manager.download_model(progress_callback=lambda pct, msg: calls.append((pct, msg)))
-    assert calls == [(100.0, "Model already downloaded")]
-
-
-def test_progress_tqdm_fires_callback_per_megabyte() -> None:
-    """`_build_progress_tqdm` throttles to one callback per whole MB step.
-
-    Anything finer would flood the GUI's Tk main loop during a multi-GB
-    download (one update per HTTP chunk = thousands of no-op redraws).
-    """
-    calls: list[tuple[float, str]] = []
-    tqdm_cls = model_manager._build_progress_tqdm(lambda pct, msg: calls.append((pct, msg)))
-
-    bar = tqdm_cls(total=4 * _MB, file=io.StringIO(), mininterval=0)
-    for _ in range(4):
-        _ = bar.update(_MB)
-    bar.close()
-
-    # 4 MB total, fired once per whole-MB transition => 4 callbacks.
-    assert len(calls) == 4
-    pcts = [c[0] for c in calls]
-    assert pcts == sorted(pcts)
-    assert calls[-1][0] == pytest.approx(100.0)
-
-
-def test_progress_tqdm_swallows_callback_errors() -> None:
-    """A misbehaving callback must not break the download."""
-
-    def bad_cb(_pct: float, _msg: str) -> NoReturn:
-        msg = "callback exploded"
-        raise RuntimeError(msg)
-
-    tqdm_cls = model_manager._build_progress_tqdm(bad_cb)
-    bar = tqdm_cls(total=2 * _MB, file=io.StringIO(), mininterval=0)
-    _ = bar.update(_MB)
-    _ = bar.update(_MB)
-    bar.close()
 
 
 # --------------------------------------------------------------------------- #

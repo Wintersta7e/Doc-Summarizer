@@ -81,7 +81,6 @@ pytestmark = pytest.mark.usefixtures("download_state_spy")
 
 _LOG = logging.getLogger(__name__)
 
-_SRC = Path(__file__).resolve().parents[1] / "src"
 
 # An async start-up gets this many event-loop spins of up to this long to load;
 # each spin ends early on the model state moving. A loaded host is slow.
@@ -928,22 +927,6 @@ def test_discard_partial_held_elsewhere_is_locked(models_root: ModelsRoot) -> No
     assert released == "released\n"
     assert not part.exists()
     assert (_info(bridge)["state"], _info(bridge)["errorKind"]) == ("missing", "")
-
-
-def test_bridge_has_no_legacy_acquisition_calls() -> None:
-    """The bridge acquires only through the pinned transfer, never the old hub helpers."""
-    text = (_SRC / "docsummarizer" / "ui" / "bridge.py").read_text(encoding="utf-8")
-    names = (
-        "is_model_downloaded",
-        "download_model",
-        "get_model_path",
-        "get_models_directory",
-        "hf_hub_download",
-    )
-    found = {name: len(re.findall(rf"\b{name}\b", text)) for name in names}
-    _LOG.info("bridge.py: %d bytes, occurrences %s", len(text), found)
-    assert len(text) > 0
-    assert found == dict.fromkeys(names, 0)
 
 
 @pytest.mark.usefixtures("qapp")

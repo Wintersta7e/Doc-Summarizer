@@ -22,8 +22,8 @@ class _NullWriter:
         pass
 
 
-# Windows GUI processes can have sys.stdout / sys.stderr set to None. Libraries
-# like huggingface_hub write to stdout during downloads and would crash with
+# Windows GUI processes can have sys.stdout / sys.stderr set to None: any
+# library that writes to stdout would crash with
 # "'NoneType' object has no attribute 'write'".
 if sys.stdout is None:
     sys.stdout = _NullWriter()

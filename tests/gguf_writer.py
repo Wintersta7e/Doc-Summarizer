@@ -27,7 +27,8 @@ from typing import TYPE_CHECKING, TypedDict, Unpack, cast
 import gguf
 import numpy as np
 
-from docsummarizer import model_manager
+from docsummarizer.model_files import resolve_models_dir
+from docsummarizer.model_manager import DEFAULT_MODEL
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -229,4 +230,4 @@ def install_model() -> Path:
     Returns:
         The model's path (under the test's isolated app-data dir).
     """
-    return write_model_gguf(model_manager.get_model_path())
+    return write_model_gguf(resolve_models_dir(None) / DEFAULT_MODEL.filename)

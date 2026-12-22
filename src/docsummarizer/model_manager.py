@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Download, load and run the local LLM."""
+"""Load and run the local LLM."""
 
 import ctypes
 import json
@@ -11,11 +11,9 @@ from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 from typing import (
-    TYPE_CHECKING,
     Concatenate,
     Literal,
     NamedTuple,
-    NoReturn,
     NotRequired,
     ParamSpec,
     Protocol,
@@ -26,9 +24,6 @@ from typing import (
     get_args,
     overload,
 )
-
-from huggingface_hub import hf_hub_download
-from typing_extensions import override
 
 from docsummarizer import language as _language_detection
 from docsummarizer import native
@@ -43,7 +38,6 @@ from docsummarizer.logger import (
     get_logger,
     get_memory_usage_mb,
     log_debug,
-    log_error,
     log_info,
     log_warning,
 )
@@ -54,11 +48,7 @@ from docsummarizer.non_thinking import (
     check_render,
     strip_reasoning,
 )
-from docsummarizer.paths import app_data_dir
 from docsummarizer.provenance import SourceSpan, locate_quote, split_sentences
-
-if TYPE_CHECKING:
-    from tqdm import tqdm
 
 # Supported summary types. Kept as module-level string constants (rather than
 # enum.StrEnum, which requires Python 3.11+) so callers can keep passing plain
@@ -1620,126 +1610,6 @@ def _picked(pool: _Pool, summary_type: str, points: int) -> StructuredSummary:
         for name in _STRUCTURED_SECTIONS
     }
     return _make_structured(SUMMARY_TYPE_STRUCTURED, None, [], sections)
-
-
-def get_models_directory() -> Path:
-    """Get the directory where models are stored."""
-    return app_data_dir("models")
-
-
-def is_model_downloaded(model_config: ModelConfig = DEFAULT_MODEL) -> bool:
-    """Check if the model file exists locally."""
-    return (get_models_directory() / model_config.filename).exists()
-
-
-def get_model_path(model_config: ModelConfig = DEFAULT_MODEL) -> Path:
-    """Get the full path to the model file."""
-    return get_models_directory() / model_config.filename
-
-
-def _build_progress_tqdm(callback: Callable[[float, str], None]) -> "type[tqdm[NoReturn]]":
-    """Build a tqdm subclass that fires `callback` on each whole-MB step.
-
-    huggingface_hub instantiates this for `hf_hub_download`. tqdm calls
-    `update()` once per HTTP chunk (~thousands over a multi-GB download); we
-    coalesce to one callback per integer megabyte so the GUI doesn't burn
-    Tk main-loop wakeups on no-op text changes.
-    """
-    from tqdm.auto import tqdm
-
-    # tqdm is generic only in its type stubs; at runtime it is not subscriptable.
-    # NoReturn: the stubs' type for a bar built without an iterable, as
-    # huggingface_hub builds it.
-    base = cast("type[tqdm[NoReturn]]", tqdm)
-
-    class _ProgressTqdm(base):
-        _last_reported_mb: int = -1
-
-        @override
-        def update(self, n: float | None = 1) -> bool | None:
-            ret = super().update(n)
-            try:
-                total = cast("float | None", self.total)
-                done = cast("float", self.n)
-                if not total or total <= 0:
-                    return ret
-                mb_done = int(done / (1024 * 1024))
-                if mb_done == self._last_reported_mb:
-                    return ret
-                self._last_reported_mb = mb_done
-                pct = (done / total) * 100.0
-                mb_total = total / (1024 * 1024)
-                callback(pct, f"Downloading {mb_done} / {mb_total:.0f} MB")
-            except Exception:
-                # Progress reporting must never break the download itself.
-                logger = get_logger()
-                logger.debug("Progress callback raised", exc_info=True)
-            return ret
-
-    return _ProgressTqdm
-
-
-def download_model(
-    model_config: ModelConfig = DEFAULT_MODEL,
-    progress_callback: Callable[[float, str], None] | None = None,
-) -> tuple[Path, str | None]:
-    """Download the model from HuggingFace.
-
-    Returns ``(model_path, error_message)``; ``error_message`` is None on
-    success. ``progress_callback`` (if given) receives ``(percent, message)``
-    updates as bytes arrive, plus a final 100% / "Download complete" call.
-    """
-    models_dir = get_models_directory()
-    model_path = models_dir / model_config.filename
-
-    log_info(f"Model download requested: {model_config.name}")
-    log_debug(f"Model path: {model_path}")
-    log_debug(f"Models directory: {models_dir}")
-
-    if model_path.exists():
-        file_size_gb = model_path.stat().st_size / (1024**3)
-        log_info(f"Model already exists: {model_path.name} ({file_size_gb:.2f} GB)")
-        if progress_callback:
-            progress_callback(100.0, "Model already downloaded")
-        return model_path, None
-
-    try:
-        log_info(f"Starting download: {model_config.repo_id}/{model_config.filename}")
-        log_info(f"Expected size: ~{model_config.size_gb:.1f} GB")
-
-        if progress_callback:
-            progress_callback(
-                0.0, f"Downloading {model_config.name} (~{model_config.size_gb:.1f} GB)..."
-            )
-
-        start_time = time.time()
-
-        tqdm_class = _build_progress_tqdm(progress_callback) if progress_callback else None
-
-        downloaded_path = hf_hub_download(
-            repo_id=model_config.repo_id,
-            filename=model_config.filename,
-            local_dir=models_dir,
-            tqdm_class=tqdm_class,
-        )
-
-        elapsed = time.time() - start_time
-        file_size_gb = Path(downloaded_path).stat().st_size / (1024**3)
-        log_info(f"Download complete: {file_size_gb:.2f} GB in {elapsed:.1f}s")
-
-        if progress_callback:
-            progress_callback(100.0, "Download complete")
-
-        return Path(downloaded_path), None
-
-    except Exception as e:
-        error_msg = f"Failed to download model: {e!s}"
-        logger = get_logger()
-        logger.exception(error_msg)
-        log_error(f"Exception type: {type(e).__name__}")
-        if progress_callback:
-            progress_callback(0.0, error_msg)
-        return model_path, error_msg
 
 
 class _Completion(NamedTuple):

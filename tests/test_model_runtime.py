@@ -4,8 +4,7 @@
 The gate never installs the runtime extra, so a stand-in package is what the
 library selector hands the summarizer. These pin what the model is loaded with, how Stop
 installs and clears llama.cpp's abort callback (and degrades when a build
-lacks it), how the context pointer and perf counters are found, and the
-download's success and failure reports.
+lacks it), and how the context pointer and perf counters are found.
 """
 
 from __future__ import annotations
@@ -15,10 +14,10 @@ from typing import TYPE_CHECKING, NoReturn, cast
 
 import pytest
 
-from docsummarizer import model_manager
 from docsummarizer.hardware import plan_from_layers
 from docsummarizer.model_manager import (
     SUMMARY_TYPE_BRIEF,
+    ChatModel,
     CreateChatCompletionStreamResponse,
     SummarizationCancelledError,
     Summarizer,
@@ -312,7 +311,7 @@ class _BrokenProperty:
 def _with_llm(fake_llama: FakeLlamaPackage, tmp_path: Path, llm: object) -> Summarizer:
     _ = _install_llama_cpp(fake_llama)
     summarizer = _summarizer(tmp_path)
-    summarizer.llm = cast("model_manager.ChatModel", llm)
+    summarizer.llm = cast("ChatModel", llm)
     return summarizer
 
 
@@ -332,7 +331,7 @@ def test_a_context_property_that_raises_reads_as_no_context(
     summarizer = _with_llm(fake_llama, tmp_path, llm)
 
     assert summarizer._llama_context() is None
-    summarizer.llm = cast("model_manager.ChatModel", cast("object", _BrokenProperty()))
+    summarizer.llm = cast("ChatModel", cast("object", _BrokenProperty()))
     assert summarizer._llama_context() is None
 
 
@@ -350,44 +349,3 @@ def test_perf_counters_are_none_without_the_binding_or_when_it_fails(
 
     low.__dict__["llama_perf_context"] = broken
     assert summarizer.perf_snapshot() is None
-
-
-def test_download_reports_progress_and_returns_the_file(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fake_download(*, repo_id: str, filename: str, local_dir: Path, tqdm_class: object) -> str:
-        del repo_id
-        assert tqdm_class is not None
-        target = local_dir / filename
-        _ = target.write_bytes(b"gguf")
-        return str(target)
-
-    monkeypatch.setattr(model_manager, "hf_hub_download", fake_download)
-    progress: list[tuple[float, str]] = []
-
-    path, error = model_manager.download_model(
-        progress_callback=lambda pct, msg: progress.append((pct, msg))
-    )
-
-    assert error is None
-    assert path.read_bytes() == b"gguf"
-    assert progress[0][0] == 0.0
-    assert progress[-1] == (100.0, "Download complete")
-
-
-def test_a_failed_download_returns_its_message(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_download(**_options: object) -> NoReturn:
-        msg = "connection reset"
-        raise OSError(msg)
-
-    monkeypatch.setattr(model_manager, "hf_hub_download", fake_download)
-    progress: list[tuple[float, str]] = []
-
-    path, error = model_manager.download_model(
-        progress_callback=lambda pct, msg: progress.append((pct, msg))
-    )
-
-    assert error == "Failed to download model: connection reset"
-    assert path == model_manager.get_model_path()
-    assert not path.exists()
-    assert progress[-1] == (0.0, error)
