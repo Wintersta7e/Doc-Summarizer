@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
+import sys
 import threading
 import typing
 from typing import TYPE_CHECKING, cast
@@ -15,11 +17,17 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QSignalSpy
 
 from docsummarizer import hardware
-from docsummarizer.acquisition import AcquisitionCancelledError, AcquisitionError, file_status
+from docsummarizer.acquisition import (
+    AcquisitionCancelledError,
+    AcquisitionError,
+    file_status,
+    sidecar_path,
+)
 from docsummarizer.settings import load_settings, save_settings, settings_path
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.bridge import _LAST_ERROR_COPY, ConsoleBridge, LoadErrorKind, _list_folder
 from tests import render_fakes
+from tests.acquisition_fakes import snapshot
 from tests.acquisition_support import ModelsRoot, fake_report, make_bridge, model_entry
 from tests.models_support import (
     WAIT_S,
@@ -1205,6 +1213,308 @@ def test_a_status_read_before_the_hash_never_outlives_it(
     _settle(bridge)
 
     assert _column(bridge, "status")[_B] == "verified"
+
+
+def _warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every warning the bridge logs from now on."""
+    lines: list[str] = []
+    monkeypatch.setattr(bridge_mod, "log_warning", lines.append)
+    return lines
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_remove_model_waits_for_the_summary(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The summary runs to its end; then the file, its record and its row's error go, once.
+
+    Mutation caught: the summary stopped for it; a second click that deletes
+    again and reports a file that is gone; every row's error cleared.
+    """
+    entries = _three(models_root)
+    factory = GatedFactory()
+    factory.failing = {_B: RuntimeError("no"), _C: RuntimeError("no")}
+    bridge = _started(factory)
+    for key in (_B, _C):
+        bridge.selectModel(key)
+        _settle(bridge)
+    posts, before = post_spy(bridge, monkeypatch), snapshot(models_root.path)
+    let_go = _hold_summary(bridge, factory)
+
+    bridge.removeModel(_B)
+    bridge.removeModel(_B)
+    during, stopping = snapshot(models_root.path), bridge._cancel_requested
+    let_go.set()
+    _settle(bridge)
+
+    path = models_root.file(entries[_B])
+    gone = {path.name, sidecar_path(path).name}
+    left = {name: data for name, data in before.items() if name not in gone}
+    _LOG.info("untouched: %d", len(left))
+    assert (during, stopping) == (before, False)
+    assert gone <= set(before)
+    assert left
+    assert snapshot(models_root.path) == left
+    assert (factory.log[-1], posts) == (f"done {_A}", [])
+    assert _column(bridge, "present") == {_A: True, _B: False, _C: True}
+    assert _column(bridge, "lastError") == {_A: "", _B: "", _C: _LAST_ERROR_COPY["load-failed"]}
+
+
+@pytest.mark.usefixtures("qapp")
+def test_remove_model_deletes_a_local_or_refused_file(models_root: ModelsRoot) -> None:
+    """A file that can never load can still go; what is no model file stays."""
+    entry = _entry(_A)
+    models_root.use_catalog(entry)
+    paths = seed_models(
+        models_root, verified=[entry], local=["notes-model.gguf"], refused=["broken.gguf"]
+    )
+    _ = (models_root.path / "readme.txt").write_text("mine", encoding="utf-8")
+    bridge = make_bridge(GatedFactory())
+    left = snapshot(models_root.path)
+
+    for key, path in paths.items():
+        if key != _A:
+            del left[path.name]
+            bridge.removeModel(key)
+
+    assert "readme.txt" in left
+    assert snapshot(models_root.path) == left
+    assert set(_column(bridge, "key")) == {_A}
+
+
+@pytest.mark.usefixtures("qapp")
+def test_remove_model_ignores_what_has_no_file(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An absent model, an unknown key and a file already deleted by hand report nothing."""
+    entries = _three(models_root)
+    models_root.file(entries[_B]).unlink()
+    bridge = make_bridge(GatedFactory())
+    models_root.file(entries[_C]).unlink()
+    posts, before = post_spy(bridge, monkeypatch), snapshot(models_root.path)
+
+    for key in (_B, _C, "no-such-model"):
+        bridge.removeModel(key)
+
+    assert (posts, snapshot(models_root.path)) == ([], before)
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("use", ["loaded", "active", "same file", "building", "waiting", "job"])
+def test_remove_model_refuses_one_in_use(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, use: str
+) -> None:
+    """The model in use keeps its file, and nothing is stopped, unloaded or reported.
+
+    Mutation caught: any one of the uses left out; a link to the loaded file
+    judged by its own path.
+    """
+    entries = _three(models_root)
+    factory = GatedFactory()
+    if use == "active":
+        factory.failing[_A] = RuntimeError("no")
+    if use == "job":
+        _ = models_root.write_damaged(entries[_B])
+    bridge = _started(factory)
+    release = threading.Event()
+    key = _A if use in {"loaded", "active"} else _B
+    if use == "same file":  # the loaded file reached by another path, as a link's row is
+        assert bridge._loaded is not None
+        path = models_root.path / ".." / models_root.path.name / entries[_B].filename
+        request = bridge._loaded.request
+        record = dataclasses.replace(request.record, path=path)
+        request = dataclasses.replace(request, record=record)
+        bridge._loaded = dataclasses.replace(bridge._loaded, request=request)
+    elif use == "building":
+        factory.gates[_B] = release
+        bridge.selectModel(_B)
+        wait_until(lambda: factory.builds == [_A, _B], "building")
+    elif use == "waiting":
+        release = _hold_summary(bridge, factory)
+        bridge.selectModel(_B)
+    elif use == "job":
+
+        def transfer() -> Path:
+            assert release.wait(WAIT_S)
+            raise AcquisitionCancelledError
+
+        _on_download(monkeypatch, transfer)
+        bridge.beginDownload(_B)
+        wait_until(lambda: not bridge.property("busy"), "repairing")
+    posts, lines = post_spy(bridge, monkeypatch), _warnings(monkeypatch)
+    before, log = snapshot(models_root.path), list(factory.log)
+
+    bridge.removeModel(key)
+    refused = (list(lines), bridge._queued, list(factory.log))
+    release.set()
+    wait_until(lambda: bridge._acq is None, "the job ended")
+    _settle(bridge)
+
+    assert refused == ([f"Remove ignored, no model file or one in use: {key}"], [], log)
+    assert (posts, snapshot(models_root.path)) == ([], before)
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_remove_model_gives_way_to_a_later_choice(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model picked while its removal waits for the summary keeps its file and loads."""
+    _ = _three(models_root)
+    factory = GatedFactory()
+    bridge = _started(factory)
+    posts, before = post_spy(bridge, monkeypatch), snapshot(models_root.path)
+    let_go = _hold_summary(bridge, factory)
+
+    bridge.removeModel(_B)
+    bridge.selectModel(_B)
+    let_go.set()
+    _settle(bridge)
+
+    assert (factory.builds, posts) == ([_A, _B], [])
+    assert snapshot(models_root.path) == before
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("file_goes", [False, True])
+def test_remove_model_reports_a_failed_delete(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, *, file_goes: bool
+) -> None:
+    """The failure is told once, by file name and error class; the row says what is left.
+
+    Mutation caught: the error reaching the summary's error line, whose text
+    holds the whole path; the row's last error dropped while the file stays.
+    """
+    entries = _three(models_root)
+    factory = GatedFactory()
+    factory.failing[_B] = RuntimeError("no")
+    bridge = _started(factory)
+    bridge.selectModel(_B)
+    _settle(bridge)
+
+    def remove(record: ModelRecord, *, sidecar: Path | None) -> None:
+        assert sidecar is not None
+        if file_goes:
+            record.path.unlink()
+        raise PermissionError(str(record.path))
+
+    monkeypatch.setattr(bridge_mod, "remove_model", remove)
+    posts, rows, state = post_spy(bridge, monkeypatch), _rows(bridge), _state(bridge)
+    errors = QSignalSpy(bridge.summaryError)
+
+    bridge.removeModel(_B)
+    _settle(bridge)
+
+    name = entries[_B].filename
+    assert posts == [("model-remove-failed", {"file": name, "error": "PermissionError"})]
+    assert (errors.count(), _state(bridge)) == (0, state)
+    assert (_rows(bridge) == rows) is not file_goes
+    assert _column(bridge, "present")[_B] is not file_goes
+    assert _column(bridge, "lastError")[_B] == (
+        "" if file_goes else _LAST_ERROR_COPY["load-failed"]
+    )
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="POSIX permissions; root deletes anything"
+)
+@pytest.mark.usefixtures("qapp")
+def test_remove_model_in_a_read_only_folder(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The system's own refusal is reported the same way, and both files stay."""
+    entries = _three(models_root)
+    bridge = make_bridge(GatedFactory())
+    posts, before = post_spy(bridge, monkeypatch), snapshot(models_root.path)
+    models_root.path.chmod(0o500)
+    try:
+        bridge.removeModel(_B)
+    finally:
+        models_root.path.chmod(0o700)
+
+    name = entries[_B].filename
+    assert posts == [("model-remove-failed", {"file": name, "error": "PermissionError"})]
+    assert snapshot(models_root.path) == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="making a link needs a privilege there")
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("loaded", [False, True])
+def test_remove_model_deletes_only_the_link(
+    models_root: ModelsRoot, tmp_path: Path, *, loaded: bool
+) -> None:
+    """A linked file loses its link, never its target; a link to the loaded file stays."""
+    entries = _three(models_root)
+    folder = tmp_path / "elsewhere"
+    folder.mkdir()
+    outside = folder / "target.gguf"
+    _ = outside.write_bytes(models_root.file(entries[_B]).read_bytes())
+    link = models_root.path / "linked.gguf"
+    link.symlink_to(models_root.file(entries[_A]) if loaded else outside)
+    factory = GatedFactory()
+    bridge = make_bridge(factory)
+    kept = snapshot(folder)
+
+    bridge.removeModel(str(link))
+
+    assert (link.is_symlink(), snapshot(folder)) == (loaded, kept)
+    assert factory.log == [f"build {_A}"]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_remove_model_refused_at_the_entry_point(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The load entry point has the last word: nothing runs, lists or reports, and the log says so.
+
+    Mutation caught: the refusal ignored.
+    """
+    entry = _entry(_A)
+    models_root.use_catalog(entry)
+    paths = seed_models(models_root, verified=[entry], refused=["broken.gguf"])
+    bridge = make_bridge(GatedFactory())
+
+    def refuse(_path: Path, _op: Callable[[], object], **_callbacks: object) -> bool:
+        return False
+
+    monkeypatch.setattr(bridge, "run_model_file_op", refuse)
+    posts, lines = post_spy(bridge, monkeypatch), _warnings(monkeypatch)
+    before, listings = snapshot(models_root.path), bridge._models.started
+
+    bridge.removeModel(next(key for key in paths if key != _A))
+
+    assert lines == ["Remove refused, the model file is about to load: broken.gguf"]
+    assert (posts, snapshot(models_root.path)) == ([], before)
+    assert bridge._models.started == listings
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize(("removed", "shown"), [(_B, _A), (_C, _B)])
+def test_remove_model_leaves_another_models_strip(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, removed: str, shown: str
+) -> None:
+    """The strip lets go of the model removed, and keeps another one's failed download.
+
+    Mutation caught: the strip never read again, or read again for every removal.
+    """
+    entries = _three(models_root)
+    _ = models_root.write_damaged(entries[_B])
+
+    error = AcquisitionError("network")
+
+    def transfer() -> Path:
+        raise error
+
+    _on_download(monkeypatch, transfer)
+    bridge = make_bridge(GatedFactory())
+    bridge.beginDownload(_B)
+    before = _info(bridge)
+    _ = models_root.write_damaged(entries[_B])  # the repair moved it into the part
+
+    bridge.removeModel(removed)
+
+    assert (before["modelId"], before["state"]) == (_B, "failed")
+    assert _info(bridge)["modelId"] == shown
+    assert (_info(bridge) == before) is (shown == _B)
 
 
 def test_last_error_copy_total() -> None:

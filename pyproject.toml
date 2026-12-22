@@ -190,7 +190,7 @@ extend-ignore-names = [
     "extractedText", "gpuMode", "hasDoc", "importModelFile", "loadComplete", "loadDocument",
     "downloadInfo", "modelDownloadable", "modelDownloaded", "modelName", "modelQuant", "modelReady", "modelReadyChanged",
     "modelSizeGb", "modelState", "modelsChanged", "modelsDir", "outgoingData", "outputLanguage", "outputLanguages",
-    "refreshModels", "resumeGpu",
+    "refreshModels", "removeModel", "resumeGpu",
     "saveSummary", "savedFlash", "selectModel", "setAppearance", "setGpuMode", "setOutputLanguage", "setSummaryType", "setThreads",
     "settingsChanged", "statusChanged", "statusColor", "statusText", "summaryError", "summaryReady",
     "summaryType", "summaryTypeChanged", "summaryTypes", "threadsAuto", "unloadDocument", "urlToPath",
@@ -210,7 +210,7 @@ extend-ignore-names = [
     # 252 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 400 hits: white-box tests of module-private helpers and bridge state;
+    # 409 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -333,7 +333,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 503 hits: white-box tests of module-private helpers and bridge state; making
+# 512 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false

@@ -15,6 +15,7 @@ since QML cannot consume a frozen dataclass.
 from __future__ import annotations
 
 import functools
+import os.path
 import re
 import shutil
 import threading
@@ -50,6 +51,7 @@ from docsummarizer.acquisition import (
     is_offline,
     load_gate,
     read_sidecar,
+    sidecar_path,
     swap_in,
     verify,
 )
@@ -79,6 +81,7 @@ from docsummarizer.model_files import (
     Resolved,
     Unset,
     list_models,
+    remove_model,
     resolve_active_model,
     resolve_models_dir,
 )
@@ -1620,6 +1623,64 @@ class ConsoleBridge(QObject):
     def _on_rollback_failed(self, previous: ModelRecord, error: LoadError) -> None:
         """Neither model loads: say so on this row too and stop; nothing else is tried."""
         self._keep_last_error(previous, error)
+
+    @Slot(str)
+    def removeModel(self, key: str) -> None:
+        """Delete model ``key``'s file; one in use is refused, and nothing is stopped for it.
+
+        A running summary ends first, and the question is asked again then. A
+        link loses only itself. A delete that fails is reported.
+        """
+        record = next((row for row in self._models.rows if row.key == key), None)
+        if record is None or not self._may_remove(record):
+            log_warning(f"Remove ignored, no model file or one in use: {Path(key).name}")
+            return
+        sidecar = None if record.config is None else sidecar_path(record.path)
+
+        def remove() -> OSError | None:
+            try:
+                remove_model(record, sidecar=sidecar)
+            except OSError as exc:
+                return exc
+            return None
+
+        if not self.run_model_file_op(
+            record.path,
+            remove,
+            on_done=functools.partial(self._on_removed, record),
+            should_run=functools.partial(self._may_remove, record),
+        ):
+            log_warning(f"Remove refused, the model file is about to load: {record.path.name}")
+
+    def _may_remove(self, record: ModelRecord) -> bool:
+        """Whether ``record``'s file is still there and nothing here uses it.
+
+        The active model, one loaded, loading or waiting to, and a running
+        job's model are in use, by whichever path they reach the file.
+        """
+        if not os.path.lexists(record.path):
+            return False
+        requests = [self._pending, *(job and job.request for job in (self._inflight, self._loaded))]
+        paths = [request.record.path for request in requests if request is not None]
+        if self._active is not None:
+            paths.append(self._active.path)
+        job_path = None if self._acq is None else self._subject().path
+        if job_path is not None:
+            paths.append(job_path)
+        target = record.path.resolve()
+        return all(path.resolve() != target for path in paths)
+
+    def _on_removed(self, record: ModelRecord, error: OSError | None) -> None:
+        """List the folder again, and report a delete that failed."""
+        if error is not None:
+            detail = {"file": record.path.name, "error": type(error).__name__}
+            self._post_issue("model-remove-failed", detail)
+        if not os.path.lexists(record.path):  # gone, even if its verification record stayed
+            _ = self._models.last_errors.pop(record.key, None)
+            # Another model's failed job stays on the map; it may have waited for this space.
+            if self._download_info["modelId"] in {record.key, self._subject().model_id}:
+                self._refresh_download_info()
+        self._relist()
 
     def _follow(self, record: ModelRecord) -> None:
         """Make ``record`` the model the screens describe; a newer row of it stays."""
