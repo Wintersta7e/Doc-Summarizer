@@ -40,10 +40,16 @@ class Case:
     language: str
     split: bool = False  # run at SPLIT_N_CTX, so the document takes >= 2 parts
     m12a: bool = False  # a re-run that must reproduce the first run exactly
+    stop: bool = False  # cancelled while it reads its prompt; ``doc`` names no document
 
     @property
     def id(self) -> str:
-        """The case's report id: ``doc/type/language``, plus its run-mode suffixes."""
+        """The case's report id: ``doc/type/language``, plus its run-mode suffixes.
+
+        A Stop case's is ``doc`` alone.
+        """
+        if self.stop:
+            return self.doc
         suffix = ("@split" if self.split else "") + ("#m12a" if self.m12a else "")
         return f"{self.doc}/{self.summary_type}/{self.language}{suffix}"
 
@@ -94,6 +100,9 @@ TIER_TYPES: dict[str, tuple[str, ...]] = {
     "full": SUMMARY_TYPES,
 }
 
+# The runner writes this case's input itself, by the model's own tokenizer.
+STOP_CASE = Case("stop-prompt", SUMMARY_TYPE_DETAILED, LANGUAGE_AUTO, stop=True)
+
 _SMOKE_AUTO_IDS = ("zh-lit-s", "zh-mix-s", "de-lit-s", "en-lit-s", "zh-lit-m")
 _SMOKE_M12A = (
     ("zh-lit-s", SUMMARY_TYPE_BRIEF),
@@ -117,8 +126,10 @@ def _explicit(doc_ids: tuple[str, ...]) -> list[Case]:
 
 def _smoke() -> tuple[Case, ...]:
     m12a = [Case(doc, t, LANGUAGE_AUTO, m12a=True) for doc, t in _SMOKE_M12A]
-    # The re-runs go last, after every other case has run.
-    return (*_auto(_SMOKE_AUTO_IDS, TIER_TYPES["smoke"]), *_explicit(CORPUS_IDS), *m12a)
+    # The re-runs go last, after every other case has run: they also prove that
+    # a Stop leaves the next seed-0 request reproducible.
+    summaries = (*_auto(_SMOKE_AUTO_IDS, TIER_TYPES["smoke"]), *_explicit(CORPUS_IDS))
+    return (*summaries, STOP_CASE, *m12a)
 
 
 def _lang() -> tuple[Case, ...]:

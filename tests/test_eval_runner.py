@@ -12,6 +12,7 @@ import dataclasses
 import functools
 import hashlib
 import importlib.util
+import itertools
 import json
 import logging
 import os
@@ -69,6 +70,7 @@ if TYPE_CHECKING:
 
     # A fake's answer to the messages and options of one completion.
     _Respond: TypeAlias = Callable[[Sequence[Mapping[str, str]], Mapping[str, object]], str]
+    _Machine: TypeAlias = Literal["clear", "contended", "unknown"]
 
 _LOG = logging.getLogger(__name__)
 
@@ -112,7 +114,7 @@ def test_tier_matrices_match_the_spec() -> None:
         _LOG.info("tier %s: %s cases", name, len(tier))
 
     smoke = cases.TIERS["smoke"]
-    assert len(smoke) == 17
+    assert len(smoke) == 18
     auto_docs = ("zh-lit-s", "zh-mix-s", "de-lit-s", "en-lit-s", "zh-lit-m")
     auto = [
         cases.Case(doc, summary_type, "auto")
@@ -125,12 +127,13 @@ def test_tier_matrices_match_the_spec() -> None:
         cases.Case("en-lit-s", SUMMARY_TYPE_DETAILED, "Chinese"),
         cases.Case("en-lit-s", SUMMARY_TYPE_DETAILED, "Traditional Chinese"),
     ]
+    stop = [cases.Case("stop-prompt", SUMMARY_TYPE_DETAILED, "auto", stop=True)]
     m12a = [
         cases.Case("zh-lit-s", SUMMARY_TYPE_BRIEF, "auto", m12a=True),
         cases.Case("zh-lit-s", SUMMARY_TYPE_DETAILED, "auto", m12a=True),
         cases.Case("zh-lit-m", SUMMARY_TYPE_DETAILED, "auto", m12a=True),
     ]
-    assert list(smoke) == auto + explicit + m12a
+    assert list(smoke) == auto + explicit + stop + m12a
 
     lang = cases.TIERS["lang"]
     assert len(lang) == 37
@@ -161,7 +164,8 @@ def test_tier_matrices_match_the_spec() -> None:
     for name, tier in cases.TIERS.items():
         ids = [case.id for case in tier]
         assert len(ids) == len(set(ids)), name
-        assert all(case.doc in cases.DOCUMENTS for case in tier), name
+        # The Stop case writes its own input, so no manifest has to hold it.
+        assert all((case.doc in cases.DOCUMENTS) != case.stop for case in tier), name
         assert all(case.summary_type in SUMMARY_TYPES for case in tier), name
         assert set(cases.TIER_TYPES[name]) >= {case.summary_type for case in tier}, name
 
@@ -170,6 +174,7 @@ def test_tier_matrices_match_the_spec() -> None:
     assert split_id == "fr-lit-s/detailed/auto@split"
     m12a_id = cases.Case("zh-lit-m", "detailed", "auto", m12a=True).id
     assert m12a_id == "zh-lit-m/detailed/auto#m12a"
+    assert stop[0].id == "stop-prompt"
 
 
 def test_split_documents_exceed_the_split_budget() -> None:
@@ -1386,15 +1391,21 @@ def test_stop_prompt_leg_passes_with_abort_polls(monkeypatch: pytest.MonkeyPatch
     """With llama.cpp's abort callback the app's own request stops inside its prompt.
 
     Catches: a probe the callback never reaches, and one that turns false again
-    after it fired, which makes the app report the aborted decode as an error.
+    after it fired, which makes the app report the aborted decode as an error;
+    and the runner's own reading after a completion counted as the app's latency.
     """
     monkeypatch.setattr(run, "snapshot_now", _empty_snapshot)
     package = _AbortingPackage()
     fake = _PollingLLM(package)
     clock = _Clock()
-    measured, record = run.run_stop_leg(
-        _shell(fake, 8192, llama=package), _SINGLE_TEXT, leg="prompt", clock=clock
-    )
+    summarizer = _shell(fake, 8192, llama=package)
+    capture = run.capture_calls(summarizer)
+
+    def read_the_card() -> None:
+        clock.now += 1.0
+
+    capture.after_call = read_the_card
+    measured, record = run.run_stop_leg(summarizer, _SINGLE_TEXT, leg="prompt", clock=clock)
     _LOG.info("%s\n%s", measured, record)
     assert (record["prompt_polls"], record["polls_at_flag"]) == (10, 5)
     assert measured.tokens_at_flag == 0
@@ -1403,6 +1414,7 @@ def test_stop_prompt_leg_passes_with_abort_polls(monkeypatch: pytest.MonkeyPatch
     assert record["stopped_stats"] is not None
     assert record["stopped_stats"]["calls"] == 1
     assert (record["after_points"], record["after_located"]) == (1, 1)
+    assert capture.after_call is read_the_card
 
 
 @pytest.mark.parametrize(("lag", "reasons"), [(0.22, []), (0.30, ["latency"])])
@@ -1520,6 +1532,10 @@ def _case_runs(lines: Sequence[Mapping[str, object]]) -> list[run.CaseRunLine]:
     return [cast("run.CaseRunLine", line) for line in lines if line["kind"] == "case_run"]
 
 
+def _stops(lines: Sequence[Mapping[str, object]]) -> list[run.StopLine]:
+    return [cast("run.StopLine", line) for line in lines if line["kind"] == "stop"]
+
+
 def test_cli_smoke_tier_writes_a_complete_results_file(
     eval_llm: _EvalLLM, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1547,7 +1563,10 @@ def test_cli_smoke_tier_writes_a_complete_results_file(
         "gpu_offload": False,
     }
     assert len(_case_runs(lines)) == 17
-    assert sum(1 for line in lines if line["kind"] == "call") == eval_llm.completions
+    stops = _stops(lines)
+    assert len(stops) == 1
+    written = sum(1 for line in lines if line["kind"] == "call")
+    assert written + stops[0]["calls"] == eval_llm.completions
     assert header["n_ctx"] == 4096
     assert header["tier"] == "smoke"
 
@@ -1598,7 +1617,16 @@ def test_cli_refuses_zero_and_bad_selectors(
         raise RuntimeError(msg)
 
     monkeypatch.setattr(eval_llm, "tokenize", no_tokens)
-    assert "calls=0" in refused([*base, "--tier", "smoke"])
+    assert "calls=0" in refused([*base, "--tier", "smoke", "--case", "de-lit-s"])
+
+    def few_tokens(_text: bytes, **_options: bool) -> list[int]:
+        return [0] * (run.STOP_DOC_MIN_TOKENS - 1)
+
+    # Too short a Stop input is refused before the first case run, not after the last.
+    monkeypatch.setattr(eval_llm, "tokenize", few_tokens)
+    asked = eval_llm.completions
+    assert "the Stop input is 2999 tokens" in refused([*base, "--tier", "smoke"])
+    assert eval_llm.completions == asked
 
 
 @pytest.mark.usefixtures("eval_llm")
@@ -1659,23 +1687,25 @@ def test_repeat_scopes_to_cold_auto_runs(
     """
     smoke = cases.TIERS["smoke"]
     runs = run.expand_runs(smoke, seeds=(0, 1), repeat=3)
-    auto = [c for c in smoke if c.language == "auto" and not c.m12a]
+    auto = [c for c in smoke if c.language == "auto" and not (c.m12a or c.stop)]
     seed0_auto = [r for r in runs if r.seed == 0 and r.case in auto]
     seed1 = [r for r in runs if r.seed == 1]
     explicit = [r for r in runs if r.case.language != "auto"]
     m12a = [r for r in runs if r.case.m12a]
+    stops = [r for r in runs if r.case.stop]
     _LOG.info(
-        "total %s: seed-0 auto %s, seed-1 auto %s, explicit %s, m12a %s",
+        "total %s: seed-0 auto %s, seed-1 auto %s, explicit %s, m12a %s, stop %s",
         len(runs),
         len(seed0_auto),
         len(seed1),
         len(explicit),
         len(m12a),
+        len(stops),
     )
-    assert len(runs) == 47
+    assert len(runs) == 48
     assert (len(seed0_auto), len(seed1), len(explicit), len(m12a)) == (30, 10, 4, 3)
-    assert runs[-3:] == m12a
-    assert all(r.seed == 0 and r.repetition == 0 for r in [*explicit, *m12a])
+    assert runs[-4:] == [*stops, *m12a]
+    assert all(r.seed == 0 and r.repetition == 0 for r in [*explicit, *stops, *m12a])
     for case in auto:
         own = [(r.seed, r.repetition) for r in runs if r.case == case]
         start = next(i for i, r in enumerate(runs) if r.case == case)
@@ -1950,13 +1980,25 @@ def test_seeds_of_a_case_run_consecutively(
             assert (again["seed_pair"], again["repetition"]) == ([1, 2], 0)
 
 
-@pytest.mark.parametrize(("seeds", "code"), [("0,1", 2), ("0,2", 0)])
+@pytest.mark.parametrize(
+    ("flags", "code"),
+    [
+        (("--case", "en-lit-s/brief/auto", "--seeds", "0,1"), 2),
+        (("--case", "en-lit-s/brief/auto", "--seeds", "0,2"), 0),
+        (("--case", "stop-prompt"), 0),
+    ],
+)
 def test_m12b_zero_pairs_exits_2(
-    eval_llm: _EvalLLM, tmp_path: Path, capsys: pytest.CaptureFixture[str], seeds: str, code: int
+    eval_llm: _EvalLLM,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    flags: tuple[str, ...],
+    code: int,
 ) -> None:
-    """A run asked for a Regenerate that scored none fails; seeds holding no such pair do not.
+    """A run asked for a Regenerate that scored none fails; one that asked for none does not.
 
-    Catches: a run whose every later seed failed reported as a clean measurement.
+    Catches: a run whose every later seed failed reported as a clean measurement,
+    and a run of the Stop case alone failed for a pair it can never hold.
     """
 
     def respond(_messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]) -> str:
@@ -1966,12 +2008,13 @@ def test_m12b_zero_pairs_exits_2(
         return _SHOWN
 
     eval_llm.respond = respond
-    got, eval_dir = _regenerate_run(tmp_path, "--case", "en-lit-s/brief/auto", "--seeds", seeds)
+    got, eval_dir = _regenerate_run(tmp_path, *flags)
     out = capsys.readouterr().out
     lines = _case_runs(_results(eval_dir))
     _LOG.info("exit %s, errors %s\n%s", got, [line["error"] for line in lines], out)
     assert got == code
-    assert [line["metrics"]["M12b"] for line in lines] == [None, None]
+    assert len(lines) == (0 if "stop-prompt" in flags else 2)
+    assert all(line["metrics"]["M12b"] is None for line in lines)
     assert ("m12b pairs=0" in out) == (code == 2)
 
 
@@ -1998,6 +2041,62 @@ def test_lang_tier_runs_the_split_pass(
     for case_id in expected:
         assert f"not split: {case_id}" in out
     assert all(line["parts"] > 1 for line in split_runs if line["case"].startswith("de-cred-s"))
+
+
+def _machine_snapshots(state: _Machine) -> Iterator[run.ContentionSnapshot]:
+    """Endless snapshots of a machine whose count between any two reads as ``state``."""
+    for n in itertools.count():
+        busy = {7: ("tallow-server", 5.0 * n)} if state == "contended" else {}
+        yield run.ContentionSnapshot(busy, 0, None, "unknown" if state == "unknown" else "n/a")
+
+
+@pytest.mark.parametrize("state", ["clear", "contended", "unknown"])
+def test_smoke_tier_has_one_stop_case_before_m12a(
+    eval_llm: _EvalLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    state: _Machine,
+) -> None:
+    """One Stop runs after the tier's other cases and before the re-runs, and is written once.
+
+    Catches: a Stop placed last, so no re-run proves that seed 0 still
+    reproduces after it; and a verdict under load that reads like any other.
+    """
+    smoke = cases.TIERS["smoke"]
+    at = [i for i, case in enumerate(smoke) if case.stop]
+    assert len(at) == 1
+    assert all(case.m12a for case in smoke[at[0] + 1 :])
+    assert not any(case.m12a for case in smoke[: at[0]])
+
+    snapshots = _machine_snapshots(state)
+    monkeypatch.setattr(run, "snapshot_now", lambda: next(snapshots))
+    eval_dir = _corpus(tmp_path / "eval", ("zh-lit-s",))
+    selection = ["--case", "stop-prompt", "--case", "zh-lit-s", "--seeds", "0", "--repeat", "2"]
+    argv = ["--eval-dir", str(eval_dir), "--model", str(_gguf(tmp_path)), "--tier", "smoke"]
+    assert run.main([*argv, *selection]) == 0
+    out = capsys.readouterr().out
+    _LOG.info("%s", out)
+
+    lines = _results(eval_dir)
+    order = [str(line["case"]) for line in lines if line["kind"] in ("case_run", "stop")]
+    reruns = [case for case in order if case.endswith("#m12a")]
+    assert len(reruns) == 2
+    assert order[-3:] == ["stop-prompt", *reruns]
+    assert order.count("stop-prompt") == 1
+
+    [stop] = run.read_results(next((eval_dir / "results").iterdir())).stops
+    tokenizer = eval_llm.tokenize
+    text = run.build_stop_document(lambda given: len(tokenizer(given.encode())))
+    assert stop["seed"] == 0
+    assert stop["sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    assert stop["document_tokens"] == len(tokenizer(text.encode())) >= run.STOP_DOC_MIN_TOKENS
+    assert stop["measurement"]["leg"] == "prompt"
+    # This model never polls while it reads, so its Stop lands in generation.
+    assert "tokens-at-flag" in stop["m12c"]["reasons"]
+    assert stop["m12c"]["machine"] == state
+    shown = rf"^M12c stop-prompt: leg=prompt .* verdict=FAIL machine={state} "
+    assert re.search(shown, out, re.MULTILINE)
 
 
 def _full_corpus(eval_dir: Path, *, drop: str | None = None) -> Path:
@@ -2027,14 +2126,17 @@ def test_tier_full_runs_smoke_lang_and_the_document_matrix(
     out = capsys.readouterr().out
     _LOG.info("%s", out)
 
-    keys = [(line["case"], line["n_ctx"], line["seed"]) for line in _case_runs(_results(eval_dir))]
+    lines = _results(eval_dir)
+    keys = [(line["case"], line["n_ctx"], line["seed"]) for line in _case_runs(lines)]
     assert len(keys) == len(set(keys))
     ids = {case_id for case_id, _, _ in keys}
+    assert [line["case"] for line in _stops(lines)] == ["stop-prompt"]
+    ids.add("stop-prompt")
     assert {case.id for case in (*cases.TIERS["smoke"], *cases.TIERS["lang"])} <= ids
     matrix = {cases.Case(doc, t, "auto").id for doc in cases.CORPUS_IDS for t in SUMMARY_TYPES}
     assert len(matrix) == 33
     assert matrix <= ids
-    assert f"planned case_runs={len(keys)}" in out
+    assert f"planned case_runs={len(keys)} stops=1" in out
     # One main build and one split build: the re-runs share their first runs' build.
     assert eval_llm.built == [8192, cases.SPLIT_N_CTX]
 
@@ -2307,6 +2409,57 @@ def test_rescore_recomputes_m12b(
         "verdict": "reject",
         "violations": 1,
     }
+
+
+@pytest.mark.usefixtures("eval_llm")
+@pytest.mark.parametrize(("latency", "reasons"), [(0.30, ["latency"]), (0.20, [])])
+def test_rescore_reapplies_the_stop_bound(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], latency: float, reasons: list[str]
+) -> None:
+    """A rescore judges the stored latency again, whatever verdict the file carries.
+
+    Catches: a rescore that copies the stored verdict, one that loses the Stop
+    line, and one that refuses a file of the Stop case alone.
+    """
+    eval_dir = _corpus(tmp_path / "eval", ("en-lit-s",))
+    source = _source(eval_dir, _gguf(tmp_path), "--case", "stop-prompt")
+    header, *lines = _json_lines(source)
+    [stop] = _stops(lines)
+    measured: run.StopFields = {
+        "leg": "prompt",
+        "fired": True,
+        "cancelled": True,
+        "has_cancelled_result": True,
+        "latency_s": latency,
+        "tokens_at_flag": 0,
+        "calls_after_flag": 0,
+        "after_degraded": False,
+        "after_parts_failed": 0,
+    }
+    opposite: run.M12cScore = {
+        "passed": bool(reasons),
+        "reasons": [] if reasons else ["latency"],
+        "violations": 0 if reasons else 1,
+        "bound_s": 9.0,
+        "machine": "contended",
+    }
+    with source.open("w", encoding="utf-8") as fh:
+        run.write_line(fh, header)
+        run.write_line(fh, {**stop, "measurement": measured, "m12c": opposite})
+    _ = capsys.readouterr()
+
+    code, out = _rescore(eval_dir, source, capsys)
+    assert code == 0
+    [again] = run.read_results(_rescored(eval_dir)).stops
+    assert again["m12c"] == {
+        "passed": not reasons,
+        "reasons": reasons,
+        "violations": len(reasons),
+        "bound_s": metrics.STOP_MODEL_SIDE_BOUND_S,
+        "machine": "contended",
+    }
+    assert {**again, "m12c": None} == {**stop, "measurement": measured, "m12c": None}
+    assert f"verdict={'FAIL' if reasons else 'PASS'} machine=contended" in out
 
 
 _PART_KEYS = ("parts_total", "parts_failed", "cut_short", "degraded_reason")
@@ -2721,6 +2874,31 @@ def test_compare_flags_an_m12b_flip(tmp_path: Path, capsys: pytest.CaptureFixtur
     code, out = _compared(tmp_path, b, regenerated("same.jsonl", 0), capsys)
     assert code == 0
     assert re.search(r"^en/json/single +M12b +1\.000 +1 +1\.000 +1 .* ok$", out, re.MULTILINE)
+
+
+def test_compare_flags_an_m12c_flip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A Stop that was prompt in B and late in C is a regression.
+
+    Catches: Stop lines the comparison never reads, which would let every
+    quality metric pass while Stop broke.
+    """
+
+    def stopped(name: str, *reasons: str) -> Path:
+        path = _compare_file(tmp_path / name)
+        verdict = {"passed": not reasons, "reasons": reasons, "violations": len(reasons)}
+        stop = {"kind": "stop", "case": "stop-prompt", "seed": 0}
+        with path.open("a", encoding="utf-8") as fh:
+            run.write_line(fh, {**stop, "measurement": {"leg": "prompt"}, "m12c": verdict})
+        return path
+
+    b = stopped("b.jsonl")
+    code, out = _compared(tmp_path, b, stopped("c.jsonl", "latency"), capsys)
+    assert code == 1
+    assert "regression: stop-prompt seed 0 M12c" in out
+    assert "B 17 case runs, C 17 case runs" in out
+    code, out = _compared(tmp_path, b, stopped("same.jsonl"), capsys)
+    assert code == 0
+    assert re.search(r"^en/stop/prompt +M12c +1\.000 +1 +1\.000 +1 .* ok$", out, re.MULTILINE)
 
 
 def _with_call_line(path: Path, *, kwargs: bool) -> Path:
@@ -3845,3 +4023,81 @@ def test_checks_cut_short_without_a_model_runs_nothing(
     code, out = _checked(tmp_path, capsys, "--checks", "cut_short")
     assert code == 2
     assert out == "cut_short: needs --model <gguf>\n"
+
+
+class _StopCheck(NamedTuple):
+    """One ``--checks stop``: the machine and model it meets, and how it must end."""
+
+    code: int
+    shown: str
+    machine: _Machine = "clear"
+    polls: bool = True  # the model polls the abort callback while it reads the prompt
+    most_tokens: int | None = None  # the tokenizer never counts more
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        _StopCheck(0, "stop: legs=2 failed=0 calls=5"),
+        _StopCheck(1, "stop: legs=2 failed=1 calls=5", polls=False),
+        _StopCheck(2, "the Stop input is 2999 tokens, needs 3000", most_tokens=2999),
+        _StopCheck(2, "stop: refused, machine=contended: local=1", machine="contended"),
+        _StopCheck(2, "stop: refused, machine=unknown: local=0", machine="unknown"),
+    ],
+    ids=["both pass", "one fails", "short input", "contended", "unknown host"],
+)
+def test_checks_stop_exit_codes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    check: _StopCheck,
+) -> None:
+    """0 when both legs pass, 1 when one fails, 2 when nothing was worth measuring.
+
+    Catches: exit 0 on a contended or uncountable machine, whose latency is not
+    the app's; a failed leg hidden by the other one's pass; and a short input.
+    """
+    package = _AbortingPackage()
+    fake = _PollingLLM(package)
+    tokenize = fake.tokenize
+
+    def capped(text: bytes, **options: bool) -> list[int]:
+        return tokenize(text, **options)[: check.most_tokens]
+
+    monkeypatch.setattr(fake, "tokenize", capped)
+    _ = _fake_llama(monkeypatch)
+    built: list[Path] = []
+
+    def build(build: run.ModelBuild, *, n_ctx: int | None = None) -> run.RunnerModel:
+        built.append(build.model)
+        return _built(_shell(fake, n_ctx or 8192, llama=package if check.polls else None))
+
+    monkeypatch.setattr(run, "build_summarizer", build)
+    monkeypatch.setattr(run, "run_stop_leg", functools.partial(run.run_stop_leg, clock=_Clock()))
+    monkeypatch.setattr(run, "CONTENTION_WINDOW_S", 0.0)
+    snapshots = _machine_snapshots(check.machine)
+    monkeypatch.setattr(run, "snapshot_now", lambda: next(snapshots))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    got, out = _checked(tmp_path, capsys, "--checks", "stop", "--model", str(_gguf(tmp_path)))
+    assert got == check.code
+    assert check.shown in out
+    # A refused machine is refused before the load it would have wasted.
+    assert len(built) == (1 if check.machine == "clear" else 0)
+    assert (fake.completions == 0) == (check.code == 2)
+    if check.code != 2:
+        prompt = "PASS" if check.polls else "FAIL"
+        for line in (
+            r"backend=cpu lib_dir=\S+ n_gpu_layers=0 threads=\d+ ",
+            rf"leg=prompt .* verdict={prompt} machine=clear ",
+            "leg=generation .* verdict=PASS machine=clear ",
+        ):
+            assert re.search(f"^stop: {line}", out, re.MULTILINE), line
+
+
+def test_checks_stop_without_a_model_runs_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out = _checked(tmp_path, capsys, "--checks", "stop")
+    assert code == 2
+    assert out == "stop: needs --model <gguf>\n"

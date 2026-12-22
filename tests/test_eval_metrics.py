@@ -775,6 +775,8 @@ def test_every_case_language_has_m3_lists() -> None:
     codes: set[str] = set()
     for tier in cases.TIERS.values():
         for case in tier:
+            if case.stop:
+                continue  # its text is never scored
             doc = cases.DOCUMENTS[case.doc]
             codes.add(metrics.target_for(case.language, doc.label, doc.script).code)
     _LOG.info("languages checked: %s", sorted(codes))
@@ -1323,6 +1325,21 @@ def test_m12b_is_hard() -> None:
     assert result.regressions == [metrics.Flip(case, 1, "M12b")]
     assert [(row.n_b, row.n_c, row.status) for row in rows] == [(1, 1, "regression")]
     assert not metrics.verdict([first, reworded], [first, reworded]).regressed
+
+
+def test_m12c_is_hard() -> None:
+    """A Stop that turned late or unclean regresses, as one more hard metric.
+
+    Catches: M12c measured and printed, but left out of what gates.
+    """
+    prompt = metrics.CaseScore("stop-prompt", 0, ("en", "stop", "prompt"), {"M12c": 0}, {})
+    late = dataclasses.replace(prompt, hard={"M12c": 1})
+    result = metrics.verdict([prompt], [late])
+    rows = [row for row in result.rows if row.metric == "M12c"]
+    _LOG.info("regressions %s, rows %s", result.regressions, rows)
+    assert result.regressions == [metrics.Flip("stop-prompt", 0, "M12c")]
+    assert [(row.n_b, row.n_c, row.status) for row in rows] == [(1, 1, "regression")]
+    assert not metrics.verdict([prompt], [prompt]).regressed
 
 
 def test_m12d_is_hard() -> None:

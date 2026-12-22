@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
     from py3langid.langid import LanguageIdentifier
 
-METRIC_VERSION: int = 9
+METRIC_VERSION: int = 10
 
 # A judge pair's calibration bars, exact: a float kappa can land at 0.5999...
 KAPPA_BAR = Fraction(3, 5)
@@ -1258,7 +1258,7 @@ CELL_FLOOR = 0.10
 # Below this many units in either arm, a cell's proportions are not compared.
 MIN_CELL_N = 20
 
-HARD_METRICS = ("M1", "M2", "M3a", "M4", "M8", "M10", "M12a", "M12b")
+HARD_METRICS = ("M1", "M2", "M3a", "M4", "M8", "M10", "M12a", "M12b", "M12c")
 # M10range: Brief inside its sentence range; M10target: Detailed at exactly its count.
 PROPORTION_METRICS = ("M5", "M6", "M7", "M10range", "M10target")
 # Printed beside the others in every verdict, never gating. M9 is not here: it

@@ -85,6 +85,9 @@ if TYPE_CHECKING:
         Target,
     )
 
+    # Whether a model process had the CPU too; ``unknown`` when the host could not be read.
+    MachineState = Literal["clear", "contended", "unknown"]
+
     # A step builder the budget check drives on its shell, with one request.
     _BudgetStep = Callable[[Summarizer, _Request], object]
 
@@ -325,12 +328,17 @@ class CaseMetrics(TypedDict):
 
 
 class M12cScore(TypedDict):
-    """M12c: whether a Stop was prompt and clean, and each condition it broke."""
+    """M12c: whether a Stop was prompt and clean, and each condition it broke.
+
+    ``machine`` never changes the verdict: it says whether a late Stop can be
+    the app's own, or another model's process may have slowed it.
+    """
 
     passed: bool
     reasons: list[str]
     violations: int
     bound_s: float
+    machine: MachineState
 
 
 class StopFields(TypedDict):
@@ -372,6 +380,15 @@ class StopRecord(TypedDict):
     contention: dict[str, object]
     contended: bool
     m12c: M12cScore
+
+
+class StopLine(StopRecord):
+    """A ``stop`` line: a tier's Stop leg, and the sha256 of the input it wrote itself."""
+
+    kind: str
+    case: str
+    seed: int
+    sha256: str
 
 
 class CallLine(TypedDict):
@@ -768,6 +785,13 @@ class Contention:
         if (self.local.count or 0) > 0:
             return True
         return self.host is not None and (self.host.count or 0) > 0
+
+    @property
+    def machine(self) -> MachineState:
+        """``contended``, else ``unknown`` when the host side was not counted, else ``clear``."""
+        if self.contended:
+            return "contended"
+        return "unknown" if self.host is not None and self.host.count is None else "clear"
 
 
 def _basename(path: str) -> str:
@@ -1880,24 +1904,32 @@ def run_cases(
     runs: Sequence[RunSpec],
     texts: Mapping[str, str],
     targets: Mapping[str, Target],
-    on_run: Callable[[CaseRun], None] | None = None,
+    on_run: Callable[[CaseRun | StopLine], None] | None = None,
 ) -> list[CaseRun]:
     """Run each spec in order at its own seed, capturing every call.
 
     ``texts`` is keyed by document id and ``targets`` by case id. A case flagged
     ``m12a`` is compared with repetition 0 of the same case without the flag, and
     a later seed with the run right before it.
-    ``on_run`` sees each case run as soon as it is scored. A runner build as
-    ``source`` also gives each case run its load time and, on a GPU plan, the
-    card memory it used; a bare summarizer leaves both ``None``.
+    ``on_run`` sees each case run as soon as it is scored, and each Stop case's
+    line, which is no case run: it is not returned and no re-run compares with
+    it. A runner build as ``source`` also gives each case run its load time and,
+    on a GPU plan, the card memory it used; a bare summarizer leaves both ``None``.
     """
     model = source if isinstance(source, RunnerModel) else None
     summarizer = source.loaded.summarizer if isinstance(source, RunnerModel) else source
     capture = capture_calls(summarizer)
     probe = _VramProbe.after(model) if model is not None else None
     capture.after_call = probe.sample if probe is not None else None
+    # Built before the first run, so an input too short to stop in costs no case run.
+    stop_text = _stop_input(summarizer) if any(spec.case.stop for spec in runs) else ""
     done: list[CaseRun] = []
     for spec in runs:
+        if spec.case.stop:
+            stopped = _stop_line(summarizer, spec, stop_text)
+            if on_run is not None:
+                on_run(stopped)
+            continue
         case, text = spec.case, texts[spec.case.doc]
         if probe is not None:
             probe.low = probe.after_load
@@ -2028,6 +2060,20 @@ def build_stop_document(
     return text
 
 
+def _stop_input(summarizer: Summarizer) -> str:
+    """The Stop input by the model's own tokenizer; refused when it comes out too short."""
+    capture = capture_calls(summarizer)
+
+    def count(text: str) -> int:
+        return len(capture.tokenize(text.encode("utf-8"), add_bos=False))
+
+    text = build_stop_document(count)
+    if (tokens := count(text)) < STOP_DOC_MIN_TOKENS:
+        msg = f"the Stop input is {tokens} tokens, needs {STOP_DOC_MIN_TOKENS}"
+        raise _RefusedError(msg)
+    return text
+
+
 @dataclass(frozen=True)
 class _StopAnswer:
     """How one request of a Stop leg ended."""
@@ -2054,7 +2100,11 @@ def _ask_with_probe(
     probe: StopProbe,
     clock: Callable[[], float],
 ) -> _StopAnswer:
-    """The app's own Summarize request, with ``probe`` as its cancel check."""
+    """The app's own Summarize request, with ``probe`` as its cancel check.
+
+    The runner's reading after each completion is left out: it runs before the
+    entry point returns, so its time would count as the app's.
+    """
     from docsummarizer.model_manager import LANGUAGE_AUTO, SummarizationCancelledError
 
     capture = capture_calls(summarizer)
@@ -2062,7 +2112,8 @@ def _ask_with_probe(
     partial: CancelledRun | None = None
     cancelled = False
     error: str | None = None
-    capture.probe = probe
+    after_call = capture.after_call
+    capture.probe, capture.after_call = probe, None
     started = clock()
     try:
         result = summarizer.summarize_structured(
@@ -2074,7 +2125,7 @@ def _ask_with_probe(
         error = f"{type(exc).__name__}: {exc}"
     finally:
         ended = clock()
-        capture.probe = None
+        capture.probe, capture.after_call = None, after_call
     return _StopAnswer(result, cancelled, partial, error, started, ended)
 
 
@@ -2082,7 +2133,7 @@ def _load_average() -> list[float] | None:
     return list(os.getloadavg()) if hasattr(os, "getloadavg") else None
 
 
-def _m12c(measured: StopMeasurement) -> M12cScore:
+def _m12c(measured: StopMeasurement, machine: MachineState) -> M12cScore:
     from eval import metrics
 
     passed, reasons = metrics.m12c_verdict(measured)
@@ -2091,6 +2142,7 @@ def _m12c(measured: StopMeasurement) -> M12cScore:
         "reasons": list(reasons),
         "violations": len(reasons),
         "bound_s": metrics.STOP_MODEL_SIDE_BOUND_S,
+        "machine": machine,
     }
 
 
@@ -2168,9 +2220,51 @@ def run_stop_leg(
         "load_average": [load_before, _load_average()],
         "contention": _record(contention),
         "contended": contention.contended,
-        "m12c": _m12c(measured),
+        "m12c": _m12c(measured, contention.machine),
     }
     return measured, record
+
+
+def _stop_line(summarizer: Summarizer, spec: RunSpec, text: str) -> StopLine:
+    """A tier's Stop case: the prompt leg, as its results line."""
+    with detection(spec.detect):
+        _, record = run_stop_leg(summarizer, text, leg="prompt")
+    return {
+        "kind": "stop",
+        "case": spec.case.id,
+        "seed": spec.seed,
+        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        **record,
+    }
+
+
+def _rescore_stop(line: StopLine) -> StopLine:
+    """``line`` with its verdict taken again from what was measured."""
+    from eval import metrics
+
+    measured = metrics.StopMeasurement(**line["measurement"])
+    return {**line, "m12c": _m12c(measured, line["m12c"]["machine"])}
+
+
+def _print_stop(name: str, record: StopRecord) -> None:
+    """One line of a leg's figures and verdict, then each error its requests ended with."""
+    measured, score = record["measurement"], record["m12c"]
+    latency, degraded = measured["latency_s"], measured["after_degraded"]
+    reading = (record["counting_stats"] or {}).get("prompt_seconds")
+    print(
+        f"{name}: leg={measured['leg']} input_tokens={record['document_tokens']} "
+        f"prompt_seconds={_figure(reading if isinstance(reading, int | float) else None, 's')} "
+        f"prompt_polls={record['prompt_polls']} polls_at_flag={record['polls_at_flag']} "
+        f"tokens_at_flag={measured['tokens_at_flag']} "
+        f"latency_s={'n/a' if latency is None else f'{latency:.3f}'} bound_s={score['bound_s']} "
+        f"calls_after_flag={measured['calls_after_flag']} follow-up "
+        f"degraded={'n/a' if degraded is None else 'yes' if degraded else 'no'} "
+        f"parts_failed={measured['after_parts_failed']} "
+        f"verdict={'PASS' if score['passed'] else 'FAIL'} machine={score['machine']} "
+        f"reasons={','.join(score['reasons']) or '-'}"
+    )
+    for error in record["errors"]:
+        print(f"{name}: error: {error}")
 
 
 # --------------------------------------------------------------------------- #
@@ -2289,7 +2383,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="LIST",
         help=(
             "comma-separated checks to run: runstats, budgets, inspect, model, schema,"
-            " cut_short; re-run"
+            " cut_short, stop; re-run"
             " inspect and schema"
             " on each model file when an architecture is added and after every"
             " llama-cpp-python version change"
@@ -2370,13 +2464,15 @@ def expand_runs(cases: Sequence[Case], seeds: Sequence[int], repeat: int) -> lis
 
     Per case in tier order: at seed 0 an ``auto`` case runs ``repeat`` times
     back to back and any other case once; at each later seed only an ``auto``
-    case runs, once. The ``m12a`` re-runs go last, at seed 0.
+    case runs, once. A Stop case runs once, at seed 0, after them. The ``m12a``
+    re-runs go last, at seed 0.
     """
     runs: list[RunSpec] = []
+    stops: list[RunSpec] = []
     reruns: list[RunSpec] = []
     for case in cases:
-        if case.m12a:
-            reruns.append(RunSpec(case, 0))
+        if case.stop or case.m12a:
+            (stops if case.stop else reruns).append(RunSpec(case, 0))
             continue
         auto = case.language == "auto"
         for seed in seeds:
@@ -2384,7 +2480,7 @@ def expand_runs(cases: Sequence[Case], seeds: Sequence[int], repeat: int) -> lis
                 runs.extend(RunSpec(case, 0, rep) for rep in range(repeat if auto else 1))
             elif auto:
                 runs.append(RunSpec(case, seed))
-    return runs + reruns
+    return runs + stops + reruns
 
 
 def results_path(eval_dir: Path, tier: str, short_sha: str, now: datetime) -> Path:
@@ -2399,12 +2495,13 @@ def write_line(fh: IO[str], record: Mapping[str, object]) -> None:
 
 @dataclass(frozen=True)
 class Results:
-    """A results file: its header, call lines, case-run lines and a judged file's M9 lines."""
+    """A results file: header, call, case-run and Stop lines, and a judged file's M9 lines."""
 
     header: dict[str, object]
     calls: list[CallLine]
     case_runs: list[CaseRunLine]
     m9: list[dict[str, object]] = field(default_factory=list)
+    stops: list[StopLine] = field(default_factory=list)
 
 
 def _kind(record: object) -> object:
@@ -2415,7 +2512,7 @@ def _kind(record: object) -> object:
 def read_results(path: Path) -> Results:
     """Read a results file; the header must be its first line.
 
-    A ``call`` or ``case_run`` line is taken to hold the fields this runner writes.
+    A ``call``, ``case_run`` or ``stop`` line is taken to hold the fields this runner writes.
     A line that is not a JSON object is refused, naming its 1-based line number:
     skipping it would change the figures the file reports.
     """
@@ -2436,7 +2533,8 @@ def read_results(path: Path) -> Results:
     calls = [cast("CallLine", line) for line, kind in pairs if kind == "call"]
     case_runs = [cast("CaseRunLine", line) for line, kind in pairs if kind == "case_run"]
     m9 = [cast("dict[str, object]", line) for line, kind in pairs if kind == "m9"]
-    return Results(cast("dict[str, object]", lines[0]), calls, case_runs, m9)
+    stops = [cast("StopLine", line) for line, kind in pairs if kind == "stop"]
+    return Results(cast("dict[str, object]", lines[0]), calls, case_runs, m9, stops)
 
 
 def _share(num: int, den: int) -> str:
@@ -2577,6 +2675,11 @@ def _print_m12b(case_runs: Sequence[CaseRunLine]) -> None:
             f"(seed {before} rep {m12b['repetition']}) ratio={m12b['ratio']:.3f} "
             f"head_identical={'yes' if m12b['head_identical'] else 'no'} {m12b['verdict']}"
         )
+
+
+def _print_stops(stops: Sequence[StopLine]) -> None:
+    for line in stops:
+        _print_stop(f"M12c {line['case']}", line)
 
 
 def print_table(case_runs: Sequence[CaseRunLine]) -> None:
@@ -2869,13 +2972,14 @@ def _run_passes(
     texts: Mapping[str, str],
     targets: Mapping[str, Target],
     sink: IO[str],
-) -> tuple[list[CaseRunLine], list[tuple[RunnerModel, bool]]]:
-    """Run the main pass, then the split pass on its own model build; stream each case run's lines.
+) -> tuple[list[CaseRunLine], list[StopLine], list[tuple[RunnerModel, bool]]]:
+    """Run the main pass, then the split pass on its own model build; stream each run's lines.
 
     Each pass keeps the runs' order, so the full tier's split cases, listed
     between its other cases, still share one build and its re-runs stay last
-    on the build their first runs used. Returns the case-run lines and each
-    pass's model with whether it was the split pass.
+    on the build their first runs used. Returns the case-run lines, the Stop
+    lines and each pass's model with whether it was the split pass. A Stop has no
+    call lines: its own line counts them.
     """
     from eval import cases
 
@@ -2884,15 +2988,20 @@ def _run_passes(
     ]
     passes = [(split, specs) for split, specs in grouped if specs]
     lines: list[CaseRunLine] = []
+    stops: list[StopLine] = []
     builds: list[tuple[RunnerModel, bool]] = []
 
-    def stream(case_run: CaseRun) -> None:
-        line = _case_run_line(len(lines), case_run)
-        for call in _call_lines(len(lines), case_run):
-            write_line(sink, call)
-        write_line(sink, line)
+    def stream(ended: CaseRun | StopLine) -> None:
+        if isinstance(ended, CaseRun):
+            line = _case_run_line(len(lines), ended)
+            for call in _call_lines(len(lines), ended):
+                write_line(sink, call)
+            write_line(sink, line)
+            lines.append(line)
+        else:
+            write_line(sink, ended)
+            stops.append(ended)
         sink.flush()
-        lines.append(line)
 
     for split, specs in passes:
         model = build_summarizer(build, n_ctx=cases.SPLIT_N_CTX if split else None)
@@ -2903,14 +3012,19 @@ def _run_passes(
             _ = run_cases(model, specs, texts, targets, on_run=stream)
         finally:
             summarizer.close()
-    return lines, builds
+    return lines, stops, builds
 
 
-def _tier_exit(seeds: Sequence[int], lines: Sequence[CaseRunLine]) -> int:
-    """2 when the tier measured nothing: no call, or no pair where the seeds ask for one."""
-    if sum(line["calls"] for line in lines) == 0:
+def _tier_exit(
+    seeds: Sequence[int], lines: Sequence[CaseRunLine], stops: Sequence[StopLine]
+) -> int:
+    """2 when the tier measured nothing: no call, or no pair where the seeds ask for one.
+
+    A Stop is no Regenerate, so a run of the Stop case alone asks for no pair.
+    """
+    if sum(line["calls"] for line in (*lines, *stops)) == 0:
         return 2
-    if all(seed != before + 1 for before, seed in pairwise(seeds)):
+    if not lines or all(seed != before + 1 for before, seed in pairwise(seeds)):
         return 0
     scored = sum(line["metrics"]["M12b"] is not None for line in lines)
     print(f"m12b pairs={scored}")
@@ -2935,12 +3049,13 @@ def _run_tier(args: EvalArgs) -> int:
     if not runs:
         msg = f"tier {args.tier}: zero case runs planned"
         raise _RefusedError(msg)
-    documents = {doc.id: doc for doc in _documents_for(args, args.eval_dir, runs)}
-    targets = _targets(runs, documents)
+    summaries = [spec for spec in runs if not spec.case.stop]  # a Stop writes its own input
+    documents = {doc.id: doc for doc in _documents_for(args, args.eval_dir, summaries)}
+    targets = _targets(summaries, documents)
     texts = {doc_id: doc.path.read_text(encoding="utf-8") for doc_id, doc in documents.items()}
     for spec in runs:
         print(f"planned: {spec.case.id} seed {spec.seed} rep {spec.repetition}")
-    print(f"planned case_runs={len(runs)}")
+    print(f"planned case_runs={len(summaries)} stops={len(runs) - len(summaries)}")
     model_sha = _file_sha256(args.model)
     git = git_state(_REPO)
     package = _REPO / "src" / _PACKAGE
@@ -2951,7 +3066,7 @@ def _run_tier(args: EvalArgs) -> int:
     partial = final.with_name(final.name + ".partial")
     _ = _llama(args)
     with partial.open("w", encoding="utf-8") as sink:
-        lines, builds = _run_passes(
+        lines, stops, builds = _run_passes(
             ModelBuild(args.model, model_sha, args.n_ctx, args.threads, args.n_gpu_layers),
             runs,
             texts,
@@ -3019,8 +3134,9 @@ def _run_tier(args: EvalArgs) -> int:
     partial.unlink()
     print(f"results: {final}")
     print_table(lines)
+    _print_stops(stops)
     print_pipeline(lines, read_results(final).calls)
-    return _tier_exit(seeds, lines)
+    return _tier_exit(seeds, lines, stops)
 
 
 # --------------------------------------------------------------------------- #
@@ -3403,8 +3519,9 @@ def _write_rescored(
     header: Mapping[str, object],
     lines: Sequence[RescoredLine],
     calls_of: Mapping[int, Sequence[CallLine]],
+    stops: Sequence[StopLine],
 ) -> None:
-    """The header, then each case run's replayed calls, which carry this tree's steps, and line."""
+    """The header, each case run's replayed calls (with this tree's steps) and line, the Stops."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as out:
         write_line(out, header)
@@ -3412,20 +3529,23 @@ def _write_rescored(
             for call in calls_of[line["run"]]:
                 write_line(out, call)
             write_line(out, line)
+        for stop in stops:
+            write_line(out, stop)
 
 
 def rescore(eval_dir: Path, source: Path) -> int:
     """Replay ``source``'s completions through this tree in both arms and score them again.
 
     The production arm's scores become each line's ``metrics``; the
-    coverage-only arm's M7 is kept beside them as ``m7_coverage_only``.
+    coverage-only arm's M7 is kept beside them as ``m7_coverage_only``. A Stop's
+    verdict is taken again from its stored measurement.
     """
     try:
         results = read_results(source)
     except (OSError, ValueError) as exc:
         msg = f"--rescore {source}: {exc}"
         raise _RefusedError(msg) from exc
-    if not results.case_runs:
+    if not results.case_runs and not results.stops:
         msg = f"--rescore {source}: zero case runs"
         raise _RefusedError(msg)
     documents = _rescore_documents(eval_dir, results.header)
@@ -3465,9 +3585,11 @@ def rescore(eval_dir: Path, source: Path) -> int:
     commit = git.commit or "unknown"
     plain = results_path(eval_dir, str(header["tier"]), commit[:12], datetime.now(UTC))
     final = plain.with_name(f"{plain.stem}-rescore.jsonl")
-    _write_rescored(final, header, lines, replayed_of)
+    stops = [_rescore_stop(line) for line in results.stops]
+    _write_rescored(final, header, lines, replayed_of, stops)
     print(f"results: {final}")
     print_table(lines)
+    _print_stops(stops)
     print_pipeline(lines, [call for calls in replayed_of.values() for call in calls])
     print_arms(lines)
     print(f"replayed case_runs={len(lines)} calls={len(results.calls)}")
@@ -3556,6 +3678,7 @@ def _case_scores(
             else None,
             "M12a": scored.get("M12a"),
             "M12b": scored.get("M12b"),
+            "M12c": None,  # a Stop line's, never a case run's
         }
         hard = {
             name: int(score["violations"])
@@ -3587,6 +3710,22 @@ def _case_scores(
             )
         )
     return scores
+
+
+def _stop_scores(stops: Sequence[StopLine]) -> list[CaseScore]:
+    """A verdict's view of each Stop, in a cell of its own."""
+    from eval import metrics
+
+    return [
+        metrics.CaseScore(
+            line["case"],
+            line["seed"],
+            ("en", "stop", line["measurement"]["leg"]),
+            {"M12c": line["m12c"]["violations"]},
+            {},
+        )
+        for line in stops
+    ]
 
 
 def _share_text(value: float | None) -> str:
@@ -3734,7 +3873,10 @@ def compare(eval_dir: Path | None, b: Path, c: Path) -> int:
                 hard={k: v for k, v in score.hard.items() if k not in unscored},
                 proportion={k: v for k, v in score.proportion.items() if k not in unscored},
             )
-            for score in _case_scores(results.case_runs, results.m9)
+            for score in (
+                *_case_scores(results.case_runs, results.m9),
+                *_stop_scores(results.stops),
+            )
         ]
         for results in (base, candidate)
     )
@@ -3744,7 +3886,10 @@ def compare(eval_dir: Path | None, b: Path, c: Path) -> int:
 
     full = metrics.verdict(b_scores, c_scores, m9_gating=_m9_gating(eval_dir, base, candidate))
     outcome = replace(full, rows=[row for row in full.rows if row.metric not in unscored])
-    print(f"verdict: B {len(b_scores)} case runs, C {len(c_scores)} case runs (repetition 0)")
+    counted = [
+        len(scores) - len(arm.stops) for scores, arm in ((b_scores, base), (c_scores, candidate))
+    ]
+    print(f"verdict: B {counted[0]} case runs, C {counted[1]} case runs (repetition 0)")
     print(f"{'scope':<34} {'metric':<9} {'B':>6} {'n':>5} {'C':>6} {'n':>5} {'delta':>6}  status")
     for row in outcome.rows:
         print(
@@ -4879,6 +5024,41 @@ def check_cut_short(args: EvalArgs) -> int:
     return 1 if failed else 0
 
 
+STOP_LEGS: tuple[Literal["prompt", "generation"], ...] = ("prompt", "generation")
+
+
+def check_stop(args: EvalArgs) -> int:
+    """Stop while the model reads the prompt, then while it writes, on the backend asked for.
+
+    Refused before the load when another model process has the CPU, or when
+    nobody can tell: the latency would not be the app's.
+    """
+    if args.model is None or not args.model.is_file():
+        print("stop: needs --model <gguf>")
+        return 2
+    contention = _watch(CONTENTION_WINDOW_S)
+    if contention.machine != "clear":
+        print(f"stop: refused, machine={contention.machine}: {_contention_text(contention)}")
+        return 2
+    _ = _llama(args)
+    records: list[StopRecord] = []
+    with _check_summarizer(args, args.model) as summarizer:
+        plan = summarizer.plan
+        print(
+            f"stop: backend={backend_name(plan)} lib_dir={_llama_cpp_install()[1]} "
+            f"n_gpu_layers={plan.n_gpu_layers} threads={plan.n_threads} n_ctx={summarizer.n_ctx}"
+        )
+        text = _stop_input(summarizer)
+        for leg in STOP_LEGS:
+            _, record = run_stop_leg(summarizer, text, leg=leg)
+            _print_stop("stop", record)
+            records.append(record)
+    failed = sum(not record["m12c"]["passed"] for record in records)
+    calls = sum(record["calls"] for record in records)
+    print(f"stop: legs={len(records)} failed={failed} calls={calls}")
+    return 1 if failed else 0
+
+
 CHECKS: dict[str, Callable[[EvalArgs], int]] = {
     "runstats": check_runstats,
     "budgets": check_prompt_budgets,
@@ -4886,6 +5066,7 @@ CHECKS: dict[str, Callable[[EvalArgs], int]] = {
     "model": check_model,
     "schema": check_schema,
     "cut_short": check_cut_short,
+    "stop": check_stop,
 }
 
 
@@ -5017,14 +5198,14 @@ def _idle_names(side: SideCount) -> str:
     return ",".join(side.idle) or "-"
 
 
-def contention_report(seconds: float) -> int:
-    """Count model processes using the CPU over ``seconds``, on both sides of a WSL run."""
-    if seconds <= 0:
-        print(f"refused: --contention {seconds:g}: the window must be above 0 seconds")
-        return 2
+def _watch(seconds: float) -> Contention:
+    """The model processes that used the CPU over the next ``seconds``, on both sides."""
     start = snapshot_now()
     time.sleep(seconds)
-    outcome = count_contention(start, snapshot_now())
+    return count_contention(start, snapshot_now())
+
+
+def _contention_text(outcome: Contention) -> str:
     local, host = outcome.local, outcome.host
     if host is None:
         host_text = "n/a"
@@ -5032,10 +5213,16 @@ def contention_report(seconds: float) -> int:
         host_text = "unknown"
     else:
         host_text = f"{host.count} idle={_idle_names(host)}"
-    print(
-        f"contention local={local.count} unknown={local.unknown} idle={_idle_names(local)} "
-        f"host={host_text}"
-    )
+    return f"local={local.count} unknown={local.unknown} idle={_idle_names(local)} host={host_text}"
+
+
+def contention_report(seconds: float) -> int:
+    """Count model processes using the CPU over ``seconds``, on both sides of a WSL run."""
+    if seconds <= 0:
+        print(f"refused: --contention {seconds:g}: the window must be above 0 seconds")
+        return 2
+    outcome = _watch(seconds)
+    print(f"contention {_contention_text(outcome)}")
     return 1 if outcome.contended else 0
 
 
