@@ -558,7 +558,7 @@ def test_cli_version_prints_the_package_version(
     monkeypatch.setattr(sys, "argv", ["docsummarizer-cli", "--version"])
 
     with pytest.raises(SystemExit) as exit_info:
-        cli.main()
+        _ = cli.main()
 
     assert exit_info.value.code == 0
     assert capsys.readouterr().out == f"DocSummarizer {_VERSION}\n"

@@ -68,20 +68,6 @@ SUMMARY_TYPE_STRUCTURED = "structured"
 SUMMARY_TYPES = (SUMMARY_TYPE_BRIEF, SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED)
 
 
-def gpu_offload_supported() -> bool:
-    """Whether the selected native library set can offload to a GPU.
-
-    Only the command line still asks, to map ``--gpu`` onto all layers or
-    none; this goes once it plans the device from the hardware report as the
-    app does. The selector caches its answer for the process.
-    """
-    try:
-        return native.select_native().gpu_offload
-    except native.NativeLoadError:  # no runtime, or no set that loads
-        get_logger().debug("GPU offload probe failed", exc_info=True)
-        return False
-
-
 class ChatCompletionResponseMessage(TypedDict):
     """The answer of a blocking completion."""
 

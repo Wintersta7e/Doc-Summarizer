@@ -2,25 +2,28 @@
 """Tests for the CLI's setup paths and per-file outcomes.
 
 ``cli.main()`` runs against a fake model: these pin the exits a user sees when
-the model is missing, the input is wrong or the model fails to load, and what
+the input is wrong or the model fails to load (a missing model:
+``tests/test_cli_download.py``), and what
 a run reports when one file fails to extract, summarize or write. Every such
 line goes to stderr: stdout carries only summaries.
 """
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
-from docsummarizer import cli
-from docsummarizer.model_manager import StructuredSummary, get_model_path
-from tests.gguf_writer import install_model
+from docsummarizer import cli, model_manager
+from docsummarizer.model_manager import StructuredSummary
+from docsummarizer.non_thinking import refusal_message
+from tests.acquisition_fakes import entry_for, refuse_connections
+from tests.cli_support import fake_native, fake_report, present_verified, synthetic_catalog
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
 USAGE_ERROR = 2
@@ -49,95 +52,33 @@ class _FakeSummarizer:
 def _run_cli(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str | None:
     monkeypatch.setattr(sys, "argv", ["docsummarizer-cli", *argv])
     try:
-        cli.main()
+        return cli.main()
     except SystemExit as exc:
         return exc.code
-    return 0
 
 
-def _load_as(monkeypatch: pytest.MonkeyPatch, fake: _FakeSummarizer) -> None:
-    """The model is downloaded with a valid header and loads as ``fake``."""
-    monkeypatch.setattr(cli, "ensure_model", lambda: True)
-    _ = install_model()
+def _present(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The default model is on disk and verified, on a CPU machine that opens no connection."""
+    _ = refuse_connections(monkeypatch)
+    entry, data = synthetic_catalog(monkeypatch, tmp_path)
+    _ = present_verified(entry, data)
+    _ = fake_native(monkeypatch, fake_report(gpu=False))
+
+
+def _load_as(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake: _FakeSummarizer) -> None:
+    """The model is downloaded with a valid header and loads as ``fake`` on a CPU machine."""
+    _present(monkeypatch, tmp_path)
 
     def load(*_args: object, **_kwargs: object) -> _FakeSummarizer:
         return fake
 
-    monkeypatch.setattr(cli, "summarizer_factory", load)
+    monkeypatch.setattr(model_manager, "summarizer_factory", load)
 
 
 @pytest.fixture
-def model_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+def model_ready(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """The model is downloaded with a valid header and loads as the fake."""
-    _load_as(monkeypatch, _FakeSummarizer())
-
-
-def _download(error: str | None, calls: list[str]) -> Callable[..., tuple[Path | None, str | None]]:
-    def download(
-        progress_callback: Callable[[float, str], None],
-    ) -> tuple[Path | None, str | None]:
-        calls.append("download")
-        progress_callback(100.0, "done")
-        return None, error
-
-    return download
-
-
-def test_print_progress_draws_the_bar_and_ends_the_line_at_100(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    cli.print_progress(50.0, "halfway")
-    half = capsys.readouterr().err
-    cli.print_progress(100.0, "done")
-    full = capsys.readouterr().err
-
-    assert half == "\r[" + "=" * 20 + "-" * 20 + "] 50.0% - halfway"
-    assert full.endswith("] 100.0% - done\n")
-
-
-def test_ensure_model_skips_the_download_when_present(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
-    monkeypatch.setattr(cli, "is_model_downloaded", lambda: True)
-    monkeypatch.setattr(cli, "download_model", _download(None, calls))
-
-    assert cli.ensure_model()
-    assert calls == []
-
-
-def test_ensure_model_downloads_a_missing_model(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    calls: list[str] = []
-    monkeypatch.setattr(cli, "is_model_downloaded", lambda: False)
-    monkeypatch.setattr(cli, "download_model", _download(None, calls))
-
-    assert cli.ensure_model()
-    assert calls == ["download"]
-    assert "Model downloaded successfully!" in capsys.readouterr().err
-
-
-def test_ensure_model_reports_a_failed_download(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(cli, "is_model_downloaded", lambda: False)
-    monkeypatch.setattr(cli, "download_model", _download("disk full", []))
-
-    assert not cli.ensure_model()
-    assert "Error: disk full" in capsys.readouterr().err
-
-
-def test_main_exits_1_when_the_model_cannot_be_had(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli, "ensure_model", lambda: False)
-
-    assert _run_cli(monkeypatch, "doc.txt") == 1
-
-
-@pytest.mark.usefixtures("model_ready")
-def test_download_only_stops_after_the_model(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    assert _run_cli(monkeypatch, "--download-only") == 0
-    assert "Model is ready." in capsys.readouterr().err
+    _load_as(monkeypatch, tmp_path, _FakeSummarizer())
 
 
 @pytest.mark.usefixtures("model_ready")
@@ -149,7 +90,7 @@ def test_main_without_an_input_is_a_usage_error(monkeypatch: pytest.MonkeyPatch)
 def test_main_refuses_a_missing_input(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert _run_cli(monkeypatch, str(tmp_path / "absent.txt")) == 1
+    assert _run_cli(monkeypatch, str(tmp_path / "absent.txt")) == USAGE_ERROR
     assert "Path does not exist" in capsys.readouterr().err
 
 
@@ -157,7 +98,7 @@ def test_main_refuses_a_missing_input(
 def test_main_refuses_a_folder_without_documents(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert _run_cli(monkeypatch, str(tmp_path)) == 1
+    assert _run_cli(monkeypatch, str(tmp_path)) == USAGE_ERROR
     assert "No supported documents found" in capsys.readouterr().err
 
 
@@ -170,38 +111,35 @@ def test_main_exits_1_when_the_model_fails_to_load(
 
     doc = tmp_path / "doc.txt"
     _ = doc.write_text("some text", encoding="utf-8")
-    monkeypatch.setattr(cli, "ensure_model", lambda: True)
-    _ = install_model()
-    monkeypatch.setattr(cli, "summarizer_factory", broken)
+    _present(monkeypatch, tmp_path)
+    monkeypatch.setattr(model_manager, "summarizer_factory", broken)
 
     assert _run_cli(monkeypatch, str(doc)) == 1
-    assert "Error loading model: bad model file" in capsys.readouterr().err
+    assert "Error loading model: RuntimeError: bad model file" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(
-    ("content", "reason"), [(None, "model file missing"), (b"not a model", "not_gguf")]
-)
 def test_main_exits_1_before_building_a_model_without_header_facts(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    content: bytes | None,
-    reason: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Catches a CLI that hands a missing or refused file to the native loader."""
+    """Catches a CLI that hands a verified file with a refused header to the native loader."""
     doc = tmp_path / "doc.txt"
     _ = doc.write_text("some text", encoding="utf-8")
-    if content is not None:
-        _ = get_model_path().write_bytes(content)
-    monkeypatch.setattr(cli, "ensure_model", lambda: True)
+    _ = refuse_connections(monkeypatch)
+    content = b"not a model"
+    entry = entry_for(content, id="tiny-test-model", filename="tiny-test-model.gguf")
+    monkeypatch.setattr(model_manager, "CATALOG", (entry,))
+    monkeypatch.setattr(model_manager, "DEFAULT_MODEL_ID", entry.id)
+    _ = present_verified(entry, content)
+    _ = fake_native(monkeypatch, fake_report(gpu=False))
 
     def never(*_args: object, **_kwargs: object) -> NoReturn:
         pytest.fail("a model without header facts was built")
 
-    monkeypatch.setattr(cli, "summarizer_factory", never)
+    monkeypatch.setattr(model_manager, "summarizer_factory", never)
 
     assert _run_cli(monkeypatch, str(doc)) == 1
-    assert f"Error loading model: {reason}" in capsys.readouterr().err
+    shown = refusal_message("not_gguf", entry.filename)
+    assert f"Error loading model: {shown}" in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures("model_ready")
@@ -215,7 +153,7 @@ def test_a_console_run_prints_the_summary_and_the_language(
     out, err = capsys.readouterr()
     assert "Summary language: French" in err
     assert "summary of some text" in out
-    assert "Done. 1 written, 0 skipped, 0 failed." in err
+    assert "Done: 1 written · 0 skipped · 0 failed of 1 in " in err
 
 
 @pytest.mark.usefixtures("model_ready")
@@ -251,7 +189,7 @@ def test_an_output_folder_that_cannot_be_made_is_refused(
 
     out = str(blocker / "sub") + os.sep
     assert _run_cli(monkeypatch, str(doc), "-o", out) == USAGE_ERROR
-    assert "could not create the output folder" in capsys.readouterr().err
+    assert "can't write to" in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures("model_ready")
@@ -261,10 +199,10 @@ def test_a_run_reports_an_extraction_error(
     doc = tmp_path / "empty.txt"
     _ = doc.write_text("   ", encoding="utf-8")
 
-    assert _run_cli(monkeypatch, str(doc)) == 0
+    assert _run_cli(monkeypatch, str(doc)) == cli.EXIT_FAILED
     err = capsys.readouterr().err
-    assert "Done. 0 written, 0 skipped, 1 failed." in err
-    assert "Error: No text could be extracted" in err
+    assert "Done: 0 written · 0 skipped · 1 failed of 1 in " in err
+    assert "FAILED: No text could be extracted" in err
 
 
 def test_a_run_reports_a_failed_summary(
@@ -272,12 +210,12 @@ def test_a_run_reports_a_failed_summary(
 ) -> None:
     doc = tmp_path / "doc.txt"
     _ = doc.write_text("some text", encoding="utf-8")
-    _load_as(monkeypatch, _FakeSummarizer(RuntimeError("out of memory")))
+    _load_as(monkeypatch, tmp_path, _FakeSummarizer(RuntimeError("out of memory")))
 
-    assert _run_cli(monkeypatch, str(doc)) == 0
+    assert _run_cli(monkeypatch, str(doc)) == cli.EXIT_FAILED
     err = capsys.readouterr().err
-    assert "Done. 0 written, 0 skipped, 1 failed." in err
-    assert "Error: out of memory" in err
+    assert "Done: 0 written · 0 skipped · 1 failed of 1 in " in err
+    assert "FAILED: out of memory" in err
 
 
 @pytest.mark.usefixtures("model_ready")
@@ -286,9 +224,27 @@ def test_a_run_reports_an_unwritable_target(
 ) -> None:
     doc = tmp_path / "doc.txt"
     _ = doc.write_text("some text", encoding="utf-8")
-    target = tmp_path / "missing-folder" / "out.txt"
+    target = tmp_path / "out.txt"
 
-    assert _run_cli(monkeypatch, str(doc), "-o", str(target)) == 0
+    def disk_full(*_args: object, **_kwargs: object) -> NoReturn:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(cli, "export_summary", disk_full)
+
+    assert _run_cli(monkeypatch, str(doc), "-o", str(target)) == cli.EXIT_FAILED
     err = capsys.readouterr().err
-    assert "Done. 0 written, 0 skipped, 1 failed." in err
-    assert f"Error: could not write {target}" in err
+    assert "Done: 0 written · 0 skipped · 1 failed of 1 in " in err
+    assert f"FAILED: could not write {target}" in err
+
+
+@pytest.mark.usefixtures("model_ready")
+def test_format_decides_what_a_suffixless_output_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches `--format` parsed but not applied: the file would hold plain text."""
+    doc = tmp_path / "doc.txt"
+    _ = doc.write_text("some text", encoding="utf-8")
+    target = tmp_path / "notes"
+
+    assert _run_cli(monkeypatch, str(doc), "-o", str(target), "--format", "md") == 0
+    assert target.read_text(encoding="utf-8").startswith("# doc")

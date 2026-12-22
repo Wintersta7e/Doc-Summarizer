@@ -27,7 +27,7 @@ import pytest
 from markdown_it import MarkdownIt
 from markdown_it.renderer import RendererHTML
 
-from docsummarizer import cli, io_helpers
+from docsummarizer import acquisition, cli, io_helpers, model_manager
 from docsummarizer.document_parser import find_documents
 from docsummarizer.io_helpers import (
     EXPORT_FORMATS,
@@ -45,6 +45,7 @@ from docsummarizer.model_manager import (
     SummaryPoint,
 )
 from docsummarizer.provenance import SourceSpan
+from tests.cli_support import fake_native, fake_report
 from tests.gguf_writer import install_model
 
 _LOG = logging.getLogger(__name__)
@@ -573,22 +574,28 @@ def cli_harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CliHarness]:
         msg = "network access is not allowed in this test"
         raise OSError(msg)
 
-    monkeypatch.setattr(cli, "ensure_model", lambda: True)
     _ = install_model()
-    monkeypatch.setattr(cli, "summarizer_factory", FakeSummarizer)
+    # The installed header stands in for the pinned file, so its hash is never checked.
+    monkeypatch.setattr(acquisition, "load_gate", _verified)
+    _ = fake_native(monkeypatch, fake_report(gpu=False))
+    monkeypatch.setattr(model_manager, "summarizer_factory", FakeSummarizer)
     monkeypatch.setattr(socket.socket, "connect", no_network)
     monkeypatch.setattr(socket, "create_connection", no_network)
     yield harness
     assert harness.connections == 0
 
 
+def _verified(*_args: object, **_kwargs: object) -> str:
+    """The load gate's answer for a file the test treats as the pinned one."""
+    return "verified"
+
+
 def _run_cli(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str | None:
     monkeypatch.setattr(sys, "argv", ["docsummarizer-cli", *argv])
     try:
-        cli.main()
+        return cli.main()
     except SystemExit as exc:
         return exc.code
-    return 0
 
 
 def _make_inputs(folder: Path, *names: str) -> Path:
@@ -628,7 +635,7 @@ def test_folder_run_never_replaces_unchecked_files(
     _LOG.info("written=%s preexisting_identical=%s", written, identical)
     assert written == 2
     assert identical == 2
-    assert "c.txt: skipped: summary exists" in printed
+    assert "] c.txt\n  skipped: summary exists\n" in printed
     assert cli_harness.calls == 2
 
 
@@ -726,7 +733,7 @@ def test_folder_run_never_scans_its_outputs(
     assert scanned == [3, 3]
     assert first_calls == 3
     assert cli_harness.calls == first_calls  # the second run wrote nothing
-    assert second.count(": skipped: summary exists") == 3
+    assert "Nothing to do: 3 summaries already exist (use --overwrite)" in second
 
 
 @pytest.mark.parametrize("case", ["folder", "folder-dot-dot", "file"])
@@ -772,13 +779,13 @@ def test_folder_input_with_existing_file_output_is_refused(
     assert cli_harness.constructions == 0
 
 
-def test_folder_run_without_documents_exits_1_before_the_model(
+def test_folder_run_without_documents_exits_2_before_the_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     cli_harness: _CliHarness,
 ) -> None:
-    """Catches an empty folder run that loads the model, or exits as a usage error."""
+    """Catches an empty folder run that loads the model or creates its output folder."""
     src = _make_inputs(tmp_path / "in", "notes.bin")
     out = tmp_path / "out"
 
@@ -786,7 +793,7 @@ def test_folder_run_without_documents_exits_1_before_the_model(
 
     err = capsys.readouterr().err
     _LOG.info("exit %s, stderr %r", code, err)
-    assert code == 1
+    assert code == cli.EXIT_USAGE
     assert err.startswith(f"Error: No supported documents found in: {src}")
     assert cli_harness.constructions == 0
     assert not out.exists()
@@ -813,7 +820,7 @@ def test_two_writers_appeared_during_run_cli(
     assert _run_cli(monkeypatch, str(src), "-o", str(out)) == 0
 
     assert target.read_bytes() == SENTINEL
-    assert "b.md: skipped (appeared during run)" in capsys.readouterr().err
+    assert "] b.md\n  skipped (appeared during run)\n" in capsys.readouterr().err
     assert _partials(out) == []
 
 
@@ -848,14 +855,16 @@ def test_two_writers_concurrent_cli(
             t.join(timeout=60)
         printed = capsys.readouterr().err
 
+        # Each input is planned by both writers: one saves it, so the other's
+        # outcome must be the round's one "appeared" line for that input.
+        appeared = printed.count("skipped (appeared during run)")
         for name in names:
             checked += 1
             target = out / f"{name}.detailed.txt"
-            saved = printed.count(f"Saved to: {target}")
-            appeared = printed.count(f"{name}: skipped (appeared during run)")
+            saved = printed.count(f"→ {target}")
             content = target.read_text(encoding="utf-8") if target.exists() else ""
             enders = sum(content.endswith(f"rendered by w{i}\n") for i in range(2))
-            if (saved, appeared, enders) != (1, 1, 1) or _partials(out):
+            if (saved, appeared, enders) != (1, len(names), 1) or _partials(out):
                 violations += 1
 
     _LOG.info("rounds x inputs = %s, violations = %s", checked, violations)

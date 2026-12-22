@@ -146,7 +146,7 @@ src = ["src", "scripts"]
 [tool.ruff.lint]
 select = ["ALL"]
 ignore = [
-    # Conflicts with `ruff format`, which owns trailing commas (130 hits).
+    # Conflicts with `ruff format`, which owns trailing commas (877 hits).
     "COM812",
 ]
 
@@ -167,6 +167,7 @@ ban-relative-imports = "all"
 # Optional, heavy or platform-only modules: imported inside the function that
 # needs them, so a module-level import is an error and the lazy one is allowed.
 banned-module-level-imports = [
+    "_winapi",
     "docx",
     "llama_cpp",
     "psutil",
@@ -205,13 +206,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 477 hits: a test's name states the behaviour it checks; a docstring that
+    # 466 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 241 hits: an assert compares against the literal the behaviour must
+    # 245 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 355 hits: white-box tests of module-private helpers and bridge state;
+    # 375 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -239,6 +240,7 @@ extend-ignore-names = [
 "tests/test_selftest.py" = ["S603"]  # 1 hit: run.py in a child interpreter
 "tests/test_native_crash.py" = ["S603"]  # 1 hit: _launch starts a child script it wrote with sys.executable
 "tests/acquisition_fakes.py" = ["S603"]  # 1 hit: run_child starts this file's child modes with sys.executable
+"tests/cli_support.py" = ["S603"]  # 1 hit: start_driver starts this file's child modes with sys.executable
 "scripts/eval/run.py" = [
     "S603",  # 3 hits: fixed tool argv lists, never a shell
     # 79 hits: bootstrap() must pin sys.path and app data before any first-party
@@ -304,7 +306,7 @@ extend-ignore-names = [
     # it by keyword.
     "PLR0913",
 ]
-# 7 hits: sys.path must point at this checkout's src before the PySide6 and
+# 9 hits: sys.path must point at this checkout's src before the PySide6 and
 # first-party imports.
 "scripts/render_qml.py" = ["E402"]
 "tests/test_eval_metrics.py" = [
@@ -334,7 +336,7 @@ include = ["src", "run.py", "scripts", "tests"]
 extraPaths = ["src", "scripts"]
 stubPath = "typings"
 # Conflicts with ruff's ISC003, which asks for implicit concatenation where
-# basedpyright asks for explicit (12 hits over src, run.py and scripts).
+# basedpyright asks for explicit (57 hits over src, run.py and scripts).
 reportImplicitStringConcatenation = false
 reportIgnoreCommentWithoutRule = true
 reportUnnecessaryTypeIgnoreComment = true
@@ -344,7 +346,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 446 hits: white-box tests of module-private helpers and bridge state; making
+# 466 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false

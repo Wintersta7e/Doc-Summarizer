@@ -921,3 +921,37 @@ def test_failure_before_the_build_keeps_its_kind(
 
     assert bridge.load_error == expected
     assert factory.builds == 0
+
+
+@pytest.mark.parametrize("request_", ["off", "auto", "require"])
+def test_load_key_identity_per_request(request_: str, tmp_path: Path) -> None:
+    """The load key for each graphics request, crash-guard state and session fallback.
+
+    Mutation caught: a key that drops the request, the guard or the fallback, so a
+    graphics change would count as already loaded.
+    """
+    record = build_model_record(write_model_gguf(tmp_path / "m.gguf"), None)
+    n_ctx, _, _ = bridge_mod._context_size(record, 16 * _GIB)
+    for threads in (None, 3):
+        for guard in (False, True):
+            for fallback in (None, hardware.REASON_FALLBACK_LOAD):
+                snapshot = bridge_mod._LoadSnapshot(
+                    request=request_,
+                    threads=threads,
+                    guard_suspended=guard,
+                    session_fallback=fallback,
+                    report=None,
+                    ram_total=16 * _GIB,
+                    models_dir=tmp_path,
+                )
+                # The full-offload plan the worker builds on a large GPU: it differs
+                # from the key in every field a plan does not compare by.
+                plan = hardware.plan_from_layers(
+                    -1, 5, request=request_, reason=hardware.REASON_GPU_FULL
+                )
+                expected = replace(plan, guard_suspended=guard, session_fallback=fallback)
+                assert bridge_mod._load_key(record, snapshot) == (
+                    record.path.resolve(),
+                    n_ctx,
+                    expected,
+                )

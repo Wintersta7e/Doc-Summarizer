@@ -841,34 +841,6 @@ def plan_from_layers(
     )
 
 
-def plan_from_request(
-    request: str, n_threads: int | None, *, offload_supported: bool
-) -> ComputePlan:
-    """Map a graphics mode to a plan: every layer on the GPU, or none.
-
-    Args:
-        request: ``"off"``, ``"auto"`` or ``"require"``.
-        n_threads: CPU threads, as for ``plan_from_layers``.
-        offload_supported: Whether the installed runtime can offload to a GPU.
-
-    Returns:
-        The plan.
-
-    Raises:
-        ValueError: The request is none of the three modes.
-    """
-    if request == "off":
-        return plan_from_layers(0, n_threads, request=request, reason=REASON_USER_OFF)
-    if request == "require" or (request == "auto" and offload_supported):
-        return plan_from_layers(_ALL_LAYERS, n_threads, request=request, reason=REASON_GPU_FULL)
-    if request == "auto":
-        return plan_from_layers(
-            0, n_threads, request=request, reason=REASON_GPU_RUNTIME_UNAVAILABLE
-        )
-    msg = f"unknown graphics mode: {request!r}"
-    raise ValueError(msg)
-
-
 # The memory model. Integer bytes throughout, each product taken before its
 # floor division, so an estimate is the same on every machine.
 _MIB = 2**20

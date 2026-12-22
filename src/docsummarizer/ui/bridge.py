@@ -58,7 +58,6 @@ from docsummarizer.hardware import (
     HardwareReport,
     PlanReason,
     TierRecommendation,
-    plan_from_request,
     recommend_tier,
 )
 from docsummarizer.io_helpers import (
@@ -370,9 +369,12 @@ def _context_size(record: ModelRecord, ram_total: int) -> tuple[int, int, int | 
 def _load_key(record: ModelRecord, snapshot: _LoadSnapshot) -> tuple[Path, int, ComputePlan]:
     """The file, its context size and the plan's identity: what makes a repeat load a no-op."""
     n_ctx, _, _ = _context_size(record, snapshot.ram_total)
-    # Whether the runtime can offload is fixed for the process, so it adds nothing
-    # to a load's identity; the device itself is planned on the worker.
-    plan = plan_from_request(snapshot.request, snapshot.threads, offload_supported=True)
+    # A plan compares by its request and its two GPU switches only, so the layer
+    # count, threads and reason here are placeholders; the device itself is
+    # planned on the worker.
+    plan = hardware.plan_from_layers(
+        0, 0, request=snapshot.request, reason=hardware.REASON_USER_OFF
+    )
     identity = replace(
         plan,
         guard_suspended=snapshot.guard_suspended,

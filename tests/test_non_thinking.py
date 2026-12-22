@@ -8,8 +8,14 @@ import ctypes
 import dataclasses
 import logging
 import multiprocessing
+import multiprocessing.context
+import os
+import signal
+import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, final, get_args
@@ -35,6 +41,7 @@ from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+    from multiprocessing.connection import Connection
     from multiprocessing.process import BaseProcess
 
     from docsummarizer.gguf import GgufFacts
@@ -452,6 +459,80 @@ def test_render_child_judges_rows_until_none(
     assert not parent.poll()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="there a console's Ctrl-C is no signal")
+@pytest.mark.parametrize("when", ["starting", "rendering"])
+def test_render_process_ignores_ctrl_c_all_its_life(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    when: str,
+) -> None:
+    """A terminal's Ctrl-C reaches the render process too; its verdict and its silence hold.
+
+    Catches a process that takes the Ctrl-C while its interpreter starts or
+    while it renders: it prints a traceback and dies, and a sound template
+    reads as broken.
+    """
+    template = "shape:ok"
+    if when == "starting":
+        start = multiprocessing.context.SpawnProcess.start
+
+        def start_then_ctrl_c(process: multiprocessing.context.SpawnProcess) -> None:
+            start(process)
+            os.kill(cast("int", process.pid), signal.SIGINT)
+
+        monkeypatch.setattr(multiprocessing.context.SpawnProcess, "start", start_then_ctrl_c)
+    else:
+        template = "shape:ctrl-c"
+    facts = _facts(tmp_path / "m.gguf", chat_template=template)
+    outcomes = check_renders([facts], chat_format=render_fakes)
+    err = capfd.readouterr().err
+    _LOG.info("stderr=%r", err)
+    assert outcomes == ["ok"]
+    assert "Traceback" not in err
+
+
+# Windows' CREATE_NEW_PROCESS_GROUP, spelled out: the value the system reads.
+_NEW_PROCESS_GROUP = 0x200
+
+
+@pytest.mark.windows
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' process creation flags")
+def test_render_process_starts_in_a_new_process_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the starting thread's process starts in a new process group, which has Ctrl-C off.
+
+    Catches the flag dropped, and a swap no process start goes through any more
+    (a CPython that stops looking up ``_winapi.CreateProcess`` by name): either
+    way a console's Ctrl-C reaches the render process again. Catches too the
+    flag leaking to a process another thread starts meanwhile.
+    """
+    assert sys.platform == "win32"
+    import _winapi
+
+    create = _winapi.CreateProcess
+    starter = threading.get_ident()
+    started: list[tuple[bool, int]] = []
+
+    def record(*args: object) -> tuple[int, int, int, int]:
+        started.append((threading.get_ident() == starter, cast("int", args[5])))
+        return create(*cast("non_thinking._CreateProcessArgs", args))
+
+    monkeypatch.setattr(_winapi, "CreateProcess", record)
+    spawn = multiprocessing.get_context("spawn")
+    with non_thinking._deaf_to_ctrl_c(), ThreadPoolExecutor(max_workers=1) as other:
+        process = spawn.Process()
+        process.start()
+        meanwhile = other.submit(subprocess.run, [sys.executable, "-c", ""], check=True)
+        _ = meanwhile.result()
+    process.join(timeout=60)
+    _LOG.info("process starts (starting thread, flags): %r", started)
+    assert process.exitcode == 0
+    assert [(mine, flags & _NEW_PROCESS_GROUP) for mine, flags in started] == [
+        (True, _NEW_PROCESS_GROUP),
+        (False, 0),
+    ]
+
+
 @final
 class _StubbornProcess:
     """A process that outlives ``terminate``."""
@@ -470,6 +551,37 @@ class _StubbornProcess:
 
     def kill(self) -> None:
         self.calls.append("kill")
+
+
+@final
+class _InterruptedOnce:
+    """A connection whose first wait a handled signal ends, as a Windows pipe wait does."""
+
+    def __init__(self) -> None:
+        self.waits: list[float] = []
+
+    def poll(self, timeout: float) -> bool:
+        self.waits.append(timeout)
+        if len(self.waits) == 1:
+            raise InterruptedError
+        return True
+
+    def recv(self) -> object:
+        return ("ready", 1)
+
+
+def test_exchange_waits_on_through_a_handled_signal() -> None:
+    """Catches a wait a Ctrl-C cut short read as a lost process.
+
+    On Windows a pipe wait on the main thread ends with InterruptedError on
+    Ctrl-C even when the handler raised nothing; read as an exit, the check
+    stops a sound process and calls its template broken.
+    """
+    conn = _InterruptedOnce()
+    reply = non_thinking._exchange(cast("Connection", cast("object", conn)), None, 5.0)
+    assert reply == ("ready", 1)
+    assert len(conn.waits) == 2
+    assert 0 < conn.waits[1] <= 5.0
 
 
 def test_stop_kills_a_process_that_ignores_terminate() -> None:
