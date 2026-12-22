@@ -2,70 +2,59 @@
 
 # DocSummarizer
 
-**Offline document summarization, powered by a local language model.**
+Summarize documents on your own computer. A local language model does the work, and nothing is uploaded.
 
-Extract, chunk, and summarize academic papers and long documents entirely on your own machine — no cloud, no telemetry, no data leaving the device.
+[![CI](https://img.shields.io/github/actions/workflow/status/Wintersta7e/Doc-Summarizer/ci.yml?branch=master&label=CI)](https://github.com/Wintersta7e/Doc-Summarizer/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Wintersta7e/Doc-Summarizer?sort=semver)](https://github.com/Wintersta7e/Doc-Summarizer/releases/latest)
+[![Release date](https://img.shields.io/github/release-date/Wintersta7e/Doc-Summarizer)](https://github.com/Wintersta7e/Doc-Summarizer/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Wintersta7e/Doc-Summarizer/total)](https://github.com/Wintersta7e/Doc-Summarizer/releases)
+[![Python](https://img.shields.io/python/required-version-toml?tomlFilePath=https%3A%2F%2Fraw.githubusercontent.com%2FWintersta7e%2FDoc-Summarizer%2Fmaster%2Fpyproject.toml)](pyproject.toml)
+[![License](https://img.shields.io/github/license/Wintersta7e/Doc-Summarizer)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey)](#system-requirements)
 
-[![CI](https://github.com/Wintersta7e/Doc-Summarizer/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Wintersta7e/Doc-Summarizer/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Wintersta7e/Doc-Summarizer?label=release&sort=semver)](https://github.com/Wintersta7e/Doc-Summarizer/releases/latest)
-[![Python](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/)
-[![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey)](#system-requirements)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Lint: Ruff](https://img.shields.io/badge/lint-ruff-261230)](https://docs.astral.sh/ruff/)
-[![Types: basedpyright](https://img.shields.io/badge/types-basedpyright-blue)](https://docs.basedpyright.com/)
-[![Offline](https://img.shields.io/badge/network-100%25%20offline-success)](#privacy--security)
-
-<img src="assets/screenshot.png" alt="DocSummarizer — Abstract Console" width="820">
+<img src="assets/screenshot.png" alt="The DocSummarizer window with a document on the left and its summary on the right" width="820">
 
 </div>
 
----
+## What it does
 
-## Overview
+DocSummarizer reads a PDF, Word, RTF, plain-text or Markdown file and writes a summary of it.
+The summary comes from a language model ([Qwen3 4B Instruct](https://github.com/QwenLM/Qwen3))
+that runs on your computer through [llama.cpp](https://github.com/ggerganov/llama.cpp). You
+download the model once. After that the app makes no network connections, so you can use it on
+documents you are not allowed to send to an online service.
 
-DocSummarizer is a desktop application that summarizes documents with a quantized local LLM
-([Qwen3 4B Instruct](https://github.com/QwenLM/Qwen3), run via [llama.cpp](https://github.com/ggerganov/llama.cpp)).
-It is built for researchers who work with sensitive or unpublished material and cannot send it to a
-third-party API. After a one-time model download the entire pipeline — text extraction, chunking,
-inference, and provenance grounding — runs locally and air-gapped.
+- Long documents are split into parts. Each part is summarized and the results are combined, so
+  nothing is cut off. If a part could not be summarized, the app says so.
+- In Detailed and Structured mode you can click a point to see the sentence it came from. A point
+  whose quote cannot be found in the document gets no link.
+- Batch mode summarizes every document in a folder.
+- There is a desktop app and a command line. The command line needs a source install.
 
-Long documents are handled by **map-reduce summarization** (chunk → summarize each → consolidate):
-every part of a long document is read, and parts that could not be summarized are reported. Each summary point can be traced back to
-the **source sentence** it was derived from.
-
-## Highlights
-
-- **Fully offline & private** — no network after the model download; nothing is uploaded or logged.
-- **Faithful long-document handling** — every part of a long document is read, and parts that could not be summarized are reported.
-- **Source-grounded provenance** — click a key point to highlight the sentence it came from.
-- **Three summary modes** — brief, detailed (key points), and structured (Purpose / Method / Results / Conclusions).
-- **Batch mode** — summarize an entire folder with live per-file status.
-- **Broad format support** — PDF, DOCX, RTF, TXT, Markdown.
-- **GUI and CLI** — a Qt/QML desktop console and a scriptable command line; the command line comes with a source/pip install, not with the portable file.
-- **Single-file portable build** — ship one `.exe`; users install nothing.
-
-## Architecture
+## How it works
 
 ```mermaid
-flowchart TD
-    A["Document<br/>PDF · DOCX · RTF · TXT · MD"] --> B["Text extraction<br/>(pypdf · python-docx · striprtf)"]
-    B --> C{"Fits context<br/>window?"}
-    C -- yes --> D["Single pass"]
-    C -- no --> E["Map-reduce<br/>chunking"]
-    D --> F["Local LLM<br/>Qwen3-4B · llama.cpp"]
-    E --> F
-    F --> G["Summary<br/>brief / detailed / structured"]
-    G --> H["Provenance grounding<br/>point → source sentence"]
-    H --> I["GUI / CLI output<br/>(.txt · .md · .docx)"]
+flowchart LR
+    doc["Document<br/>PDF · DOCX · RTF<br/>TXT · MD"] --> text["Extract the text,<br/>detect its language"]
+    text --> fits{"Fits in one<br/>model pass?"}
+    fits -- yes --> one["Summarize it"]
+    fits -- no --> split["Split into parts,<br/>summarize each,<br/>combine the results"]
+    one --> trace["Link each point to<br/>its source sentence<br/>(Detailed, Structured)"]
+    split --> trace
+    trace --> save["Show, copy<br/>or save"]
 ```
 
-| Layer | Module | Responsibility |
-|-------|--------|----------------|
-| UI | `ui/` (`ConsoleBridge` + QML) | Qt/QML desktop console, async orchestration |
-| CLI | `cli.py` | Scriptable batch/single-file entry point |
-| Parsing | `document_parser.py` | Text extraction per format |
-| Inference | `model_manager.py` | Model download, chat-completion, map-reduce |
-| Grounding | `provenance.py` | Summary point → source-sentence matching |
+When the app can tell the document's language, it writes the summary in that language, unless you
+pick another one. A longer document
+has more parts to summarize, so it takes longer.
+
+| Layer | Module | What it does |
+|-------|--------|--------------|
+| UI | `ui/` (`ConsoleBridge` + QML) | The Qt/QML desktop window; runs jobs in the background |
+| CLI | `cli.py` | Command-line entry point for one file or a folder |
+| Parsing | `document_parser.py` | Extracts text from each file format |
+| Inference | `model_manager.py` | Loads the model, builds prompts, splits and combines |
+| Source links | `provenance.py` | Matches each summary point to a source sentence |
 
 ## System Requirements
 
@@ -77,12 +66,32 @@ flowchart TD
 | CPU | 4 cores | 8+ performance cores |
 | Python (from source) | 3.11 | 3.12 |
 
-The prebuilt executables run on the **CPU** and require no GPU. GPU acceleration is a build-from-source
-option — see [Building from source](#building-from-source).
+No graphics card is needed. If the computer has one that works with Vulkan, the app can run the
+model on it, which is faster. This is how it decides:
 
-## Quick Start
+```mermaid
+flowchart TD
+    start(["App starts"]) --> gpu{"Graphics card<br/>usable through Vulkan?"}
+    gpu -- yes --> vk["Load the Vulkan library"]
+    gpu -- no --> avx{"Processor<br/>supports AVX2?"}
+    avx -- yes --> cpu["Load the AVX2 library"]
+    avx -- no --> sse["Load the SSE4.2 library"]
+    vk --> fit{"Graphics card setting<br/>and free video memory"}
+    fit -- "Automatic, model fits" --> full["Whole model on the card"]
+    fit -- "Automatic, partly fits" --> part["Part on the card,<br/>the rest on the processor"]
+    fit -- "Off, or too little memory" --> proc["Processor only"]
+    cpu --> proc
+    sse --> proc
+```
 
-### Option A — Download the portable executable (no Python required)
+If loading on the graphics card fails, the app falls back to the processor. The Config screen
+shows which one is in use and why.
+
+## Get started
+
+### Download the app
+
+You do not need Python for this.
 
 1. Open [Releases](https://github.com/Wintersta7e/Doc-Summarizer/releases/latest).
 2. Download `DocSummarizer-vX.Y.Z-windows-x64.exe` (Windows) or `DocSummarizer-vX.Y.Z-linux-x64` (Linux).
@@ -90,16 +99,15 @@ option — see [Building from source](#building-from-source).
 
 ### Verify a download
 
-Each release now carries, beside the two executables:
+Each release includes, next to the two executables:
 
-- `SHA256SUMS` — the SHA-256 of each executable.
-- A build provenance attestation per executable, signed by the release workflow.
-- An SPDX SBOM per executable — `DocSummarizer-vX.Y.Z-linux-x64.spdx.json` and
-  `DocSummarizer-vX.Y.Z-windows-x64.exe.spdx.json` — listing the Python packages
-  of the environment it was built from.
+- `SHA256SUMS`, the SHA-256 hash of each executable.
+- A build provenance attestation for each executable, signed by the release workflow.
+- An SPDX SBOM for each executable, `DocSummarizer-vX.Y.Z-linux-x64.spdx.json` and
+  `DocSummarizer-vX.Y.Z-windows-x64.exe.spdx.json`, listing the Python packages it was built from.
 
-Download `SHA256SUMS` into the folder holding the executable, then (with your
-version in place of `vX.Y.Z`):
+Put `SHA256SUMS` in the folder with the executable, then run (with your version in place of
+`vX.Y.Z`):
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing          # Linux: prints "<file>: OK"
@@ -112,12 +120,12 @@ gh attestation verify DocSummarizer-vX.Y.Z-linux-x64 --repo Wintersta7e/Doc-Summ
 gh attestation verify .\DocSummarizer-vX.Y.Z-windows-x64.exe --repo Wintersta7e/Doc-Summarizer --signer-workflow Wintersta7e/Doc-Summarizer/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
 ```
 
-`gh attestation verify` needs the [GitHub CLI](https://cli.github.com/), signed in.
-`--signer-workflow` and `--source-ref` accept only an attestation signed by the
-release workflow running from that version's tag, so one made by an edited copy
-of the workflow on another branch fails the check.
+`gh attestation verify` needs the [GitHub CLI](https://cli.github.com/), signed in. The
+`--signer-workflow` and `--source-ref` flags accept only an attestation signed by the release
+workflow running from that version's tag. An attestation made by an edited copy of the workflow
+on another branch fails the check.
 
-### Option B — Run from source
+### Run from source
 
 ```bash
 git clone https://github.com/Wintersta7e/Doc-Summarizer.git
@@ -132,14 +140,14 @@ docsummarizer                                     # launch the GUI
 ### Desktop app
 
 1. **Drop a document** onto the window (or click **Select File**).
-2. Pick a mode — **Brief**, **Detailed**, or **Structured**.
+2. Pick a mode: **Brief**, **Detailed** or **Structured**.
 3. Press **Summarize**. In Detailed/Structured, click a point to trace it to its source.
 4. **Copy** or **Save Summary** (`.txt` / `.docx`). Use **Batch** for a whole folder.
 
 ### Command line
 
-The command line needs a source install ([Option B](#option-b--run-from-source)); the portable
-executable runs the desktop app only.
+The command line needs a source install ([Run from source](#run-from-source)). The downloaded
+executable runs only the desktop app.
 
 ```bash
 docsummarizer-cli document.pdf                             # detailed summary to stdout
@@ -158,65 +166,60 @@ docsummarizer-cli --download-only                          # fetch, verify or re
 
 ### Summary modes
 
-| Mode | Output | Best for |
+| Mode | Output | Good for |
 |------|--------|----------|
-| **Brief** | One paragraph (3–5 sentences) | A quick gist |
-| **Detailed** | Lead + traceable key points | Reading comprehension |
-| **Structured** | Purpose · Method · Results · Conclusions | Academic papers |
+| **Brief** | One paragraph of 3–5 sentences | The gist |
+| **Detailed** | A lead sentence and key points you can trace | Understanding a document |
+| **Structured** | Purpose · Method · Results · Conclusions | Research papers |
 
 ## Configuration
 
-Settings persist in the app-data `config/` directory and survive restarts.
+Settings are saved in the app-data `config/` folder and kept between runs.
 
-- **CPU threads** — defaults to the processor's performance cores (at least four, or all of them on a
-  smaller processor). A change applies to the next summary, without reloading the model. Raising it
-  further can *reduce* throughput.
-- **Graphics card** — *Automatic* runs the model on a supported graphics card when it fits, and on the
-  processor otherwise; *Off* always uses the processor. Config shows which one is in use and why.
-- **Appearance** — System / Light / Dark, restored on launch.
-- **Summary language** — `Auto` (the default) writes the summary in the document's own language;
-  pick a language to pin it instead. The CLI's `-l/--language` overrides the setting for one run and
-  accepts any language name, not only those the picker lists.
+- **CPU threads**: by default, the processor's performance cores (at least four, or all of them on
+  a smaller processor). A change applies to the next summary without reloading the model. More
+  threads than that can make it slower.
+- **Graphics card**: *Automatic* uses a supported graphics card when the model fits and the
+  processor otherwise. *Off* always uses the processor.
+- **Appearance**: System, Light or Dark.
+- **Summary language**: *Auto* (the default) writes the summary in the document's language. Pick a
+  language to always use that one. On the command line, `-l/--language` overrides the setting for
+  one run and accepts any language name, not only the ones in the list.
 
 Model and logs are stored under the platform app-data directory
-(`%LOCALAPPDATA%\DocSummarizer\` on Windows, `~/Library/Application Support/DocSummarizer/` on macOS,
-`~/.local/share/DocSummarizer/` on Linux). Logs record startup, timing, and errors — **never document content**.
-
-## Performance
-
-Summarization is compute-bound; with map-reduce, time scales with document length.
+(`%LOCALAPPDATA%\DocSummarizer\` on Windows, `~/.local/share/DocSummarizer/` on Linux). Logs
+record startup, timings and errors. They never contain document text.
 
 ## Building from source
 
-In a fresh Python 3.12 virtual environment, from the repository root:
+In a new Python 3.12 virtual environment, from the repository root:
 
 ```bash
-python scripts/stage_native.py --legacy        # fetch, verify and stage the llama.cpp library sets
+python scripts/stage_native.py --legacy        # fetch, verify and stage the llama.cpp libraries
 python -m pip install --require-hashes -r release-requirements.txt
 python -m pip install --no-deps "$(python scripts/stage_native.py --print-wheel cpu)"
 python -m pip install --no-deps -e .
 pyinstaller --noconfirm DocSummarizer.spec     # → dist/DocSummarizer[.exe]
 ```
 
-`--legacy` builds the SSE4.2 set from llama.cpp's source and needs a C/C++ compiler. The installs
-are the release build's own: the hash-locked environment, then the verified CPU wheel and the package
-without dependencies.
+These are the same steps the release build runs. `--legacy` compiles the SSE4.2 library from
+llama.cpp's source, so it needs a C/C++ compiler.
 
-The spec bundles the QML tree, fonts, the three llama.cpp library sets — Vulkan, CPU (AVX2) and
-legacy (SSE4.2) — and a generated `THIRD_PARTY_NOTICES.txt` into one portable file. The app picks
-one set at start: Vulkan when a GPU is usable, otherwise the fastest set the processor supports.
+The result is one file. It contains the QML screens, the fonts, the three llama.cpp libraries
+(Vulkan, AVX2 and SSE4.2, picked at start as shown [above](#system-requirements)) and a generated
+`THIRD_PARTY_NOTICES.txt`.
 
-## Privacy & Security
+## Privacy
 
-- **No network** after the model download — fully air-gapped.
-- **No telemetry**, no usage tracking, no document content in logs.
-- **In-memory processing** — documents are not persisted by the app.
-- **Open source** — auditable end to end.
+- After the model download, the app makes no network connections.
+- There is no telemetry or usage tracking.
+- Logs never contain document text.
+- The source is open, so you can check all of the above.
 
 ## Development
 
-Tooling is intentionally strict (broad Ruff ruleset, basedpyright `all`, pytest with a coverage floor).
-The quality gate (matches CI):
+The checks CI runs: Ruff with a broad rule set, basedpyright in `all` mode, QML lint, and pytest
+with a coverage floor.
 
 ```bash
 uv sync --locked --extra dev --extra gui
@@ -225,11 +228,11 @@ python scripts/check.py all
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
 
 ## Acknowledgments
 
-- [llama.cpp](https://github.com/ggerganov/llama.cpp) — efficient local LLM inference
-- [Qwen3](https://github.com/QwenLM/Qwen3) — base model (Qwen3 4B Instruct)
-- [Unsloth](https://huggingface.co/unsloth) — quantized GGUF distributions
-- [PySide6 / Qt](https://doc.qt.io/qtforpython/) — Qt/QML desktop UI
+- [llama.cpp](https://github.com/ggerganov/llama.cpp) runs the model.
+- [Qwen3](https://github.com/QwenLM/Qwen3) is the default model (Qwen3 4B Instruct).
+- [Unsloth](https://huggingface.co/unsloth) publishes the quantized GGUF files.
+- [PySide6 / Qt](https://doc.qt.io/qtforpython/) draws the desktop window.
