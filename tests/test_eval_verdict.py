@@ -553,6 +553,8 @@ _QUIET: dict[str, object] = {
     "host": None,
 }
 _GIB = 1024**3
+_P1_SHA = "a1" * 20
+_PIPELINE = "b2" * 32
 
 
 @dataclasses.dataclass
@@ -562,6 +564,7 @@ class _File:
     header: dict[str, object]
     lines: list[dict[str, object]]
     calls: list[dict[str, object]]
+    stops: list[dict[str, object]] = dataclasses.field(default_factory=list)
     m9: list[dict[str, object]] = dataclasses.field(default_factory=list)
 
     def score(self, case: str, metric: str, value: object) -> None:
@@ -611,12 +614,43 @@ def _line(
     }
 
 
+def _stop(*reasons: str, machine: str = "clear") -> dict[str, object]:
+    """A Stop as a smoke or full run stores it; it failed when it has a reason."""
+    return {
+        "kind": "stop",
+        "case": "stop-prompt",
+        "seed": 0,
+        "document_tokens": 3100,
+        "prompt_polls": 40,
+        "polls_at_flag": 1,
+        "counting_stats": {"prompt_seconds": 2.0},
+        "measurement": {
+            "leg": "prompt",
+            "latency_s": 0.1,
+            "tokens_at_flag": 0,
+            "calls_after_flag": 0,
+            "after_degraded": False,
+            "after_parts_failed": 0,
+        },
+        "errors": [],
+        "m12c": {
+            "passed": not reasons,
+            "reasons": list(reasons),
+            "violations": len(reasons),
+            "bound_s": 0.25,
+            "machine": machine,
+        },
+    }
+
+
 def _file(label: str, lines: list[dict[str, object]], **header: object) -> _File:
     fields: dict[str, object] = {
         "kind": "header",
         "machine_id": "a machine",
         "backend": "cpu",
         "metric_version": 1,
+        "commit": _P1_SHA,
+        "gated_hash": _PIPELINE,
         "corpus_hash": "c" * 64,
         "seeds": [0],
         "cases": sorted({str(line["case"]) for line in lines}),
@@ -629,7 +663,7 @@ def _file(label: str, lines: list[dict[str, object]], **header: object) -> _File
         "peak_rss_bytes": 5 * _GIB + 1,
     }
     call: dict[str, object] = {"kind": "call", "content": "a clean answer"}
-    return _File({**fields, **header}, lines, [dict(call) for _ in lines])
+    return _File({**fields, **header}, lines, [dict(call) for _ in lines], [_stop()])
 
 
 def _full_file(label: str, n_ctx: int = 8192) -> _File:
@@ -734,7 +768,7 @@ class _Campaign:
         for name, file in self.files.items():
             path = folder / f"{name}.jsonl"
             with path.open("w", encoding="utf-8") as fh:
-                for record in (file.header, *file.calls, *file.lines, *file.m9):
+                for record in (file.header, *file.calls, *file.lines, *file.stops, *file.m9):
                     run.write_line(fh, record)
             results = run.read_results(path)
             stored[name] = verdict.RunEvidence(
@@ -742,6 +776,7 @@ class _Campaign:
                 results.calls,
                 results.case_runs,
                 run._case_scores(results.case_runs, results.m9),
+                results.stops,
             )
         evidence, records = verdict.evidence_from_runs(
             {"models": list(self.models.values()), "spurious": self.spurious},
@@ -994,6 +1029,56 @@ def test_e8_leg_sharing_no_case_is_void(campaign: _Campaign, tmp_path: Path) -> 
     """A leg with nothing to compare is no pass; catches an empty comparison read as clean."""
     campaign.files["new-legacy"].lines = [_line("other/detailed/auto")]
     with pytest.raises(verdict.VoidEvidenceError, match="shares too little"):
+        _ = campaign.read(tmp_path)
+
+
+@pytest.mark.parametrize("machine", ["clear", "contended", "unknown"])
+def test_e8_leg_with_a_failed_stop_fails(campaign: _Campaign, tmp_path: Path, machine: str) -> None:
+    """A Stop that broke a condition fails its leg, whatever else the machine was doing.
+
+    Catches a leg judged by its case runs alone, one good Stop covering a bad
+    one, and a busy machine read as an excuse.
+    """
+    campaign.files["new-legacy"].stops = [_stop("latency", machine=machine), _stop()]
+    assert campaign.read(tmp_path)[0]["new"].e8 == {"windows-legacy": False}
+    campaign.files["new-legacy"].stops = [_stop(machine=machine)]
+    assert campaign.read(tmp_path)[0]["new"].e8 == {"windows-legacy": True}
+
+
+def test_e8_leg_without_a_stop_is_void(campaign: _Campaign, tmp_path: Path) -> None:
+    """A leg that never stopped a request proves nothing about Stop; catches it read as clean."""
+    campaign.files["new-legacy"].stops = []
+    with pytest.raises(verdict.VoidEvidenceError, match="new windows-legacy: holds no Stop"):
+        _ = campaign.read(tmp_path)
+    campaign.files["new-legacy"].stops = [{"kind": "stop", "m12c": None}]
+    with pytest.raises(verdict.VoidEvidenceError, match="legacy Stop: passed is missing"):
+        _ = campaign.read(tmp_path)
+
+
+def test_failed_stop_of_a_full_run_decides_nothing(wide: _Campaign, tmp_path: Path) -> None:
+    """The comparison rules leave Stop out: a failed one is shown, and costs a model nothing."""
+    wide.files["new-full"].stops = [_stop("latency")]
+    models, records = wide.read(tmp_path)
+    assert records["new"].n_ctx_evidence.base_regressions == 0
+    worse = [row for row in models["new"].compare["inc"] if row.outcome == "regression"]
+    assert worse == []
+
+
+@pytest.mark.parametrize("name", ["new-full", "new-cpu4", "new-peak", "new-legacy"])
+def test_runs_of_another_pipeline_are_void(campaign: _Campaign, tmp_path: Path, name: str) -> None:
+    """Every file, a leg's included, must have measured the same summarizer code.
+
+    Another commit, or a later tree that scored the file again, is no reason: only
+    the hash says what ran. Catches a check that reads the full runs alone.
+    """
+    header = campaign.files[name].header
+    header |= {"commit": "c3" * 20, "scored_by": {"gated_hash": "d4" * 32}}
+    assert set(campaign.read(tmp_path)[0]) == {"inc", "new"}
+    header["gated_hash"] = "d4" * 32
+    with pytest.raises(verdict.VoidEvidenceError, match=f"{name}: gated_hash d4d4.* is not inc-"):
+        _ = campaign.read(tmp_path)
+    del header["gated_hash"]
+    with pytest.raises(verdict.VoidEvidenceError, match=f"{name}: its header has no gated_hash"):
         _ = campaign.read(tmp_path)
 
 

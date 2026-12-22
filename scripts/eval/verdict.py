@@ -32,7 +32,9 @@ read fails: an absent measurement never counts as a pass.
 
 `evidence_from_runs` builds what the rules read from stored results files and a
 hand-written manifest. A file that cannot carry its figure (a contended timing,
-the wrong library set, another corpus) raises instead of giving a number.
+the wrong library set, another corpus) raises instead of giving a number. So
+does one that measured another version of the summarizer: one verdict is about
+one pipeline.
 
 The manifest is one JSON object:
     p1_sha, ships_v, required_legs: read by the caller, for `decide` and the record.
@@ -54,9 +56,9 @@ The manifest is one JSON object:
                 automatic-language case three times.
             peak: the peak-memory run on the CPU library set, four threads.
             first_gpu: the first run after emptying the driver's cache; optional.
-            legs: leg name -> results (a smoke run's file) and checks_model
-                (whether the model check passed). A leg's name ends in its
-                library set: ``windows-legacy``.
+            legs: leg name -> results (a smoke run's file, its Stop included)
+                and checks_model (whether the model check passed). A leg's name
+                ends in its library set: ``windows-legacy``.
 """
 
 from __future__ import annotations
@@ -656,6 +658,7 @@ class RunEvidence:
     calls: Sequence[_Line]
     case_runs: Sequence[_Line]
     scores: Sequence[metrics.CaseScore]  # one per case and seed, repetitions left out
+    stops: Sequence[_Line]  # one per request stopped on purpose
 
 
 @dataclass(frozen=True)
@@ -948,10 +951,19 @@ def _compare_rows(
     return (*paired, *_aggregates(paired), *lost)
 
 
+def _stops_cleanly(where: str, stops: Sequence[_Line]) -> bool:
+    """Whether every Stop was prompt and clean; a busy machine excuses none."""
+    _require(f"{where}: holds no Stop", holds=bool(stops))
+    passed = [
+        _field(f"{where} Stop", _record(stop.get("m12c")) or {}, "passed", bool) for stop in stops
+    ]
+    return all(passed)
+
+
 def _leg_passes(
     where: str, leg: _Leg, scores: Sequence[metrics.CaseScore], full: Sequence[metrics.CaseScore]
 ) -> bool:
-    """Whether a leg failed no hard metric and scored like the graphics card did.
+    """Whether a leg failed no hard metric, stopped cleanly and scored like the graphics card did.
 
     The two ran on different backends, and maybe different machines, on
     purpose; only the case runs they share are compared.
@@ -960,7 +972,8 @@ def _leg_passes(
     corpus = [row.status for row in banded if row.scope == AGGREGATE]
     _require(f"{where}: shares too little with {_FULL} to compare", holds=bool(corpus))
     clean = not any(violations for score in scores for violations in score.hard.values())
-    return leg.checks_model and clean and all(status == "ok" for status in corpus)
+    stopped = _stops_cleanly(where, leg.run.stops)
+    return leg.checks_model and clean and stopped and all(status == "ok" for status in corpus)
 
 
 def _cold(run: RunEvidence) -> dict[str, list[metrics.M11Run]]:
@@ -1155,6 +1168,22 @@ def _resources(model: _Model, n_ctx: NctxEvidence, peak_mib: int) -> ResourceRec
     )
 
 
+def _one_pipeline(runs: Mapping[str, RunEvidence]) -> None:
+    """Refuse files that measured different summarizer code.
+
+    A different commit alone is no reason: the hash covers every source a result
+    depends on. A file scored again keeps the hash of the run that made it.
+    """
+    hashes = {name: run.header.get("gated_hash") for name, run in runs.items()}
+    first = next(iter(hashes))
+    for name, measured in hashes.items():
+        _require(f"{name}: its header has no gated_hash", holds=isinstance(measured, str))
+        _require(
+            f"{name}: gated_hash {measured} is not {first}'s {hashes[first]}",
+            holds=measured == hashes[first],
+        )
+
+
 def _check_conditions(
     models: Sequence[_Model], m9_gating: Mapping[str, str], compare_fields: Collection[str]
 ) -> None:
@@ -1225,7 +1254,7 @@ def evidence_from_runs(
 
     Args:
         manifest: The parsed manifest; its keys are in this module's docstring.
-        runs: Each results file, by the name the manifest gives it.
+        runs: The results files the manifest names and no other, by those names.
         m9_gating: Each language where faithfulness gates, and its judge's
             sha256; empty when it gates nowhere.
         compare_fields: The header fields two runs must share to be compared.
@@ -1236,6 +1265,7 @@ def evidence_from_runs(
     """
     models = [_model(entry, runs) for entry in _objects("the manifest", manifest, "models")]
     _require("the manifest lists no model", holds=bool(models))
+    _one_pipeline(runs)
     _check_conditions(models, m9_gating, compare_fields)
     spurious = _spurious(manifest)
     full = {
