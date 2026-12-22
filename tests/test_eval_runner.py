@@ -620,10 +620,14 @@ def _stopped(_messages: Sequence[Mapping[str, str]], _kwargs: Mapping[str, objec
 
 
 class _EvalLLM:
-    """A model stand-in: records ``reset`` / ``set_seed`` and every completion in ``events``."""
+    """A model stand-in: records ``reset`` and every completion in ``events``.
+
+    It has no ``set_seed``: a request carries its seed on each completion, so a
+    runner that seeds the model itself fails here.
+    """
 
     def __init__(self, respond: _Respond | None = None) -> None:
-        self.events: list[tuple[str] | tuple[str, int]] = []
+        self.events: list[tuple[str]] = []
         self.completions: int = 0
         self.respond: _Respond = respond or _default_respond
         self.finish: _Respond = _stopped  # each completion's finish_reason
@@ -634,9 +638,6 @@ class _EvalLLM:
 
     def reset(self) -> None:
         self.events.append(("reset",))
-
-    def set_seed(self, seed: int) -> None:
-        self.events.append(("set_seed", seed))
 
     def create_chat_completion(
         self, *, messages: Sequence[Mapping[str, str]], stream: bool = False, **kwargs: object
@@ -692,7 +693,8 @@ def test_case_loop_captures_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every completion of every case run is kept in full, before any clean-up.
 
     Catches capturing the post-processed return of ``_complete``, or only the
-    final call.
+    final call, and a runner that resets the model beside the request's own
+    seed-0 reset.
     """
 
     def refuse(*_args: object, **_kwargs: object) -> NoReturn:
@@ -719,11 +721,10 @@ def test_case_loop_captures_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
     targets = {spec.case.id: metrics.Target("en", None) for spec in specs}
     runs = run.run_cases(summarizer, specs, texts, targets)
 
-    # A case starts at the runner's reset, the one followed by its seed; the
-    # summarizer's own seed-0 reset comes after it.
-    segments: list[list[tuple[str] | tuple[str, int]]] = []
-    for event, after in zip(fake.events, [*fake.events[1:], None], strict=True):
-        if event == ("reset",) and after is not None and after[0] == "set_seed":
+    # The request's own seed-0 reset, right before its first call, is a case's only one.
+    segments: list[list[tuple[str]]] = []
+    for event in fake.events:
+        if event == ("reset",):
             segments.append([])
         segments[-1].append(event)
     assert len(segments) == len(specs)
@@ -736,8 +737,7 @@ def test_case_loop_captures_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
             made,
             case_run.parts,
         )
-        assert segment[:3] == [("reset",), ("set_seed", 0), ("reset",)]
-        assert segment.count(("reset",)) == 2
+        assert segment[:2] == [("reset",), ("call",)]
         assert len(case_run.calls) == made
         assert case_run.error is None
         assert case_run.repetition == 0
@@ -1006,10 +1006,11 @@ def test_harness_constructs_no_summarizer_directly() -> None:
 
 
 def test_case_runs_sample_at_their_own_seed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every completion of a case run carries the run's seed; only seed 0 resets in the request.
+    """Every completion of a case run carries the run's seed; only a seed-0 run starts cold.
 
     Catches: the runner calling the summarizer without the run's seed, so every
-    ``--seeds`` run samples at seed 0.
+    ``--seeds`` run samples at seed 0; and a runner that resets before a later
+    seed, which then measures a cold rerun no user gets.
     """
     monkeypatch.setattr(run, "snapshot_now", _empty_snapshot)
     fake = _EvalLLM()
@@ -1021,8 +1022,8 @@ def test_case_runs_sample_at_their_own_seed(monkeypatch: pytest.MonkeyPatch) -> 
     _LOG.info("seeds sent per run: %s; events: %s", seeds, fake.events)
     assert seeds == [{0}, {2}]
     assert all(len(case_run.calls) > 1 for case_run in runs)
-    # The runner resets before each case; the request adds one more at seed 0 only.
-    assert fake.events.count(("reset",)) == 3
+    calls = [[("call",)] * len(case_run.calls) for case_run in runs]
+    assert fake.events == [("reset",), *calls[0], *calls[1]]
 
 
 _EN_UNITS = (
@@ -1203,7 +1204,7 @@ def test_cli_smoke_tier_writes_a_complete_results_file(
 ) -> None:
     eval_dir = _corpus(tmp_path / "eval", _SMOKE_DOCS)
     argv = ["--eval-dir", str(eval_dir), "--tier", "smoke", "--model", str(_gguf(tmp_path))]
-    code = run.main([*argv, "--n-ctx", "4096"])
+    code = run.main([*argv, "--n-ctx", "4096", "--seeds", "0"])
     out = capsys.readouterr().out
     _LOG.info("%s", out)
     assert code == 0
@@ -1290,7 +1291,7 @@ def test_cli_case_and_doc_restrict_the_run(
     ) -> list[dict[str, object]]:
         eval_dir = _corpus(tmp_path / name, ids)
         argv = ["--eval-dir", str(eval_dir), "--model", str(model), "--tier", tier, *extra]
-        assert run.main([*argv, "--n-ctx", "4096"]) == 0
+        assert run.main([*argv, "--n-ctx", "4096", "--seeds", "0"]) == 0
         _ = capsys.readouterr()
         lines = _results(eval_dir)
         _LOG.info("%s: %s", extra, [line["case"] for line in _case_runs(lines)])
@@ -1362,7 +1363,7 @@ def test_repeat_scopes_to_cold_auto_runs(
 
     eval_dir = _corpus(tmp_path / "eval", _SMOKE_DOCS)
     argv = ["--eval-dir", str(eval_dir), "--model", str(_gguf(tmp_path)), "--tier", "smoke"]
-    assert run.main([*argv, "--n-ctx", "4096", "--repeat", "3"]) == 0
+    assert run.main([*argv, "--n-ctx", "4096", "--seeds", "0", "--repeat", "3"]) == 0
     out = capsys.readouterr().out
     lines = _results(eval_dir)
     _LOG.info("case_run lines: %s", len(_case_runs(lines)))
@@ -1382,7 +1383,7 @@ def _one_case_file(
     """One smoke case run into its own eval dir; the results file and its case runs."""
     eval_dir = _corpus(tmp_path / name, ("en-lit-s",))
     argv = ["--eval-dir", str(eval_dir), "--model", str(_gguf(tmp_path)), "--tier", "smoke"]
-    code = run.main([*argv, "--case", _M11_CASE, *flags])
+    code = run.main([*argv, "--case", _M11_CASE, "--seeds", "0", *flags])
     out = capsys.readouterr().out
     _LOG.info("%s %s -> %s\n%s", name, flags, code, out)
     assert code == 0
@@ -1441,6 +1442,29 @@ def test_m11_reads_cold_repetitions_and_samples_vram(
     assert used == [(300, 300), (200, 200)]
     # Before the plan, after the load, after every completion, at each case run's end.
     assert len(reads) == 2 + fake.completions + len(gpu)
+
+
+@pytest.mark.parametrize(
+    ("tier", "doc", "seeds"),
+    [("smoke", "en-lit-s", [0, 1]), ("lang", "fr-lit-s", [0]), ("full", "en-lit-s", [0, 1, 2])],
+)
+@pytest.mark.usefixtures("eval_llm")
+def test_cli_without_seeds_runs_the_tiers_own(
+    tmp_path: Path, tier: str, doc: str, seeds: list[int]
+) -> None:
+    """A tier run without ``--seeds`` takes its tier's seeds, and the header stores them.
+
+    Catches: one default for every tier, and a header that stores the option as
+    given, which ``--compare`` would then match against any other default run.
+    """
+    eval_dir = _corpus(tmp_path / "eval", (doc,))
+    argv = ["--eval-dir", str(eval_dir), "--model", str(_gguf(tmp_path)), "--tier", tier]
+    assert run.main([*argv, "--case", f"{doc}/brief/auto", "--n-ctx", "4096"]) == 0
+    lines = _results(eval_dir)
+    ran = [line["seed"] for line in _case_runs(lines)]
+    _LOG.info("%s: header seeds %s, case runs at %s", tier, lines[0]["seeds"], ran)
+    assert lines[0]["seeds"] == seeds
+    assert ran == seeds
 
 
 @pytest.mark.usefixtures("eval_llm")
@@ -1583,7 +1607,8 @@ def test_tier_full_prints_truncation_per_step(
     eval_llm.finish = _cut_first_map()
     eval_dir = _corpus(tmp_path / "eval", ("zh-lit-m",))
     argv = ["--eval-dir", str(eval_dir), "--model", str(_gguf(tmp_path)), "--tier", "full"]
-    assert run.main([*argv, "--case", "zh-lit-m/detailed/auto", "--n-ctx", "4096"]) == 0
+    selection = ["--case", "zh-lit-m/detailed/auto", "--seeds", "0"]
+    assert run.main([*argv, *selection, "--n-ctx", "4096"]) == 0
     out = capsys.readouterr().out
     _LOG.info("%s", out)
     [source] = (eval_dir / "results").iterdir()
@@ -1649,7 +1674,8 @@ def test_pipeline_record_prints_part_indices(
     text = "".join(_PART_SENTENCE.format(i) for i in range(_PART_WEEKS))
     _ = _write_manifest(eval_dir, [_manifest_entry(eval_dir, "en-tech-m", text)])
     argv = ["--eval-dir", str(eval_dir), "--model", str(_gguf(tmp_path)), "--tier", "full"]
-    assert run.main([*argv, "--case", "en-tech-m/detailed/auto", "--n-ctx", "4096"]) == 0
+    selection = ["--case", "en-tech-m/detailed/auto", "--seeds", "0"]
+    assert run.main([*argv, *selection, "--n-ctx", "4096"]) == 0
     out = capsys.readouterr().out
     _LOG.info("%s", out)
     [source] = (eval_dir / "results").iterdir()
@@ -1708,9 +1734,9 @@ def test_read_results_refuses_a_line_that_is_not_an_object(tmp_path: Path) -> No
 
 
 def _source(eval_dir: Path, model: Path, *extra: str) -> Path:
-    """Run the smoke tier at ``--n-ctx 4096`` and return its results file."""
+    """Run the smoke tier at seed 0 and ``--n-ctx 4096`` and return its results file."""
     argv = ["--eval-dir", str(eval_dir), "--model", str(model), "--tier", "smoke"]
-    assert run.main([*argv, "--n-ctx", "4096", *extra]) == 0
+    assert run.main([*argv, "--n-ctx", "4096", "--seeds", "0", *extra]) == 0
     files = sorted((eval_dir / "results").glob("*.jsonl"))
     assert len(files) == 1, files
     return files[0]

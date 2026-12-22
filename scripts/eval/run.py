@@ -79,13 +79,6 @@ if TYPE_CHECKING:
     # A step builder the budget check drives on its shell, with one request.
     _BudgetStep = Callable[[Summarizer, _Request], object]
 
-    class SeededModel(ChatModel, Protocol):
-        """A loaded ``llama_cpp.Llama``: the chat calls, its context reset and its sampler seed."""
-
-        def set_seed(self, seed: int) -> None:
-            """Seed the sampler."""
-            ...
-
     class MappedFile(Protocol):
         """One of a process's mapped files, as ``psutil`` reports it."""
 
@@ -905,9 +898,9 @@ class CapturingLlama(_ChatModel):
     same context pointer and counters.
     """
 
-    def __init__(self, real: SeededModel, snapshot: Callable[[], object]) -> None:
+    def __init__(self, real: ChatModel, snapshot: Callable[[], object]) -> None:
         """Wrap ``real``; ``snapshot`` reads its perf counters, or ``None`` without them."""
-        self._real: SeededModel = real
+        self._real: ChatModel = real
         self._snapshot: Callable[[], object] = snapshot
         self.calls: list[CallRecord] = []
         self.tokenized: dict[str, int] = {}
@@ -997,10 +990,6 @@ class CapturingLlama(_ChatModel):
         """Clear the model's context state."""
         self._real.reset()
 
-    def set_seed(self, seed: int) -> None:
-        """Seed the model's sampler."""
-        self._real.set_seed(seed)
-
 
 def capture_calls(summarizer: Summarizer) -> CapturingLlama:
     """Wrap the summarizer's model in a ``CapturingLlama``, once."""
@@ -1010,8 +999,7 @@ def capture_calls(summarizer: Summarizer) -> CapturingLlama:
     if llm is None:
         msg = "the summarizer is closed"
         raise RuntimeError(msg)
-    # build_summarizer loads a llama_cpp.Llama, which has reset and set_seed.
-    capture = CapturingLlama(cast("SeededModel", llm), summarizer.perf_snapshot)
+    capture = CapturingLlama(llm, summarizer.perf_snapshot)
     summarizer.llm = capture
     return capture
 
@@ -1643,8 +1631,6 @@ def _run_one(
     capture.calls = []
     capture.tokenized = {}
     capture.steps = []
-    capture.reset()
-    capture.set_seed(spec.seed)
     observed: list[tuple[int, int]] = []
     # An instance attribute shadows the method for this run; the del below drops it.
     vars(summarizer)["_cut"] = _counting_parts(summarizer, observed)
@@ -1786,7 +1772,9 @@ def run_cases(
 # The tier CLI and the results file
 # --------------------------------------------------------------------------- #
 
-RUNNABLE_TIERS = ("smoke", "lang", "full")
+# Each runnable tier's seeds without --seeds: every seed past 0 is one Regenerate.
+TIER_SEEDS: dict[str, tuple[int, ...]] = {"smoke": (0, 1), "lang": (0,), "full": (0, 1, 2)}
+RUNNABLE_TIERS = tuple(TIER_SEEDS)
 REPEAT_SCOPE = "seed-0 auto runs"
 HEADER_FIELDS: tuple[str, ...] = (
     "kind",
@@ -1863,7 +1851,7 @@ class EvalArgs(argparse.Namespace):
     threads: int | None = None
     n_gpu_layers: int | None = None
     n_ctx: int | None = None
-    seeds: tuple[int, ...] = (0,)
+    seeds: tuple[int, ...] | None = None
     repeat: int = 1
     detect: str | None = None
     native_root: Path | None = None
@@ -1945,7 +1933,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="layers to offload, 0 for the CPU (default: the app's plan)",
     )
     _ = parser.add_argument("--n-ctx", type=int, help="context window (default: the app's)")
-    _ = parser.add_argument("--seeds", type=_seed_list, default=(0,), help="comma-separated")
+    _ = parser.add_argument(
+        "--seeds",
+        type=_seed_list,
+        help="comma-separated (default: 0,1 for smoke, 0,1,2 for full, 0 for lang)",
+    )
     _ = parser.add_argument(
         "--repeat", type=_at_least_one, default=1, help="repeat each seed-0 auto run N times"
     )
@@ -2506,7 +2498,8 @@ def _run_tier(args: EvalArgs) -> int:
     if not args.model.is_file():
         msg = f"model not found: {args.model}"
         raise _RefusedError(msg)
-    expanded = expand_runs(_select_cases(args, args.tier), args.seeds, args.repeat)
+    seeds = args.seeds or TIER_SEEDS[args.tier]
+    expanded = expand_runs(_select_cases(args, args.tier), seeds, args.repeat)
     runs = [replace(spec, detect=args.detect) for spec in expanded]
     if not runs:
         msg = f"tier {args.tier}: zero case runs planned"
@@ -2573,7 +2566,7 @@ def _run_tier(args: EvalArgs) -> int:
         "n_ctx": main_ctx[0] if main_ctx else None,
         "builds": [build_entry(model, split=split) for model, split in builds],
         "split_n_ctx": cases.SPLIT_N_CTX if any(s.case.split for s in runs) else None,
-        "seeds": list(args.seeds),
+        "seeds": list(seeds),
         "repeat": args.repeat,
         "repeat_scope": REPEAT_SCOPE,
         "tier": args.tier,
