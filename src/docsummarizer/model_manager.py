@@ -267,7 +267,7 @@ class ModelRecord:
         path: Where the file is (or would be).
         present: Whether the file exists.
         size_bytes: The catalog size; for a local file its size on disk (0 when absent).
-        name: The display name.
+        name: The display name; a local file's is whatever its author wrote, cut to one line.
         license: The catalog license, else the header's, else ``None``.
         facts: The header facts; ``None`` when absent or refused.
         render: The chat-template check's verdict; ``None`` until checked.
@@ -284,6 +284,19 @@ class ModelRecord:
     facts: GgufFacts | None
     render: Literal["ok", "merge_system"] | None
     refusal: str | None
+
+
+# What a one-line name cannot hold: every space, line break and control character,
+# and the bidirectional overrides and isolates, which reorder the text around them.
+_NAME_BREAKS = re.compile(r"[\s\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+")
+# Longer than any published model's name; a header can hold megabytes.
+_NAME_MAX = 80
+
+
+def _display_name(text: str) -> str:
+    """``text`` as one short line; empty when it holds nothing to show."""
+    name = _NAME_BREAKS.sub(" ", text).strip()
+    return name if len(name) <= _NAME_MAX else name[: _NAME_MAX - 1].rstrip() + "…"
 
 
 def build_model_record(path: Path, config: ModelConfig | None) -> ModelRecord:
@@ -318,13 +331,14 @@ def build_model_record(path: Path, config: ModelConfig | None) -> ModelRecord:
             render=None,
             refusal=refusal,
         )
+    named = "" if facts is None else facts.name or ""
     return ModelRecord(
         key=str(path.absolute()),
         config=None,
         path=path,
         present=present,
         size_bytes=path.stat().st_size if present else 0,
-        name=(facts.name if facts is not None else None) or path.stem,
+        name=_display_name(named) or _display_name(path.stem),
         license=facts.license if facts is not None else None,
         facts=facts,
         render=None,

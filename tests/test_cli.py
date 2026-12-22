@@ -321,7 +321,7 @@ def test_list_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 # What a crafted model file or path can carry to steer a terminal or forge a
 # cell: an escape sequence, a tab, a line break, a right-to-left override.
 _HOSTILE = "\x1b[31mred\tcell\nrow"
-_HOSTILE_LICENSE = "MIT\u202edesrever"
+_HOSTILE_LICENSE = "MIT\u202edesrever\t\n\x1b[1m"
 _RAW_CONTROLS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 _LIST_COLUMNS = 7
 
@@ -329,11 +329,12 @@ _LIST_COLUMNS = 7
 def test_printed_names_cannot_steer_the_terminal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A model header or path holding control characters prints as visible escapes.
+    """A model header or path holding control characters prints without a raw one.
 
-    Catches any printed field left raw: a header name's line break splits its
-    row, its tab adds a column, and its escape byte or override reaches the
-    terminal.
+    A header's name arrives with each run of them as one space; its licence and
+    the path show them as escapes. Catches any printed field left raw: a line
+    break splits its row, a tab adds a column, and an escape byte or override
+    reaches the terminal.
     """
     models = tmp_path / "models"
     models.mkdir()
@@ -352,8 +353,8 @@ def test_printed_names_cannot_steer_the_terminal(
     assert listed.code == EXIT_OK
     assert [len(row) for row in rows] == [_LIST_COLUMNS] * len(rows)
     assert len(crafted) == 1
-    assert crafted[0][1:2] == ["\\x1b[31mred\\tcell\\nrow"]
-    assert crafted[0][3:4] == ["MIT\\u202edesrever"]
+    assert crafted[0][1:2] == ["[31mred cell row"]
+    assert crafted[0][3:4] == ["MIT\\u202edesrever\\t\\n\\x1b[1m"]
     assert len(refused.stderr.splitlines()) == 1
     # Never splitlines(): it splits on the very controls searched for.
     for text in (listed.stdout, listed.stderr, refused.stderr):

@@ -182,6 +182,7 @@ Item {
                                 objectName: "firstRunModel"
                                 Layout.fillWidth: true
                                 text: screen.info.name
+                                textFormat: Text.PlainText
                                 color: Theme.inkSoft
                                 font.family: Theme.serif
                                 font.pixelSize: 19
@@ -269,6 +270,7 @@ Item {
                     Layout.fillWidth: true
                     visible: screen.phase === "failed" && screen.info.error !== ""
                     text: screen.info.error
+                    textFormat: Text.PlainText
                     color: Theme.statusError
                     font.family: Theme.body
                     font.pixelSize: 13

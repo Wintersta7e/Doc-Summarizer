@@ -192,6 +192,7 @@ Item {
                     Text {
                         Layout.fillWidth: true
                         text: screen.bridge.modelName !== "" ? screen.bridge.modelName : "No model selected"
+                        textFormat: Text.PlainText
                         color: Theme.ink
                         font.family: Theme.serif
                         font.pixelSize: 22
@@ -200,6 +201,7 @@ Item {
                     Text {
                         Layout.fillWidth: true
                         text: screen.bridge.modelQuant + " · " + screen.bridge.modelSizeGb.toFixed(1) + " GB · CTX " + screen.bridge.contextSize
+                        textFormat: Text.PlainText
                         color: Theme.text
                         font.family: Theme.mono
                         font.pixelSize: 11
@@ -210,6 +212,7 @@ Item {
                         objectName: "configModelStatus"
                         Layout.fillWidth: true
                         text: screen.modelStatus()
+                        textFormat: Text.PlainText
                         color: screen.modelStatusColor()
                         font.family: Theme.mono
                         font.pixelSize: 10
@@ -558,6 +561,7 @@ Item {
                         Text {
                             Layout.fillWidth: true
                             text: screen.bridge.modelQuant + " · CTX " + screen.bridge.contextSize + " · GPU LAYERS " + performance.compute.layersOnGpu + "/" + performance.compute.layersTotal + " · " + performance.compute.threads + " THREADS"
+                            textFormat: Text.PlainText
                             color: Theme.text
                             font.family: Theme.mono
                             font.pixelSize: 11

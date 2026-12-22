@@ -15,7 +15,8 @@ import logging
 import re
 from dataclasses import fields
 from pathlib import Path
-from typing import TYPE_CHECKING
+
+import pytest
 
 from docsummarizer.model_files import resolve_models_dir
 from docsummarizer.model_manager import (
@@ -26,9 +27,6 @@ from docsummarizer.model_manager import (
     build_model_record,
 )
 from tests.gguf_writer import install_model, write_model_gguf
-
-if TYPE_CHECKING:
-    import pytest
 
 _LOG = logging.getLogger(__name__)
 
@@ -140,3 +138,34 @@ def test_build_model_record(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     assert damaged.facts is None
     assert damaged.refusal == "incomplete"
     assert damaged.name == "cut"
+
+
+@pytest.mark.parametrize(
+    ("header", "shown"),
+    [
+        ("Two\r\n\n Lines\tand\x00a\x1b[1mcolour\x7f", "Two Lines and a [1mcolour"),
+        ("one\u2028two\u2029three\u0085four", "one two three four"),
+        ("left\u202etfel\u2066 end", "left tfel end"),
+        ("\n\t\x00\u202e ", "plain-file"),
+        ("", "plain-file"),
+        ("n" * 80, "n" * 80),
+        ("n" * 81, "n" * 79 + "…"),
+    ],
+    ids=["controls", "separators", "overrides", "blank", "empty", "longest", "too-long"],
+)
+def test_local_model_name_is_one_short_line(tmp_path: Path, header: str, shown: str) -> None:
+    """A local file's header names it in one short line, or its file name does.
+
+    Mutation caught: the header's name used as it stands, or a name of nothing but
+    control characters shown as an empty one.
+    """
+    record = build_model_record(write_model_gguf(tmp_path / "plain-file.gguf", name=header), None)
+    assert record.name == shown
+
+
+def test_long_file_name_is_capped_as_a_model_name(tmp_path: Path) -> None:
+    """The fallback obeys the same cap; the key keeps the whole path."""
+    path = write_model_gguf(tmp_path / f"{'f' * 120}.gguf")
+    record = build_model_record(path, None)
+    assert record.name == "f" * 79 + "…"
+    assert record.key == str(path)

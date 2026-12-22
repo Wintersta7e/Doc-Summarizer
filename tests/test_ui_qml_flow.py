@@ -7,6 +7,7 @@ nothing here instantiates a QML file on its own.
 
 from __future__ import annotations
 
+import dataclasses
 import http.server
 import logging
 import threading
@@ -31,7 +32,12 @@ from PySide6.QtQuick import QQuickItem, QQuickWindow
 from typing_extensions import override
 
 from docsummarizer import hardware, native
-from docsummarizer.model_manager import StructuredSummary, SummaryPoint
+from docsummarizer.acquisition import idle_download_info
+from docsummarizer.model_manager import (
+    StructuredSummary,
+    SummaryPoint,
+    build_model_record,
+)
 from docsummarizer.ui.app import LocalOnlyNetworkAccessManagerFactory, create_engine
 from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
 
@@ -56,6 +62,16 @@ _EXPECTED_FORMAT = {
     "OUTDIRMARK": _PLAIN,
     "TOASTMARK": _PLAIN,
     "DOCMARK": _RICH,  # escaped before it is rendered
+    "MODELMARK": _PLAIN,
+    "QUANTMARK": _PLAIN,
+    "ERRORMARK": _PLAIN,
+}
+
+# How many texts show each fact about the active model.
+_MODEL_TEXTS = {
+    "MODELMARK": 4,  # top bar, Config, model strip, first-run panel
+    "QUANTMARK": 2,  # Config: the model line and the Advanced line
+    "ERRORMARK": 3,  # Config, model strip, first-run panel
 }
 
 
@@ -123,10 +139,11 @@ def _payload(port: int, tag: str) -> str:
 def _render_everything(
     bridge: ConsoleBridge, window: QQuickWindow, port: int, after_each: Callable[[], None]
 ) -> None:
-    """Show a payload in every renderer of model output, document text and file names.
+    """Show a payload in every renderer of model output, document text and names.
 
     Covers the Summary, Extract and Batch screens and the toast through today's
-    production paths, calling ``after_each`` once each view has laid out and painted.
+    production paths, then every text that names the active model, calling
+    ``after_each`` once each view has laid out and painted.
     """
 
     def settle() -> None:
@@ -184,13 +201,27 @@ def _render_everything(
     _ = window.setProperty("activeScreen", "batch")
     bridge.toast.emit(_payload(port, "TOASTMARK"))
     settle()
+    # A label comes from a file name, so its image tag can hold no slash.
+    bridge._active = dataclasses.replace(
+        build_model_record(Path("local.gguf"), None),
+        name=_payload(port, "MODELMARK"),
+        path=Path("local-Q4 QUANTMARK <img src=x>.gguf"),
+    )
+    bridge._publish_active()
+    info = idle_download_info(
+        state="failed", model_id="", name=_payload(port, "MODELMARK"), bytes_total=1.0
+    )
+    info["error"] = _payload(port, "ERRORMARK")
+    bridge._set_download_info(info)
+    _ = window.setProperty("activeScreen", "config")
+    settle()
 
 
 def test_rendered_text_fetches_nothing(
     console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
     loopback: tuple[int, list[str]],
 ) -> None:
-    """Rendering model output, document text and file names opens no socket.
+    """Rendering model output, document text, file and model names opens no socket.
 
     The text renderers no longer issue any request, so an ``Image`` with a remote
     source, created in the same engine, keeps the guard under test.
@@ -267,13 +298,13 @@ def test_content_text_formats_are_explicit(
     console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
     loopback: tuple[int, list[str]],
 ) -> None:
-    """Model output renders as Markdown, file names as plain text, document text as rich text.
+    """Model output renders as Markdown, names and errors as plain text, documents as rich text.
 
     Document text is escaped first; none of the renderers is left on ``AutoText``.
 
     Mutation caught: deleting ``textFormat`` from the lead, a point, a section point,
-    a file-name line, a Batch row, the Batch output line or the toast - that
-    ``Text`` reads ``AutoText``.
+    a file-name line, a Batch row, the Batch output line, the toast or any text
+    showing the active model's name, label or error - that ``Text`` reads ``AutoText``.
     """
     _engine, bridge, window = console
     port, _hits = loopback
@@ -297,6 +328,7 @@ def test_content_text_formats_are_explicit(
     _render_everything(bridge, window, port, check)
     _LOG.info("renderers checked per payload: %s", seen)
     assert all(seen.values()), f"a payload reached no renderer: {seen}"
+    assert {tag: seen[tag] for tag in _MODEL_TEXTS} == _MODEL_TEXTS
     assert wrong == []
 
 

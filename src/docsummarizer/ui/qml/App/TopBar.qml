@@ -108,6 +108,7 @@ Rectangle {
             Layout.alignment: Qt.AlignVCenter
             Text {
                 text: bar.bridge.modelName.toUpperCase()
+                textFormat: Text.PlainText
                 color: Theme.faint
                 font.family: Theme.mono
                 font.pixelSize: 10

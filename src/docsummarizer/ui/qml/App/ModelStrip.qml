@@ -73,6 +73,7 @@ Rectangle {
                 objectName: "modelStripState"
                 Layout.fillWidth: true
                 text: strip.stateLine()
+                textFormat: Text.PlainText
                 color: strip.phase === "damaged" || strip.phase === "failed" ? Theme.statusError : Theme.label
                 font.family: Theme.mono
                 font.pixelSize: 11
@@ -94,6 +95,7 @@ Rectangle {
                 Layout.fillWidth: true
                 visible: strip.phase === "failed" && strip.info.error !== ""
                 text: strip.info.error
+                textFormat: Text.PlainText
                 color: Theme.statusError
                 font.family: Theme.body
                 font.pixelSize: 13
