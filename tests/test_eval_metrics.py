@@ -300,6 +300,103 @@ def test_m12b_case_pairs_are_consecutive() -> None:
     assert apart == backwards == []
 
 
+_PROMPT_STOP = metrics.StopMeasurement(
+    leg="prompt",
+    fired=True,
+    cancelled=True,
+    has_cancelled_result=True,
+    latency_s=0.1,
+    tokens_at_flag=0,
+    calls_after_flag=0,
+    after_degraded=False,
+    after_parts_failed=0,
+)
+_GENERATION_STOP = dataclasses.replace(_PROMPT_STOP, leg="generation", tokens_at_flag=1)
+_AT_BOUND = metrics.STOP_MODEL_SIDE_BOUND_S
+_STOPS: dict[str, tuple[metrics.StopMeasurement, tuple[str, ...]]] = {
+    "prompt": (_PROMPT_STOP, ()),
+    "generation": (_GENERATION_STOP, ()),
+    "flag never set": (dataclasses.replace(_PROMPT_STOP, fired=False), ("flag-not-set",)),
+    "ran to its end": (dataclasses.replace(_PROMPT_STOP, cancelled=False), ("not-cancelled",)),
+    "cancelled without a result": (
+        dataclasses.replace(_PROMPT_STOP, has_cancelled_result=False),
+        ("no-cancelled-result",),
+    ),
+    "at the bound": (dataclasses.replace(_PROMPT_STOP, latency_s=_AT_BOUND), ()),
+    "over the bound": (
+        dataclasses.replace(_PROMPT_STOP, latency_s=_AT_BOUND + 0.001),
+        ("latency",),
+    ),
+    "never timed": (dataclasses.replace(_PROMPT_STOP, latency_s=None), ("latency",)),
+    "another call": (dataclasses.replace(_PROMPT_STOP, calls_after_flag=1), ("call-after-flag",)),
+    "prompt leg after a token": (
+        dataclasses.replace(_PROMPT_STOP, tokens_at_flag=1),
+        ("tokens-at-flag",),
+    ),
+    "generation leg before a token": (
+        dataclasses.replace(_GENERATION_STOP, tokens_at_flag=0),
+        ("tokens-at-flag",),
+    ),
+    "next run degraded": (
+        dataclasses.replace(_PROMPT_STOP, after_degraded=True),
+        ("after-run-degraded",),
+    ),
+    "next run never finished": (
+        dataclasses.replace(_PROMPT_STOP, after_degraded=None, after_parts_failed=None),
+        ("after-run-failed",),
+    ),
+    "next run lost a part": (
+        dataclasses.replace(_PROMPT_STOP, after_parts_failed=1),
+        ("after-run-failed",),
+    ),
+    "nothing happened": (
+        metrics.StopMeasurement(
+            leg="generation",
+            fired=False,
+            cancelled=False,
+            has_cancelled_result=False,
+            latency_s=None,
+            tokens_at_flag=0,
+            calls_after_flag=1,
+            after_degraded=None,
+            after_parts_failed=None,
+        ),
+        (
+            "flag-not-set",
+            "not-cancelled",
+            "no-cancelled-result",
+            "latency",
+            "call-after-flag",
+            "tokens-at-flag",
+            "after-run-failed",
+        ),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", _STOPS)
+def test_m12c_verdict_fails_each_condition(name: str) -> None:
+    """A Stop passes only when every condition holds, and each broken one is named.
+
+    Catches: ``<`` for ``<=`` at the bound, the prompt leg's no-token rule read
+    on the generation leg, a cancelled run's missing result never checked, and
+    only the first broken condition reported.
+    """
+    measured, reasons = _STOPS[name]
+    got = metrics.m12c_verdict(measured)
+    _LOG.info("%s of %s cases: %s", name, len(_STOPS), got)
+    assert got == (not reasons, reasons)
+
+
+def test_m12c_verdict_takes_another_bound() -> None:
+    """A caller's own bound replaces the default. Catches the parameter ignored."""
+    slow = dataclasses.replace(_PROMPT_STOP, latency_s=2 * _AT_BOUND)
+    default, wide = metrics.m12c_verdict(slow), metrics.m12c_verdict(slow, bound_s=2 * _AT_BOUND)
+    _LOG.info("default bound: %s; twice as wide: %s", default, wide)
+    assert default == (False, ("latency",))
+    assert wide == (True, ())
+
+
 def test_m2_fails_on_an_off_target_map_call() -> None:
     """Language is scored on every completion, not only the returned result.
 

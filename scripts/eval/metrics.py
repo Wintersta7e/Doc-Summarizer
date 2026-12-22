@@ -5,8 +5,8 @@ M1 output presence, M2 language compliance (per call and on the result), M3a
 conversational framing, M3b task-echo titles, M4 truncation, M5 JSON-call
 success, M6 degradation, M7 citation hit rate, M8 coverage across parts, M9
 faithfulness from a judge's verdicts, M10 length against target, M11 speed and
-resources, M12a reproducibility and M12b Regenerate difference, plus the verdict
-between two runs and the speed rule between their cold repetitions. Every
+resources, M12a reproducibility, M12b Regenerate difference and M12c Stop, plus the
+verdict between two runs and the speed rule between their cold repetitions. Every
 metric keeps what it counted, so a report can print numerator, denominator and each
 failing unit.
 """
@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from fractions import Fraction
 from itertools import pairwise
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from docsummarizer import model_manager, provenance
 
@@ -704,6 +704,48 @@ def m12b_case_pairs(
         for (before, shown), (seed, text) in pairwise(texts)
         if seed == before + 1
     ]
+
+
+# From Stop's flag to the entry point's return: the model side alone, without the UI's share.
+STOP_MODEL_SIDE_BOUND_S = 0.25
+
+
+@dataclass(frozen=True)
+class StopMeasurement:
+    """One Stop of a running request, and the same request run again after it."""
+
+    leg: Literal["prompt", "generation"]  # what the model was doing when the flag was set
+    fired: bool
+    cancelled: bool  # the entry point raised the cancel error
+    has_cancelled_result: bool  # and the error carried the cancelled run's record
+    latency_s: float | None
+    tokens_at_flag: int
+    calls_after_flag: int
+    after_degraded: bool | None  # ``None`` when the run after it never finished
+    after_parts_failed: int | None
+
+
+def m12c_verdict(
+    m: StopMeasurement, *, bound_s: float = STOP_MODEL_SIDE_BOUND_S
+) -> tuple[bool, tuple[str, ...]]:
+    """Whether a Stop was prompt and clean, and the id of every condition it broke.
+
+    A flag set after a sampled token does not prove a stop inside the prompt, so
+    the prompt leg allows none and the generation leg needs one.
+    """
+    in_leg = m.tokens_at_flag == 0 if m.leg == "prompt" else m.tokens_at_flag >= 1
+    broken = {
+        "flag-not-set": not m.fired,
+        "not-cancelled": not m.cancelled,
+        "no-cancelled-result": not m.has_cancelled_result,
+        "latency": m.latency_s is None or m.latency_s > bound_s,
+        "call-after-flag": m.calls_after_flag != 0,
+        "tokens-at-flag": not in_leg,
+        "after-run-degraded": m.after_degraded is True,
+        "after-run-failed": m.after_degraded is None or m.after_parts_failed != 0,
+    }
+    reasons = tuple(reason for reason, holds in broken.items() if holds)
+    return not reasons, reasons
 
 
 class _SpanLike(Protocol):
