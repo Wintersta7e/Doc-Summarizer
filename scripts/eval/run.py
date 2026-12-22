@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from docsummarizer.gguf import GgufFacts
     from docsummarizer.hardware import ComputePlan, HardwareReport, Loaded, PlanReason
     from docsummarizer.model_manager import (
+        CancelledRun,
         ChatCompletionResponseChoice,
         ChatCompletionResponseMessage,
         ChatModel,
@@ -75,7 +76,14 @@ if TYPE_CHECKING:
     from docsummarizer.non_thinking import ChatFormatModule, ChatPrompt, Formatter
     from eval.cases import Case
     from eval.judge import Claim, Evidence
-    from eval.metrics import CaseScore, LanguageCalibration, M11Run, Recall, Target
+    from eval.metrics import (
+        CaseScore,
+        LanguageCalibration,
+        M11Run,
+        Recall,
+        StopMeasurement,
+        Target,
+    )
 
     # A step builder the budget check drives on its shell, with one request.
     _BudgetStep = Callable[[Summarizer, _Request], object]
@@ -314,6 +322,56 @@ class CaseMetrics(TypedDict):
     M11: dict[str, object] | None  # metrics.M11Run's fields
     M12a: M12aScore | None
     M12b: M12bScore | None
+
+
+class M12cScore(TypedDict):
+    """M12c: whether a Stop was prompt and clean, and each condition it broke."""
+
+    passed: bool
+    reasons: list[str]
+    violations: int
+    bound_s: float
+
+
+class StopFields(TypedDict):
+    """A ``metrics.StopMeasurement``, as a record stores it."""
+
+    leg: Literal["prompt", "generation"]
+    fired: bool
+    cancelled: bool
+    has_cancelled_result: bool
+    latency_s: float | None
+    tokens_at_flag: int
+    calls_after_flag: int
+    after_degraded: bool | None
+    after_parts_failed: int | None
+
+
+class StopRecord(TypedDict):
+    """One Stop leg: what was measured, the runs around it and its verdict.
+
+    ``calls`` counts every completion of the leg's runs. A ``*_stats`` field is
+    that run's ``run_stats``, ``None`` when it ended without any.
+    """
+
+    summary_type: str
+    document_tokens: int
+    prompt_polls: int | None  # cancel polls of a full run's first call, before its first chunk
+    fire_on_poll: int | None
+    polls_at_flag: int | None
+    flag_at_s: float | None  # from the stopped request's start
+    measurement: StopFields
+    calls: int
+    counting_stats: dict[str, object] | None
+    stopped_stats: dict[str, object] | None
+    after_stats: dict[str, object] | None
+    after_points: int | None
+    after_located: int | None
+    errors: list[str]
+    load_average: list[list[float] | None]  # before and after the leg
+    contention: dict[str, object]
+    contended: bool
+    m12c: M12cScore
 
 
 class CallLine(TypedDict):
@@ -905,6 +963,67 @@ class _ChatModel(ABC):
         """Answer one completion: ``create_chat_completion``'s arguments, keywords as a dict."""
 
 
+class StopProbe:
+    """A cancel check that sets its own flag, on a counted poll of a request's first call.
+
+    Handed to the entry point as ``should_cancel``. The capture reports each call
+    and each streamed chunk to it, so it knows whether a sampled token had
+    arrived when the flag was set; a timer cannot. Once set, the flag stays set.
+    """
+
+    def __init__(
+        self,
+        *,
+        fire_on_prompt_poll: int | None,
+        fire_after_tokens: int | None,
+        clock: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        """Fire on that poll of the first call, or on the first poll after that many chunks."""
+        self._fire_on_prompt_poll: int | None = fire_on_prompt_poll
+        self._fire_after_tokens: int | None = fire_after_tokens
+        self._clock: Callable[[], float] = clock
+        self._calls: int = 0
+        self._polls: int = 0
+        self._chunks: int = 0
+        self.prompt_polls: int = 0
+        self.polls_at_flag: int | None = None
+        self.tokens_at_flag: int = 0
+        self.calls_after_flag: int = 0
+        self.fired_at: float | None = None
+
+    def __call__(self) -> bool:
+        """Count the poll and say whether the request must stop."""
+        if self.fired_at is not None:
+            return True
+        # The pipeline's own check before a call is no poll of that call.
+        if self._calls != 1:
+            return False
+        self._polls += 1
+        if self._chunks == 0:
+            self.prompt_polls += 1
+        on_poll, after = self._fire_on_prompt_poll, self._fire_after_tokens
+        if not (
+            (on_poll is not None and self._polls >= on_poll)
+            or (after is not None and self._chunks >= after)
+        ):
+            return False
+        self.polls_at_flag = self._polls
+        self.tokens_at_flag = self._chunks
+        self.fired_at = self._clock()
+        return True
+
+    def call_started(self) -> None:
+        """The pipeline asked the model for another completion."""
+        self._calls += 1
+        if self.fired_at is not None:
+            self.calls_after_flag += 1
+
+    def chunk_received(self) -> None:
+        """The model streamed one chunk; only the first call's are counted."""
+        if self._calls == 1:
+            self._chunks += 1
+
+
 class CapturingLlama(_ChatModel):
     """Wraps the model and records every completion and every tokenize length.
 
@@ -922,6 +1041,8 @@ class CapturingLlama(_ChatModel):
         self.steps: list[str] = []
         # Run after each completion ends, on the thread that decoded it.
         self.after_call: Callable[[], None] | None = None
+        # Told of every call and streamed chunk while a Stop is measured.
+        self.probe: StopProbe | None = None
 
     def _ended(self, record: CallRecord, before: object) -> None:
         record.perf = self._perf_since(before)
@@ -957,6 +1078,8 @@ class CapturingLlama(_ChatModel):
             step=self.steps[-1] if self.steps else None,
         )
         self.calls.append(record)
+        if self.probe is not None:
+            self.probe.call_started()
         if stream:
             chunks = self._real.create_chat_completion(messages=messages, stream=True, **kwargs)
             return self._stream(record, before, chunks)
@@ -986,6 +1109,8 @@ class CapturingLlama(_ChatModel):
                 if delta:
                     record.content += delta
                 record.finish_reason = choice.get("finish_reason") or record.finish_reason
+                if self.probe is not None:
+                    self.probe.chunk_received()
                 yield chunk
         except Exception as exc:
             record.error = f"{type(exc).__name__}: {exc}"
@@ -1813,6 +1938,239 @@ def run_cases(
         if on_run is not None:
             on_run(case_run)
     return done
+
+
+# --------------------------------------------------------------------------- #
+# Stop: one request cancelled from inside its own cancel check
+# --------------------------------------------------------------------------- #
+
+STOP_DOC_MIN_TOKENS: int = 3000  # long enough that reading it takes a visible while
+STOP_GENERATION_TOKENS: int = 8
+# Far past the sections any tokenizer needs; a counter that never gets there still ends.
+_STOP_MAX_SECTIONS = 400
+
+_STOP_PEOPLE = ("harbour master", "clerk", "carpenter", "gardener", "surveyor")
+_STOP_PLACES = (
+    "boat shed",
+    "seed store",
+    "weighing hall",
+    "signal tower",
+    "rope loft",
+    "glasshouse",
+    "ferry office",
+)
+_STOP_TASKS = (
+    "repaired the long gangway",
+    "counted the lamps twice",
+    "painted the inner doors",
+    "sorted the spare keys",
+    "measured the water level",
+    "replaced a cracked window",
+    "swept the loading floor",
+    "tested both winches",
+    "copied the old tide tables",
+    "oiled the crane",
+    "labelled every shelf",
+)
+_STOP_WEATHER = (
+    "a cold fog had settled on the river",
+    "the rain had stopped",
+    "the wind had turned to the north",
+    "the ice had begun to break",
+    "the sun had dried the planks",
+    "a storm warning had come in",
+    "the tide had dropped lower than expected",
+    "snow had covered the track",
+)
+_STOP_REASONS = (
+    "the council asked for a second count",
+    "two deliveries were sent to the wrong pier",
+    "the new timetable starts in spring",
+    "the school wanted to see the machines",
+    "a buyer had complained about damp grain",
+    "the bridge would close for repairs",
+    "the old ledger had lost some pages",
+    "nobody could find the brass bell",
+    "the insurance papers were due",
+)
+
+
+def _stop_section(number: int) -> str:
+    """One paragraph of the Stop input; its number makes every sentence its own."""
+
+    def pick(words: Sequence[str], step: int) -> str:
+        return words[number * step % len(words)]
+
+    return (
+        f"On day {number} the {pick(_STOP_PEOPLE, 1)} at the {pick(_STOP_PLACES, 1)} "
+        f"{pick(_STOP_TASKS, 1)} before the first boat arrived. "
+        f"The logbook for day {number} lists {number * 3 + 4} crates of apples, "
+        f"{number % 13 + 2} coils of rope and {number * 5 + 11} sacks of grain. "
+        f"By noon {pick(_STOP_WEATHER, 3)}, so the crew of day {number} carried the work "
+        f"over to the {pick(_STOP_PLACES, 3)}. "
+        f"A note beside entry {number} explains that {pick(_STOP_REASONS, 2)}."
+    )
+
+
+def build_stop_document(
+    count_tokens: Callable[[str], int], *, min_tokens: int = STOP_DOC_MIN_TOKENS
+) -> str:
+    """The Stop input: the same English text on every call, at least ``min_tokens`` long.
+
+    A counter that stays below ``min_tokens`` gets the longest text there is;
+    the caller refuses it.
+    """
+    text = ""
+    for number in range(1, _STOP_MAX_SECTIONS + 1):
+        text = f"{text}\n\n{_stop_section(number)}".strip()
+        if count_tokens(text) >= min_tokens:
+            break
+    return text
+
+
+@dataclass(frozen=True)
+class _StopAnswer:
+    """How one request of a Stop leg ended."""
+
+    result: StructuredSummary | None
+    cancelled: bool
+    partial: CancelledRun | None  # the stopped run's record, when the cancel carried one
+    error: str | None
+    started: float
+    ended: float
+
+    @property
+    def stats(self) -> dict[str, object] | None:
+        """The request's ``run_stats``, however it ended."""
+        ended = self.result or self.partial
+        stats = ended.run_stats if ended is not None else None
+        return _record(stats) if stats is not None else None
+
+
+def _ask_with_probe(
+    summarizer: Summarizer,
+    text: str,
+    summary_type: str,
+    probe: StopProbe,
+    clock: Callable[[], float],
+) -> _StopAnswer:
+    """The app's own Summarize request, with ``probe`` as its cancel check."""
+    from docsummarizer.model_manager import LANGUAGE_AUTO, SummarizationCancelledError
+
+    capture = capture_calls(summarizer)
+    result: StructuredSummary | None = None
+    partial: CancelledRun | None = None
+    cancelled = False
+    error: str | None = None
+    capture.probe = probe
+    started = clock()
+    try:
+        result = summarizer.summarize_structured(
+            text, summary_type, should_cancel=probe, language=LANGUAGE_AUTO, seed=0
+        )
+    except SummarizationCancelledError as exc:
+        cancelled, partial = True, exc.result
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    finally:
+        ended = clock()
+        capture.probe = None
+    return _StopAnswer(result, cancelled, partial, error, started, ended)
+
+
+def _load_average() -> list[float] | None:
+    return list(os.getloadavg()) if hasattr(os, "getloadavg") else None
+
+
+def _m12c(measured: StopMeasurement) -> M12cScore:
+    from eval import metrics
+
+    passed, reasons = metrics.m12c_verdict(measured)
+    return {
+        "passed": passed,
+        "reasons": list(reasons),
+        "violations": len(reasons),
+        "bound_s": metrics.STOP_MODEL_SIDE_BOUND_S,
+    }
+
+
+def run_stop_leg(
+    summarizer: Summarizer,
+    text: str,
+    *,
+    leg: Literal["prompt", "generation"],
+    clock: Callable[[], float] = time.perf_counter,
+) -> tuple[StopMeasurement, StopRecord]:
+    """Stop one request while it reads the prompt or while it writes, then run it again.
+
+    The prompt leg first counts the cancel polls of a full run, then sets the
+    flag halfway through them. Prompt processing that never polls leaves the
+    flag to the first streamed chunk, and the leg fails.
+    """
+    from docsummarizer import model_manager
+    from eval import metrics
+
+    in_prompt = leg == "prompt"
+    summary_type = (
+        model_manager.SUMMARY_TYPE_DETAILED if in_prompt else model_manager.SUMMARY_TYPE_BRIEF
+    )
+
+    def ask(on_poll: int | None = None, after: int | None = None) -> tuple[StopProbe, _StopAnswer]:
+        probe = StopProbe(fire_on_prompt_poll=on_poll, fire_after_tokens=after, clock=clock)
+        return probe, _ask_with_probe(summarizer, text, summary_type, probe, clock)
+
+    capture = capture_calls(summarizer)
+    capture.calls, capture.tokenized, capture.steps = [], {}, []
+    tokens = len(capture.tokenize(text.encode("utf-8"), add_bos=False))
+    load_before, before = _load_average(), snapshot_now()
+    counting: _StopAnswer | None = None
+    prompt_polls: int | None = None
+    fire_on_poll: int | None = None
+    if in_prompt:
+        counter, counting = ask()
+        prompt_polls = counter.prompt_polls
+        fire_on_poll = max(1, (prompt_polls + 1) // 2)
+        probe, stopped = ask(on_poll=fire_on_poll)
+    else:
+        probe, stopped = ask(after=STOP_GENERATION_TOKENS)
+    _, after = ask()
+    contention = count_contention(before, snapshot_now())
+
+    flagged, again = probe.fired_at, after.result
+    measured = metrics.StopMeasurement(
+        leg=leg,
+        fired=flagged is not None,
+        cancelled=stopped.cancelled,
+        has_cancelled_result=stopped.partial is not None,
+        latency_s=None if flagged is None else stopped.ended - flagged,
+        tokens_at_flag=probe.tokens_at_flag,
+        calls_after_flag=probe.calls_after_flag,
+        after_degraded=None if again is None else again.degraded,
+        after_parts_failed=None if again is None else again.parts_failed,
+    )
+    points = None if again is None else _result_points(again)
+    asked = (counting, stopped, after)
+    record: StopRecord = {
+        "summary_type": summary_type,
+        "document_tokens": tokens,
+        "prompt_polls": prompt_polls,
+        "fire_on_poll": fire_on_poll,
+        "polls_at_flag": probe.polls_at_flag,
+        "flag_at_s": None if flagged is None else flagged - stopped.started,
+        "measurement": cast("StopFields", cast("object", asdict(measured))),
+        "calls": len(capture.calls),
+        "counting_stats": None if counting is None else counting.stats,
+        "stopped_stats": stopped.stats,
+        "after_stats": after.stats,
+        "after_points": None if points is None else len(points),
+        "after_located": None if points is None else sum(p.citation is not None for p in points),
+        "errors": [run.error for run in asked if run is not None and run.error is not None],
+        "load_average": [load_before, _load_average()],
+        "contention": _record(contention),
+        "contended": contention.contended,
+        "m12c": _m12c(measured),
+    }
+    return measured, record
 
 
 # --------------------------------------------------------------------------- #
@@ -2649,7 +3007,7 @@ def _run_tier(args: EvalArgs) -> int:
         "machine_id": machine_id(),
         "utc_start": start.isoformat(),
         "utc_end": datetime.now(UTC).isoformat(),
-        "load_average": list(os.getloadavg()) if hasattr(os, "getloadavg") else None,
+        "load_average": _load_average(),
         "contention": [
             {"run": line["run"], "case": line["case"], **line["contention"]} for line in lines
         ],

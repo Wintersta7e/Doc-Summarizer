@@ -25,7 +25,7 @@ import tomllib
 import types
 from argparse import Namespace
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, NoReturn, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, cast
 
 import pytest
 from typing_extensions import override
@@ -42,6 +42,7 @@ from docsummarizer.model_manager import (
 from eval import cases, metrics, run
 from tests import render_fakes
 from tests.fake_llama import (
+    AbortCallback,
     FakeHandler,
     FakeLlama,
     FakeLlamaPackage,
@@ -1168,6 +1169,300 @@ def test_m12b_pairs_stay_within_one_case(monkeypatch: pytest.MonkeyPatch) -> Non
     assert scores[:4] == [None] * 4
     assert scores[4] is not None
     assert scores[4]["seed_pair"] == [1, 2]
+
+
+# --------------------------------------------------------------------------- #
+# Stop
+# --------------------------------------------------------------------------- #
+
+
+class _Clock:
+    """A clock that moves only when a test says so."""
+
+    def __init__(self) -> None:
+        self.now: float = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _StopEntry:
+    """Stands in for ``summarize_structured``: polls in the prompt, then after each chunk.
+
+    Every poll and every chunk costs 0.01 s. Once its cancel check turns true it
+    takes ``lag`` seconds and ends the way the switches say; later requests complete.
+    """
+
+    def __init__(self, summarizer: Summarizer, clock: _Clock) -> None:
+        self.capture: run.CapturingLlama = run.capture_calls(summarizer)
+        self.clock: _Clock = clock
+        self.lag: float = 0.1
+        self.second_call: bool = False  # another call starts after the flag
+        self.ignores_stop: bool = False  # returns a summary as if nobody had asked
+        self.without_result: bool = False  # the cancel carries no record of the run
+        self.degrades_after: bool = False
+        self.crashes_after: bool = False
+        self.stops: int = 0
+        self.requests: list[tuple[str, str, int]] = []
+        vars(summarizer)["summarize_structured"] = self
+
+    def __call__(
+        self,
+        text: str,
+        summary_type: str,
+        *,
+        should_cancel: Callable[[], bool],
+        language: str,
+        seed: int,
+    ) -> model_manager.StructuredSummary:
+        self.requests.append((summary_type, language, seed))
+        if self.stops and self.crashes_after:
+            msg = "no context left"
+            raise RuntimeError(msg)
+        probe = self.capture.probe
+        assert probe is not None
+        assert text
+        assert not should_cancel()  # the pipeline's own check, before the call
+        probe.call_started()
+        for _ in range(10):
+            self.clock.now += 0.01
+            if should_cancel():
+                return self._stopped(probe)
+        for _ in range(20):
+            self.clock.now += 0.01
+            probe.chunk_received()
+            if should_cancel():
+                return self._stopped(probe)
+        return self._summary(degraded=bool(self.stops) and self.degrades_after)
+
+    def _stopped(self, probe: run.StopProbe) -> model_manager.StructuredSummary:
+        self.stops += 1
+        self.clock.now += self.lag
+        if self.second_call:
+            probe.call_started()
+        if self.ignores_stop:
+            return self._summary(degraded=False)
+        stats = model_manager.RunStats(1, 0, None, 700, None, 0, None, 0.5)
+        partial = model_manager.CancelledRun("English", 1, 0, stats)
+        raise model_manager.SummarizationCancelledError(None if self.without_result else partial)
+
+    @staticmethod
+    def _summary(*, degraded: bool) -> model_manager.StructuredSummary:
+        return model_manager.StructuredSummary(
+            SUMMARY_TYPE_DETAILED,
+            _PROSE,
+            [] if degraded else [model_manager.SummaryPoint(_PROSE)],
+            None,
+            _PROSE,
+            parts_total=1,
+            parts_failed=1 if degraded else 0,
+            cut_short=False,
+            degraded_reason="parse" if degraded else None,
+        )
+
+
+class _AbortingPackage(FakeLlamaPackage):
+    """A ``llama_cpp`` that keeps the abort callback installed on it, to be polled."""
+
+    def __init__(self) -> None:
+        self.callback: AbortCallback | None = None
+        super().__init__()
+
+    @override
+    def _set_abort_callback(self, ctx: object, callback: AbortCallback, user_data: object) -> None:
+        super()._set_abort_callback(ctx, callback, user_data)
+        self.callback = callback
+
+    def aborted(self) -> bool:
+        """What llama.cpp reads between two steps of a decode."""
+        fn = self.callback.fn if self.callback is not None else None
+        return fn is not None and fn(None)
+
+
+class _PollingLLM(_EvalLLM):
+    """Reads its prompt in ten steps, each polling the abort callback, then streams 20 chunks."""
+
+    def __init__(self, package: _AbortingPackage) -> None:
+        super().__init__()
+        self.package: _AbortingPackage = package
+        self.ctx: object = object()
+
+    @override
+    def _stream(self, text: str, finish: str) -> Iterator[CreateChatCompletionStreamResponse]:
+        for _ in range(10):
+            if self.package.aborted():
+                msg = "decode aborted"
+                raise RuntimeError(msg)
+        size = len(text) // 20 + 1
+        for start in range(0, len(text), size):
+            piece = text[start : start + size]
+            yield {"choices": [{"delta": {"content": piece}, "finish_reason": None}]}
+        yield {"choices": [{"delta": {}, "finish_reason": finish}]}
+
+
+@pytest.fixture
+def stop_entry(monkeypatch: pytest.MonkeyPatch) -> tuple[Summarizer, _StopEntry]:
+    """A summarizer whose entry point is a ``_StopEntry`` on a fake clock."""
+    monkeypatch.setattr(run, "snapshot_now", _empty_snapshot)
+    summarizer = _shell(_EvalLLM(), 8192)
+    return summarizer, _StopEntry(summarizer, _Clock())
+
+
+def _stop_reasons(
+    stop_entry: tuple[Summarizer, _StopEntry], leg: Literal["prompt", "generation"] = "prompt"
+) -> list[str]:
+    """One leg on the fake entry point; the conditions its verdict says it broke."""
+    summarizer, entry = stop_entry
+    measured, record = run.run_stop_leg(summarizer, _SINGLE_TEXT, leg=leg, clock=entry.clock)
+    _LOG.info("%s: %s\n%s", leg, measured, record)
+    assert record["m12c"]["passed"] == (record["m12c"]["reasons"] == [])
+    assert record["m12c"]["violations"] == len(record["m12c"]["reasons"])
+    return record["m12c"]["reasons"]
+
+
+def test_stop_probe_fires_on_the_nth_prompt_poll(
+    stop_entry: tuple[Summarizer, _StopEntry],
+) -> None:
+    """The flag is set on a counted poll, halfway through those a full run's prompt made.
+
+    Catches: a flag set by a timer, which cannot say whether a token had been
+    sampled, and polls counted before the call started (N would be 6).
+    """
+    summarizer, entry = stop_entry
+    measured, record = run.run_stop_leg(summarizer, _SINGLE_TEXT, leg="prompt", clock=entry.clock)
+    _LOG.info("%s\n%s", measured, record)
+    assert record["prompt_polls"] == 10
+    assert record["fire_on_poll"] == record["polls_at_flag"] == 5
+    assert record["flag_at_s"] == pytest.approx(0.05)
+    assert measured.latency_s == pytest.approx(0.1)
+    assert (measured.fired, measured.tokens_at_flag, measured.calls_after_flag) == (True, 0, 0)
+    assert record["stopped_stats"] is not None
+    assert record["stopped_stats"]["calls"] == 1
+    assert record["m12c"]["passed"] is True
+    # The full run that counts the polls, the stopped one, and the same request again.
+    assert entry.requests == [(SUMMARY_TYPE_DETAILED, "auto", 0)] * 3
+    assert entry.stops == 1
+    assert (record["after_points"], record["after_located"], record["errors"]) == (1, 0, [])
+    assert entry.capture.probe is None
+
+
+def test_stop_generation_leg_fires_after_eight_chunks(
+    stop_entry: tuple[Summarizer, _StopEntry],
+) -> None:
+    """The generation leg sets its flag on the first poll after the eighth chunk.
+
+    Catches: the flag set on a prompt poll, or one chunk late.
+    """
+    summarizer, entry = stop_entry
+    measured, record = run.run_stop_leg(
+        summarizer, _SINGLE_TEXT, leg="generation", clock=entry.clock
+    )
+    _LOG.info("%s\n%s", measured, record)
+    assert measured.tokens_at_flag == run.STOP_GENERATION_TOKENS == 8
+    assert record["polls_at_flag"] == 18
+    assert record["prompt_polls"] is record["fire_on_poll"] is record["counting_stats"] is None
+    assert record["m12c"]["passed"] is True
+    assert entry.requests == [(SUMMARY_TYPE_BRIEF, "auto", 0)] * 2
+
+
+def test_stop_prompt_leg_fails_when_prompt_processing_never_polls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without an abort callback the app first polls after a chunk, and the prompt leg says so.
+
+    Runs the app's own request. Catches: the pipeline's check before a call
+    counted as a prompt poll, or a Stop that hit generation passed as one that
+    hit the prompt.
+    """
+    monkeypatch.setattr(run, "snapshot_now", _empty_snapshot)
+    measured, record = run.run_stop_leg(_shell(_EvalLLM(), 8192), _SINGLE_TEXT, leg="prompt")
+    _LOG.info("%s\n%s", measured, record)
+    assert (record["prompt_polls"], record["fire_on_poll"]) == (0, 1)
+    assert measured.tokens_at_flag >= 1
+    assert "tokens-at-flag" in record["m12c"]["reasons"]
+
+
+def test_stop_prompt_leg_passes_with_abort_polls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With llama.cpp's abort callback the app's own request stops inside its prompt.
+
+    Catches: a probe the callback never reaches, and one that turns false again
+    after it fired, which makes the app report the aborted decode as an error.
+    """
+    monkeypatch.setattr(run, "snapshot_now", _empty_snapshot)
+    package = _AbortingPackage()
+    fake = _PollingLLM(package)
+    clock = _Clock()
+    measured, record = run.run_stop_leg(
+        _shell(fake, 8192, llama=package), _SINGLE_TEXT, leg="prompt", clock=clock
+    )
+    _LOG.info("%s\n%s", measured, record)
+    assert (record["prompt_polls"], record["polls_at_flag"]) == (10, 5)
+    assert measured.tokens_at_flag == 0
+    assert record["m12c"]["reasons"] == []
+    assert record["calls"] == fake.completions == 3
+    assert record["stopped_stats"] is not None
+    assert record["stopped_stats"]["calls"] == 1
+    assert (record["after_points"], record["after_located"]) == (1, 1)
+
+
+@pytest.mark.parametrize(("lag", "reasons"), [(0.22, []), (0.30, ["latency"])])
+def test_stop_latency_runs_from_flag_to_raise(
+    stop_entry: tuple[Summarizer, _StopEntry], lag: float, reasons: list[str]
+) -> None:
+    """The latency is the time from the flag to the entry point's return.
+
+    Catches: a latency measured from the start of the leg or of the call. The
+    flag comes 0.05 s in, which would push the first case over the bound.
+    """
+    stop_entry[1].lag = lag
+    assert _stop_reasons(stop_entry) == reasons
+
+
+def test_stop_counts_calls_started_after_flag(stop_entry: tuple[Summarizer, _StopEntry]) -> None:
+    """A model call started after the flag fails the leg, however fast the stop was."""
+    stop_entry[1].second_call = True
+    assert _stop_reasons(stop_entry) == ["call-after-flag"]
+
+
+def test_stop_without_cancelled_result_fails(stop_entry: tuple[Summarizer, _StopEntry]) -> None:
+    """A cancel must be raised, and must carry the stopped run's record.
+
+    Catches: any end of the request taken for a stop.
+    """
+    stop_entry[1].without_result = True
+    assert _stop_reasons(stop_entry) == ["no-cancelled-result"]
+    stop_entry[1].without_result, stop_entry[1].ignores_stop = False, True
+    assert _stop_reasons(stop_entry) == ["not-cancelled", "no-cancelled-result"]
+
+
+def test_stop_follow_up_run_must_not_degrade(stop_entry: tuple[Summarizer, _StopEntry]) -> None:
+    """The same request after a Stop must give a whole summary again.
+
+    Catches: the follow-up's outcome left out, so a Stop that breaks the model
+    passes, or a follow-up's error that ends the run instead of failing the leg.
+    """
+    entry = stop_entry[1]
+    entry.degrades_after = True
+    assert _stop_reasons(stop_entry, "generation") == ["after-run-degraded", "after-run-failed"]
+    entry.stops, entry.crashes_after = 0, True
+    assert _stop_reasons(stop_entry, "generation") == ["after-run-failed"]
+
+
+def test_stop_document_is_long_varied_and_deterministic() -> None:
+    """The Stop input is long enough to stop inside, and no loop of one sentence.
+
+    Catches: a short or repeated text, whose prompt is read before any stop
+    lands, and a build that never ends on a counter that stays low.
+    """
+    text = run.build_stop_document(lambda given: len(given.split()))
+    sentences = [part for part in re.split(r"(?<=\.)\s+", text) if part]
+    words, unique = len(text.split()), len(set(sentences))
+    _LOG.info("words %s, sentences %s, unique %s", words, len(sentences), unique)
+    assert words >= run.STOP_DOC_MIN_TOKENS == 3000
+    assert unique >= 0.95 * len(sentences)
+    assert text == run.build_stop_document(lambda given: len(given.split()))
+    assert language.detect_language(text) == "English"
+    assert len(run.build_stop_document(lambda _given: 0)) > len(text)
 
 
 # --------------------------------------------------------------------------- #
@@ -2755,6 +3050,7 @@ def test_record_types_mirror_the_records_they_store() -> None:
     measured = [n for n in _field_names(metrics.M12bPair) if n != "materially_different"]
     m12b = ["seed_pair", "repetition", *measured, "verdict", "violations"]
     assert list(run.M12bScore.__annotations__) == m12b
+    assert list(run.StopFields.__annotations__) == _field_names(metrics.StopMeasurement)
     where = ["kind", "run", "case", "seed", "repetition"]
     assert list(run.CallLine.__annotations__) == [*where, *_field_names(run.CallRecord)]
     assert list(run.CaseRunLine.__annotations__) == ["kind", "run", *_field_names(run.CaseRun)]

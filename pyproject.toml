@@ -207,7 +207,7 @@ extend-ignore-names = [
     # 474 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 258 hits: an assert compares against the literal the behaviour must
+    # 264 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
     # 483 hits: white-box tests of module-private helpers and bridge state;
@@ -241,7 +241,7 @@ extend-ignore-names = [
 "tests/cli_support.py" = ["S603"]  # 1 hit: start_driver starts this file's child modes with sys.executable
 "scripts/eval/run.py" = [
     "S603",  # 3 hits: fixed tool argv lists, never a shell
-    # 81 hits: bootstrap() must pin sys.path and app data before any first-party
+    # 85 hits: bootstrap() must pin sys.path and app data before any first-party
     # import (test_bootstrap_points_app_data_at_the_eval_dir).
     "PLC0415",
     # 15 hits: the budget check drives the Summarizer's private step builders
@@ -259,8 +259,9 @@ extend-ignore-names = [
     # 1 hit: a seeded random.Random for reproducible sampling, never security;
     # another sampler would change the language self-test's reported rates.
     "S311",
-    # 5 hits: a failed case run is a measured outcome recorded in the results
-    # file, a model check reports a third-party template's render error or a
+    # 6 hits: a failed case run is a measured outcome recorded in the results
+    # file, a request a Stop leg makes fails that leg and never the run around
+    # it, a model check reports a third-party template's render error or a
     # failed request by its class, and the schema check reports a schema the
     # runtime cannot convert by its class, as the runtime itself catches any
     # error there; the exception text may hold document or model text, so it
