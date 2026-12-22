@@ -4778,7 +4778,12 @@ def _judged_runs(eval_dir: Path, results: Results) -> list[_JudgedRun]:
 def _ask_judge(
     summarizer: Summarizer, req: _Request, messages: list[dict[str, str]]
 ) -> tuple[str, str | None]:
-    """One claim's verdict and the judge's answer; unjudged when it cannot fit the window."""
+    """One claim's verdict and the judge's answer.
+
+    Unjudged when the claim cannot fit the window; unparsed when the judge only
+    reasoned, which is an answer without a verdict.
+    """
+    from docsummarizer.non_thinking import ThinkingOutputError
     from eval import judge
 
     prompt = sum(summarizer._count_tokens(message["content"]) for message in messages)
@@ -4790,6 +4795,8 @@ def _ask_judge(
         if _CONTEXT_ERROR not in str(exc):
             raise
         return _UNJUDGED, None
+    except ThinkingOutputError:
+        return _UNPARSED, None
     return judge.parse_verdict(answer) or _UNPARSED, answer
 
 

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, NoReturn, cast
 import pytest
 from typing_extensions import override
 
-from docsummarizer import hardware, model_manager, native, provenance
+from docsummarizer import hardware, model_manager, native, non_thinking, provenance
 from eval import judge, metrics, run
 from tests.test_eval_runner import (
     _COMPARE_CASES,
@@ -485,6 +485,49 @@ def test_judge_marks_over_window_claims_unjudged_and_never_resets(
     m9 = [line for line in _judged(eval_dir) if line["kind"] == "m9"]
     assert sum(cast("int", line["unjudged"]) for line in m9) == 3
     assert "unjudged 3" in out
+
+
+def test_judge_counts_an_answer_of_only_reasoning_as_unparsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A judge that thinks about one claim and never answers costs that claim, not the pass.
+
+    Catches: the pipeline's refusal of a reasoning-only answer escaping the
+    judge pass, and one counted as a verdict or as a claim that did not fit.
+    """
+    complete = model_manager.Summarizer._complete
+
+    def thinking(
+        self: model_manager.Summarizer,
+        req: model_manager._Request,
+        step: str,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int,
+    ) -> model_manager._Completion:
+        if "bakery" in _claim_of(messages):
+            msg = "the completion held only reasoning"
+            raise non_thinking.ThinkingOutputError(msg)
+        return complete(self, req, step, messages, max_tokens=max_tokens)
+
+    _ = _judges(monkeypatch)
+    monkeypatch.setattr(model_manager.Summarizer, "_complete", thinking)
+    eval_dir, source = _stored_run(tmp_path)
+    models = _judge_files(tmp_path, eval_dir)
+
+    code = _judge(eval_dir, source, models[:1])
+    out = capsys.readouterr().out
+    _LOG.info("%s", out)
+    assert code == 0
+    lines = _judged(eval_dir)
+    claims = [line for line in lines if line["kind"] == "claim"]
+    said = [next(iter(cast("dict[str, str]", line["verdicts"]).values())) for line in claims]
+    _LOG.info("verdicts: %s", said)
+    assert said == ["SUPPORTED", "SUPPORTED", "unparsed", "SUPPORTED"]
+    first = next(line for line in lines if line["kind"] == "m9")
+    counts = [first[name] for name in ("supported", "judged", "unparsed", "unjudged")]
+    assert counts == [2, 2, 1, 0]
+    assert "claims 4, judged 3, unjudged 0, unparsed 1" in out
 
 
 # --------------------------------------------------------------------------- #
