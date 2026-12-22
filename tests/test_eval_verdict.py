@@ -2,18 +2,24 @@
 """Tests for ``scripts/eval/verdict.py``: the rules that choose the default model.
 
 Every model, figure and file name here is made up; only the shipped entry's own
-file name appears, to hold its catalog id.
+file name appears, to hold its catalog id. The stored results are written with the
+runner's own writer and read back with its own reader.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import logging
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
 from docsummarizer import model_manager
-from eval import metrics, verdict
+from eval import metrics, run, verdict
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
 
 _LOG = logging.getLogger(__name__)
 
@@ -486,6 +492,21 @@ def test_decision_line_cites_every_applied_id() -> None:
     assert "retired inc" in result.decision
 
 
+def test_decision_line_tells_too_few_runs_from_worse_quality() -> None:
+    """A model tied but for one unjudged metric fails for want of runs, and the line says so.
+
+    Catches a verdict that sample size decided being read as one quality decided.
+    """
+    thin = _compare(_row("M8", "insufficient"))
+    faster = {"cpu4_seconds": 60.0, "compare": {"inc": thin, "new": thin}}
+    result = _decide(_INC, _ev("new", "t-s", **faster), _ev("big", "t-g", compare={"inc": thin}))
+    assert result.default == "inc"
+    assert "R3 R4, failed R3 (too few runs: M8)" in result.decision
+    assert "R3(a), failed R3(a) (too few runs: M8)" in result.decision
+    tied = _decide(_INC, _ev("new", "t-s", compare={"inc": _compare()}))
+    assert "R3 R4, failed R3;" in f"{tied.decision};"
+
+
 def test_catalog_id_matches_incumbent_and_pattern() -> None:
     """The shipped entry's id follows from its file name, and a path is refused."""
     name = "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
@@ -516,3 +537,716 @@ def test_decide_refuses_incomplete_evidence(
     """A malformed set raises; catches a verdict reached on what happened to be there."""
     with pytest.raises(ValueError, match=message):
         _ = _decide(*models)
+
+
+# --------------------------------------------------------------------------- #
+# Evidence from stored results
+# --------------------------------------------------------------------------- #
+
+_JUDGE = "ab" * 32
+_GATING = {"en": _JUDGE}
+_FULL_CASES = [f"doc{n:02d}/detailed/auto" for n in range(24)]  # the first half is English
+_LEG_CASES = _FULL_CASES[:8]
+_SLOW, _FAST, _ONCE = "doc00/brief/auto", "doc01/brief/auto", "doc02/detailed/German"
+_QUIET: dict[str, object] = {
+    "local": {"count": 0, "unknown": 3, "busy": [], "idle": []},
+    "host": None,
+}
+_GIB = 1024**3
+
+
+@dataclasses.dataclass
+class _File:
+    """One results file before it is written; tests change it in place."""
+
+    header: dict[str, object]
+    lines: list[dict[str, object]]
+    calls: list[dict[str, object]]
+    m9: list[dict[str, object]] = dataclasses.field(default_factory=list)
+
+    def score(self, case: str, metric: str, value: object) -> None:
+        """Replace one metric of one case's runs."""
+        for line in self.lines:
+            if line["case"] == case:
+                cast("dict[str, object]", line["metrics"])[metric] = value
+
+    def drop(self, *cases: str) -> None:
+        self.lines = [line for line in self.lines if line["case"] not in cases]
+
+
+def _line(
+    case: str, *, seed: int = 0, repetition: int = 0, wall: float = 10.0, n_ctx: int = 8192
+) -> dict[str, object]:
+    """A case run that passes everything: a multi-part JSON run, eight of ten citations tight."""
+    language = "en" if case < _FULL_CASES[12] else "de"
+    return {
+        "kind": "case_run",
+        "case": case,
+        "seed": seed,
+        "repetition": repetition,
+        "n_ctx": n_ctx,
+        "parts": 2,
+        "run_stats": {
+            "calls": 2,
+            "prompt_evaluated": 400,
+            "prompt_seconds": 2.0,
+            "generated_tokens": 60,
+            "generation_seconds": 3.0,
+            "wall_seconds": wall,
+        },
+        "contention": _QUIET,
+        "contended": False,
+        "load_seconds": 1.5,
+        "vram_used": None,
+        "metrics": {
+            "cell": [language, "json", "multi"],
+            "M1": {"violations": 0},
+            "M2": {"violations": 0},
+            "M3a": {"violations": 0},
+            "M4": {"violations": 0},
+            "M5": {"ok": 2, "calls": 2},
+            "M7": {"tight": 8, "points": 10},
+            "M8": {"violations": 0},
+        },
+    }
+
+
+def _file(label: str, lines: list[dict[str, object]], **header: object) -> _File:
+    fields: dict[str, object] = {
+        "kind": "header",
+        "machine_id": "a machine",
+        "backend": "cpu",
+        "metric_version": 1,
+        "corpus_hash": "c" * 64,
+        "seeds": [0],
+        "cases": sorted({str(line["case"]) for line in lines}),
+        "model_sha256": f"sha-{label}",
+        "model_size": 2_500_000_000,
+        "native": {"set": "cpu"},
+        "n_gpu_layers": 0,
+        "threads": 4,
+        "n_ctx": 8192,
+        "peak_rss_bytes": 5 * _GIB + 1,
+    }
+    call: dict[str, object] = {"kind": "call", "content": "a clean answer"}
+    return _File({**fields, **header}, lines, [dict(call) for _ in lines])
+
+
+def _full_file(label: str, n_ctx: int = 8192) -> _File:
+    lines = [{**_line(case, n_ctx=n_ctx), "vram_used": 4 * _GIB + 1} for case in _FULL_CASES]
+    card: dict[str, object] = {"backend": "gpu:a card", "native": {"set": "vulkan"}}
+    return _file(label, lines, **card, n_gpu_layers=-1, n_ctx=n_ctx)
+
+
+def _cpu4_lines(
+    slow: tuple[float, ...] = (10.0, 40.0, 20.0), fast: tuple[float, ...] = (5.0, 7.0, 6.0)
+) -> list[dict[str, object]]:
+    """Two cases timed three times, one timed once, a warm run and a re-run for another check."""
+    timed = [
+        _line(case, repetition=n, wall=wall)
+        for case, walls in ((_SLOW, slow), (_FAST, fast))
+        for n, wall in enumerate(walls)
+    ]
+    extra = [_line(_SLOW, seed=1, wall=500.0), _line(f"{_SLOW}#m12a", wall=900.0)]
+    return [*timed, _line(_ONCE, wall=4.0), *extra]
+
+
+@dataclasses.dataclass
+class _Campaign:
+    """A manifest and the results files it names, all passing until a test changes one."""
+
+    models: dict[str, dict[str, object]] = dataclasses.field(default_factory=dict)
+    files: dict[str, _File] = dataclasses.field(default_factory=dict)
+    spurious: list[dict[str, object]] = dataclasses.field(default_factory=list)
+    gating: dict[str, str] = dataclasses.field(default_factory=dict)
+
+    def add(self, label: str, role: verdict.Role) -> None:
+        self.files |= {
+            f"{label}-full": _full_file(label),
+            f"{label}-cpu4": _file(label, _cpu4_lines()),
+            f"{label}-peak": _file(label, [_line(_SLOW)]),
+            f"{label}-legacy": _file(
+                label, [_line(case) for case in _LEG_CASES], native={"set": "legacy"}
+            ),
+        }
+        self.models[label] = {
+            "label": label,
+            "role": role,
+            "name": f"Model {label}",
+            "repo_id": f"example/{label}",
+            "filename": f"{label}-Q4_K_M.gguf",
+            "revision": f"revision-{label}",
+            "sha256": f"sha-{label}",
+            "size_bytes": 2_500_000_000,
+            "lfs_oid": f"sha-{label}",
+            "licence_base": "MIT",
+            "licence_gguf": "MIT",
+            "e3_template_ok": True,
+            "e3_render_ok": True,
+            "n_ctx": 8192,
+            "runs": {
+                "gpu_full": f"{label}-full",
+                "cpu4_ref": f"{label}-cpu4",
+                "peak": f"{label}-peak",
+                "legs": {"windows-legacy": {"results": f"{label}-legacy", "checks_model": True}},
+            },
+        }
+
+    def runs_of(self, label: str) -> dict[str, object]:
+        return cast("dict[str, object]", self.models[label]["runs"])
+
+    def judge(self, supported: Mapping[str, int]) -> None:
+        """Give every full-run case ten judged claims, ``supported[label]`` of them backed."""
+        self.gating = dict(_GATING)
+        for label, count in supported.items():
+            file = self.files[f"{label}-full"]
+            file.header["judged"] = {}
+            file.m9 = [
+                {
+                    "kind": "m9",
+                    "case": case,
+                    "seed": 0,
+                    "judge": _JUDGE,
+                    "supported": count,
+                    "judged": 10,
+                }
+                for case in _FULL_CASES
+            ]
+
+    def clear(self, case: str, metric: str, run_name: str = "gpu_full", note: str = "read") -> None:
+        """List one failure of the candidate as the metric's mistake."""
+        self.spurious.append(
+            {
+                "label": "new",
+                "run": run_name,
+                "metric": metric,
+                "case": case,
+                "seed": 0,
+                "note": note,
+            }
+        )
+
+    def read(
+        self, folder: Path
+    ) -> tuple[dict[str, verdict.ModelEvidence], dict[str, verdict.ResourceRecord]]:
+        """Write every file, read each back and build the evidence, by label."""
+        stored: dict[str, verdict.RunEvidence] = {}
+        for name, file in self.files.items():
+            path = folder / f"{name}.jsonl"
+            with path.open("w", encoding="utf-8") as fh:
+                for record in (file.header, *file.calls, *file.lines, *file.m9):
+                    run.write_line(fh, record)
+            results = run.read_results(path)
+            stored[name] = verdict.RunEvidence(
+                results.header,
+                results.calls,
+                results.case_runs,
+                run._case_scores(results.case_runs, results.m9),
+            )
+        evidence, records = verdict.evidence_from_runs(
+            {"models": list(self.models.values()), "spurious": self.spurious},
+            stored,
+            m9_gating=self.gating,
+            compare_fields=run.COMPARE_FIELDS,
+        )
+        _LOG.info("%s\n%s", evidence, records)
+        return {one.label: one for one in evidence}, records
+
+
+@pytest.fixture
+def campaign() -> _Campaign:
+    """An incumbent and one challenger with equal, passing results."""
+    made = _Campaign()
+    made.add("inc", "incumbent")
+    made.add("new", "t-s")
+    return made
+
+
+def _rows(model: verdict.ModelEvidence, metric: str, cell: str) -> list[verdict.MetricCompare]:
+    return [row for row in model.compare["inc"] if (row.metric, row.cell) == (metric, cell)]
+
+
+def _outcomes(model: verdict.ModelEvidence) -> dict[str, str]:
+    """The outcome of each primary metric over the corpus."""
+    return {
+        row.metric: row.outcome
+        for row in model.compare["inc"]
+        if row.cell == verdict.AGGREGATE and row.metric in verdict.PRIMARY_METRICS
+    }
+
+
+def test_clean_results_pass_every_gate(campaign: _Campaign, tmp_path: Path) -> None:
+    """Equal clean runs give passing evidence and four aggregate rows, so voids are not stuck on.
+
+    An equal model ties everywhere and is no faster: only the quality-or-speed rule fails.
+    """
+    models, _ = campaign.read(tmp_path)
+    new, inc = models["new"], models["inc"]
+    legs = ("windows-legacy",)
+    gates = verdict.gates(new, inc, envelope_mib=verdict.TS_ENVELOPE_MIB, required_legs=legs)
+    assert _failed(gates) == []
+    assert _failed(verdict.rules(new, inc, required_legs=legs)) == ["R3"]
+    assert _outcomes(new) == {"M9": "advisory", "M8": "tie", "M7": "tie", "M2": "tie"}
+    result = verdict.decide([inc, new], required_legs=legs, ships_v=False)
+    assert result.default == "inc"
+
+
+def test_e4_counts_think_markers_in_raw_calls(campaign: _Campaign, tmp_path: Path) -> None:
+    """A marker or an empty answer in one raw call counts though the returned text is clean.
+
+    Catches scoring the returned text, and reading only one of the two runs.
+    """
+    calls = len(_FULL_CASES) + len(_cpu4_lines())
+    assert campaign.read(tmp_path)[0]["new"].m1 == (calls, 0, 0)
+    campaign.files["new-full"].calls[3]["content"] = "plan </think> answer"
+    campaign.files["new-cpu4"].calls[0]["content"] = "  "
+    assert campaign.read(tmp_path)[0]["new"].m1 == (calls, 1, 1)
+
+
+def test_e5_counts_scored_outputs_and_hits(campaign: _Campaign, tmp_path: Path) -> None:
+    """Openers count over every stored output; an output with no phrase list is not scored."""
+    campaign.files["new-full"].score(_FULL_CASES[0], "M3a", None)
+    campaign.files["new-full"].score(_FULL_CASES[1], "M3a", {"violations": 1})
+    outputs = len(_FULL_CASES) + len(_cpu4_lines())
+    assert campaign.read(tmp_path)[0]["new"].m3a == (outputs - 1, 1)
+
+
+@pytest.mark.parametrize("name", ["new-cpu4", "new-peak"])
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"contended": True},
+        {"contention": {**_QUIET, "host": {"count": None}}},
+        {"contention": {**_QUIET, "local": {"count": None}}},
+        {"contention": None},
+    ],
+)
+def test_contended_cpu4_run_voids_evidence(
+    campaign: _Campaign, tmp_path: Path, name: str, changed: dict[str, object]
+) -> None:
+    """A timed or peak run beside another model process, or an uncounted one, is void.
+
+    Catches a dropped contention check, and an unknown count read as zero.
+    """
+    campaign.files[name].lines[0].update(changed)
+    with pytest.raises(verdict.VoidEvidenceError, match=rf"{_SLOW} seed 0 .*contended"):
+        _ = campaign.read(tmp_path)
+
+
+def test_contention_outside_the_timed_runs_is_no_void(campaign: _Campaign, tmp_path: Path) -> None:
+    """A contended warm run or re-run is never timed, and an idle counted host is known."""
+    lines = campaign.files["new-cpu4"].lines
+    lines[-1]["contended"] = lines[-2]["contended"] = True
+    lines[0]["contention"] = {**_QUIET, "host": {"count": 0}}
+    assert campaign.read(tmp_path)[0]["new"].cpu4_seconds == pytest.approx(30.0)
+
+
+def test_cpu4_time_is_sum_of_cold_medians(campaign: _Campaign, tmp_path: Path) -> None:
+    """Medians 20 and 6 and a single 4 s run add up to 30 s, beside a warm run and a re-run.
+
+    Catches a mean, a warm run or a re-run counted, and a case dropped for running once.
+    """
+    assert campaign.read(tmp_path)[0]["new"].cpu4_seconds == pytest.approx(30.0)
+
+
+@pytest.mark.parametrize("stats", ["missing line", "no stats"])
+def test_missing_repetition_voids_evidence(campaign: _Campaign, tmp_path: Path, stats: str) -> None:
+    """Two of three repetitions are no median; catches a time built on what finished."""
+    lines = campaign.files["new-cpu4"].lines
+    if stats == "missing line":
+        del lines[1]
+    else:
+        lines[1]["run_stats"] = None
+    with pytest.raises(verdict.VoidEvidenceError, match=f"{_SLOW} has 2 of 3 runs"):
+        _ = campaign.read(tmp_path)
+
+
+def test_cpu4_runs_must_time_the_same_cases(campaign: _Campaign, tmp_path: Path) -> None:
+    """A model whose file lost a case is not faster; catches comparing sums of unlike cases."""
+    file = campaign.files["new-cpu4"]
+    file.drop(_ONCE)
+    with pytest.raises(verdict.VoidEvidenceError, match="new timed other cases than inc"):
+        _ = campaign.read(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["new-full", "new-legacy"])
+@pytest.mark.parametrize("field", ["model_sha256", "model_size"])
+def test_run_pins_mismatch_fails_e2(
+    campaign: _Campaign, tmp_path: Path, name: str, field: str
+) -> None:
+    """One run of another file, a leg's included, breaks the pin; catches checking one run."""
+    assert campaign.read(tmp_path)[0]["new"].run_pins_match
+    campaign.files[name].header[field] = "another"
+    models, _ = campaign.read(tmp_path)
+    assert not models["new"].run_pins_match
+    assert "E2" in _failed(
+        verdict.gates(models["new"], models["inc"], envelope_mib=8192, required_legs=())
+    )
+
+
+def test_cell_missing_in_candidate_is_a_regression(campaign: _Campaign, tmp_path: Path) -> None:
+    """A case run the candidate lost regresses every metric the incumbent measured there.
+
+    Catches a lost run left out of the comparison: the rest would tie. A run only
+    the candidate has is shown and decides nothing.
+    """
+    lost, extra = _FULL_CASES[20], _FULL_CASES[21]
+    campaign.files["new-full"].drop(lost)
+    campaign.files["inc-full"].drop(extra)
+    models, _ = campaign.read(tmp_path)
+    new = models["new"]
+    worse = {row.metric for row in new.compare["inc"] if row.outcome == "regression"}
+    assert worse == {"M1", "M2", "M3a", "M4", "M5", "M7", "M8"}
+    assert _rows(new, "M2", f"{lost} seed 0")[0].cand == (0, 0)
+    assert _rows(new, "case run", f"{extra} seed 0")[0].outcome == "advisory"
+    assert _outcomes(new)["M2"] == "tie"  # the corpus row reads paired runs only
+    failed = _failed(
+        verdict.gates(new, models["inc"], envelope_mib=8192, required_legs=["windows-legacy"])
+    )
+    assert failed == ["E6", "E7"]
+
+
+def test_spurious_flip_needs_a_note(campaign: _Campaign, tmp_path: Path) -> None:
+    """A failure listed with a reader's note becomes a tie; without the note it raises.
+
+    Catches a clearance nobody explained, and one that changes nothing.
+    """
+    case = _FULL_CASES[0]
+    campaign.files["new-full"].score(case, "M4", {"violations": 1})
+    cell = "en/json/multi"
+    assert _rows(campaign.read(tmp_path)[0]["new"], "M4", cell)[0].outcome == "regression"
+    campaign.clear(case, "M4")
+    row = _rows(campaign.read(tmp_path)[0]["new"], "M4", cell)[0]
+    assert (row.outcome, row.cand) == ("tie", (12, 12))
+    campaign.spurious[0]["note"] = "  "
+    with pytest.raises(verdict.VoidEvidenceError, match="note is empty"):
+        _ = campaign.read(tmp_path)
+    del campaign.spurious[0]["note"]
+    with pytest.raises(verdict.VoidEvidenceError, match="note is missing"):
+        _ = campaign.read(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("case", "metric", "run_name"),
+    [
+        (_FULL_CASES[1], "M4", "gpu_full"),
+        (_FULL_CASES[0], "M2", "gpu_full"),
+        (_FULL_CASES[0], "M4", "windows-legacy"),
+        (_FULL_CASES[0], "M4", "cpu4_ref"),
+    ],
+)
+def test_stale_spurious_entry_is_refused(
+    campaign: _Campaign, tmp_path: Path, case: str, metric: str, run_name: str
+) -> None:
+    """An entry naming no failure of that run raises; catches a list kept from older results."""
+    campaign.files["new-full"].score(_FULL_CASES[0], "M4", {"violations": 1})
+    campaign.clear(case, metric, run_name)
+    with pytest.raises(verdict.VoidEvidenceError, match=f"new {run_name} has no failure {case}"):
+        _ = campaign.read(tmp_path)
+
+
+def test_clearance_covers_one_run_only(campaign: _Campaign, tmp_path: Path) -> None:
+    """A note about the full run's output says nothing about the same case on a leg.
+
+    Catches one reader's note excusing an output nobody read.
+    """
+    case = _LEG_CASES[0]
+    for name in ("new-full", "new-legacy"):
+        campaign.files[name].score(case, "M4", {"violations": 1})
+    campaign.clear(case, "M4")
+    assert campaign.read(tmp_path)[0]["new"].e8 == {"windows-legacy": False}
+    campaign.clear(case, "M4", "windows-legacy")
+    assert campaign.read(tmp_path)[0]["new"].e8 == {"windows-legacy": True}
+
+
+def test_e8_leg_outside_noise_fails(campaign: _Campaign, tmp_path: Path) -> None:
+    """A leg fails on a score outside the noise band, a hard failure or a failed model check.
+
+    Its other backend and machine are no reason: the leg exists to cross them.
+    Catches a leg judged by its hard metrics alone.
+    """
+    leg = campaign.files["new-legacy"]
+    leg.header |= {"backend": "cpu", "machine_id": "another machine"}
+    assert campaign.read(tmp_path)[0]["new"].e8 == {"windows-legacy": True}
+    for case in _LEG_CASES:
+        leg.score(case, "M7", {"tight": 4, "points": 10})
+    assert campaign.read(tmp_path)[0]["new"].e8 == {"windows-legacy": False}
+    campaign.files["new-legacy"] = _file(
+        "new", [_line(case) for case in _LEG_CASES], native={"set": "legacy"}
+    )
+    campaign.files["new-legacy"].score(_LEG_CASES[0], "M1", {"violations": 1})
+    assert campaign.read(tmp_path)[0]["new"].e8 == {"windows-legacy": False}
+    campaign.files["new-legacy"].score(_LEG_CASES[0], "M1", {"violations": 0})
+    campaign.runs_of("new")["legs"] = {
+        "windows-legacy": {"results": "new-legacy", "checks_model": False}
+    }
+    assert campaign.read(tmp_path)[0]["new"].e8 == {"windows-legacy": False}
+
+
+def test_e8_leg_must_run_its_own_library_set(campaign: _Campaign, tmp_path: Path) -> None:
+    """A legacy leg run on the plain CPU set proves nothing about old machines."""
+    campaign.files["new-legacy"].header["native"] = {"set": "cpu"}
+    with pytest.raises(verdict.VoidEvidenceError, match="library set cpu, not legacy"):
+        _ = campaign.read(tmp_path)
+
+
+def test_e8_leg_sharing_no_case_is_void(campaign: _Campaign, tmp_path: Path) -> None:
+    """A leg with nothing to compare is no pass; catches an empty comparison read as clean."""
+    campaign.files["new-legacy"].lines = [_line("other/detailed/auto")]
+    with pytest.raises(verdict.VoidEvidenceError, match="shares too little"):
+        _ = campaign.read(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["new-peak", "new-cpu4"])
+@pytest.mark.parametrize(
+    ("header", "message"),
+    [
+        ({"native": {"set": "vulkan"}}, "library set vulkan, not cpu"),
+        ({"native": None}, "library set None, not cpu"),
+        ({"threads": 8}, "threads 8, not 4"),
+        ({"n_ctx": 4096}, "n_ctx 4096, not 8192"),
+    ],
+)
+def test_peak_run_must_be_cpu_set_at_model_n_ctx(
+    campaign: _Campaign, tmp_path: Path, name: str, header: dict[str, object], message: str
+) -> None:
+    """Peak and time count only on the CPU set, four threads, at the entry's own context.
+
+    Catches a peak measured at a smaller context than the catalog ships.
+    """
+    campaign.files[name].header |= header
+    with pytest.raises(verdict.VoidEvidenceError, match=message):
+        _ = campaign.read(tmp_path)
+
+
+def test_peak_and_graphics_memory_round_up(campaign: _Campaign, tmp_path: Path) -> None:
+    """One byte over is one MiB more; graphics memory counts only with every layer on the card."""
+    new = campaign.read(tmp_path)[0]["new"]
+    assert (new.peak_rss_mib, new.vram_full_mib) == (5121, 4097)
+    campaign.files["new-full"].header["n_gpu_layers"] = 20
+    assert campaign.read(tmp_path)[0]["new"].vram_full_mib is None
+
+
+@pytest.fixture
+def wide(campaign: _Campaign) -> _Campaign:
+    """The challenger proposes a 16384 context, with both halves of its evidence."""
+    campaign.models["new"] |= {"n_ctx": 16384, "rss_after_load_mib": 5800}
+    campaign.runs_of("new")["gpu_full_base"] = "new-base"
+    campaign.files["new-base"] = _full_file("new")
+    campaign.files["new-full"] = _full_file("new", 16384)
+    for name in ("new-cpu4", "new-peak"):
+        campaign.files[name].header["n_ctx"] = 16384
+    return campaign
+
+
+def test_n_ctx_above_base_needs_rss_and_no_regression(wide: _Campaign, tmp_path: Path) -> None:
+    """A larger context needs its memory under the ceiling and a clean run against the base.
+
+    Catches ``<`` for ``<=`` at the ceiling, a check that reads only the memory,
+    and an unbounded value.
+    """
+    _, records = wide.read(tmp_path)
+    assert records["new"].n_ctx_evidence == verdict.NctxEvidence(16384, 5800, 0)
+
+    wide.models["new"]["rss_after_load_mib"] = 5801
+    with pytest.raises(verdict.VoidEvidenceError, match="5801 MiB after load"):
+        _ = wide.read(tmp_path)
+    del wide.models["new"]["rss_after_load_mib"]
+    with pytest.raises(verdict.VoidEvidenceError, match="new: rss_after_load_mib is missing"):
+        _ = wide.read(tmp_path)
+    wide.models["new"]["rss_after_load_mib"] = 5800
+
+    wide.files["new-full"].score(_FULL_CASES[0], "M8", {"violations": 1})
+    with pytest.raises(verdict.VoidEvidenceError, match="worse at n_ctx 16384: M8 en/json/multi"):
+        _ = wide.read(tmp_path)
+
+
+def test_n_ctx_above_base_needs_the_base_run(wide: _Campaign, tmp_path: Path) -> None:
+    """The comparison run must exist and have run at the base context."""
+    wide.files["new-base"].header["n_ctx"] = 16384
+    with pytest.raises(verdict.VoidEvidenceError, match="gpu_full_base: ran with n_ctx 16384"):
+        _ = wide.read(tmp_path)
+    del wide.runs_of("new")["gpu_full_base"]
+    with pytest.raises(verdict.VoidEvidenceError, match="no gpu_full_base run"):
+        _ = wide.read(tmp_path)
+
+
+@pytest.mark.parametrize("n_ctx", [40960, 4096])
+def test_n_ctx_out_of_range_is_void(wide: _Campaign, tmp_path: Path, n_ctx: int) -> None:
+    """No evidence admits a context past the largest or below the base."""
+    wide.models["new"]["n_ctx"] = n_ctx
+    for name in ("new-full", "new-cpu4", "new-peak"):
+        wide.files[name].header["n_ctx"] = n_ctx
+    with pytest.raises(verdict.VoidEvidenceError, match=f"n_ctx {n_ctx} is outside"):
+        _ = wide.read(tmp_path)
+
+
+def test_n_ctx_base_proposes_nothing(campaign: _Campaign, tmp_path: Path) -> None:
+    """The base context needs no evidence, but the full run must have used it."""
+    _, records = campaign.read(tmp_path)
+    assert records["new"].n_ctx_evidence == verdict.NctxEvidence(8192, None, None)
+    campaign.files["new-full"].header["n_ctx"] = 16384
+    with pytest.raises(verdict.VoidEvidenceError, match="gpu_full: ran with n_ctx 16384"):
+        _ = campaign.read(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["new-full", "new-cpu4", "new-base"])
+@pytest.mark.parametrize("field", run.COMPARE_FIELDS)
+def test_runs_measured_differently_are_void(
+    wide: _Campaign, tmp_path: Path, name: str, field: str
+) -> None:
+    """Runs that differ in, or lack, a field that makes them comparable are refused.
+
+    Catches a model that looks better because its corpus or scoring changed.
+    """
+    wide.files[name].header[field] = "another"
+    with pytest.raises(verdict.VoidEvidenceError, match=f"differs in {field}"):
+        _ = wide.read(tmp_path)
+    del wide.files[name].header[field]
+    with pytest.raises(verdict.VoidEvidenceError, match=f"lacks {field}"):
+        _ = wide.read(tmp_path)
+
+
+@pytest.mark.parametrize("metric", ["M2", "M8"])
+def test_hard_primary_metric_gets_a_corpus_row(
+    campaign: _Campaign, tmp_path: Path, metric: str
+) -> None:
+    """Passing over measured runs, judged by the corpus noise band, can win or lose.
+
+    Catches a corpus row missing for the metrics the comparison scores per run,
+    and one fixed case read as a win.
+    """
+    failing = {"violations": 1}
+    campaign.files["inc-full"].score(_FULL_CASES[0], metric, failing)
+    new = campaign.read(tmp_path)[0]["new"]
+    assert _outcomes(new)[metric] == "tie"
+    for case in _FULL_CASES[:12]:
+        campaign.files["inc-full"].score(case, metric, failing)
+    models, _ = campaign.read(tmp_path)
+    row = _rows(models["new"], metric, "aggregate")[0]
+    assert (row.outcome, row.base, row.cand) == ("improvement", (12, 24), (24, 24))
+    flipped = [row for row in models["inc"].compare["new"] if row.metric == metric]
+    assert {row.cell for row in flipped if row.outcome == "regression"} == {
+        "aggregate",
+        "en/json/multi",
+    }
+
+
+def test_too_few_runs_give_an_insufficient_corpus_row(campaign: _Campaign, tmp_path: Path) -> None:
+    """Below the comparison's own minimum nothing is judged; catches 19 runs read as a tie."""
+    for name in ("inc-full", "new-full"):
+        for case in _FULL_CASES[metrics.MIN_CELL_N - 1 :]:
+            campaign.files[name].score(case, "M8", None)
+    models, _ = campaign.read(tmp_path)
+    assert _outcomes(models["new"])["M8"] == "insufficient"
+    assert _rows(models["new"], "M8", "aggregate")[0].cand == (19, 19)
+
+
+def test_faithfulness_corpus_row_sums_the_gating_cells(campaign: _Campaign, tmp_path: Path) -> None:
+    """Only English gates, so only its twelve cases count, by its own judge.
+
+    Catches a corpus row that adds cells whose language has no accepted judge.
+    """
+    campaign.judge({"inc": 6, "new": 9})
+    models, _ = campaign.read(tmp_path)
+    row = _rows(models["new"], "M9", "aggregate")[0]
+    assert (row.outcome, row.base, row.cand) == ("improvement", (72, 120), (108, 120))
+    campaign.gating = {"fr": _JUDGE}
+    assert _outcomes(campaign.read(tmp_path)[0]["new"])["M9"] == "advisory"
+
+
+@pytest.mark.parametrize("name", ["new-full", "new-base"])
+def test_unjudged_run_is_void_when_faithfulness_gates(
+    wide: _Campaign, tmp_path: Path, name: str
+) -> None:
+    """A run never judged cannot hide a faithfulness loss behind too few claims."""
+    wide.judge({"inc": 8, "new": 8})
+    judged = wide.files["new-full"]
+    wide.files["new-base"].header["judged"] = {}
+    wide.files["new-base"].m9 = list(judged.m9)
+    assert _outcomes(wide.read(tmp_path)[0]["new"])["M9"] == "tie"
+    del wide.files[name].header["judged"]
+    key = "gpu_full" if name == "new-full" else "gpu_full_base"
+    with pytest.raises(verdict.VoidEvidenceError, match=f"{key} was never judged"):
+        _ = wide.read(tmp_path)
+
+
+def test_resource_record_keeps_backends_apart(campaign: _Campaign, tmp_path: Path) -> None:
+    """Times, rates and overhead come from the stored counters, per run and case.
+
+    Catches the graphics card's and the CPU's figures merged into one.
+    """
+    campaign.models["new"]["set_l_case"] = _LEG_CASES[1]
+    campaign.runs_of("new")["first_gpu"] = "new-first"
+    campaign.files["new-first"] = _file("new", [_line(_SLOW, wall=12.0)])
+    for line in campaign.files["new-full"].lines:
+        stats = cast("dict[str, object]", line["run_stats"])
+        stats |= {"prompt_seconds": 0.5, "generation_seconds": 1.0, "wall_seconds": 2.0}
+    _, records = campaign.read(tmp_path)
+    new = records["new"]
+    assert new.wall_s[f"cpu4_ref:{_SLOW}"] == pytest.approx(20.0)
+    assert new.wall_s[f"gpu_full:{_FULL_CASES[0]}"] == pytest.approx(2.0)
+    assert new.prompt_tok_s == pytest.approx({"gpu_full": 800.0, "cpu4_ref": 200.0})
+    assert new.gen_tok_s == pytest.approx({"gpu_full": 60.0, "cpu4_ref": 20.0})
+    assert new.json_overhead_s[f"cpu4_ref:{_SLOW}"] == pytest.approx(15.0)
+    assert new.json_overhead_s[f"gpu_full:{_FULL_CASES[0]}"] == pytest.approx(0.5)
+    assert new.load_s == pytest.approx({"gpu_full": 1.5, "cpu4_ref": 1.5})
+    assert new.parts[_FULL_CASES[0]] == 2
+    assert (new.first_gpu_s, new.set_l_s) == pytest.approx((13.5, 10.0))
+    assert (records["inc"].first_gpu_s, records["inc"].set_l_s) == (None, None)
+
+
+def test_named_timing_that_was_never_taken_is_void(campaign: _Campaign, tmp_path: Path) -> None:
+    """A case the legacy leg never ran, and a first run without a time, are refused."""
+    campaign.models["new"]["set_l_case"] = _FULL_CASES[20]
+    with pytest.raises(verdict.VoidEvidenceError, match=f"did not run {_FULL_CASES[20]}"):
+        _ = campaign.read(tmp_path)
+    del campaign.models["new"]["set_l_case"]
+    campaign.runs_of("new")["first_gpu"] = "new-first"
+    campaign.files["new-first"] = _file("new", [{**_line(_SLOW), "run_stats": None}])
+    with pytest.raises(verdict.VoidEvidenceError, match="has no wall time"):
+        _ = campaign.read(tmp_path)
+    campaign.files["new-first"] = _file("new", [{**_line(_SLOW), "contended": True}])
+    with pytest.raises(verdict.VoidEvidenceError, match=r"new first_gpu: .* was contended"):
+        _ = campaign.read(tmp_path)
+
+
+def test_absent_or_empty_results_file_is_void(campaign: _Campaign, tmp_path: Path) -> None:
+    """A file the manifest names must be there and hold a case run."""
+    campaign.files["new-peak"].lines = []
+    with pytest.raises(verdict.VoidEvidenceError, match="new-peak holds no case run"):
+        _ = campaign.read(tmp_path)
+    del campaign.files["new-peak"]
+    with pytest.raises(verdict.VoidEvidenceError, match="no results file 'new-peak'"):
+        _ = campaign.read(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("changed", "message"),
+    [
+        ({"role": "spare"}, "unknown role 'spare'"),
+        ({"e3_render_ok": "yes"}, "e3_render_ok is missing or not bool"),
+        ({"size_bytes": True}, "size_bytes is missing or not int"),
+        ({"licence_gguf": None}, "licence_gguf is missing or not str"),
+    ],
+)
+def test_malformed_manifest_is_refused(
+    campaign: _Campaign, tmp_path: Path, changed: dict[str, object], message: str
+) -> None:
+    """A wrong or missing manifest value names its model and key; catches a silent default."""
+    campaign.models["new"] |= changed
+    with pytest.raises(verdict.VoidEvidenceError, match=f"new: {message}"):
+        _ = campaign.read(tmp_path)
+
+
+def test_manifest_without_a_model_is_refused(tmp_path: Path) -> None:
+    """An empty list is no evidence; catches it passing for a finished measurement."""
+    with pytest.raises(verdict.VoidEvidenceError, match="lists no model"):
+        _ = _Campaign().read(tmp_path)
+
+
+def test_unknown_comparison_status_is_refused() -> None:
+    """A status the rules do not know raises; catches a new one read as a tie."""
+    row = metrics.VerdictRow("en/json/multi", "M4", 1.0, 5, 1.0, 5, None, "undecided")
+    with pytest.raises(verdict.VoidEvidenceError, match="unknown status 'undecided'"):
+        _ = verdict._compare_row(row)
