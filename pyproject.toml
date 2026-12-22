@@ -280,11 +280,6 @@ extend-ignore-names = [
 # back into the C caller, so a record that fails to log is dropped.
 "src/docsummarizer/native.py" = ["BLE001"]
 "src/docsummarizer/model_manager.py" = [
-    # 1 hit: _chat_json turns any failure of a JSON step's call into the "error"
-    # class, which the step falls back from, except a fatal graphics-card decode
-    # error, which it re-raises; it keeps the exception's class only, never its
-    # message or traceback, which can carry document text.
-    "BLE001",
     # 1 hit: summarize_structured — the spec's contract signature; later plans
     # call it by keyword (summarize takes the same options through it).
     "PLR0913",
@@ -296,12 +291,6 @@ extend-ignore-names = [
     "BLE001",
 ]
 "src/docsummarizer/io_helpers.py" = [
-    # 1 hit: summarize_item turns any failure of one input's summary or write
-    # into a "failed" outcome, so the rest of a Batch or CLI run goes on, except
-    # one its caller's `fatal` accepts, which it re-raises; it keeps the
-    # exception's class only, never its message or traceback, which can carry
-    # document text.
-    "BLE001",
     # 1 hit: summarize_item — the spec's contract signature; later plans call
     # it by keyword.
     "PLR0913",
