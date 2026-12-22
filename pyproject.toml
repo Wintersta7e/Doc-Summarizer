@@ -292,6 +292,12 @@ extend-ignore-names = [
     # keeps no message or traceback and logs nothing.
     "BLE001",
 ]
+"src/docsummarizer/document_parser.py" = [
+    # 2 hits: extract turns any parsing library's error into an "unreadable"
+    # failure, and _pdf_page_count into no page count; both log the exception's
+    # class only, as its message or traceback can carry document text.
+    "BLE001",
+]
 "src/docsummarizer/io_helpers.py" = [
     # 1 hit: summarize_item — the spec's contract signature; later plans call
     # it by keyword.

@@ -3,23 +3,32 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
+import logging
 import sys
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, NoReturn
 
 import chardet
 import pytest
 
 from docsummarizer.document_parser import (
     SUPPORTED_EXTENSION_SET,
+    ExtractFailure,
     analyze_document,
+    count_words,
+    extract,
     extract_text,
     find_documents,
     get_document_info,
 )
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    import os
+    from collections.abc import Callable
+
+_LOG = logging.getLogger(__name__)
 
 
 @pytest.mark.parametrize("detected", [None, "ascii"], ids=["no-guess", "too-narrow"])
@@ -298,3 +307,166 @@ def test_analyze_document_without_a_readable_file_has_no_encoding(tmp_path: Path
     stats = analyze_document(str(tmp_path / "gone.txt"), "")
 
     assert stats["encoding"] is None
+
+
+def test_count_words_cjk_and_latin() -> None:
+    """Catches a whitespace `split`, which reads an unspaced CJK sentence as one word."""
+    japanese = "\u4eca\u65e5\u306f\u6674\u308c\u3067\u3059"
+    korean = "\ud55c\uad6d\uc5b4"
+    text = f"{japanese}\u3002{korean} three latin words"
+    expected = len(japanese) + len(korean) + len(["three", "latin", "words"])
+
+    _LOG.info("counted=%d, split=%d", count_words(text), len(text.split()))
+
+    assert count_words(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "words"),
+    [
+        ("", []),
+        ("# Title \u2014 (part) \u2026", ["Title", "part"]),
+        ("don't re-count 3.14", ["don't", "re-count", "3.14"]),
+        ("abc\u4e2ddef", ["abc", "\u4e2d", "def"]),
+        ("\U00020000\u3400\uf900", ["\U00020000", "\u3400", "\uf900"]),
+    ],
+    ids=["empty", "lone-punctuation", "inner-punctuation", "mixed-run", "rare-ideographs"],
+)
+def test_count_words_starts_a_word_at_a_word_character(text: str, words: list[str]) -> None:
+    """Catches a lone dash or heading mark counted as a word, and a dropped ideograph range."""
+    assert count_words(text) == len(words)
+
+
+def test_extract_classifies_every_failure(tmp_path: Path) -> None:
+    """Catches a failure reported as another kind, or one that escapes as an exception."""
+    folder = tmp_path / "folder.pdf"
+    folder.mkdir()
+    odd = tmp_path / "thing.xyz"
+    _ = odd.write_text("text", encoding="utf-8")
+    corrupt = tmp_path / "corrupt.pdf"
+    _ = corrupt.write_bytes(b"%PDF-1.4 not a pdf")
+    blank = tmp_path / "blank.txt"
+    _ = blank.write_text(" \n\t\n", encoding="utf-8")
+    cases = {
+        str(tmp_path / "gone.txt"): ExtractFailure.not_found,
+        str(blank / "below-a-file.txt"): ExtractFailure.not_found,
+        str(tmp_path / "nul\0.txt"): ExtractFailure.not_found,
+        str(folder): ExtractFailure.unsupported,
+        str(odd): ExtractFailure.unsupported,
+        str(corrupt): ExtractFailure.unreadable,
+        str(blank): ExtractFailure.no_text,
+    }
+
+    results = {path: extract(path) for path in cases}
+
+    classified = {result.failure for result in results.values()} - {None}
+    _LOG.info("classified=%d", len(classified))
+    assert classified == set(ExtractFailure)
+    assert {path: result.failure for path, result in results.items()} == cases
+    for result in results.values():
+        assert result.text == ""
+        assert result.message
+        assert bool(result.error_class) == (result.failure is ExtractFailure.unreadable)
+
+
+def test_extract_returns_the_text_without_a_failure(tmp_path: Path) -> None:
+    """Catches a readable document that carries a failure, a message or an error class."""
+    target = tmp_path / "ok.txt"
+    _ = target.write_text("readable", encoding="utf-8")
+
+    result = extract(str(target))
+
+    assert (result.text, result.failure, result.message) == ("readable", None, None)
+    assert result.error_class == ""
+
+
+def test_extract_unreadable_is_not_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a file the user may not read being reported as missing."""
+    target = tmp_path / "locked.txt"
+    _ = target.write_text("secret", encoding="utf-8")
+    denied = PermissionError(errno.EACCES, "denied")
+    real_stat = Path.stat
+
+    def guarded(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self == target:
+            raise denied
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", guarded)
+
+    result = extract(str(target))
+
+    assert result.failure is ExtractFailure.unreadable
+    assert result.error_class == "PermissionError"
+    assert result.message == f"Error extracting text: {denied}"
+
+
+def _pdf_reader_raising(message: str) -> Callable[[str], NoReturn]:
+    """A stand-in for the PDF library whose error message is `message`."""
+
+    def refuse(_file_path: str) -> NoReturn:
+        raise ValueError(message)
+
+    return refuse
+
+
+def test_extract_text_messages_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a reworded message: the CLI and Batch print these texts as they are."""
+    monkeypatch.setattr("pypdf.PdfReader", _pdf_reader_raising("bad xref"))
+    gone = tmp_path / "gone.txt"
+    odd = tmp_path / "thing.XYZ"
+    _ = odd.write_text("text", encoding="utf-8")
+    broken = tmp_path / "broken.pdf"
+    _ = broken.write_bytes(b"%PDF-1.4")
+    blank = tmp_path / "blank.txt"
+    _ = blank.write_text(" \n", encoding="utf-8")
+    folder = tmp_path / "folder.pdf"
+    folder.mkdir()
+
+    assert extract_text(str(gone)) == ("", f"File not found: {gone}")
+    assert extract_text(str(odd)) == ("", "Unsupported file format: .xyz")
+    assert extract_text(str(broken)) == ("", "Error extracting text: bad xref")
+    assert extract_text(str(blank)) == ("", "No text could be extracted from the document")
+    assert extract_text(str(folder)) == ("", f"Error extracting text: {folder} is a folder")
+
+
+def test_a_parser_error_is_logged_by_class_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Catches a log line, traceback included, that repeats what the library said."""
+    caplog.set_level(logging.DEBUG, logger="DocSummarizer")
+    sentinel = "sentinel-from-the-document"
+    monkeypatch.setattr("pypdf.PdfReader", _pdf_reader_raising(sentinel))
+    target = tmp_path / "quoted.pdf"
+    _ = target.write_bytes(b"%PDF-1.4")
+
+    _, message = extract_text(str(target))
+    stats = analyze_document(str(target), "")
+
+    assert message is not None
+    assert sentinel in message
+    assert stats["pages"] is None
+    lines = [logging.Formatter().format(record) for record in caplog.records]
+    assert lines == ["Text extraction failed: ValueError", "PDF page count failed: ValueError"]
+
+
+def test_parser_labels_cover_registry() -> None:
+    """Catches a format that can be read but whose parser the header strip cannot name."""
+    unnamed = {
+        extension
+        for extension in SUPPORTED_EXTENSION_SET
+        if analyze_document(f"absent{extension}", "")["parser"] == "unknown"
+    }
+
+    assert unnamed == set()
+
+
+def test_extract_failure_members_are_their_names() -> None:
+    """Catches a member QML would receive as anything but its own name."""
+    assert [str(member) for member in ExtractFailure] == [
+        "not_found",
+        "unsupported",
+        "unreadable",
+        "no_text",
+    ]
+    assert all(isinstance(member, str) for member in ExtractFailure)

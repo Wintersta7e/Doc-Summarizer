@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from docsummarizer import document_parser
-from docsummarizer.document_parser import analyze_document
+from docsummarizer.document_parser import analyze_document, count_words
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -80,3 +80,16 @@ def test_analyze_extracts_when_text_not_supplied(tmp_path: Path) -> None:
 def test_pdf_page_count_handles_unreadable_file() -> None:
     # Missing/corrupt PDF must not raise — analyze should degrade to None pages.
     assert analyze_document("does-not-exist.pdf", text="body")["pages"] is None
+
+
+def test_stats_format_and_cjk_words(tmp_path: Path) -> None:
+    """Catches a strip without the format, or one that counts a CJK line as one word."""
+    sentence = "\u4eca\u65e5\u306f\u6674\u308c"
+    f = tmp_path / "note.md"
+    _ = f.write_text(f"# {sentence}\n", encoding="utf-8")
+
+    stats = analyze_document(str(f))
+
+    assert stats["format"] == "MD"
+    assert stats["words"] == count_words(sentence) == len(sentence)
+    assert analyze_document("no-extension", "")["format"] == ""

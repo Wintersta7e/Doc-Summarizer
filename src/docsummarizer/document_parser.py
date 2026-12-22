@@ -6,15 +6,18 @@ Extracts text from various document formats: PDF, DOCX, TXT, RTF.
 Legacy binary `.doc` (OLE compound) is intentionally not supported —
 python-docx only reads the XML-based `.docx` format. The single
 source-of-truth for "what we can parse" is `SUPPORTED_EXTENSION_SET`
-below; dialog filters (`SUPPORTED_EXTENSIONS`), the extractor dispatch
-in `extract_text`, and CLI directory scans all derive from it.
+below: the extractors' own keys, which `extract` dispatches on and
+`find_documents` scans folders with.
 """
 
 import codecs
 import os
+import re
 import stat
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import TypedDict
 
@@ -30,6 +33,46 @@ class DocumentInfo(TypedDict):
     extension: str
     size_bytes: int
     size_mb: float
+
+
+class ExtractFailure(StrEnum):
+    """Why a document gave no text; each value is its member's name."""
+
+    not_found = "not_found"
+    unsupported = "unsupported"
+    unreadable = "unreadable"
+    no_text = "no_text"
+
+
+@dataclass(frozen=True)
+class Extraction:
+    """What reading one document gave: its text, or why there is none.
+
+    ``message`` can quote the parsing library, and so the document: show it,
+    never log it. ``error_class`` names the exception behind an ``unreadable``
+    failure and is safe to log.
+    """
+
+    text: str
+    failure: ExtractFailure | None
+    message: str | None
+    error_class: str = ""
+
+
+# Kana, Han ideographs and Hangul syllables: written without spaces between
+# words, or counted by the character by convention.
+_CJK = (
+    r"\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af"
+    r"\U00020000-\U0002ffff"
+)
+# One CJK character, or a run without spaces from its first word character on,
+# so punctuation standing alone is no word.
+_WORD = re.compile(rf"[{_CJK}]|[^\W{_CJK}][^\s{_CJK}]*")
+
+
+def count_words(text: str) -> int:
+    """Count words, each Han ideograph, kana character and Hangul syllable as one."""
+    return sum(1 for _ in _WORD.finditer(text))
 
 
 def extract_from_pdf(file_path: str) -> str:
@@ -103,10 +146,53 @@ _EXTRACTORS: dict[str, Callable[[str], str]] = {
     ".text": extract_from_txt,
 }
 
-# Canonical set of supported extensions. Single source of truth — the
-# dispatch above, the dialog filters below, and `find_documents` all
-# read from it.
+# Canonical set of supported extensions: the keys of the dispatch above, so
+# what a folder scan finds is what `extract` can read.
 SUPPORTED_EXTENSION_SET: frozenset[str] = frozenset(_EXTRACTORS.keys())
+
+
+def extract(file_path: str) -> Extraction:
+    """Read a document's text, or say which kind of failure left none.
+
+    One `stat` decides absent against unreadable, so a file the user may not
+    open is never reported as missing.
+    """
+    path = Path(file_path)
+    try:
+        mode = path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        # ValueError: a name no file can have, such as one holding a NUL.
+        return Extraction("", ExtractFailure.not_found, f"File not found: {file_path}")
+    except OSError as e:
+        return _unreadable(e)
+
+    suffix = path.suffix.lower()
+    extractor = _EXTRACTORS.get(suffix)
+    is_folder = stat.S_ISDIR(mode)
+    if is_folder or extractor is None:
+        message = (
+            f"Error extracting text: {file_path} is a folder"
+            if is_folder
+            else f"Unsupported file format: {suffix}"
+        )
+        return Extraction("", ExtractFailure.unsupported, message)
+
+    try:
+        text = extractor(file_path)
+    except Exception as e:  # parser boundary: any library error becomes a failure
+        get_logger().debug("Text extraction failed: %s", type(e).__name__)
+        return _unreadable(e)
+
+    if not text.strip():
+        message = "No text could be extracted from the document"
+        return Extraction("", ExtractFailure.no_text, message)
+    return Extraction(text, None, None)
+
+
+def _unreadable(error: Exception) -> Extraction:
+    """The failure of a document that is there but cannot be read."""
+    message = f"Error extracting text: {error!s}"
+    return Extraction("", ExtractFailure.unreadable, message, type(error).__name__)
 
 
 def extract_text(file_path: str) -> tuple[str, str | None]:
@@ -116,25 +202,8 @@ def extract_text(file_path: str) -> tuple[str, str | None]:
         Tuple of (extracted_text, error_message). error_message is None on
         success; extracted_text is empty on failure.
     """
-    path = Path(file_path)
-
-    if not path.exists():
-        return "", f"File not found: {file_path}"
-
-    extractor = _EXTRACTORS.get(path.suffix.lower())
-    if extractor is None:
-        return "", f"Unsupported file format: {path.suffix.lower()}"
-
-    try:
-        text = extractor(file_path)
-    except Exception as e:  # parser boundary: any library error becomes a message
-        logger = get_logger()
-        logger.debug("Text extraction failed", exc_info=True)
-        return "", f"Error extracting text: {e!s}"
-
-    if not text.strip():
-        return "", "No text could be extracted from the document"
-    return text, None
+    result = extract(file_path)
+    return result.text, result.message
 
 
 def get_document_info(file_path: str) -> DocumentInfo:
@@ -213,7 +282,8 @@ class DocumentStats(TypedDict):
 
     ``pages`` is only meaningful for PDFs (``None`` otherwise); ``encoding`` is
     only detected for plain-text formats (``None`` otherwise). ``words``/``chars``
-    are derived from the extracted text; ``parser`` names the engine used.
+    are derived from the extracted text; ``parser`` names the engine used, and
+    ``format`` is the extension in capitals without its dot.
     """
 
     name: str
@@ -222,6 +292,7 @@ class DocumentStats(TypedDict):
     chars: int
     encoding: str | None
     parser: str
+    format: str
 
 
 # Which extraction engine handles each extension — surfaced in the header strip.
@@ -248,9 +319,8 @@ def _pdf_page_count(file_path: str) -> int | None:
         from pypdf import PdfReader
 
         return len(PdfReader(file_path).pages)
-    except Exception:  # best-effort metadata; a bad PDF just yields None pages
-        logger = get_logger()
-        logger.debug("PDF page count failed", exc_info=True)
+    except Exception as e:  # best-effort metadata; a bad PDF just yields None pages
+        get_logger().debug("PDF page count failed: %s", type(e).__name__)
         return None
 
 
@@ -277,18 +347,9 @@ def analyze_document(file_path: str, text: str | None = None) -> DocumentStats:
     return {
         "name": path.name,
         "pages": _pdf_page_count(file_path) if ext == ".pdf" else None,
-        "words": len(text.split()),
+        "words": count_words(text),
         "chars": len(text),
         "encoding": _detect_encoding(file_path) if ext in _TEXT_EXTENSIONS else None,
         "parser": _PARSER_LABELS.get(ext, "unknown"),
+        "format": ext.removeprefix(".").upper(),
     }
-
-
-# Dialog filter list, derived from SUPPORTED_EXTENSION_SET so it can't drift.
-SUPPORTED_EXTENSIONS = [
-    ("All Supported", "*.pdf *.docx *.rtf *.txt *.md"),
-    ("PDF Files", "*.pdf"),
-    ("Word Documents", "*.docx"),
-    ("RTF Files", "*.rtf"),
-    ("Text Files", "*.txt *.md"),
-]
