@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import threading
+import typing
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -15,21 +16,27 @@ from PySide6.QtTest import QSignalSpy
 
 from docsummarizer import hardware
 from docsummarizer.acquisition import AcquisitionCancelledError, AcquisitionError, file_status
-from docsummarizer.model_files import list_models
-from docsummarizer.settings import load_settings, save_settings
+from docsummarizer.settings import load_settings, save_settings, settings_path
 from docsummarizer.ui import bridge as bridge_mod
-from docsummarizer.ui.bridge import ConsoleBridge
+from docsummarizer.ui.bridge import _LAST_ERROR_COPY, ConsoleBridge, LoadErrorKind, _list_folder
 from tests import render_fakes
 from tests.acquisition_support import ModelsRoot, fake_report, make_bridge, model_entry
-from tests.models_support import WAIT_S, FakeFactory, seed_models, wait_until
+from tests.models_support import (
+    WAIT_S,
+    FakeFactory,
+    GatedFactory,
+    post_spy,
+    seed_models,
+    wait_until,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from docsummarizer.acquisition import FileStatus
     from docsummarizer.model_manager import ModelConfig, ModelRecord, StructuredSummary
-    from docsummarizer.non_thinking import ChatFormatModule
+    from docsummarizer.ui.bridge import _Listing
 
 _LOG = logging.getLogger(__name__)
 _RAM = 16 * 2**30
@@ -149,7 +156,7 @@ def _denied(*_args: object, **_kwargs: object) -> list[ModelRecord]:
 
 
 class _HeldListings:
-    """``list_models`` reading the folder at once and handing each result over when let go."""
+    """Listings that read the folder and its statuses at once and are handed over when let go."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Hold every listing from now on."""
@@ -157,21 +164,15 @@ class _HeldListings:
         # One pair per listing, in the order they started: it has read, it may return.
         self.read: list[threading.Event] = [threading.Event(), threading.Event()]
         self.let_go: list[threading.Event] = [threading.Event(), threading.Event()]
-        monkeypatch.setattr(bridge_mod, "list_models", self._held)
+        monkeypatch.setattr(bridge_mod, "_list_folder", self._held)
 
-    def _held(
-        self,
-        models_dir: Path,
-        catalog: Sequence[ModelConfig],
-        *,
-        chat_format: ChatFormatModule | None,
-    ) -> list[ModelRecord]:
+    def _held(self, models_dir: Path) -> _Listing | OSError:
         number = len(self.threads)
         self.threads.append(threading.get_ident())
-        rows = list_models(models_dir, catalog, chat_format=chat_format)
+        listing = _list_folder(models_dir)
         self.read[number].set()
         assert self.let_go[number].wait(WAIT_S)
-        return rows
+        return listing
 
     def refresh(self, bridge: ConsoleBridge, number: int) -> None:
         """Start listing ``number`` and wait until it has read the folder."""
@@ -838,3 +839,393 @@ def test_a_job_that_lists_again_clears_the_folders_failure(
 
     assert bridge.property("modelState") == "ready"
     assert (_info(bridge)["state"], _info(bridge)["errorKind"]) == ("verified", "")
+
+
+_KEYS = ("test-model-a", "test-model-b", "test-model-c")
+_A, _B, _C = _KEYS
+
+
+def _three(models_root: ModelsRoot, *, unchecked: str = "") -> dict[str, ModelConfig]:
+    """Three catalog models in the folder, the first one saved as the one to start with."""
+    entries = {key: _entry(key, seed=seed) for seed, key in enumerate(_KEYS)}
+    models_root.use_catalog(*entries.values())
+    _ = seed_models(
+        models_root,
+        verified=[entry for key, entry in entries.items() if key != unchecked],
+        unchecked=[entry for key, entry in entries.items() if key == unchecked],
+    )
+    _save_active(_A)
+    return entries
+
+
+def _hold_summary(bridge: ConsoleBridge, factory: GatedFactory) -> threading.Event:
+    """Start a summary on the loaded model; it runs until the event returned is set."""
+    model = factory.models[-1]
+    model.let_go.clear()
+    bridge._extracted_text = "text"
+    bridge.summarize()
+    assert model.started.wait(WAIT_S)
+    return model.let_go
+
+
+def _settle(bridge: ConsoleBridge) -> None:
+    """Wait until nothing runs; a load that waited holds the slot at once, so it counts."""
+    wait_until(lambda: not (bridge.property("busy") or bridge._active_workers), "settled")
+
+
+def _state(bridge: ConsoleBridge) -> tuple[object, object, object]:
+    """The name on show, the model state and the status text."""
+    return bridge.property("modelName"), bridge.property("modelState"), _text(bridge)
+
+
+def _switch_issue(
+    entries: dict[str, ModelConfig], failed: str, kept: str, kind: LoadErrorKind = "load-failed"
+) -> tuple[str, dict[str, object]]:
+    """The report a switch that fell back makes."""
+    names = {"failed": entries[failed].name, "kept": entries[kept].name}
+    return "model-switch-failed", {**names, "key": failed, "kind": kind}
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("synchronous", [True, False])
+def test_select_model_switch_and_rollback(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, *, synchronous: bool
+) -> None:
+    """A model that cannot load gives way to the last one; its row says why, and may be retried.
+
+    Mutation caught: no request for the old model; the choice saved before it
+    loaded; ``lastError`` cleared by any model that loads, the old one included;
+    the failure's status written over the old model's ``Ready``.
+    """
+    entries = _three(models_root)
+    factory = GatedFactory()
+    factory.failing[_B] = MemoryError("no room")
+    bridge = make_bridge(factory, synchronous=synchronous)
+    wait_until(lambda: bridge.property("modelReady") is True, "loaded")
+    _settle(bridge)
+    posts, saved = post_spy(bridge, monkeypatch), settings_path().read_bytes()
+
+    bridge.selectModel(_B)
+    _settle(bridge)
+
+    _LOG.info("%s posts %s", factory.log, posts)
+    assert factory.builds == [_A, _B, _A]
+    assert _state(bridge) == (entries[_A].name, "ready", "Ready")
+    assert _info(bridge)["modelId"] == _A
+    assert settings_path().read_bytes() == saved
+    assert posts == [_switch_issue(entries, _B, _A, "out-of-memory")]
+    assert _column(bridge, "lastError") == {_A: "", _B: _LAST_ERROR_COPY["out-of-memory"], _C: ""}
+
+    factory.failing.clear()
+    signals = [QSignalSpy(bridge.activeModelChanged), QSignalSpy(bridge.modelsChanged)]
+    bridge.selectModel(_B)
+    _settle(bridge)
+
+    assert factory.builds == [_A, _B, _A, _B]
+    assert _state(bridge) == (entries[_B].name, "ready", "Ready")
+    assert all(spy.count() for spy in signals)
+    assert (load_settings().active_model, len(posts)) == (_B, 1)
+    assert "lastError" not in settings_path().read_text(encoding="utf-8")
+    assert _column(bridge, "lastError") == dict.fromkeys(_KEYS, "")
+    assert _column(bridge, "active") == {_A: False, _B: True, _C: False}
+    assert factory.peak == 1
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_select_model_stops_a_running_summary(models_root: ModelsRoot) -> None:
+    """The summary is told to stop; the new model is built only once it has returned."""
+    _ = _three(models_root)
+    factory = GatedFactory()
+    bridge = _started(factory)
+    let_go = _hold_summary(bridge, factory)
+
+    bridge.selectModel(_B)
+    held = list(factory.builds)
+    let_go.set()
+    _settle(bridge)
+
+    assert held == [_A]
+    assert factory.log == [f"build {_A}", f"stopped {_A}", f"close {_A}", f"build {_B}"]
+    assert (factory.peak, factory.models[0].closed_in_call) == (1, False)
+    assert load_settings().active_model == _B
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_failed_fallback_is_the_last_try(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither model loads: both rows say so, and nothing is built a fourth time."""
+    _ = _three(models_root)
+    factory = GatedFactory()
+    bridge = make_bridge(factory)
+    posts, saved = post_spy(bridge, monkeypatch), settings_path().read_bytes()
+    factory.failing = {_A: MemoryError(), _B: RuntimeError("secret detail")}
+
+    bridge.selectModel(_B)
+
+    assert factory.builds == [_A, _B, _A]
+    assert bridge.property("modelState") == "failed"
+    assert _column(bridge, "lastError") == {
+        _A: _LAST_ERROR_COPY["out-of-memory"],
+        _B: _LAST_ERROR_COPY["load-failed"],
+        _C: "",
+    }
+    assert (posts, settings_path().read_bytes()) == ([], saved)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_select_ignores_what_it_cannot_or_need_not_load(models_root: ModelsRoot) -> None:
+    """The loaded model, an absent one, a refused file and an unknown key build nothing."""
+    loaded, absent = _entry(_A), _entry(_B, seed=1)
+    models_root.use_catalog(loaded, absent)
+    paths = seed_models(models_root, verified=[loaded], refused=["broken.gguf"])
+    factory = GatedFactory()
+    bridge = make_bridge(factory)
+    status = QSignalSpy(bridge.statusChanged)
+
+    for key in (*paths, absent.id, "no-such-model"):
+        bridge.selectModel(key)
+
+    assert len(paths) == 2
+    assert (factory.builds, status.count()) == ([_A], 0)
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("fails", [False, True])
+def test_select_with_nothing_loaded(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, *, fails: bool
+) -> None:
+    """The active model loads when it is not loaded yet; when it cannot, no other one is tried.
+
+    Mutation caught: the key compared with the active model, not the loaded one.
+    """
+    entry, other = _entry(_A), _entry(_B, seed=1)
+    models_root.use_catalog(entry, other)
+    _save_active(_A)
+    factory = GatedFactory()
+    bridge = make_bridge(factory)
+    posts, saved = post_spy(bridge, monkeypatch), settings_path().read_bytes()
+    _ = seed_models(models_root, verified=[entry, other])
+    bridge.refreshModels()
+    assert (_column(bridge, "active"), factory.builds) == ({_A: True, _B: False}, [])
+    if fails:
+        factory.failing[_A] = RuntimeError("no")
+
+    bridge.selectModel(_A)
+
+    assert factory.builds == [_A]
+    assert bridge.property("modelState") == ("failed" if fails else "ready")
+    assert (posts, settings_path().read_bytes()) == ([], saved)
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize(
+    ("failing", "builds", "kept"),
+    [
+        ([_C], [_A, _B, _C, _B], _B),
+        ([_B], [_A, _B, _C], None),
+        ([_B, _C], [_A, _B, _C, _A], _A),
+    ],
+)
+def test_select_during_another_models_build(
+    models_root: ModelsRoot,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: list[str],
+    builds: list[str],
+    kept: str | None,
+) -> None:
+    """The newest choice wins, and falls back to the last model that did load.
+
+    Mutation caught: the fallback read from the loaded model alone, which is
+    none during a build; a fallback that replaces the newer choice, or that
+    tries the model that has just failed.
+    """
+    entries = _three(models_root)
+    factory = GatedFactory()
+    factory.failing = {key: RuntimeError("no") for key in failing}
+    factory.gates[_B] = threading.Event()
+    bridge = _started(factory)
+    posts = post_spy(bridge, monkeypatch)
+
+    bridge.selectModel(_B)
+    wait_until(lambda: factory.builds == [_A, _B], "building")
+    bridge.selectModel(_C)
+    factory.gates[_B].set()
+    _settle(bridge)
+
+    in_place = kept or _C
+    assert factory.builds == builds
+    assert _state(bridge) == (entries[in_place].name, "ready", "Ready")
+    assert posts == ([] if kept is None else [_switch_issue(entries, _C, kept)])
+    assert {key for key, text in _column(bridge, "lastError").items() if text} == set(failing)
+    assert (load_settings().active_model, factory.peak) == (in_place, 1)
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_selecting_the_loaded_model_takes_back_a_waiting_switch(models_root: ModelsRoot) -> None:
+    """A second thought before the slot frees: nothing is built and the name comes back."""
+    entries = _three(models_root)
+    factory = GatedFactory()
+    bridge = _started(factory)
+    let_go = _hold_summary(bridge, factory)
+    bridge.selectModel(_B)
+    bridge.refreshModels()
+    wait_until(lambda: _metadata(bridge)[0] == entries[_B].name, "the waiting one named")
+
+    bridge.selectModel(_A)
+    let_go.set()
+    _settle(bridge)
+
+    assert factory.builds == [_A]
+    assert (bridge.property("modelName"), bridge.property("modelState")) == (
+        entries[_A].name,
+        "ready",
+    )
+    assert load_settings().active_model == _A
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_selecting_the_building_model_takes_back_a_waiting_switch(models_root: ModelsRoot) -> None:
+    """B, then C, then B again while B builds: C is never built."""
+    _ = _three(models_root)
+    factory = GatedFactory()
+    factory.gates[_B] = threading.Event()
+    bridge = _started(factory)
+    bridge.selectModel(_B)
+    bridge.selectModel(_C)
+    bridge.selectModel(_B)
+    factory.gates[_B].set()
+    _settle(bridge)
+
+    assert factory.builds == [_A, _B]
+    assert load_settings().active_model == _B
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_graphics_change_keeps_a_waiting_switch_a_switch(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, *, fails: bool
+) -> None:
+    """The waiting model still becomes the saved one, or still falls back.
+
+    Mutation caught: the graphics reload replacing the waiting request bare.
+    """
+    entries = _three(models_root)
+    factory = GatedFactory()
+    if fails:
+        factory.failing[_B] = RuntimeError("no")
+    bridge = _started(factory)
+    posts = post_spy(bridge, monkeypatch)
+    let_go = _hold_summary(bridge, factory)
+
+    bridge.selectModel(_B)
+    bridge.setGpuMode("off")
+    let_go.set()
+    _settle(bridge)
+
+    assert factory.builds == ([_A, _B, _A] if fails else [_A, _B])
+    assert posts == ([_switch_issue(entries, _B, _A)] if fails else [])
+    assert load_settings().active_model == (_A if fails else _B)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_the_strip_names_the_model_being_hashed(models_root: ModelsRoot) -> None:
+    """A file nobody checked is hashed before its first load, under its own name."""
+    entries = _three(models_root, unchecked=_B)
+    bridge = make_bridge(GatedFactory())
+    hashing: list[tuple[object, object]] = []
+
+    def record() -> None:
+        info = _info(bridge)
+        if info["state"] == "verifying":
+            hashing.append((info["modelId"], info["name"]))
+
+    _ = bridge.downloadChanged.connect(record)
+
+    bridge.selectModel(_B)
+
+    assert set(hashing) == {(_B, entries[_B].name)}
+    assert (_info(bridge)["modelId"], _info(bridge)["state"]) == (_B, "verified")
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_switch_leaves_a_running_downloads_strip_alone(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gate hashes the chosen file while another model downloads: the strip is the job's."""
+    entries = _three(models_root, unchecked=_B)
+    (models_root.path / entries[_C].filename).unlink()
+    factory = GatedFactory()
+    bridge = _started(factory)
+    arrive = threading.Event()
+
+    def transfer() -> Path:
+        assert arrive.wait(WAIT_S)
+        return models_root.write_verified(entries[_C])
+
+    _on_download(monkeypatch, transfer)
+    bridge.beginDownload(_C)
+    seen: list[tuple[object, object]] = []
+
+    def record() -> None:
+        info = _info(bridge)
+        seen.append((info["modelId"], info["state"]))
+
+    _ = bridge.downloadChanged.connect(record)
+
+    bridge.selectModel(_B)
+    wait_until(lambda: factory.builds == [_A, _B] and not bridge.property("busy"), "switched")
+    during = list(seen)
+    arrive.set()
+    wait_until(lambda: _column(bridge, "status")[_C] == "verified", "downloaded")
+    _settle(bridge)
+
+    assert set(during) <= {(_C, "downloading")}
+    assert factory.builds == [_A, _B]
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_status_read_before_the_hash_never_outlives_it(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A listing that read ``unchecked`` lands after the gate verified the file.
+
+    Mutation caught: the fresh status written into rows the listing replaces.
+    """
+    _ = _three(models_root, unchecked=_B)
+    factory = GatedFactory()
+    bridge = _started(factory)
+    held = _HeldListings(monkeypatch)
+    held.let_go[1].set()
+    held.refresh(bridge, 0)
+    bridge.selectModel(_B)
+    wait_until(lambda: factory.builds == [_A, _B] and not bridge.property("busy"), "switched")
+
+    held.let_go[0].set()
+    _settle(bridge)
+
+    assert _column(bridge, "status")[_B] == "verified"
+
+
+def test_last_error_copy_total() -> None:
+    """Every kind of load failure has words for its row."""
+    kinds = typing.get_args(LoadErrorKind)
+    _LOG.info("%d kinds", len(kinds))
+    assert kinds
+    assert set(_LAST_ERROR_COPY) == set(kinds)
+    assert all(_LAST_ERROR_COPY.values())
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_reported_model_path_is_logged_by_its_file_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A local model's key is its whole path; the log names the file only."""
+    lines: list[str] = []
+    monkeypatch.setattr(bridge_mod, "log_warning", lines.append)
+
+    _new_bridge(FakeFactory())._post_issue(
+        "model-switch-failed", {"key": str(tmp_path / "notes.gguf"), "kind": "refused"}
+    )
+
+    assert lines == ["Issue model-switch-failed: key=notes.gguf kind=refused"]

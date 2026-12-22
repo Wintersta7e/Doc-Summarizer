@@ -220,6 +220,13 @@ def _error_text(kind: str, reason: str = "", **facts: str) -> str:
     return template.format(**facts)
 
 
+# What a model's row says after its load failed; the exact error is in the log only.
+_LAST_ERROR_COPY: dict[LoadErrorKind, str] = {
+    "load-failed": "did not load last time; the log has details",
+    "out-of-memory": "not enough memory to load it last time",
+    "refused": "refused when it was loaded last time",
+}
+
 # A new download or another model stops the running call; a graphics reload waits.
 _STOPPING_TRIGGERS: frozenset[LoadTrigger] = frozenset({"acquired", "switch"})
 # The initial load still reports through loadComplete.
@@ -234,6 +241,7 @@ class _LoadRequest:
 
     record: ModelRecord
     trigger: LoadTrigger
+    on_loaded: Callable[[], None] | None
     on_failed: Callable[[LoadError], None] | None
     stop: bool
 
@@ -1306,9 +1314,11 @@ class ConsoleBridge(QObject):
     def _post_issue(self, kind: str, detail: Mapping[str, object]) -> None:
         """Report a problem the user should know about; the log records it.
 
-        ``detail`` holds codes and counts only, never document content.
+        ``detail`` holds codes, counts and model names only, never document
+        content. A model's ``key`` may be its whole path: the log gets the file name.
         """
-        fields = " ".join(f"{key}={value}" for key, value in sorted(detail.items()))
+        logged = {**detail, "key": Path(str(detail["key"])).name} if "key" in detail else detail
+        fields = " ".join(f"{name}={value}" for name, value in sorted(logged.items()))
         log_warning(f"Issue {kind}: {fields}")
 
     def _models_dir(self) -> Path:
@@ -1382,11 +1392,16 @@ class ConsoleBridge(QObject):
             self._refresh_download_info()
 
     def _refresh_status(self, key: str) -> None:
-        """Read row ``key``'s file status again; the listing holds the rest."""
+        """Read row ``key``'s file status again; the listing holds the rest.
+
+        A listing under way may have read the old status already, so one more follows it.
+        """
         row = next((row for row in self._models.rows if row.key == key), None)
         if row is not None:
             self._models.statuses[key] = _row_status(row, self._models_dir())
         self._publish_models()
+        if self._models.started != self._models.shown:
+            self._relist()
 
     def _folder_error(self) -> tuple[str, str]:
         """The failure an unreadable models folder shows: its kind and words."""
@@ -1435,8 +1450,7 @@ class ConsoleBridge(QObject):
         if job is not None:
             return self._entry_subject(job.entry)
         if self._active is not None:
-            record = self._active
-            return _Subject(record.key, record.name, record.config, record.path, record.size_bytes)
+            return self._record_subject(self._active)
         if self._active_missing is not None:
             key, config = self._active_missing.key, self._active_missing.config
             if config is None:
@@ -1444,6 +1458,9 @@ class ConsoleBridge(QObject):
             return self._entry_subject(config)
         wanted = DEFAULT_MODEL_ID if self._tier is None else self._tier.entry_id
         return self._entry_subject(next(entry for entry in CATALOG if entry.id == wanted))
+
+    def _record_subject(self, record: ModelRecord) -> _Subject:
+        return _Subject(record.key, record.name, record.config, record.path, record.size_bytes)
 
     def _entry_subject(self, entry: ModelConfig) -> _Subject:
         path = self._models_dir() / entry.filename
@@ -1520,29 +1537,114 @@ class ConsoleBridge(QObject):
             return resolution.record.key
         return None
 
-    def _persist_active_model(self, record: ModelRecord) -> None:
-        """Save the first model that loaded as the one to start with; a saved one stays."""
-        if self._settings.active_model is not None:
+    def _persist_active_model(self, record: ModelRecord, *, replace: bool = False) -> None:
+        """Save ``record`` as the model to start with.
+
+        A saved one stays, unless ``replace``: the user chose ``record`` and it loaded.
+        """
+        saved = self._settings.active_model
+        if saved == record.key or (saved is not None and not replace):
             return
         self._settings.active_model = record.key
         if not save_settings(self._settings, "active_model"):
             self._post_issue("settings-save-failed", {"field": "active_model"})
         self._publish_first_run()
 
+    @Slot(str)
+    def selectModel(self, key: str) -> None:
+        """Switch to model ``key``; if it cannot load, the model it replaces comes back.
+
+        A running summary is stopped first. Nothing happens for a key with no
+        usable file, or for the model already loaded, loading or waiting to load.
+        """
+        record = next((row for row in self._models.rows if row.key == key), None)
+        if record is None or not record.present or record.refusal is not None:
+            log_warning(f"Select ignored, no usable model file: {Path(key).name}")
+            return
+        current = self._current_request()
+        if current is not None and current.record.key == key:
+            log_debug("Select ignored: the model is loaded, loading or waiting to load")
+            return
+        # The model in place, else the one building; one that only waits was never loaded.
+        held = self._loaded or self._inflight
+        self._switch_to(record, None if held is None else held.request.record)
+
+    def _switch_to(self, target: ModelRecord, previous: ModelRecord | None) -> None:
+        """Load ``target`` and save it as the model to start with, or fall back to ``previous``."""
+        self.request_load(
+            target,
+            "switch",
+            on_loaded=functools.partial(self._on_switched, target),
+            on_failed=functools.partial(self._on_switch_failed, target, previous),
+        )
+
+    def _on_switched(self, target: ModelRecord) -> None:
+        """The chosen model is in place: name it and save it as the one to start with."""
+        self._follow(target)
+        self._persist_active_model(target, replace=True)
+
+    def _keep_last_error(self, record: ModelRecord, error: LoadError) -> None:
+        """Say on ``record``'s row that its last load failed, until one succeeds."""
+        self._models.last_errors[record.key] = _LAST_ERROR_COPY[error[0]]
+        self._publish_models()
+
+    def _on_switch_failed(
+        self, target: ModelRecord, previous: ModelRecord | None, error: LoadError
+    ) -> None:
+        """Bring back the model ``target`` replaced, unless the user already chose another."""
+        self._keep_last_error(target, error)
+        waiting = self._pending
+        if waiting is not None and waiting.record.key != target.key:
+            # Should that one fail too, it falls back past the model that just did.
+            self._pending = replace(
+                waiting,
+                on_failed=functools.partial(self._on_switch_failed, waiting.record, previous),
+            )
+            return
+        if previous is None or previous.key == target.key:
+            return
+        self._follow(previous)
+        issue = {
+            "failed": target.name,
+            "key": target.key,
+            "kind": error[0],
+            "kept": previous.name,
+        }
+        self.request_load(
+            previous,
+            "switch",
+            on_loaded=functools.partial(self._post_issue, "model-switch-failed", issue),
+            on_failed=functools.partial(self._on_rollback_failed, previous),
+        )
+
+    def _on_rollback_failed(self, previous: ModelRecord, error: LoadError) -> None:
+        """Neither model loads: say so on this row too and stop; nothing else is tried."""
+        self._keep_last_error(previous, error)
+
+    def _follow(self, record: ModelRecord) -> None:
+        """Make ``record`` the model the screens describe; a newer row of it stays."""
+        if self._active is None or self._active.key != record.key:
+            self._active, self._active_missing = record, None
+            self._publish_active()
+            self._refresh_download_info()
+
     def request_load(
         self,
         target: ModelRecord | None,
         trigger: LoadTrigger,
         *,
+        on_loaded: Callable[[], None] | None = None,
         on_failed: Callable[[LoadError], None] | None = None,
     ) -> None:
         """Ask for ``target`` to become the loaded model.
 
         One load runs at a time and one request waits for the slot; a newer
         request replaces the waiting one. A request for what is loaded or
-        loading is a no-op. ``None`` re-requests the waiting target, else the
-        one building, else the loaded one. ``on_failed`` receives the failure
-        after ``load_error`` holds it.
+        loading is a no-op, unless it takes back another model's waiting one.
+        ``None`` re-requests the waiting target, else the one building, else the
+        loaded one; a graphics reload keeps all that was asked of a waiting one.
+        ``on_loaded`` runs once the model is in place; ``on_failed`` receives the
+        failure after ``load_error`` holds it. Both run before the slot is free.
         """
         if self._quitting:
             return
@@ -1552,12 +1654,18 @@ class ConsoleBridge(QObject):
                 log_debug(f"load ({trigger}): nothing to load")
                 return
             target = current.record
+            if current is self._pending and trigger == "graphics":
+                trigger = current.trigger
+                on_loaded, on_failed = current.on_loaded, current.on_failed
         key = _load_key(target, self._snapshot())
-        if any(job is not None and job.key == key for job in (self._loaded, self._inflight)):
+        waiting = self._pending
+        if (waiting is None or waiting.record.key == target.key) and any(
+            job is not None and job.key == key for job in (self._loaded, self._inflight)
+        ):
             log_debug(f"load ({trigger}): already loaded or loading")
             return
-        stop = trigger in _STOPPING_TRIGGERS or (self._pending is not None and self._pending.stop)
-        self._pending = _LoadRequest(target, trigger, on_failed, stop=stop)
+        stop = trigger in _STOPPING_TRIGGERS or (waiting is not None and waiting.stop)
+        self._pending = _LoadRequest(target, trigger, on_loaded, on_failed, stop=stop)
         if not self._busy:
             self._drain()
         elif stop:
@@ -1678,6 +1786,7 @@ class ConsoleBridge(QObject):
         key = _load_key(request.record, snapshot)
         if self._loaded is not None and self._loaded.key == key:
             log_debug(f"load ({request.trigger}): already loaded")
+            self._follow(request.record)  # a listing may have named the model given up for it
             return
         self._set_busy(busy=True)
         self._inflight = _LoadJob(request, key)
@@ -1770,7 +1879,13 @@ class ConsoleBridge(QObject):
                 {"need_bytes": post.need_bytes, "available_bytes": post.available_bytes},
             )
         elif isinstance(post, _GateHash):
+            if self._acq is not None:  # a running job publishes its own map
+                return
             info = self._download_info.copy()
+            if self._inflight is not None:
+                record = self._inflight.request.record
+                if info["modelId"] != record.key:  # the map still describes the model before it
+                    info = self._rest_info(self._record_subject(record))
             info["state"] = "verifying"
             progress = post.progress or TransferProgress(0, int(info["bytesTotal"]), 0.0, None)
             self._set_download_info(_with_progress(info, progress))
@@ -1792,29 +1907,38 @@ class ConsoleBridge(QObject):
             self._set_load_phase("idle")
             self._set_busy(busy=False)
             return
+        request = job.request
         if loaded is not None:
+            _ = self._models.last_errors.pop(request.record.key, None)
             self._keep_loaded(job, loaded)
+            if request.on_loaded is not None:
+                request.on_loaded()
             self._publish_active()
-            self._persist_active_model(job.request.record)
-        self._failed_key = None if error is None else job.request.record.key
+            self._persist_active_model(request.record)
+        self._failed_key = None if error is None else request.record.key
         self._set_load_error(error)
         self._gate_failure = ("source", _error_text("source", "gate")) if done.unhashed else None
         self._refresh_download_info()  # the gate may have hashed the file
-        self._refresh_status(job.request.record.key)
+        self._refresh_status(request.record.key)
         self._set_load_phase("idle")
         self.computeChanged.emit()
-        request = job.request
         if error is not None:
-            log_error(f"Loading the model failed ({error[0]}): {error[1]}")
-            if request.on_failed is not None:
-                request.on_failed(error)
+            self._report_load_failure(request, error)
         if request.trigger in _REPORTED_TRIGGERS:
             self.loadComplete.emit(error is None, "" if error is None else error[1])
         self._queue_resume(loaded=error is None)
+        # Said before the slot is free: a load that waited takes it and says its own.
         if error is None:
-            self._finish("Ready")
+            self._set_status("Ready")
         else:
-            self._finish(f"Error: {error[1]}", "error")
+            self._set_status(f"Error: {error[1]}", "error")
+        self._set_busy(busy=False)
+
+    def _report_load_failure(self, request: _LoadRequest, error: LoadError) -> None:
+        """Log a failed load and tell the caller who asked for it."""
+        log_error(f"Loading the model failed ({error[0]}): {error[1]}")
+        if request.on_failed is not None:
+            request.on_failed(error)
 
     def _keep_loaded(self, job: _LoadJob, loaded: hardware.Loaded[SummaryEngine]) -> None:
         """Publish a built model; one that fell back from the GPU keeps the session on the CPU."""

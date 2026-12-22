@@ -29,7 +29,13 @@ from docsummarizer.model_manager import DEFAULT_MODEL, ModelRecord, build_model_
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.bridge import ConsoleBridge, LoadError
 from tests.acquisition_fakes import count_connections
-from tests.acquisition_support import default_twin, install_verified
+from tests.acquisition_support import (
+    ModelsRoot,
+    default_twin,
+    install_verified,
+    make_bridge,
+    model_entry,
+)
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
 from tests.gguf_writer import write_model_gguf
 from tests.test_ui_bridge import _FakeSummarizer
@@ -955,3 +961,64 @@ def test_load_key_identity_per_request(request_: str, tmp_path: Path) -> None:
                     n_ctx,
                     expected,
                 )
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize(
+    ("case", "log", "stops", "mode"),
+    [
+        ("switch during a build", ["build", "close", "build"], [], "auto"),
+        ("switch during a summary", ["build", "call", "close", "build"], [True], "auto"),
+        ("graphics, then switch", ["build", "call", "close", "build"], [False, True], "off"),
+        ("download while loaded", ["build"], [], "auto"),
+    ],
+)
+def test_entry_point_through_callers(
+    models_root: ModelsRoot, case: str, log: list[str], stops: list[bool], mode: str
+) -> None:
+    """The bridge's own callers get one build per change, one model alive, no close in a call.
+
+    The repeated start-up check, the graphics setter alone and the fallback
+    phases have tests of their own above. Mutation caught: a switch that
+    builds beside the running load, or a finished download that replaces the
+    loaded model.
+    """
+    first, second = model_entry("test-model-a"), model_entry("test-model-b", seed=1)
+    models_root.use_catalog(first, second)
+    _ = models_root.write_verified(first)
+    if case != "download while loaded":
+        _ = models_root.write_verified(second)
+    factory = _Factory()
+    bridge: ConsoleBridge | None = None
+    stopped: list[bool] = []
+
+    def during_call() -> None:
+        assert bridge is not None
+        factory.log.append("call")
+        if case == "graphics, then switch":
+            bridge.setGpuMode("off")
+            stopped.append(bridge._cancel_requested)
+        bridge.selectModel(second.id)
+        stopped.append(bridge._cancel_requested)
+
+    bridge = make_bridge(factory)
+    phases = _phases(bridge)
+    if case == "switch during a build":
+        bridge.release_model()
+        factory.log.clear()
+        factory.during_build = lambda: bridge.selectModel(second.id)
+        bridge.selectModel(first.id)
+    elif case == "download while loaded":
+        source = models_root.path.parent / "download.gguf"
+        _ = models_root.write_verified(second).rename(source)
+        bridge.importModelFile(str(source))
+    else:
+        factory.models[0].during_call = during_call
+        bridge._extracted_text = "text"
+        bridge.summarize()
+
+    _LOG.info("%s: %s, phases %s", case, factory.log, phases)
+    assert (factory.log, stopped) == (log, stops)
+    assert (max(factory.live_at_build), factory.calls[-1][0].request) == (0, mode)
+    assert True not in [model.closed_in_call for model in factory.models]
+    assert (bridge.load_error, bridge.load_phase) == (None, "idle")

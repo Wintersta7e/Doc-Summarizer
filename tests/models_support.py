@@ -1,23 +1,32 @@
 # SPDX-License-Identifier: MIT
-"""A seeded models folder and a counting model factory, for the tests of the model list."""
+"""A seeded models folder, and factories whose models count, wait or fail on demand."""
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import TYPE_CHECKING
 
 import pytest
 from PySide6.QtCore import QCoreApplication
+from typing_extensions import override
 
+from docsummarizer.model_manager import SummarizationCancelledError
 from tests.gguf_writer import write_model_gguf
 from tests.test_ui_bridge import _FakeSummarizer
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
     from docsummarizer.hardware import ComputePlan
-    from docsummarizer.model_manager import ModelConfig, ModelRecord
+    from docsummarizer.model_manager import (
+        ModelConfig,
+        ModelRecord,
+        StructuredSummary,
+        SummaryProgress,
+    )
+    from docsummarizer.ui.bridge import ConsoleBridge
     from tests.acquisition_support import ModelsRoot
 
 # A stalled wait's whole allowance; a passing run never uses it up.
@@ -52,6 +61,95 @@ class FakeFactory:
         model = _FakeSummarizer()
         model.n_ctx = self.n_ctx
         return model
+
+
+class GatedModel(_FakeSummarizer):
+    """A model whose summary waits for ``let_go``, then ends as a real one does: stopped or done."""
+
+    def __init__(self, key: str, log: list[str]) -> None:
+        """Hold nothing yet; ``log`` gets each call, its end and the closing."""
+        super().__init__()
+        self.key: str = key
+        self.log: list[str] = log
+        self.started: threading.Event = threading.Event()
+        self.let_go: threading.Event = threading.Event()
+        self.let_go.set()
+        self.closed_in_call: bool = False
+        self._in_call: bool = False
+
+    @override
+    def summarize_structured(
+        self,
+        text: str,
+        summary_type: str,
+        /,
+        *,
+        should_cancel: Callable[[], bool] | None,
+        language: str,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
+    ) -> StructuredSummary:
+        self._in_call = True
+        self.started.set()
+        assert self.let_go.wait(WAIT_S)
+        self._in_call = False
+        stopped = should_cancel is not None and should_cancel()
+        self.log.append(f"{'stopped' if stopped else 'done'} {self.key}")
+        if stopped:
+            raise SummarizationCancelledError
+        return super().summarize_structured(
+            text,
+            summary_type,
+            should_cancel=should_cancel,
+            language=language,
+            on_progress=on_progress,
+        )
+
+    @override
+    def close(self) -> None:
+        self.closed_in_call = self.closed_in_call or self._in_call
+        self.log.append(f"close {self.key}")
+        super().close()
+
+
+class GatedFactory(FakeFactory):
+    """Builds ``GatedModel``s; a model in ``failing`` raises, one in ``gates`` waits first."""
+
+    def __init__(self) -> None:
+        """Fail and hold nothing yet."""
+        super().__init__()
+        self.failing: dict[str, BaseException] = {}
+        self.gates: dict[str, threading.Event] = {}
+        self.log: list[str] = []
+        self.models: list[GatedModel] = []
+        # The most models alive at once, the one being built included.
+        self.peak: int = 0
+
+    @override
+    def __call__(self, record: ModelRecord, _plan: ComputePlan, _n_ctx: int) -> GatedModel:
+        """Build ``record``'s stand-in."""
+        self.builds.append(record.key)
+        self.log.append(f"build {record.key}")
+        self.peak = max(self.peak, 1 + sum(not model.closed for model in self.models))
+        gate = self.gates.get(record.key)
+        assert gate is None or gate.wait(WAIT_S)
+        if record.key in self.failing:
+            raise self.failing[record.key]
+        model = GatedModel(record.key, self.log)
+        self.models.append(model)
+        return model
+
+
+def post_spy(
+    bridge: ConsoleBridge, monkeypatch: pytest.MonkeyPatch
+) -> list[tuple[str, dict[str, object]]]:
+    """Every problem ``bridge`` reports from now on, as its kind and its facts."""
+    posts: list[tuple[str, dict[str, object]]] = []
+
+    def post_issue(kind: str, detail: Mapping[str, object]) -> None:
+        posts.append((kind, dict(detail)))
+
+    monkeypatch.setattr(bridge, "_post_issue", post_issue)
+    return posts
 
 
 def seed_models(
