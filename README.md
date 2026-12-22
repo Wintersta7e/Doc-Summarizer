@@ -186,6 +186,9 @@ Settings are saved in the app-data `config/` folder and kept between runs.
   language to always use that one. On the command line, `-l/--language` overrides the setting for
   one run and accepts any language name, not only the ones in the list.
 
+The app turns off a model's reasoning mode where the model's chat template allows it, and checks
+every answer for leaked reasoning. Model files you add yourself are not tested by DocSummarizer.
+
 Model and logs are stored under the platform app-data directory
 (`%LOCALAPPDATA%\DocSummarizer\` on Windows, `~/.local/share/DocSummarizer/` on Linux). Logs
 record startup, timings and errors. They never contain document text.

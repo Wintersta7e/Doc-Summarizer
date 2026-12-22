@@ -52,6 +52,7 @@ from docsummarizer.non_thinking import (
     NonThinkingFormatter,
     build_chat_formatter,
     check_render,
+    strip_reasoning,
 )
 from docsummarizer.paths import app_data_dir
 from docsummarizer.provenance import SourceSpan, locate_quote, split_sentences
@@ -2058,6 +2059,15 @@ class Summarizer:
         ``create_chat_completion`` has no stopping_criteria parameter, so these
         hooks are layered around the chat call instead.
         Otherwise a single blocking call is used.
+
+        The whole answer passes ``strip_reasoning`` on its way out, so no caller
+        sees a reasoning block; the stats keep the raw answer, because the model
+        spent its time on all of it.
+
+        Raises:
+            ThinkingOutputError: The answer was only reasoning, or left a
+                reasoning block open. A JSON step falls back to prose on it; a
+                prose step fails the request.
         """
         llm = self.llm
         if llm is None:
@@ -2085,7 +2095,7 @@ class Summarizer:
             self._record_call(req.stats, before, answer)
         if answer.finish_reason == "length":
             log_warning(f"completion hit max_tokens ({step}, {max_tokens} tokens)")
-        return _Completion(answer.content.strip(), answer.finish_reason)
+        return _Completion(strip_reasoning(answer.content).strip(), answer.finish_reason)
 
     def _stream_completion(
         self,
