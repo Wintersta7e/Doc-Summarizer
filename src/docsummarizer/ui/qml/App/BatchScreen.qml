@@ -37,6 +37,9 @@ Item {
     // The last press of the button for both started a run, not a Stop.
     property bool startedByClick: false
 
+    // That button has the keyboard because it was clicked: no focus ring moves on with it.
+    property bool focusedByClick: false
+
     // No batch runs, so the folder and the options can change.
     readonly property bool idle: ["idle", "scanning"].includes(screen.bridge.batchState)
     // A single document's summary has the model, or waits for it.
@@ -159,10 +162,17 @@ Item {
     // What a press of the one button for both does.
     function startOrStop(): void {
         screen.startedByClick = screen.idle;
+        screen.focusedByClick = processButton.focusReason === Qt.MouseFocusReason;
         if (screen.idle)
             screen.start();
         else
             screen.bridge.cancelBatch();
+    }
+
+    // A finished batch turns off the button that has the keyboard: on to what comes next.
+    function passFocusOn(): void {
+        if (processButton.focus && !processButton.enabled && openOutputButton.visible)
+            openOutputButton.forceActiveFocus(screen.focusedByClick ? Qt.MouseFocusReason : Qt.TabFocusReason);
     }
 
     // The first thing that keeps Process All from running, in words.
@@ -268,6 +278,8 @@ Item {
             screen.totalCount = result.total - result.skipped;
             screen.doneCount = screen.totalCount - result.stopped - result.notRun;
             screen.progress = screen.totalCount > 0 ? screen.doneCount / screen.totalCount : 1;
+            // The button may come on again once the bridge has let go of the model.
+            Qt.callLater(screen.passFocusOn);
         }
     }
 
@@ -338,6 +350,7 @@ Item {
                 onClicked: outputDialog.open()
             }
             ConsoleButton {
+                id: processButton
                 objectName: "batchProcessButton"
                 text: screen.idle ? "Process All" : screen.bridge.batchState === "running" ? "Stop" : "Stopping…"
                 primary: screen.idle
@@ -417,6 +430,7 @@ Item {
                 onClicked: screen.bridge.cancelSummarize()
             }
             ConsoleButton {
+                id: openOutputButton
                 objectName: "batchOpenOutputButton"
                 visible: screen.lastResult.outUrl !== undefined
                 text: "Open Output Folder"

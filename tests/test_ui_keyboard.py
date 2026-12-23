@@ -37,6 +37,7 @@ from tests.test_ui_batch import _column, _make, _state
 from tests.test_ui_batch_qml import (
     _EVERY_STATUS,
     _choose,
+    _click,
     _process,
     _reason,
     _Recording,
@@ -681,3 +682,42 @@ def test_a_screen_reader_is_told_how_far_a_batch_is() -> None:
         "batchBar": "Overall progress",
     }
     assert values == {"batchBar": pytest.approx(0.2)}
+
+
+@pytest.mark.usefixtures("roomy_pool")
+@pytest.mark.parametrize("start", ["key", "mouse", "key, then elsewhere"])
+def test_the_keyboard_goes_to_the_output_folder_when_a_batch_is_done(
+    tmp_path: Path, start: str
+) -> None:
+    """Process All goes off with nothing left to run; who left it before stays where they are.
+
+    Mutation caught: a keyboard sent back to the window's first control, one taken
+    from the rail, a focus ring after a click.
+    """
+    bridge, model = ConsoleBridge(synchronous=False), ReportingModel()
+    bridge._set_summarizer(model)
+    with keyboard_window(bridge) as window:
+        _ = window.setProperty("activeScreen", "batch")
+        screen = _batch_screen(window)
+        _choose(screen, "chooseFolder", _make(tmp_path / "in", "a.txt"))
+        wait_until(lambda: _process(screen)[1], "the folder read")
+        if start == "mouse":
+            _click(window, control(window, "batchProcessButton"))
+        else:
+            focus(window, "batchProcessButton")
+            press(window, Qt.Key.Key_Space)
+        if start.endswith("elsewhere"):
+            focus(window, "rail_batch")
+        model.finish()
+        wait_until(lambda: _state(bridge) == "idle" and not bridge._active_workers, "ran")
+        _ = window.grabWindow()
+        QCoreApplication.processEvents()
+        button = control(window, "batchOpenOutputButton")
+        seen = (focus_owner(window), button.property("visualFocus"))
+    assert _column(bridge, "status") == ["DONE"]
+    expected = {
+        "key": ("batchOpenOutputButton", True),
+        "mouse": ("batchOpenOutputButton", False),
+        "key, then elsewhere": ("rail_batch", False),
+    }
+    assert seen == expected[start]
