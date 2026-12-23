@@ -3433,6 +3433,29 @@ def test_a_failed_import_outlives_a_look_at_the_folder(
 
 
 @pytest.mark.usefixtures("qapp")
+def test_a_failed_import_outlives_the_load_of_another_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """No row keeps the reason of a file that was not added, so only the notice tells it.
+
+    Mutation caught: any model that becomes ready taking the notice with it.
+    """
+    _ = _install(monkeypatch, active=_A)
+    factory = FakeFactory()
+    bridge = make_bridge(factory)
+    error = AcquisitionError("disk")
+
+    def refused(*_args: object, **_kwargs: object) -> NoReturn:
+        raise error
+
+    monkeypatch.setattr(bridge_mod, "import_file", refused)
+    bridge.importModelFile(_file_url(_source(tmp_path, b"x")))
+    bridge.setGpuMode("off")
+    assert (factory.builds, bridge.property("modelState")) == ([_A, _A], "ready")
+    assert _kind(bridge) == "download-failed"
+
+
+@pytest.mark.usefixtures("qapp")
 def test_a_failed_download_is_of_the_folder_it_was_for(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

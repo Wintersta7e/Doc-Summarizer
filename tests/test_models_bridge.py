@@ -1858,6 +1858,66 @@ def test_a_refused_import_is_not_the_fault_of_the_model_that_loads(
     assert (info["modelId"], info["state"], info["error"]) == (key, "verified", "")
 
 
+@pytest.mark.usefixtures("qapp")
+def test_the_changed_file_of_the_loaded_model_waits_for_a_check(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model runs and nothing hashes its file: the card offers Verify, which does.
+
+    Mutation caught: ``verifying`` with no job, which locks Config until a restart.
+    """
+    entries = _three(models_root)
+    models_root.file(entries[_B]).unlink()
+    factory = FakeFactory()
+    bridge = make_bridge(factory)
+    path = models_root.file(entries[_A])
+    st = path.stat()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+    _on_download(monkeypatch, _no_connection)
+
+    bridge.beginDownload(_B)
+    info = _info(bridge)
+    bridge.verifyModel()
+
+    assert (info["modelId"], info["state"], info["errorKind"]) == (_A, "failed", "source")
+    assert "not been checked yet" in str(info["error"])
+    assert (_info(bridge)["state"], _info(bridge)["error"]) == ("verified", "")
+    assert (_state(bridge)[1], factory.builds) == ("ready", [_A])
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("click", ["beginDownload", "verifyModel"])
+def test_the_model_a_second_try_loads_is_the_one_to_start_with(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, click: str
+) -> None:
+    """The first load of a downloaded model could not read its file; the user's next click can.
+
+    Mutation caught: a model that works, then a start that asks for the lost one again.
+    """
+    entries = _three(models_root)
+    models_root.file(entries[_A]).unlink()
+    models_root.file(entries[_B]).unlink()
+    bridge = make_bridge(FakeFactory())
+    _on_download(monkeypatch, lambda: models_root.write_unchecked(entries[_B]))
+
+    def held(*_args: object, **_kwargs: object) -> str:
+        raise PermissionError
+
+    with monkeypatch.context() as patched:
+        patched.setattr(bridge_mod, "load_gate", held)
+        bridge.beginDownload(_B)
+    first = _state(bridge)[1], load_settings().active_model
+
+    if click == "beginDownload":
+        bridge.beginDownload(_B)
+    else:
+        bridge.verifyModel()
+
+    assert first == ("failed", _A)
+    assert (_state(bridge)[1], load_settings().active_model) == ("ready", _B)
+    assert _state(make_bridge(FakeFactory())) == (entries[_B].name, "ready")
+
+
 @pytest.mark.usefixtures("qapp", "roomy_pool")
 def test_a_removal_the_close_drops_was_told_and_is_logged(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch

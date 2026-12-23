@@ -144,9 +144,9 @@ from docsummarizer.settings import (
 )
 from docsummarizer.ui.issues import (
     ISSUE_ACTION_LABELS,
-    ISSUE_CLEARED_BY,
     failure_text,
     is_displaced,
+    is_ended_by,
     issue_actions,
     issue_words,
     model_actions,
@@ -1576,7 +1576,7 @@ class ConsoleBridge(QObject):
         """Forget the problems ``event`` ends; one with a ``key`` spares other models' problems."""
         self._drop_issues(
             lambda issue: (
-                event in ISSUE_CLEARED_BY[issue.kind] and (not key or issue.key in {"", key})
+                is_ended_by(issue.kind, event, issue.key) and (not key or issue.key in {"", key})
             )
         )
 
@@ -2568,7 +2568,7 @@ class ConsoleBridge(QObject):
         that Repair. An unchecked file reads as ``verifying``: its load hashes it
         before anything calls it good or bad, so ``unchecked`` never reaches the
         screens. One the gate's hash could not finish reads as ``failed``, and
-        so does a file that nothing loads.
+        so does a file that nothing loads, or that changed under its loaded model.
         """
         if self._failure is not None:
             return "failed", self._failure
@@ -2580,7 +2580,8 @@ class ConsoleBridge(QObject):
             return ("damaged" if repairable else "failed"), failure
         if status == "unchecked" and self._gate_failure is not None:
             return "failed", self._gate_failure
-        if self._unloaded(status):
+        changed = status == "unchecked" and path is not None and self._runs_unwatched(path)
+        if changed or self._unloaded(status):
             return "failed", ("source", _NOT_CHECKED if status == "unchecked" else _NOT_LOADED)
         return ("verifying" if status == "unchecked" else status), ("", "")
 
@@ -2594,6 +2595,10 @@ class ConsoleBridge(QObject):
             return False
         good = status in {"verified", "imported"} and self.load_error is None
         return good or status == "unchecked"
+
+    def _runs_unwatched(self, path: Path) -> bool:
+        """Whether the loaded model runs from ``path`` and no load waits that would hash it."""
+        return self._pending is None and self._is_loaded(path)
 
     def _unread_model(self) -> ModelRecord | None:
         """The active model if its file waits for a load to read it: none came, or none could."""
@@ -3306,10 +3311,14 @@ class ConsoleBridge(QObject):
         self._start_transfer(job, functools.partial(self._on_download_done, entry))
 
     def _load_unread(self, record: ModelRecord) -> None:
-        """Load the active model ``record``, whose file no load has read to its end."""
+        """Load the active model ``record``, whose file no load has read to its end.
+
+        The user asked for it, so once it loads it is the one to start with.
+        """
         log_info(f"retry {record.key}: loading the file that is here")
         self._job_failure = None
-        self.request_load(record, "startup")
+        saved = functools.partial(self._persist_active_model, record, replace=True)
+        self.request_load(record, "startup", on_loaded=saved)
 
     def _start_transfer(
         self,

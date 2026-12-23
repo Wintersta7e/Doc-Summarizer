@@ -123,6 +123,18 @@ ISSUE_CLEARED_BY: dict[str, tuple[str, ...]] = {
 # Notices about something that goes on anyway.
 INFORMATIONAL_KINDS: frozenset[str] = frozenset({"ram-low", "gpu-fallback", "settings-save-failed"})
 
+
+def is_ended_by(kind: str, event: str, key: str) -> bool:
+    """Whether ``event`` ends a problem of ``kind`` about model ``key``.
+
+    A failed import has no ``key``: no model's row keeps its reason, so a model
+    that is ready does not end it.
+    """
+    if kind == "download-failed" and event == "model-ready" and not key:
+        return False
+    return event in ISSUE_CLEARED_BY[kind]
+
+
 # What the model a failed switch returns to may meet itself.
 _AFTER_A_SWITCH: frozenset[str] = frozenset(
     {"model-file-missing", "model-load-failed", "model-out-of-memory", "model-refused"}
