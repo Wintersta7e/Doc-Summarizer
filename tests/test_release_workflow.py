@@ -47,6 +47,8 @@ _ATTEST_ACTION = re.compile(r"^actions/attest-build-provenance@[0-9a-f]{40}$")
 # What each build step runs, in the order the build must run it; the last is the
 # artifact upload, so every gate and the binary check come before it.
 _BUILD_ORDER = (
+    "python -m venv",
+    "sys.base_prefix",
     "stage_native.py --legacy",
     "--require-hashes -r release-requirements.txt",
     "--print-wheel cpu",
@@ -82,6 +84,14 @@ _QT_PACKAGES = {
     "libxkbcommon-x11-0",
     "libxkbcommon0",
 }
+# A command that takes its Python from elsewhere than the first `python` on PATH, or
+# moves what that is.
+_OTHER_PYTHON = re.compile(
+    r"(?:^|[\s;|&(])(?:python\d[\w.]*|py|pipx|uvx?|conda|sudo\s.*\b(?:python|pip|pyinstaller))(?=\s|$)"
+    r"|[/\\](?:python|pip|pyinstaller)[\w.]*(?=[\s\"']|$)"
+    r"|pythonLocation|Python\d?_ROOT_DIR|GITHUB_PATH|deactivate",
+    re.MULTILINE,
+)
 _HASH = re.compile(r"--hash=sha256:[0-9a-f]{64}(?:\s|$)")
 _HASH_OPTION = re.compile(r"\s*--hash=\S+")
 _LLAMA_DEPENDENCIES = ("jinja2", "diskcache", "typing-extensions", "numpy")
@@ -290,8 +300,8 @@ def test_release_workflow_contract() -> None:
     """AC-P1-2-7 (CD-22): the release builds on pinned images and publishes both assets or neither.
 
     Checked: versioned images; one release upload, in ``publish``, which needs
-    ``build`` and ``pins`` and runs only for a tag; the build order stage, locked
-    install, wheel and package without dependencies, G1/G2, the X11 libraries,
+    ``build`` and ``pins`` and runs only for a tag; the build order environment,
+    stage, locked install, wheel and package without dependencies, G1/G2, the X11 libraries,
     PyInstaller (it bundles only what the build machine has), G3-G8,
     the binary check, then the artifact; no write permission but ``publish``'s;
     hashed or dependency-free installs only; a full 3.12 version without a
@@ -392,6 +402,112 @@ def test_build_installs_every_package_qt_needs_on_x11() -> None:
     _LOG.info("install steps: %s", scripts)
     assert len(scripts) == 1
     assert _QT_PACKAGES - set(scripts[0].split()) == set()
+
+
+def test_build_runs_in_an_environment_of_its_own() -> None:
+    """The build makes a virtual environment before anything runs Python, and never leaves it.
+
+    GitHub's Windows image installs pipx and its dependencies into the very Python
+    ``setup-python`` hands out: G2 refuses what the lock does not name, and PyInstaller
+    would bundle what the app's packages import if it is there.
+    Mutation: dropping the environment step, or a later ``python3``, fails it.
+    """
+    steps = _steps(_workflow(_WORKFLOW)["build"])
+    scripts = [_text(step.get("run")) for step in steps]
+    setups = [
+        i for i, step in enumerate(steps) if "actions/setup-python@" in _text(step.get("uses"))
+    ]
+    made = [i for i, script in enumerate(scripts) if "python -m venv" in script]
+    _LOG.info("setup-python at %s, environment at %s of %d steps", setups, made, len(steps))
+    assert len(setups) == 1
+    assert made == [setups[0] + 1]
+    assert "if" not in steps[made[0]]
+    before = [script for script in scripts[: made[0]] if "python " in script or "pip " in script]
+    assert before == []
+    others = {
+        _label(step): found.group().strip()
+        for step, script in zip(steps[made[0] + 1 :], scripts[made[0] + 1 :], strict=True)
+        if (found := _OTHER_PYTHON.search(script))
+    }
+    assert others == {}
+
+
+def _run_with_stubs(
+    marker: str, runner_os: str, tmp_path: Path
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    """Run the build step holding ``marker`` in bash; the tools it calls are stubs in ``tools``.
+
+    Returns:
+        The finished process, and what the step wrote to ``$GITHUB_PATH``.
+    """
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    stubs = {
+        "python": "exit 0",
+        "cygpath": 'case "$1" in -S) echo /win/system;; -W) echo /win;; *) exit 1;; esac',
+        "pyinstaller": 'echo "PATH=$PATH"',
+    }
+    for name, body in stubs.items():
+        stub = tools / name
+        _ = stub.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        stub.chmod(0o755)
+    added = tmp_path / "github-path.txt"
+    added.touch()
+    scripts = [script for script in _texts(_workflow(_WORKFLOW)["build"]) if marker in script]
+    assert len(scripts) == 1
+    bash = shutil.which("bash")
+    assert bash is not None, "bash is not on PATH"
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", scripts[0]],
+        env={
+            "PATH": f"{tools}{os.pathsep}{os.environ.get('PATH', '')}",
+            "GITHUB_PATH": str(added),
+            "RUNNER_OS": runner_os,
+            "RUNNER_TEMP": "/runner/temp",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, added.read_text(encoding="utf-8")
+
+
+_NEEDS_BASH = pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("bash") is None,
+    reason="runs the steps' bash; Windows may resolve bash to a launcher that drops the env",
+)
+
+
+@_NEEDS_BASH
+@pytest.mark.parametrize(("runner_os", "folder"), [("Linux", "bin"), ("Windows", "Scripts")])
+def test_build_environment_comes_first_on_path(runner_os: str, folder: str, tmp_path: Path) -> None:
+    """The environment step hands later steps the folder its Python is in on that system."""
+    result, added = _run_with_stubs("python -m venv", runner_os, tmp_path)
+    _LOG.info("exit %d, GITHUB_PATH %r", result.returncode, added)
+    assert result.returncode == 0, result.stderr
+    assert added == f"/runner/temp/build-env/{folder}\n"
+
+
+@_NEEDS_BASH
+def test_windows_build_finds_no_library_of_the_runner_image(tmp_path: Path) -> None:
+    """On Windows PyInstaller runs with the environment and Windows itself on PATH, no more.
+
+    It bundles a library it finds there, and GitHub's image has an OpenSSL of its own on
+    PATH, which the notices would not name.
+    Mutation: running ``pyinstaller`` on the runner's PATH fails it.
+    """
+    result, _added = _run_with_stubs("pyinstaller --noconfirm", "Windows", tmp_path)
+    _LOG.info("exit %d, %s", result.returncode, result.stdout.strip())
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"PATH={tmp_path / 'tools'}:/win/system:/win\n"
+
+
+@_NEEDS_BASH
+def test_linux_build_keeps_the_path_of_the_runner(tmp_path: Path) -> None:
+    """On Linux PATH names programs, not libraries: PyInstaller keeps all of it."""
+    result, _added = _run_with_stubs("pyinstaller --noconfirm", "Linux", tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"PATH={tmp_path / 'tools'}:{os.environ.get('PATH', '')}\n"
 
 
 def _checksum_problems(publish: list[str]) -> list[str]:
@@ -789,10 +905,7 @@ def _resolve_tag(job: Node, run: dict[str, str], output: Path) -> subprocess.Com
     )
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32" or shutil.which("bash") is None,
-    reason="runs the steps' bash; Windows may resolve bash to a launcher that drops the env",
-)
+@_NEEDS_BASH
 def test_tag_resolution_refuses_a_dispatch_from_another_ref(tmp_path: Path) -> None:
     """``build``, ``pins`` and ``publish`` refuse a tag dispatched from another ref.
 

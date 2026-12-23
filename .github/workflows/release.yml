@@ -114,6 +114,22 @@ jobs:
         with:
           python-version: '3.12.10'
 
+      # GitHub's Windows image installs pipx, with its dependencies, into the
+      # Python above. The build must hold the locked packages and no other, so
+      # every step below runs in an environment of its own, first on PATH.
+      - name: Create the build environment
+        run: |
+          VENV="$RUNNER_TEMP/build-env"
+          python -m venv "$VENV"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            echo "$VENV/Scripts" >> "$GITHUB_PATH"
+          else
+            echo "$VENV/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Check that the build environment is in use
+        run: python -c 'import sys; print(sys.version, sys.prefix); sys.exit(sys.prefix == sys.base_prefix)'
+
       - name: Stage the native library sets
         run: python scripts/stage_native.py --legacy
 
@@ -163,8 +179,15 @@ jobs:
             libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
             libxcb-util1 libxcb-xkb1
 
+      # On Windows PyInstaller bundles a library it finds on PATH, where GitHub's
+      # image has an OpenSSL and C runtimes of other programs. The environment and
+      # Windows itself have all the app needs.
       - name: Build with PyInstaller
-        run: pyinstaller --noconfirm DocSummarizer.spec
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            PATH="$(dirname "$(command -v pyinstaller)"):$(cygpath -S):$(cygpath -W)"
+          fi
+          pyinstaller --noconfirm DocSummarizer.spec
 
       - name: Install Intel SDE
         if: runner.os == 'Linux'
