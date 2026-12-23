@@ -37,13 +37,19 @@ from PySide6.QtGui import QAccessible, QColor, QGuiApplication, QKeyEvent
 from PySide6.QtQml import QJSValue, QQmlEngine, QQmlExpression
 from PySide6.QtQuick import QQuickWindow
 
-from docsummarizer.model_manager import StructuredSummary, SummaryPoint
+from docsummarizer.model_manager import StructuredSummary, SummaryPoint, SummaryProgress
 from docsummarizer.ui.app import create_engine
 from docsummarizer.ui.bridge import ConsoleBridge
 from docsummarizer.ui.issues import failure_text
 from render_qml import SCREENS, THEMES, load_preview
 from tests.acquisition_support import fake_report
-from tests.models_support import show_summary
+from tests.models_support import (
+    FakeClock,
+    ReportingModel,
+    hold_document,
+    show_summary,
+    wait_until,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator
@@ -640,6 +646,69 @@ def test_the_issue_banner_is_an_alert_worked_from_the_keyboard(qapp: QGuiApplica
         assert order.index("Dismiss") == order.index("Open the log folder") + 1
         assert bridge.property("issue") == {}
         assert banner.isVisible() is False
+
+
+def _read_out(accessible: QAccessibleInterface) -> Iterator[str]:
+    """Every name a screen reader finds from ``accessible`` down."""
+    yield accessible.text(QAccessible.Text.Name)
+    for index in range(accessible.childCount()):
+        yield from _read_out(accessible.child(index))
+
+
+def test_a_screen_reader_gets_the_progress_and_no_ticking_clock(qapp: QGuiApplication) -> None:
+    """The stage, the part and the estimate are read out; the seconds are for the eye.
+
+    Mutation caught: the elapsed time in a name, which would change every second.
+    """
+    with _main_window(qapp, model=True) as window:
+        bridge = cast("object", window.property("bridge"))
+        assert isinstance(bridge, ConsoleBridge)
+        model, clock = ReportingModel(), FakeClock()
+        bridge._clock = clock
+        bridge._set_summarizer(model)
+        hold_document(bridge)
+        bridge.summarize()
+        try:
+            clock.now += 60
+            model.report(SummaryProgress("reading", 1, 3))
+            (elapsed,) = [item for item in _all_items(window) if item.objectName() == "elapsedText"]
+            shown: list[object] = []
+            read_out: list[list[str]] = []
+            progress = cast("dict[str, float]", bridge.property("summaryProgress"))
+            for second in (0, 1):
+                assert elapsed.setProperty("now", progress["startedAtMs"] + second * 1000)
+                shown.append(cast("object", elapsed.property("text")))
+                read_out.append(list(_read_out(QAccessible.queryAccessibleInterface(window))))
+        finally:
+            model.finish()
+            wait_until(lambda: not bridge.property("busy"), "ended")
+
+    assert shown == ["0 s elapsed", "1 s elapsed"]
+    assert "Reading the document · part 2 of 3 · about 2 min left" in read_out[0]
+    assert not any("elapsed" in name for name in read_out[0])
+    assert read_out[0] == read_out[1]
+
+
+def test_a_screen_reader_gets_what_the_summary_screen_waits_for(qapp: QGuiApplication) -> None:
+    """The file being read, then what the summary waits for.
+
+    Mutation caught: a line with no accessible name, which no screen reader finds.
+    """
+    with _main_window(qapp, model=True) as window:
+        bridge = cast("object", window.property("bridge"))
+        assert isinstance(bridge, ConsoleBridge)
+        bridge._replace_document("notes.txt", "extracting")
+        reading = list(_read_out(QAccessible.queryAccessibleInterface(window)))
+        bridge._set_summarizer(ReportingModel())
+        bridge._claim_slot("batch")
+        hold_document(bridge)
+        bridge.summarize()
+        waiting = list(_read_out(QAccessible.queryAccessibleInterface(window)))
+        bridge.unloadDocument()  # so that no summary starts once the slot is free
+        bridge._release_slot()
+
+    assert "Extracting text from notes.txt…" in reading
+    assert any(name.startswith("Waiting for the batch") for name in waiting)
 
 
 def _all_items(window: QQuickWindow) -> Iterator[QQuickItem]:

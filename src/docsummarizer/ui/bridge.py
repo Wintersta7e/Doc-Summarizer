@@ -15,6 +15,7 @@ since QML cannot consume a frozen dataclass.
 from __future__ import annotations
 
 import functools
+import math
 import os.path
 import re
 import shutil
@@ -25,7 +26,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar, cast
 
-from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QUrl, Signal, Slot
+from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from typing_extensions import override
 
@@ -181,6 +182,8 @@ SlotHolder = Literal["summary", "batch", "load", "file"]
 
 # A summary was asked for and has not ended yet.
 _ASKED_STATES: frozenset[SummaryState] = frozenset({"queued", "running", "stopping"})
+# The least time between two progress reports on screen.
+_PROGRESS_EVERY_S = 0.25
 # What a waiting summary waits for while no model is ready.
 _QUEUED_FOR_MODEL: dict[ModelState, str] = {
     "missing": "model-missing",
@@ -393,6 +396,16 @@ class _SummaryRequest:
     # a change the user made elsewhere: the summary waits again, for whatever model
     # and type are in place by then. ``done`` = a finished one is on show instead.
     then: StoppedAs = "stopped"
+    # When it started: on the wall clock, in ms, for the time on screen, and on the
+    # clock nobody can set, for the estimate.
+    started_ms: float = 0.0
+    started: float = 0.0
+    # Its worker's last report, and when the count of finished steps last went up.
+    report: SummaryProgress | None = None
+    stepped: float = 0.0
+    # What the screens were told of its reports, and when.
+    shown: dict[str, object] = field(default_factory=dict)
+    shown_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -844,6 +857,18 @@ def _batch_rows(planned: list[PlannedOutput]) -> list[dict[str, object]]:
     ]
 
 
+def _report_map(request: _SummaryRequest, report: SummaryProgress) -> dict[str, object]:
+    """``report`` as the screens read it, with the time ``request`` may still take.
+
+    The estimate is the mean time of the steps finished, for each step left.
+    """
+    eta = -1.0
+    if report.steps > 1 and report.step > 0:
+        mean = (request.stepped - request.started) / report.step
+        eta = mean * (report.steps - report.step)
+    return {"stage": report.stage, "step": report.step, "steps": report.steps, "etaSec": eta}
+
+
 def _publish_txt(item: PlannedOutput, result: StructuredSummary) -> bool:
     """Write a Batch result to its planned ``.txt``; never replaces a file."""
     return export_summary(
@@ -865,6 +890,7 @@ class ConsoleBridge(QObject):
     summaryTypeChanged: Signal = Signal()
     # The request's state, the summary on show, or whether that one is current.
     summaryChanged: Signal = Signal()
+    summaryProgressChanged: Signal = Signal()
     downloadChanged: Signal = Signal()
     firstRunChanged: Signal = Signal()
     computeChanged: Signal = Signal()
@@ -901,6 +927,11 @@ class ConsoleBridge(QObject):
     _queued_seed: int = 0
     # The summary request holding the slot, until its worker returns.
     _request: _SummaryRequest | None = None
+    # The clock a summary's reports are timed by, and the one that says when it started.
+    _clock: Callable[[], float] = time.monotonic
+    _wall_clock: Callable[[], float] = time.time
+    # What the screens were last told about its progress.
+    _published_progress: dict[str, object] | None = None
     # Who may use the model or its file now. One at a time: a second one would
     # close the model under a running call.
     _slot_holder: SlotHolder | None = None
@@ -997,10 +1028,14 @@ class ConsoleBridge(QObject):
         self._pending: _LoadRequest | None = None
         self._queued: list[Callable[[], None]] = []
         self._quitting: bool = False
-        # canSummarize and queuedReason hang on the model, the document and the
-        # summary as well as the slot, but a Qt Property has a single NOTIFY.
+        # Sends a progress report that came too soon after the one on screen.
+        self._progress_timer: QTimer = QTimer(self, singleShot=True)
+        _ = self._progress_timer.timeout.connect(self._show_report)
+        # canSummarize and the reason a summary waits hang on the model, the document
+        # and the summary as well as the slot, but a Qt Property has a single NOTIFY.
         for changed in (self.modelReadyChanged, self.docChanged, self.summaryChanged):
             _ = changed.connect(self.busyChanged)
+        _ = self.busyChanged.connect(self._publish_progress)
         _ = self.modelReadyChanged.connect(self._pump)
 
     # -- threading seam ----------------------------------------------------- #
@@ -1424,15 +1459,30 @@ class ConsoleBridge(QObject):
     # idle · queued · running · stopping · done · stopped · failed
     summaryState: Property = Property(str, _get_summary_state, notify=summaryChanged)
 
-    def _get_queued_reason(self) -> str:
+    def _queued_reason(self) -> str:
         if self._summary_state != "queued":
             return ""
         waiting = "batch-running" if self._slot_holder == "batch" else "finishing"
         return _QUEUED_FOR_MODEL.get(self._get_model_state(), waiting)
 
-    # What a queued summary waits for: a ``model-…`` reason, ``batch-running``, or
-    # ``finishing`` for anything else holding the slot; empty when none is queued.
-    queuedReason: Property = Property(str, _get_queued_reason, notify=busyChanged)
+    def _get_summary_progress(self) -> dict[str, object]:
+        progress: dict[str, object] = {
+            "stage": "",
+            "step": 0,
+            "steps": 0,
+            "startedAtMs": 0.0,
+            "etaSec": -1.0,
+            "reason": self._queued_reason(),
+        }
+        if self._request is not None and self._summary_state == "running":
+            progress |= {**self._request.shown, "startedAtMs": self._request.started_ms}
+        return progress
+
+    # How far the running summary is: ``SummaryProgress``'s three fields, blank until its
+    # first report; when it started, on the wall clock; and the seconds it may still take,
+    # -1 without an estimate. ``reason`` is what a queued one waits for: ``model-…``,
+    # ``batch-running``, or ``finishing`` for anything else holding the slot.
+    summaryProgress: Property = Property(dict, _get_summary_progress, notify=summaryProgressChanged)
 
     def _get_summary(self) -> dict[str, object]:
         shown = self._shown()
@@ -1571,6 +1621,7 @@ class ConsoleBridge(QObject):
     # -- internal state setters (emit on change) --------------------------- #
     def _set_summary_state(self, state: SummaryState) -> None:
         self._summary_state = state
+        self._progress_timer.stop()  # a report held back is of the state that ends here
         self.summaryChanged.emit()
 
     def _shown(self) -> _Retained | None:
@@ -3142,6 +3193,41 @@ class ConsoleBridge(QObject):
         self._regen[self._summary_type] = (key, number)
         return number
 
+    @Slot()
+    def _publish_progress(self) -> None:
+        """Tell the screens when the progress map changed."""
+        progress = self._get_summary_progress()
+        if progress != self._published_progress:
+            self._published_progress = progress
+            self.summaryProgressChanged.emit()
+
+    def _on_summary_report(self, request: _SummaryRequest, report: object) -> None:
+        """Note what ``request``'s worker reported, and show it now or a moment later."""
+        latest = cast("SummaryProgress", report)  # the worker posts nothing else
+        if latest.step > (0 if request.report is None else request.report.step):
+            request.stepped = self._clock()
+        request.report = latest
+        self._show_report()
+
+    @Slot()
+    def _show_report(self) -> None:
+        """Show the last report, or come back for it once the one on screen stood long enough.
+
+        Those of a summary that was told to end are not shown.
+        """
+        request = self._request
+        if request is None or request.report is None or self._summary_state != "running":
+            return
+        wait = request.shown_at + _PROGRESS_EVERY_S - self._clock()
+        if wait > 0:
+            if not self._progress_timer.isActive():
+                self._progress_timer.start(math.ceil(wait * 1000))
+            return
+        self._progress_timer.stop()
+        request.shown = _report_map(request, request.report)
+        request.shown_at = self._clock()
+        self._publish_progress()
+
     def _start_summary(self, summarizer: SummaryEngine) -> None:
         """Run the summary that waited, with the type, language and model of this moment."""
         text = self._extracted_text
@@ -3151,7 +3237,9 @@ class ConsoleBridge(QObject):
         )
         on_gpu = self._on_gpu()
 
-        def work() -> StructuredSummary | CancelledRun | _GpuFatal | None:
+        def work(
+            post: Callable[[object], None],
+        ) -> StructuredSummary | CancelledRun | _GpuFatal | None:
             try:
                 return summarizer.summarize_structured(
                     text,
@@ -3159,6 +3247,7 @@ class ConsoleBridge(QObject):
                     should_cancel=request.cancel.is_set,
                     language=request.language,
                     seed=request.seed,
+                    on_progress=post,
                 )
             except SummarizationCancelledError as stopped:
                 return stopped.result
@@ -3167,13 +3256,17 @@ class ConsoleBridge(QObject):
                     raise
                 return _GpuFatal(type(exc).__name__)
 
+        request.started_ms = self._wall_clock() * 1000
+        request.started = request.shown_at = self._clock()
         self._request = request
-        self._claim_slot("summary")
+        # Told first, or the claim would show a summary that waits for itself.
         self._set_summary_state("running")
-        self._run(
+        self._claim_slot("summary")
+        self._run_posting(
             "summary",
             work,
             functools.partial(self._on_summary_done, request),
+            functools.partial(self._on_summary_report, request),
             on_failed=functools.partial(self._on_summary_failed, request),
         )
 

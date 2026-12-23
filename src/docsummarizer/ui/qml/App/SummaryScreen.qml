@@ -111,7 +111,7 @@ Item {
     // What a waiting summary waits for. A model that did not load is not on its
     // way, so that text promises no start.
     function queuedText(): string {
-        switch (screen.bridge.queuedReason) {
+        switch (screen.bridge.summaryProgress.reason) {
         case "model-missing":
             return "Waiting for a model. The summary starts by itself once one is ready.";
         case "model-downloading":
@@ -127,6 +127,46 @@ Item {
         default:
             return "";
         }
+    }
+
+    // What a running summary does: its stage, and with more than one step which
+    // part it is at and, once one has finished, how long the rest may take.
+    function progressText(): string {
+        if (screen.bridge.summaryState === "stopping")
+            return "Stopping the summary";
+        const progress = screen.bridge.summaryProgress;
+        const part = progress.steps > 1 ? "part " + Math.min(progress.step + 1, progress.steps) + " of " + progress.steps : "";
+        return [screen.stageText(progress.stage), part, screen.leftText(progress.etaSec)].filter(words => words !== "").join(" · ");
+    }
+    function stageText(stage: string): string {
+        switch (stage) {
+        case "reading":
+            return "Reading the document";
+        case "writing":
+            return "Writing the summary";
+        case "combining":
+            return "Putting the summary together";
+        case "fallback":
+            return "Writing a plain summary";
+        default:
+            return "Starting the summary";
+        }
+    }
+    function leftText(sec: real): string {
+        if (sec < 0)
+            return "";
+        return sec < 60 ? "less than a minute left" : "about " + screen.minutesText(Math.round(sec / 60)) + " left";
+    }
+    function elapsedText(sec: real): string {
+        const whole = Math.max(0, Math.floor(sec));
+        const minutes = whole < 60 ? "" : screen.minutesText(Math.floor(whole / 60)) + " ";
+        return minutes + (whole < 3600 ? whole % 60 + " s " : "") + "elapsed";
+    }
+    function minutesText(minutes: int): string {
+        const hours = Math.floor(minutes / 60);
+        if (hours === 0)
+            return minutes + " min";
+        return hours + " h" + (minutes % 60 === 0 ? "" : " " + minutes % 60 + " min");
     }
 
     // Per-summary-type compression label (matches the prototype's strip).
@@ -187,6 +227,7 @@ Item {
             border.width: 1
             border.color: dragging ? Theme.accent : Theme.line2
             property bool dragging: false
+            readonly property bool extracting: screen.bridge.docState === "extracting"
 
             ColumnLayout {
                 anchors.centerIn: parent
@@ -198,7 +239,25 @@ Item {
                     size: 54
                     glyph: "↓"
                 }
+                // The file whose text is being read; Select File still takes another.
                 Text {
+                    objectName: "extractingText"
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                    visible: dropZone.extracting
+                    Layout.fillWidth: true
+                    text: "Extracting text from " + screen.bridge.currentFileName + "…"
+                    textFormat: Text.PlainText
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    color: Theme.ink
+                    font.family: Theme.body
+                    font.pixelSize: 17
+                }
+                Text {
+                    visible: !dropZone.extracting
                     Layout.alignment: Qt.AlignHCenter
                     text: "Drop a document to summarize"
                     color: Theme.ink
@@ -207,6 +266,7 @@ Item {
                     font.weight: Font.DemiBold
                 }
                 Text {
+                    visible: !dropZone.extracting
                     Layout.alignment: Qt.AlignHCenter
                     text: "or click to browse — " + screen.formatNames().join(", ")
                     color: Theme.faint
@@ -214,6 +274,7 @@ Item {
                     font.pixelSize: 13
                 }
                 Text {
+                    visible: !dropZone.extracting
                     Layout.alignment: Qt.AlignHCenter
                     text: "SUPPORTED · " + screen.formatNames().join(" · ")
                     color: Theme.dim
@@ -444,7 +505,7 @@ Item {
                     anchors.fill: parent
                     anchors.margins: 16
                     spacing: 10
-                    opacity: screen.generating ? 0 : 1
+                    visible: !screen.generating
                     RowLayout {
                         Layout.fillWidth: true
                         SectionLabel {
@@ -621,33 +682,70 @@ Item {
                     }
                 }
 
-                // "Summarizing…" shimmer while a summary generates.
-                Skeleton {
+                // In place of the content: why the summary has not started yet, or
+                // how far it is.
+                ColumnLayout {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.top: parent.top
                     anchors.leftMargin: 16
                     anchors.rightMargin: 16
                     anchors.topMargin: 52
-                    visible: screen.generating && !screen.queued
-                }
+                    spacing: 6
+                    visible: screen.generating
 
-                // Why the summary has not started yet.
-                Text {
-                    objectName: "queuedText"
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    anchors.leftMargin: 16
-                    anchors.rightMargin: 16
-                    anchors.topMargin: 52
-                    visible: screen.queued
-                    text: screen.queuedText()
-                    textFormat: Text.PlainText
-                    wrapMode: Text.WordWrap
-                    color: Theme.label
-                    font.family: Theme.body
-                    font.pixelSize: 15
+                    Text {
+                        objectName: "queuedText"
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
+                        Layout.fillWidth: true
+                        visible: screen.queued
+                        text: screen.queuedText()
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WordWrap
+                        color: Theme.label
+                        font.family: Theme.body
+                        font.pixelSize: 15
+                    }
+                    Text {
+                        objectName: "progressText"
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
+                        Layout.fillWidth: true
+                        visible: !screen.queued
+                        text: screen.progressText()
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WordWrap
+                        color: Theme.label
+                        font.family: Theme.body
+                        font.pixelSize: 15
+                    }
+                    // No accessible name: it changes every second.
+                    Text {
+                        id: elapsed
+                        objectName: "elapsedText"
+                        property real now: 0
+                        visible: screen.bridge.summaryState === "running"
+                        text: screen.elapsedText((elapsed.now - screen.bridge.summaryProgress.startedAtMs) / 1000)
+                        color: Theme.faint
+                        font.family: Theme.mono
+                        font.pixelSize: 11
+
+                        Timer {
+                            objectName: "elapsedTimer"
+                            interval: 1000
+                            repeat: true
+                            triggeredOnStart: true
+                            // Off, too, while another screen is on show.
+                            running: elapsed.visible
+                            onTriggered: elapsed.now = Date.now()
+                        }
+                    }
+                    Skeleton {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 10
+                        visible: screen.bridge.summaryState === "running"
+                    }
                 }
             }
         }

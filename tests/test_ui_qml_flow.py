@@ -41,6 +41,7 @@ from docsummarizer.acquisition import idle_download_info
 from docsummarizer.model_manager import (
     StructuredSummary,
     SummaryPoint,
+    SummaryProgress,
     build_model_record,
 )
 from docsummarizer.ui.app import LocalOnlyNetworkAccessManagerFactory, create_engine
@@ -49,8 +50,10 @@ from docsummarizer.ui.issues import ISSUE_ACTION_LABELS
 from tests.acquisition_support import make_bridge
 from tests.models_support import (
     WAIT_S,
+    FakeClock,
     GatedFactory,
     GatedModel,
+    ReportingModel,
     hold_document,
     show_summary,
     wait_until,
@@ -514,6 +517,10 @@ def _property(item: QObject, name: str) -> str:
     return str(cast("object", item.property(name)))
 
 
+def _progress(bridge: ConsoleBridge) -> dict[str, object]:
+    return cast("dict[str, object]", bridge.property("summaryProgress"))
+
+
 def _banner(window: QQuickWindow) -> QQuickItem:
     (banner,) = [item for item in _items(window) if item.objectName() == "issueBanner"]
     return banner
@@ -845,7 +852,7 @@ def test_preparing_offers_no_stop(
         waiting = (
             _property(bridge, "modelState"),
             _property(bridge, "summaryState"),
-            _property(bridge, "queuedReason"),
+            _progress(bridge)["reason"],
         )
         shown = stop.isVisible()
         factory.models[0].let_go.clear()
@@ -932,3 +939,210 @@ def test_process_all_reads_model_state(
     _LOG.info("enabled by model state: %s, warnings: %s", shown, warnings)
     assert (shown.pop("ready"), list(shown.values()), back) == (True, [False], False)
     assert warnings == []
+
+
+@pytest.fixture
+def reporting(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+) -> Iterator[tuple[ConsoleBridge, ReportingModel, FakeClock, QQuickItem]]:
+    """The Summary screen while a summary runs, whose worker reports what the test says."""
+    _, bridge, window = console
+    model, clock = ReportingModel(), FakeClock()
+    bridge._clock = clock
+    bridge._wall_clock = lambda: 1000.0
+    bridge._set_summarizer(model)
+    hold_document(bridge)
+    _ = window.setProperty("activeScreen", "summary")
+    bridge.summarize()
+    yield bridge, model, clock, _summary_screen(window)
+    _finish(bridge, model)
+
+
+def _finish(bridge: ConsoleBridge, model: ReportingModel) -> None:
+    """End the running call, if one runs, and wait for its result."""
+    if bridge.property("busy"):
+        model.finish()
+    wait_until(lambda: not bridge.property("busy"), "ended")
+
+
+def _text_item(screen: QQuickItem, name: str) -> QQuickItem:
+    (item,) = [item for item in _items_under(screen) if item.objectName() == name]
+    return item
+
+
+def _said(screen: QQuickItem, name: str) -> str:
+    """The words of the text called ``name``; nothing while it is hidden."""
+    item = _text_item(screen, name)
+    return _property(item, "text") if item.isVisible() else ""
+
+
+def test_progress_through_production_path(
+    reporting: tuple[ConsoleBridge, ReportingModel, FakeClock, QQuickItem],
+) -> None:
+    """The worker's reports reach the pane on the GUI thread, at most four times a second.
+
+    Forty reports, 50 ms apart, of five steps that grow to six. Mutation caught:
+    every report passed on; an estimate before a step has finished.
+    """
+    bridge, model, clock, screen = reporting
+    told: list[tuple[float, dict[str, object]]] = []
+    _ = bridge.summaryProgressChanged.connect(lambda: told.append((clock.now, _progress(bridge))))
+    for tick in range(1, 41):
+        clock.now = 100.0 + tick / 20
+        stage = "writing" if tick % 2 else "reading"
+        model.report(SummaryProgress(stage, min(tick // 7, 5), 5 if tick < 20 else 6))
+    words = _said(screen, "progressText")
+
+    times = [at for at, _ in told]
+    rate = max(sum(first <= at < first + 1 for at in times) for first in times)
+    _LOG.info("emissions=%d of 40 reports, most in one second=%d, %r", len(told), rate, words)
+    assert rate <= 4
+    assert {shown["steps"] for _, shown in told} == {5, 6}
+    assert all((shown["etaSec"] == -1) is (shown["step"] == 0) for _, shown in told)
+    assert "part 6 of 6" in words
+    assert clock.readers == {threading.get_ident()}
+
+
+def test_the_pane_says_what_a_running_summary_does(
+    reporting: tuple[ConsoleBridge, ReportingModel, FakeClock, QQuickItem],
+) -> None:
+    """Each stage has its words; a part needs a second step, an estimate a finished one.
+
+    Mutation caught: "part 1 of 1"; an estimate still shown for a summary told to stop.
+    """
+    bridge, model, clock, screen = reporting
+    seen = [_said(screen, "progressText")]
+    # One a minute: the stage, the steps finished and the steps planned.
+    for report in (
+        SummaryProgress("reading", 0, 1),
+        SummaryProgress("writing", 0, 1),
+        SummaryProgress("fallback", 1, 2),
+        SummaryProgress("reading", 1, 12),
+        SummaryProgress("combining", 11, 12),
+    ):
+        clock.now += 60
+        model.report(report)
+        seen.append(_said(screen, "progressText"))
+    bridge.cancelSummarize()
+    seen.append(_said(screen, "progressText"))
+    timed = _said(screen, "elapsedText")
+    _finish(bridge, model)
+    seen.append(_said(screen, "progressText"))
+
+    assert (seen, timed) == (
+        [
+            "Starting the summary",
+            "Reading the document",
+            "Writing the summary",
+            "Writing a plain summary · part 2 of 2 · about 3 min left",
+            "Reading the document · part 2 of 12 · about 33 min left",
+            "Putting the summary together · part 12 of 12 · less than a minute left",
+            "Stopping the summary",
+            "",
+        ],
+        "",
+    )
+
+
+def test_progress_times_in_words(
+    reporting: tuple[ConsoleBridge, ReportingModel, FakeClock, QQuickItem],
+) -> None:
+    """Seconds left and seconds passed, from none to more than an hour."""
+    scope = reporting[3].childItems()[0]
+    left = {sec: _evaluate(scope, f"screen.leftText({sec})") for sec in (-1, 0, 59, 60, 3599, 4500)}
+    passed = {
+        sec: _evaluate(scope, f"screen.elapsedText({sec})")
+        for sec in (-5, 0, 59.9, 60, 3599, 3600, 3840)
+    }
+    assert left == {
+        -1: "",
+        0: "less than a minute left",
+        59: "less than a minute left",
+        60: "about 1 min left",
+        3599: "about 1 h left",
+        4500: "about 1 h 15 min left",
+    }
+    assert passed == {
+        -5: "0 s elapsed",
+        0: "0 s elapsed",
+        59.9: "59 s elapsed",
+        60: "1 min 0 s elapsed",
+        3599: "59 min 59 s elapsed",
+        3600: "1 h elapsed",
+        3840: "1 h 4 min elapsed",
+    }
+
+
+def test_the_elapsed_time_ticks_only_while_it_is_on_show(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+    reporting: tuple[ConsoleBridge, ReportingModel, FakeClock, QQuickItem],
+) -> None:
+    """Mutation caught: a timer that runs behind another screen, or after the summary."""
+    window = console[2]
+    bridge, model, _, screen = reporting
+    timer = screen.findChild(QObject, "elapsedTimer")
+    assert timer is not None
+    ticks = {"runs": timer.property("running")}
+    _ = window.setProperty("activeScreen", "batch")
+    ticks["behind"] = timer.property("running")
+    _ = window.setProperty("activeScreen", "summary")
+    ticks["back"] = timer.property("running")
+    # The summary started at 1000 s on the wall clock.
+    assert _text_item(screen, "elapsedText").setProperty("now", 1_065_000.0)
+    words = _said(screen, "elapsedText")
+    _finish(bridge, model)
+    ticks["done"] = timer.property("running")
+    assert ticks == {"runs": True, "behind": False, "back": True, "done": False}
+    assert words == "1 min 5 s elapsed"
+
+
+def test_a_running_summary_hides_the_one_before_it(
+    reporting: tuple[ConsoleBridge, ReportingModel, FakeClock, QQuickItem],
+) -> None:
+    """Its points can be neither read, clicked nor reached with Tab until the new one is there.
+
+    Mutation caught: the old points only made transparent, so a click still traces one.
+    """
+    bridge, model, _, screen = reporting
+    _finish(bridge, model)
+    seen = ["a point" in _shown_texts(screen)]
+    bridge.regenerate()
+    seen.append("a point" in _shown_texts(screen))
+    _finish(bridge, model)
+    seen.append("a point" in _shown_texts(screen))
+    assert seen == [True, False, True]
+
+
+@pytest.mark.usefixtures("roomy_pool")
+def test_a_document_being_read_is_named(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """While its text is extracted the drop zone names the file, as it is and cut to fit.
+
+    Mutation caught: a file name read as markup; the invitation to drop one left up.
+    """
+    _, bridge, window = console
+    screen = _summary_screen(window)
+    gate = threading.Event()
+    extract = document_parser.extract
+
+    def held(path: str) -> document_parser.Extraction:
+        assert gate.wait(WAIT_S)
+        return extract(path)
+
+    monkeypatch.setattr(document_parser, "extract", held)
+    name = "<b>" + "notes" * 60 + ".txt"
+    invitation = "Drop a document to summarize"
+    seen = [(_said(screen, "extractingText"), invitation in _shown_texts(screen))]
+    bridge.loadDocument(str(tmp_path / name))
+    line = _text_item(screen, "extractingText")
+    seen.append((_said(screen, "extractingText"), invitation in _shown_texts(screen)))
+    _ = window.grabWindow()  # lays the line out
+    fits = (_text_format(line), line.height() < 100, line.property("truncated"))
+    gate.set()
+    wait_until(lambda: _property(bridge, "docState") == "failed", "read")
+    seen.append((_said(screen, "extractingText"), invitation in _shown_texts(screen)))
+    assert seen == [("", True), (f"Extracting text from {name}…", False), ("", True)]
+    assert fits == (_PLAIN, True, True)

@@ -28,6 +28,7 @@ from docsummarizer.model_manager import (
     StructuredSummary,
     SummarizationCancelledError,
     SummaryPoint,
+    SummaryProgress,
 )
 from docsummarizer.paths import app_data_dir
 from docsummarizer.settings import settings_path
@@ -39,6 +40,7 @@ from docsummarizer.ui.issues import ISSUE_ACTION_LABELS, ISSUE_ACTIONS, failure_
 from tests.acquisition_support import make_bridge
 from tests.models_support import (
     WAIT_S,
+    FakeClock,
     FakeFactory,
     GatedFactory,
     GatedModel,
@@ -76,7 +78,6 @@ if TYPE_CHECKING:
     from PySide6.QtCore import QUrl
 
     from docsummarizer.acquisition import DownloadState
-    from docsummarizer.model_manager import SummaryProgress
     from docsummarizer.ui.bridge import SlotHolder
     from tests.acquisition_support import ModelsRoot
 
@@ -98,6 +99,10 @@ def _issue(bridge: ConsoleBridge) -> dict[str, object]:
 
 def _read(bridge: ConsoleBridge, name: str) -> object:
     return cast("object", bridge.property(name))
+
+
+def _progress(bridge: ConsoleBridge) -> dict[str, object]:
+    return cast("dict[str, object]", bridge.property("summaryProgress"))
 
 
 def _kind(bridge: ConsoleBridge) -> object:
@@ -729,6 +734,8 @@ class _Scripted(_FakeSummarizer):
         self.calls: int = 0
         self.seeds: list[int] = []
         self.during: Callable[[], None] = lambda: None
+        # Makes a progress report from inside the call.
+        self.tell: Callable[[SummaryProgress], None] = lambda _progress: None
         # Whether a stopped call ends there; unset, it finishes in spite of the Stop.
         self.stops: bool = True
 
@@ -746,6 +753,7 @@ class _Scripted(_FakeSummarizer):
     ) -> StructuredSummary:
         self.calls += 1
         self.seeds.append(seed)
+        self.tell = on_progress or self.tell
         self.during()
         if self.stops and should_cancel is not None and should_cancel():
             raise SummarizationCancelledError
@@ -1250,7 +1258,7 @@ def test_auto_run_starts_one_summary_per_document(
             _calls(factory).count((_A, "ALPHA")),
             _read(bridge, "summaryState"),
             _state(bridge)[1],
-            _read(bridge, "queuedReason"),
+            _progress(bridge)["reason"],
         )
         unblock()
     _settle(bridge)
@@ -1263,7 +1271,7 @@ def test_auto_run_starts_one_summary_per_document(
     assert (_read(bridge, "summaryState"), _summary(bridge)["current"]) == ("done", True)
     if case != "ready":
         assert blocked == (0, "queued", *_WAITS[case])
-    assert _read(bridge, "queuedReason") == ""
+    assert _progress(bridge)["reason"] == ""
 
 
 @pytest.mark.usefixtures("qapp", "roomy_pool")
@@ -1635,7 +1643,7 @@ def test_implicit_stops(
     assert _asked(factory) == [(_A, "text", "detailed", 0), *runs]
     assert _summary(bridge).get("current") is (True if runs else None)
     assert _kind(bridge) is None
-    assert _read(bridge, "queuedReason") == ("model-missing" if trigger == "folder" else "")
+    assert _progress(bridge)["reason"] == ("model-missing" if trigger == "folder" else "")
     assert not factory.models[0].closed_in_call
 
 
@@ -1701,7 +1709,7 @@ def test_a_summary_stopped_for_a_failed_switch_follows_the_model_that_stays(
     assert factory.builds == [_A, _B, _A]
     again = [] if none_loads else [(_A, "text")]
     assert _calls(factory) == [(_A, "text"), *again]
-    waiting = (_read(bridge, "summaryState"), _read(bridge, "queuedReason"))
+    waiting = (_read(bridge, "summaryState"), _progress(bridge)["reason"])
     assert waiting == (("queued", "model-failed") if none_loads else ("done", ""))
 
 
@@ -2149,7 +2157,7 @@ def test_the_pane_says_what_a_waiting_summary_waits_for(
             if child.metaObject().className().startswith("Skeleton") and child.isVisible()
         ]
         assert shimmers == []
-        seen[str(_read(bridge, "queuedReason"))] = (words, _buttons(item)["Stop"][0])
+        seen[str(_progress(bridge)["reason"])] = (words, _buttons(item)["Stop"][0])
     bridge._slot_holder = None
     bridge._set_summary_state("idle")
 
@@ -2165,3 +2173,151 @@ def test_the_pane_says_what_a_waiting_summary_waits_for(
     assert len({words for words, _ in seen.values()}) == len(seen)
     promised = {reason for reason, (words, _) in seen.items() if "starts by itself" in words}
     assert promised == set(seen) - {"model-failed"}
+
+
+def _timed() -> tuple[ConsoleBridge, _Scripted, FakeClock]:
+    """A bridge with a document, a scripted model and a clock the test sets."""
+    bridge, model = _scripted()
+    clock = bridge._clock = FakeClock()
+    hold_document(bridge)
+    return bridge, model, clock
+
+
+@pytest.mark.usefixtures("qapp")
+def test_progress_eta_needs_a_finished_step() -> None:
+    """The estimate is a finished step's mean time for each step left, and only steps move it.
+
+    Mutation caught: an estimate at step 0; one that grows while a step runs; one
+    read from the wall clock, which can be set back.
+    """
+    bridge, model, clock = _timed()
+    bridge._wall_clock = lambda: 1_700_000_000.0 - clock.now
+    # Seconds since the start, calls finished and calls planned.
+    reports = [(10, 0, 5), (30, 1, 5), (50, 1, 5), (60, 2, 5), (70, 2, 6), (80, 3, 3)]
+    seen: list[tuple[object, object]] = []
+
+    def run() -> None:
+        for after, step, steps in reports:
+            clock.now = 100.0 + after
+            model.tell(SummaryProgress("reading", step, steps))
+            shown = _progress(bridge)
+            seen.append((shown["etaSec"], shown["startedAtMs"]))
+
+    model.during = run
+    bridge.summarize()
+
+    started = 1_699_999_900_000.0
+    assert seen == [(eta, started) for eta in (-1.0, 120.0, 120.0, 90.0, 120.0, 0.0)]
+    assert _progress(bridge) == {
+        "stage": "",
+        "step": 0,
+        "steps": 0,
+        "startedAtMs": 0.0,
+        "etaSec": -1.0,
+        "reason": "",
+    }
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_single_call_never_has_an_estimate() -> None:
+    bridge, model, clock = _timed()
+    seen: list[object] = []
+
+    def run() -> None:
+        for step in (0, 1):
+            clock.now += 10
+            model.tell(SummaryProgress("reading", step, 1))
+            seen.append((_progress(bridge)["step"], _progress(bridge)["etaSec"]))
+
+    model.during = run
+    bridge.summarize()
+    assert seen == [(0, -1.0), (1, -1.0)]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_the_last_progress_report_shows_although_none_follows() -> None:
+    """Two reports 10 ms apart, then minutes of silence: the second one is on screen.
+
+    Mutation caught: a report that comes too soon after another dropped for good.
+    """
+    bridge, model, clock = _timed()
+    seen: list[object] = []
+
+    def run() -> None:
+        clock.now += 1
+        model.tell(SummaryProgress("reading", 0, 3))
+        clock.now += 0.01
+        model.tell(SummaryProgress("writing", 0, 3))
+        seen.append(_progress(bridge)["stage"])
+        clock.now += 1
+        wait_until(lambda: _progress(bridge)["stage"] == "writing", "shown")
+
+    model.during = run
+    bridge.summarize()
+    assert seen == ["reading"]
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("ends", ["stop", "type", "unload", "replace"])
+def test_progress_of_an_ended_request_is_not_shown(ends: str, tmp_path: Path) -> None:
+    """Neither a report that was still due nor one made afterwards reaches the screen.
+
+    Mutation caught: a map that shows the reports of whatever holds the slot; the
+    timer of a report held back left running after its summary.
+    """
+    second = _documents(tmp_path)[1]
+    bridge, model, clock = _timed()
+    end = {
+        "stop": bridge.cancelSummarize,
+        "type": lambda: bridge.setSummaryType("brief"),
+        "unload": bridge.unloadDocument,
+        "replace": lambda: bridge.loadDocument(str(second)),
+    }[ends]
+    seen: list[tuple[object, ...]] = []
+    timed: list[bool] = []
+
+    def look() -> None:
+        shown = _progress(bridge)
+        seen.append(tuple(shown[name] for name in ("stage", "etaSec", "reason")))
+
+    def run() -> None:
+        model.during = lambda: None  # the summary that follows makes no report
+        clock.now += 1
+        model.tell(SummaryProgress("reading", 1, 3))
+        look()
+        clock.now += 0.01
+        model.tell(SummaryProgress("writing", 1, 3))
+        end()
+        timed.append(bridge._progress_timer.isActive())
+        clock.now += 1
+        bridge._progress_timer.timeout.emit()
+        look()
+        model.tell(SummaryProgress("combining", 2, 3))
+        timed.append(bridge._progress_timer.isActive())
+        look()
+
+    model.during = run
+    bridge.summarize()
+    ended = ("", -1.0, "finishing" if ends == "replace" else "")
+    assert seen == [("reading", 2.0, ""), ended, ended]
+    assert timed == [False, False]
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_new_reason_is_told_while_the_summary_still_waits(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The load it waited for fails: its state stays, its reason does not.
+
+    Mutation caught: the reason told only when the summary's state changes.
+    """
+    bridge, factory, _ = _blocked("loading", models_root, monkeypatch, tmp_path)
+    _open(bridge, _documents(tmp_path)[0])
+    reasons = [_progress(bridge)["reason"]]
+    _ = bridge.summaryProgressChanged.connect(lambda: reasons.append(_progress(bridge)["reason"]))
+    states = _states(bridge)
+    factory.failing[_A] = RuntimeError("no")
+    factory.gates[_A].set()
+    _settle(bridge)
+    assert reasons == ["model-loading", "model-failed"]
+    assert set(states) <= {"queued"}

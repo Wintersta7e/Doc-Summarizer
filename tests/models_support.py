@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -90,6 +91,67 @@ def show_summary(bridge: ConsoleBridge, summary: StructuredSummary) -> None:
     wait_until(lambda: not bridge.property("busy"), "summarized")
     bridge._summarizer = had
     assert bridge.property("summaryState") == "done"
+
+
+class FakeClock:
+    """A clock that stands still between two steps, and notes the threads that read it."""
+
+    def __init__(self) -> None:
+        """Start at 100 seconds."""
+        self.now: float = 100.0
+        self.readers: set[int] = set()
+
+    def __call__(self) -> float:
+        """The time, in seconds."""
+        self.readers.add(threading.get_ident())
+        return self.now
+
+
+class ReportingModel(_FakeSummarizer):
+    """A model whose call makes the progress reports it is handed, on its worker, until it ends."""
+
+    def __init__(self) -> None:
+        """Wait for the first report."""
+        super().__init__()
+        self._inbox: queue.Queue[SummaryProgress | None] = queue.Queue()
+        self._made: threading.Semaphore = threading.Semaphore(0)
+
+    def report(self, progress: SummaryProgress) -> None:
+        """Have the running call make ``progress``, and deliver it to this thread."""
+        self._inbox.put(progress)
+        wait_until(lambda: self._made.acquire(blocking=False), "reported")
+        QCoreApplication.processEvents()
+
+    def finish(self) -> None:
+        """Let the running call return its summary, or end as stopped when it was told to."""
+        self._inbox.put(None)
+
+    @override
+    def summarize_structured(
+        self,
+        text: str,
+        summary_type: str,
+        /,
+        *,
+        should_cancel: Callable[[], bool] | None,
+        language: str,
+        seed: int = 0,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
+    ) -> StructuredSummary:
+        while (progress := self._inbox.get(timeout=WAIT_S)) is not None:
+            if on_progress is not None:
+                on_progress(progress)
+            self._made.release()
+        if should_cancel is not None and should_cancel():
+            raise SummarizationCancelledError
+        return super().summarize_structured(
+            text,
+            summary_type,
+            should_cancel=should_cancel,
+            language=language,
+            seed=seed,
+            on_progress=on_progress,
+        )
 
 
 class FakeFactory:

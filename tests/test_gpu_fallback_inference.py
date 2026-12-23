@@ -245,7 +245,12 @@ def test_single_document_gpu_fatal_requeues_on_cpu(
     assert [*resumes, bridge._resume_after_reload] == [None, None]
     assert factory.gpu[0].asked == [("brief", 0)]
     assert [engine.asked for engine in factory.cpu] == ([[("brief", 7)]] if reloads else [])
-    assert bridge.property("queuedReason") == ("" if reloads else "model-failed")
+    assert _queued_reason(bridge) == ("" if reloads else "model-failed")
+
+
+def _queued_reason(bridge: ConsoleBridge) -> object:
+    """What a waiting summary waits for."""
+    return cast("dict[str, object]", bridge.property("summaryProgress"))["reason"]
 
 
 def _hold_call(bridge: ConsoleBridge, engine: _Engine, tmp_path: Path) -> threading.Event:
@@ -310,7 +315,7 @@ def test_a_failed_card_gets_no_second_call_while_another_folder_is_read(
 
     assert during == (["Alpha"], True, "queued")
     assert (engine.calls, len(factory.plans)) == (["Alpha"], 1)
-    waiting = (bridge.property("summaryState"), bridge.property("queuedReason"))
+    waiting = (bridge.property("summaryState"), _queued_reason(bridge))
     assert waiting == ("queued", "model-missing")
 
 
@@ -544,5 +549,5 @@ def test_a_failed_reload_ends_the_batch_and_keeps_the_waiting_summary(
 
     assert completions == [(1, 3)]
     assert engine.calls == ["Alpha", "Bravo"]
-    waiting = [bridge.property(name) for name in ("busy", "summaryState", "queuedReason")]
+    waiting = [bridge.property("busy"), bridge.property("summaryState"), _queued_reason(bridge)]
     assert waiting == [False, "queued", "model-failed"]
