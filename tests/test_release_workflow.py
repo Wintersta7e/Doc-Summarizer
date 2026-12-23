@@ -552,11 +552,10 @@ def test_ci_mutation_tests_each_changed_module_in_its_own_job() -> None:
     }
 
 
-def test_readme_tells_how_to_verify_a_download() -> None:
-    """README's "Verify a download" names the checksums, the attestation check and the SBOMs."""
-    text = _README.read_text(encoding="utf-8")
-    heading = re.search(r"^(#+) Verify a download$", text, re.MULTILINE)
-    assert heading, "README has no 'Verify a download' section"
+def _readme_section(text: str, title: str) -> list[str]:
+    """The lines under README's heading ``title``, up to the next heading of its level or above."""
+    heading = re.search(rf"^(#+) {re.escape(title)}$", text, re.MULTILINE)
+    assert heading, f"README has no {title!r} section"
     lines: list[str] = []
     fenced = False
     for line in text[heading.end() :].splitlines():
@@ -564,6 +563,44 @@ def test_readme_tells_how_to_verify_a_download() -> None:
         if not fenced and re.match(rf"#{{1,{len(heading[1])}}} ", line):
             break
         lines.append(line)
+    return lines
+
+
+def test_readme_download_line_names_the_workflow_assets() -> None:
+    """README's "Download the app" sends each system to the file the build stages for it.
+
+    The names come from the build job's own staging line and matrix. Renaming an
+    asset on either side, or swapping README's two systems, fails this test.
+    """
+    build = _workflow(_WORKFLOW).get("build", {})
+    staged = re.findall(r'DEST="staging/(\S+)"', "\n".join(_texts(build)))
+    assert len(staged) == 1, f"the build stages its asset as {staged}"
+    template = cast("str", staged[0]).replace("${TAG}", "vX.Y.Z")
+    rows = [
+        _obj(row) for row in _seq(_obj(_obj(build.get("strategy")).get("matrix")).get("include"))
+    ]
+    assets = {
+        _text(row.get("os_label")).partition("-")[0]: template.replace(
+            "${SUFFIX}", _text(row.get("asset_suffix"))
+        )
+        for row in rows
+    }
+    section = "\n".join(_readme_section(_README.read_text(encoding="utf-8"), "Download the app"))
+    named = {
+        system.lower(): name
+        for name, system in cast(
+            "list[tuple[str, str]]", re.findall(r"`(DocSummarizer-[^`]+)` \((\w+)\)", section)
+        )
+    }
+    _LOG.info("workflow assets: %s; README names: %s", assets, named)
+    assert assets
+    assert named == assets
+
+
+def test_readme_tells_how_to_verify_a_download() -> None:
+    """README's "Verify a download" names the checksums, the attestation check and the SBOMs."""
+    text = _README.read_text(encoding="utf-8")
+    lines = _readme_section(text, "Verify a download")
     section = "\n".join(lines)
     repo = re.search(r"github\.com/([\w.-]+/[\w.-]+)/releases", text)
     assert repo, "README links no releases page"

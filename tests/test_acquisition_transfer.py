@@ -37,6 +37,7 @@ import ssl
 import sys
 import threading
 import time
+import tomllib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, NamedTuple, NoReturn, Self, cast
@@ -46,6 +47,8 @@ import httpx
 import pytest
 import trustme
 import truststore
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from docsummarizer import acquisition
 from docsummarizer.acquisition import (
@@ -673,14 +676,15 @@ def test_second_instance_is_locked(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert hub.requests[-1][1]["range"] == f"bytes={_UNIT}-"
 
 
-def test_httpx_and_truststore_are_direct_dependencies() -> None:
+def test_dependencies_declare_httpx_truststore_not_hf_hub_or_tqdm() -> None:
+    """The app installs what its own download uses and nothing of the old download stack."""
     text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
-    block = text.split("\ndependencies = [\n", 1)[1].split("\n]\n", 1)[0]
-    lines = [line.strip() for line in block.splitlines()]
-    _LOG.info("dependencies scanned: %d lines: %s", len(lines), lines)
-    assert lines
-    assert '"httpx>=0.28,<1",' in lines
-    assert '"truststore>=0.10,<1",' in lines
+    project = cast("dict[str, dict[str, list[str]]]", tomllib.loads(text))["project"]
+    declared = project["dependencies"]
+    names = {canonicalize_name(Requirement(line).name) for line in declared}
+    _LOG.info("dependencies scanned: %d: %s", len(declared), declared)
+    assert {"httpx>=0.28,<1", "truststore>=0.10,<1"} <= set(declared)
+    assert not names & {"huggingface-hub", "tqdm"}
 
 
 _RETRY_ROWS = {

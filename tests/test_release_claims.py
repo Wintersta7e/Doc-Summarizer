@@ -164,6 +164,68 @@ def test_readme_has_no_unsourced_timings() -> None:
     assert not hits, f"unsourced timings still in README: {hits}"
 
 
+_LONG_DOC_CLAIM = (
+    "Each part is summarized and the results are combined, so nothing is cut off.",
+    "If a part could not be summarized, the app says so.",
+)
+_OLD_LONG_DOC_CLAIMS = (
+    "so the whole document is considered",
+    "instead of a hard truncation cap",
+)
+
+
+def test_long_document_claim_narrowed() -> None:
+    """AC-P1-9-24: README says every part is read and a failed part is reported.
+
+    Dropping either half, or restoring either v2.0.1 sentence, fails this test.
+    """
+    readme = _read("README.md")
+    assert _hits(readme, _LONG_DOC_CLAIM) == list(_LONG_DOC_CLAIM)
+    old = _hits(readme, _OLD_LONG_DOC_CLAIMS)
+    assert not old, f"old claims still in README: {old}"
+
+
+_REASONING_CLAIMS = (
+    "turns off a model's reasoning mode where the model's chat template allows it",
+    "checks every answer for leaked reasoning",
+    "Model files you add yourself are not tested by DocSummarizer.",
+)
+_THINKING = re.compile(r"think|reason", re.IGNORECASE)
+
+
+def test_model_section_states_enforcement_limits() -> None:
+    """AC-P1-4-21: README limits what it says about reasoning and about added files.
+
+    Dropping "where the model's chat template allows it", the leak check or the
+    untested-files sentence fails this test, and so does a paragraph that
+    guarantees anything about thinking or reasoning.
+    """
+    readme = _read("README.md")
+    assert _hits(readme, _REASONING_CLAIMS) == list(_REASONING_CLAIMS)
+    guarantees = [
+        _flat(paragraph)
+        for paragraph in re.split(r"\n\s*\n", readme)
+        if "guarantee" in paragraph.casefold() and _THINKING.search(paragraph)
+    ]
+    assert not guarantees, f"README guarantees a model's behaviour: {guarantees}"
+
+
+_CLI_VIA_SOURCE_CLAIMS = (
+    "There is a desktop app and a command line. The command line needs a source install.",
+    "The downloaded executable runs only the desktop app.",
+)
+
+
+def test_readme_says_cli_comes_with_source_install() -> None:
+    """README sends command-line users to the source install, not to the download.
+
+    Restoring the v2.0.1 feature line, which offers both without saying where the
+    command line comes from, fails this test.
+    """
+    readme = _read("README.md")
+    assert _hits(readme, _CLI_VIA_SOURCE_CLAIMS) == list(_CLI_VIA_SOURCE_CLAIMS)
+
+
 _PRE_COMMIT = ".pre-commit-config.yaml"
 _TYPES_HOOK_ID = re.compile(r"^\s*-\s*id:\s*basedpyright\s*$", re.MULTILINE)
 
