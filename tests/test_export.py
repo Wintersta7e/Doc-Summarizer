@@ -377,12 +377,10 @@ def test_export_removes_temp_on_any_exception(
 ) -> None:
     """Catches a write that raises leaving its ``.partial`` temp behind."""
 
-    def failing_save(*_args: object, **_kwargs: object) -> NoReturn:
+    def failing_write(*_args: object, **_kwargs: object) -> NoReturn:
         raise error
 
-    from docx.document import Document as DocxDocument
-
-    monkeypatch.setattr(DocxDocument, "save", failing_save)
+    monkeypatch.setattr(Path, "write_bytes", failing_write)
     target = tmp_path / "out.docx"
 
     with pytest.raises(error):
@@ -390,6 +388,77 @@ def test_export_removes_temp_on_any_exception(
 
     assert not target.exists()
     assert _partials(tmp_path) == []
+
+
+@pytest.mark.windows
+def test_a_failed_word_write_names_its_own_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``.docx`` that cannot be finished says why, and leaves no temp behind.
+
+    Catches a temp still held open by the unfinished archive: Windows refuses
+    to remove it, and that refusal replaced the real reason.
+    """
+    real = zipfile.ZipFile.writestr
+    parts: list[None] = []
+
+    def full_after_two(self: zipfile.ZipFile, name: str, data: bytes) -> None:
+        parts.append(None)
+        if len(parts) > 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real(self, name, data)
+
+    monkeypatch.setattr(zipfile.ZipFile, "writestr", full_after_two)
+
+    with pytest.raises(OSError, match="No space left"):
+        _ = export_summary(
+            tmp_path / "out.docx", _brief("body"), source_name="a.txt", fmt="docx", replace=True
+        )
+
+    assert _tree(tmp_path) == []
+
+
+@pytest.mark.windows
+def test_a_temp_that_cannot_be_removed_hides_no_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a refused cleanup replacing the Ctrl-C, after which a run went on."""
+
+    def interrupted(*_args: object, **_kwargs: object) -> NoReturn:
+        raise KeyboardInterrupt
+
+    def held(*_args: object, **_kwargs: object) -> NoReturn:
+        raise PermissionError(errno.EACCES, "used by another process")
+
+    monkeypatch.setattr(io_helpers, "publish", interrupted)
+    monkeypatch.setattr(Path, "unlink", held)
+
+    with pytest.raises(KeyboardInterrupt):
+        _ = export_summary(
+            tmp_path / "out.txt", _brief("body"), source_name="a.txt", fmt="txt", replace=True
+        )
+
+
+@posix_only
+def test_the_longest_name_a_folder_takes_can_be_written(tmp_path: Path) -> None:
+    """Catches a temp name longer than its target's, which failed after the whole summary."""
+    target = tmp_path / f"{'n' * 251}.txt"
+
+    assert export_summary(target, _brief("body"), source_name="a", fmt="txt", replace=True)
+
+    assert _tree(tmp_path) == [target.name]
+
+
+@pytest.mark.parametrize("fmt", EXPORT_FORMATS)
+def test_a_source_name_that_is_not_utf8_is_written(tmp_path: Path, fmt: str) -> None:
+    """Catches a Linux file name with a stray byte failing the write after the summary."""
+    target = tmp_path / f"out.{fmt}"
+    name = os.fsdecode(b"caf\xe9.txt")
+
+    assert export_summary(target, _brief("body"), source_name=name, fmt=fmt, replace=True)
+
+    if fmt != "docx":
+        assert "caf" in target.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("fmt", EXPORT_FORMATS)

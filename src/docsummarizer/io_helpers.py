@@ -9,7 +9,7 @@ replaced unless the caller asked for that.
 """
 
 import contextlib
-import functools
+import io
 import os
 import re
 import secrets
@@ -65,20 +65,27 @@ def publish(tmp: Path, target: Path, *, replace: bool) -> bool:
             return False
         return True
     finally:
+        _remove_temp(tmp)
+
+
+def _remove_temp(tmp: Path) -> None:
+    """Remove `tmp` if it can go: a refusal never replaces the error or stop in flight."""
+    with contextlib.suppress(OSError):
         tmp.unlink(missing_ok=True)
 
 
-def _write_and_publish(target: Path, write: Callable[[Path], None], *, replace: bool) -> bool:
-    """Render via `write` into a fresh temp beside `target`, then publish it."""
-    tmp = target.with_name(f"{target.name}.{secrets.token_hex(8)}.partial")
+def _write_and_publish(target: Path, data: bytes, *, replace: bool) -> bool:
+    """Write `data` to a fresh temp beside `target`, then publish it."""
+    # A short name of its own: the target's may already be as long as a folder takes.
+    tmp = target.with_name(f".{secrets.token_hex(8)}.partial")
     # Exclusive create with 0o666 so the umask decides the mode, as a plain
     # open() would (mkstemp would make every summary owner-only).
     os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
     try:
-        write(tmp)
+        _ = tmp.write_bytes(data)
         return publish(tmp, target, replace=replace)
     finally:
-        tmp.unlink(missing_ok=True)
+        _remove_temp(tmp)
 
 
 def same_file(a: str | os.PathLike[str], b: str | os.PathLike[str]) -> bool:
@@ -386,7 +393,7 @@ def _xml_safe(text: str) -> str:
     return _XML_ILLEGAL.sub("", text)
 
 
-def _save_docx(summary: StructuredSummary, source_name: str, path: Path) -> None:
+def _docx_bytes(summary: StructuredSummary, source_name: str) -> bytes:
     # Imported lazily: only a Word export needs python-docx.
     from docx import Document
     from docx.shared import Cm
@@ -411,11 +418,11 @@ def _save_docx(summary: StructuredSummary, source_name: str, path: Path) -> None
     props = doc.core_properties
     props.author = props.comments = props.last_modified_by = ""
     props.created = props.modified = datetime.now(UTC)
-    doc.save(str(path))
-
-
-def _save_bytes(data: bytes, path: Path) -> None:
-    _ = path.write_bytes(data)
+    # Not into the temp file: an unfinished archive holds its file open, and
+    # Windows then refuses to remove it.
+    archive = io.BytesIO()
+    doc.save(archive)
+    return archive.getvalue()
 
 
 def export_summary(
@@ -423,19 +430,20 @@ def export_summary(
 ) -> bool:
     """Write `summary` to `path` as `fmt`, through a temp file and `publish`.
 
-    `txt` and `md` are `render_summary`'s text as UTF-8 without a BOM. A
-    `docx` drops the characters XML cannot hold and blanks its identity
-    properties. Returns False when `replace` is False and `path` exists.
+    `txt` and `md` are `render_summary`'s text as UTF-8 without a BOM, with `?`
+    for what UTF-8 cannot hold (a stray byte in a Linux file name). A `docx`
+    drops the characters XML cannot hold and blanks its identity properties.
+    Returns False when `replace` is False and `path` exists.
 
     Raises:
         ValueError: For a `fmt` outside `EXPORT_FORMATS`.
     """
     if fmt == "docx":
-        write = functools.partial(_save_docx, summary, source_name)
+        data = _docx_bytes(summary, source_name)
     else:
-        data = render_summary(summary, source_name=source_name, fmt=fmt).encode("utf-8")
-        write = functools.partial(_save_bytes, data)
-    return _write_and_publish(path, write, replace=replace)
+        text = render_summary(summary, source_name=source_name, fmt=fmt)
+        data = text.encode("utf-8", errors="replace")
+    return _write_and_publish(path, data, replace=replace)
 
 
 def publish_planned(
