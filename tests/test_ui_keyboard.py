@@ -25,9 +25,10 @@ from docsummarizer.model_manager import StructuredSummary, SummaryPoint, Summary
 from docsummarizer.provenance import SourceSpan
 from docsummarizer.ui.app import create_engine
 from docsummarizer.ui.bridge import ConsoleBridge
-from tests.acquisition_support import items_of
+from tests.acquisition_support import ModelsRoot, items_of, make_bridge
 from tests.models_support import (
     FakeClock,
+    FakeFactory,
     ReportingModel,
     hold_document,
     show_summary,
@@ -35,6 +36,7 @@ from tests.models_support import (
     wait_until,
 )
 from tests.test_accessibility import _name, focus_indicator, press, tab_order
+from tests.test_models_qml import _five
 from tests.test_ui_batch import _column, _make, _state
 from tests.test_ui_batch_qml import (
     _EVERY_STATUS,
@@ -782,6 +784,49 @@ def test_config_comes_back_scrolled_to_where_it_was() -> None:
         there = cast("float", pane.property("contentY"))
         wait_until(lambda: not bridge._active_workers, "at rest")
     assert (top, there) == (0, pytest.approx(down))
+
+
+@pytest.mark.usefixtures("roomy_pool")
+@pytest.mark.parametrize("hand", ["key", "mouse"])
+def test_a_row_listed_anew_on_return_has_the_ring_it_had(
+    models_root: ModelsRoot, hand: str
+) -> None:
+    """A file came into the models folder meanwhile, so Config lists its rows anew.
+
+    Mutation caught: the keyboard on a row's button without the ring that said so
+    before; a ring for who clicked it.
+    """
+    _ = _five(models_root)
+    bridge = make_bridge(FakeFactory(), synchronous=False)
+
+    def at_rest() -> None:
+        wait_until(lambda: not bridge._active_workers, "at rest")
+        QCoreApplication.processEvents()
+        _ = window.grabWindow()
+
+    def ringed() -> tuple[str, bool]:
+        item = window.activeFocusItem()
+        rings = [i for i in items_of(window, item) if "FocusRing" in i.metaObject().className()]
+        return _name(item), any(ring.isVisible() for ring in rings)
+
+    with keyboard_window(bridge) as window:
+        _ = window.setProperty("activeScreen", "config")
+        at_rest()
+        select = _button(window, "Select notes-model")
+        select.forceActiveFocus(Qt.FocusReason.TabFocusReason)  # scrolled into the window
+        if hand == "mouse":
+            focus(window, "rail_config")
+            _hold_by_mouse(window, select)
+        before = ringed()
+        _visit(window, "summary")
+        model = (models_root.path / "notes-model.gguf").read_bytes()
+        _ = (models_root.path / "another.gguf").write_bytes(model)
+        _visit(window, "config")
+        at_rest()
+        assert _button(window, "Select another").isVisible()
+        after = ringed()
+    assert before == ("Select notes-model", hand == "key")
+    assert after == before
 
 
 def test_a_toast_is_told_and_fits_the_window() -> None:
