@@ -435,7 +435,7 @@ def _g4(
     """G4 over ``files`` and ``pyz`` with notices for exactly the distributions they map to."""
     dists = stage_native.distributions_for(sorted({*files, *pyz}))
     archive = {**files, "THIRD_PARTY_NOTICES.txt": _notices(*dists)}
-    result = release_gate.g4(_entries(archive), pyz, _pyproject(tmp_path, *deps))
+    result = release_gate.g4(_entries(archive), pyz, _pyproject(tmp_path, *deps), "windows")
     _LOG.info("%s: %s", sorted(deps), result)
     return result
 
@@ -486,14 +486,15 @@ def test_g4_notices_count(tmp_path: Path, notices: bytes | None, expected: str) 
     files = {"_pytest/main.pyc": b"", "pluggy/_hooks.pyc": b""}
     pyproject = _pyproject(tmp_path, "huggingface-hub")
     complete = {**files, "THIRD_PARTY_NOTICES.txt": _notices("pytest", "pluggy")}
-    ok = release_gate.g4(_entries(complete), set(), pyproject)
+    ok = release_gate.g4(_entries(complete), set(), pyproject, "windows")
     assert ok.ok
     assert "distributions: 2 / notices: 2" in ok.lines
     broken = files if notices is None else {**files, "THIRD_PARTY_NOTICES.txt": notices}
-    result = release_gate.g4(_entries(broken), set(), pyproject)
+    result = release_gate.g4(_entries(broken), set(), pyproject, "windows")
     _LOG.info("%s", result)
     assert any(expected in failure for failure in result.failures)
-    nothing = release_gate.g4(_entries({"THIRD_PARTY_NOTICES.txt": _notices()}), set(), pyproject)
+    bare = _entries({"THIRD_PARTY_NOTICES.txt": _notices()})
+    nothing = release_gate.g4(bare, set(), pyproject, "windows")
     assert "distributions: 0 / notices: 0" in nothing.failures
 
 
@@ -502,9 +503,63 @@ def test_g4_lists_distributions_without_licence(tmp_path: Path) -> None:
     bare = b"(no licence file in its metadata)"
     notices = _notices("pytest").replace(b"stand-in licence of pytest", bare)
     archive = {"_pytest/main.pyc": b"", "THIRD_PARTY_NOTICES.txt": notices}
-    result = release_gate.g4(_entries(archive), set(), _pyproject(tmp_path, "huggingface-hub"))
+    pyproject = _pyproject(tmp_path, "huggingface-hub")
+    result = release_gate.g4(_entries(archive), set(), pyproject, "windows")
     assert result.ok
     assert "no licence file: pytest" in result.lines
+
+
+def test_g4_names_every_system_library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a Linux build whose notices leave out a library it took from the build machine.
+
+    The archive also holds what is not one: a distribution's library and the
+    link to it, a staged set's, an extension module's and the interpreter's.
+    Mutation: excusing any name the interpreter's folder also holds passes
+    ``libbeta``, bundled from the system there.
+    """
+    (tmp_path / "lib").mkdir()
+    _ = (tmp_path / "lib" / "libpython3.12.so.1.0").write_bytes(b"python")
+    _ = (tmp_path / "lib" / "libbeta.so.2").write_bytes(b"the interpreter's beta")
+    monkeypatch.setattr(sys, "base_prefix", str(tmp_path))
+    others = {
+        "_pytest/main.pyc": b"",
+        "pluggy/libstandin.so.6": b"standin",
+        "libstandin.so.6": b"pluggy/libstandin.so.6\0",
+        "llama_cpp/lib/libllama.so": b"llama",
+        "python3.12/lib-dynload/zlib.cpython-312-x86_64-linux-gnu.so": b"zlib",
+        "libpython3.12.so.1.0": b"python",
+    }
+    files = {**others, "libalpha.so.1": b"alpha", "libbeta.so.2": b"the system's beta"}
+    pyproject = _pyproject(tmp_path, "huggingface-hub")
+
+    def failures(
+        archive: dict[str, bytes], *system: tuple[str, str], platform: str = "linux"
+    ) -> list[str]:
+        sections = [
+            f"\n\n== {package} 1.0-1 (system library) ==\n\nBundled files: {names}\nterms"
+            for package, names in system
+        ]
+        notices = _notices("pytest", "pluggy") + "".join(sections).encode()
+        entries = _entries({**archive, "THIRD_PARTY_NOTICES.txt": notices})
+        result = release_gate.g4(entries, set(), pyproject, platform)
+        _LOG.info("%s: %s", system, result)
+        return result.failures
+
+    alpha, beta = ("libalpha1", "libalpha.so.1"), ("libbeta2", "libbeta.so.2")
+    assert failures(files, alpha, beta) == []
+    assert failures(files, ("libboth1", "libalpha.so.1, libbeta.so.2")) == []
+    assert failures(files) == [
+        "libalpha.so.1 is a bundled system library but no notice names it",
+        "libbeta.so.2 is a bundled system library but no notice names it",
+    ]
+    assert failures(files, alpha) == [
+        "libbeta.so.2 is a bundled system library but no notice names it"
+    ]
+    assert failures(files, alpha, beta, ("libgamma3", "libgamma.so.3")) == [
+        "libgamma.so.3 has a system library notice but is not bundled"
+    ]
+    assert failures(others) == ["no system library found in the archive"]
+    assert failures(others, platform="windows") == []
 
 
 def _sized(path: Path, magic: bytes, size: int) -> Path:

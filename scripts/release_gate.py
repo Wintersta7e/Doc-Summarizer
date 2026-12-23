@@ -16,7 +16,8 @@ failure, and exits 1 when the gate failed or scanned nothing.
   one, mtmd library or Vulkan loader where the loader could find it first.
 - ``g4``: the download stack ``pyproject.toml`` declares is bundled and the one
   it dropped is not; the licence notices name every bundled distribution,
-  llama.cpp, the interpreter and the fonts.
+  llama.cpp, the interpreter and the fonts, and on Linux every library
+  bundled from the build machine's packages.
 - ``g5``: the asset's size, by the binary budget of the OS its magic names.
 - ``g6``: the newest glibc the asset's ELF files need, held to the oldest
   supported build image and, on a tag run, to the floor README states.
@@ -540,6 +541,10 @@ _NOTICES = "THIRD_PARTY_NOTICES.txt"
 _HEADER = re.compile(r"^== .* ==$")
 _DIST_HEADER = re.compile(r"^== (\S+) (\S+) ==$")
 _NO_LICENCE = "(no licence file in its metadata)"
+_SYSTEM_HEADER = re.compile(r"^== \S+ \S+ \(system library\) ==$")
+_SYSTEM_FILES = "Bundled files: "
+_SHARED_LIB = re.compile(r"\.so(\.\d+)*$")
+_EXTENSION_DIR = re.compile(r"^python3\.\d+/lib-dynload/")
 _GLIBC = re.compile(r"\b(GLIBC|GLIBCXX)_(\d+(?:\.\d+)*)\b")
 _README_FLOOR = re.compile(r"glibc\s*(?:≥|>=)\s*(\d+(?:\.\d+)+)", re.IGNORECASE)
 # The glibc of the oldest build image the release supports (ubuntu-22.04). When
@@ -783,19 +788,71 @@ def _notice_checks(entries: Entries, pyz: set[str]) -> tuple[list[str], list[str
     return lines, [*failures, *_section_failures(sections)]
 
 
-def g4(entries: Entries, pyz: set[str], pyproject: Path) -> GateResult:
+def _is_system_library(name: str, entries: Entries) -> bool:
+    """Whether nothing but the build machine accounts for the archive's library ``name``.
+
+    A staged set, the interpreter's extension modules, a distribution's files, a
+    link to another entry and a library equal to the interpreter's own are
+    accounted for.
+    """
+    if not _SHARED_LIB.search(name) or _SET_DIR.match(name) or _EXTENSION_DIR.match(name):
+        return False
+    if stage_native.distributions_for([name]):
+        return False
+    data = entries[name]()
+    if data.rstrip(b"\0") in {entry.encode() for entry in entries}:
+        return False
+    own = Path(sys.base_prefix) / "lib" / name
+    return not (own.is_file() and own.read_bytes() == data)
+
+
+def _system_checks(entries: Entries) -> tuple[list[str], list[str]]:
+    """The notices' system libraries against those the archive holds."""
+    bundled = {name for name in entries if _is_system_library(name, entries)}
+    read = entries.get(_NOTICES)
+    bodies = [
+        body
+        for header, body in _sections(read().decode("utf-8") if read else "")
+        if _SYSTEM_HEADER.match(header)
+    ]
+    noticed = {
+        name
+        for body in bodies
+        for name in body.split("\n", 1)[0].removeprefix(_SYSTEM_FILES).split(", ")
+    }
+    lines = [
+        f"system libraries: {len(bundled)} / in notices: {len(noticed)}, {len(bodies)} packages"
+    ]
+    failures = [
+        f"{name} is a bundled system library but no notice names it"
+        for name in sorted(bundled - noticed)
+    ]
+    failures += [
+        f"{name} has a system library notice but is not bundled"
+        for name in sorted(noticed - bundled)
+    ]
+    if not bundled:
+        failures.append("no system library found in the archive")
+    return lines, failures
+
+
+def g4(entries: Entries, pyz: set[str], pyproject: Path, platform: str) -> GateResult:
     """G4: what other changes own is bundled as they left it, and the notices cover the bundle.
+
+    A Linux build bundles libraries of the build machine's packages; one without
+    any was misread, so it fails.
 
     Returns:
         The gate's result; ``scanned`` counts archive entries and PYZ modules.
     """
     stack_lines, stack_failures = _stack_checks(entries, pyz, _declared(pyproject))
     notice_lines, notice_failures = _notice_checks(entries, pyz)
+    system_lines, system_failures = _system_checks(entries) if platform == "linux" else ([], [])
     return GateResult(
         "g4",
         len(entries) + len(pyz),
-        [*stack_lines, *notice_lines],
-        [*stack_failures, *notice_failures],
+        [*stack_lines, *notice_lines, *system_lines],
+        [*stack_failures, *notice_failures, *system_failures],
     )
 
 
@@ -1330,7 +1387,7 @@ def _run_g3(args: _Args) -> GateResult:
 
 def _run_g4(args: _Args) -> GateResult:
     asset = _asset(args)
-    return g4(archive_entries(asset), pyz_names(asset), Path(_PROJECT))
+    return g4(archive_entries(asset), pyz_names(asset), Path(_PROJECT), args.platform)
 
 
 def _run_g5(args: _Args) -> GateResult:

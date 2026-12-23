@@ -523,6 +523,142 @@ def test_notices_read_metadata_and_record(
     assert "notices: 2 distributions, 3 licence files" in printed
 
 
+_RECORD_FIELDS = {
+    "libalpha1": "libalpha1\t1:2.0-3ubuntu1\talpha-src\t1:2.0-3",
+    "libbeta2": "libbeta2\t4.1-1\tbeta-src\t4.1-1",
+}
+
+
+def _package_record(
+    monkeypatch: pytest.MonkeyPatch, owners: dict[str, str]
+) -> list[tuple[str, ...]]:
+    """A stand-in for the build machine's package record; returns the queries it was asked."""
+    asked: list[tuple[str, ...]] = []
+
+    def query(*args: str) -> str:
+        asked.append(args)
+        if args[0] == "--search":
+            found = [path for path in args[1:] if path in owners]
+            moved = [f"diversion by standin-merge from: {path}" for path in found]
+            return "\n".join([*moved, *(f"{owners[path]}: {path}" for path in found)])
+        return "\n".join(_RECORD_FIELDS[name.split(":")[0]] for name in args[2:])
+
+    monkeypatch.setattr(stage_native, "_dpkg_query", query)
+    return asked
+
+
+def _share(tmp_path: Path) -> Path:
+    """A stand-in ``/usr/share``: two packages' copyright files and three common licences."""
+    share = tmp_path / "share"
+    texts = {
+        "doc/libalpha1/copyright": "alpha terms: /usr/share/common-licenses/LGPL-2.1.\n",
+        "doc/libbeta2/copyright": "beta terms: '/usr/share/common-licenses/LGPL-2.1' or\nGPL-9\n",
+        "common-licenses/LGPL-2.1": "stand-in lesser licence\n",
+        "common-licenses/BSD": "nobody refers to this one\n",
+    }
+    for name, text in texts.items():
+        (share / name).parent.mkdir(parents=True, exist_ok=True)
+        _ = (share / name).write_text(text, encoding="utf-8")
+    return share
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="only a Linux build bundles system libraries")
+def test_system_notices_follow_the_package_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Catches a bundled system library without a notice, or a wheel's library given one.
+
+    ``libbeta`` is recorded under ``/lib``, as packages older than the merge of
+    ``/lib`` into ``/usr/lib`` record it, and the interpreter is reached through
+    a linked folder. Mutation: asking for the resolved path alone leaves
+    ``libbeta`` without an owner.
+    """
+    host = tmp_path / "host"
+    python = tmp_path / "python-3.12.9"
+    for folder in (host, python):
+        folder.mkdir()
+    (tmp_path / "python-3.12").symlink_to(python)
+    _ = (host / "libalpha.so.1.2").write_bytes(b"alpha")
+    (host / "libalpha.so.1").symlink_to("libalpha.so.1.2")
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv"))
+    monkeypatch.setattr(sys, "base_prefix", str(python))
+    asked = _package_record(
+        monkeypatch,
+        {
+            str((host / "libalpha.so.1.2").resolve()): "libalpha1:amd64",
+            str((host / "libalpha-extra.so.1").resolve()): "libalpha1:amd64",
+            "/lib/standin/libbeta.so.2": "libbeta2",
+        },
+    )
+    entries = [
+        ("libbeta.so.2", "/usr/lib/standin/libbeta.so.2", "BINARY"),
+        ("libalpha.so.1", str(host / "libalpha.so.1"), "BINARY"),
+        ("libalpha-extra.so.1", str(host / "libalpha-extra.so.1"), "BINARY"),
+        ("libQt6Core.so.6", "PySide6/Qt/lib/libQt6Core.so.6", "SYMLINK"),
+        ("pkg/core.so", str(tmp_path / "venv" / "pkg" / "core.so"), "EXTENSION"),
+        ("libpython3.12.so", str(tmp_path / "python-3.12" / "libpython3.12.so"), "BINARY"),
+        ("llama_cpp/lib/libllama.so", str(tmp_path / "native" / "libllama.so"), "BINARY"),
+    ]
+    out = tmp_path / "notices.txt"
+    _ = out.write_text("== CPython 3.12.9 (bundled interpreter) ==\n\nterms\n", encoding="utf-8")
+    count = stage_native.add_system_notices(entries, tmp_path / "native", out, _share(tmp_path))
+    printed = capsys.readouterr().out
+    _LOG.info("%s %s", asked, printed)
+    assert count == 3
+    assert _sections(out.read_text(encoding="utf-8")) == [
+        ("== CPython 3.12.9 (bundled interpreter) ==", "terms"),
+        (
+            "== libalpha1 1:2.0-3ubuntu1 (system library) ==",
+            (
+                "Bundled files: libalpha-extra.so.1, libalpha.so.1\n"
+                "Source: Ubuntu source package alpha-src 1:2.0-3, from packages.ubuntu.com or "
+                "https://launchpad.net/ubuntu/+source/alpha-src\n\n"
+                "alpha terms: /usr/share/common-licenses/LGPL-2.1."
+            ),
+        ),
+        (
+            "== libbeta2 4.1-1 (system library) ==",
+            (
+                "Bundled files: libbeta.so.2\n"
+                "Source: Ubuntu source package beta-src 4.1-1, from packages.ubuntu.com or "
+                "https://launchpad.net/ubuntu/+source/beta-src\n\n"
+                "beta terms: '/usr/share/common-licenses/LGPL-2.1' or\nGPL-9"
+            ),
+        ),
+        ("== Licence text of LGPL-2.1 ==", "stand-in lesser licence"),
+    ]
+    assert "system libraries: 3 from 2 packages, 1 common licences" in printed
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="only a Linux build bundles system libraries")
+@pytest.mark.parametrize(
+    ("library", "absent", "expected"),
+    [
+        ("libstray.so.1", None, "no installed package owns .*libstray"),
+        ("libbeta.so.2", "doc/libbeta2/copyright", "no copyright file of libbeta2"),
+        ("libbeta.so.2", "common-licenses/LGPL-2.1", "no common licence LGPL-2.1"),
+        (None, None, "no system library"),
+    ],
+)
+def test_system_library_without_notice_stops_the_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    library: str | None,
+    absent: str | None,
+    expected: str,
+) -> None:
+    """Catches a system library, or a licence text one refers to, skipped in silence."""
+    _ = _package_record(monkeypatch, {"/usr/lib/standin/libbeta.so.2": "libbeta2:amd64"})
+    share = _share(tmp_path)
+    if absent:
+        (share / absent).unlink()
+    out = tmp_path / "notices.txt"
+    entries = [(library, f"/usr/lib/standin/{library}", "BINARY")] if library else []
+    with pytest.raises(SystemExit, match=expected):
+        _ = stage_native.add_system_notices(entries, tmp_path / "native", out, share)
+    assert not out.exists()
+
+
 def test_distributions_follow_files_then_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

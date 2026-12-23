@@ -28,6 +28,7 @@ sys.path.insert(0, str(spec_dir / "scripts"))
 from stage_native import (
     HOST_PLATFORM,
     LLAMA_LICENSE,
+    add_system_notices,
     bundle_binaries,
     distributions_for,
     drop_foreign_native,
@@ -119,6 +120,10 @@ write_notices(
     qml_root / "App" / "fonts" / "OFL.txt",
     notices,
 )
+# A Linux build also bundles the build machine's own system libraries; their
+# notices come from its package record.
+if HOST_PLATFORM == "linux":
+    add_system_notices(a.binaries, native_root, notices)
 a.datas.append(("THIRD_PARTY_NOTICES.txt", str(notices), "DATA"))
 
 pyz = PYZ(a.pure, a.zipped_data)

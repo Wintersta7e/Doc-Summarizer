@@ -13,7 +13,8 @@ into ``<out>/lib_legacy``. It records the pinned version in
 
 ``DocSummarizer.spec`` imports its bundle helpers: the staged files to ship,
 the filter for the copies dependency analysis hoists to the bundle root, and
-the licence notices of everything bundled.
+the licence notices of everything bundled, on Linux those of the build
+machine's own libraries too.
 
 Standard library only: it runs before the package is installed.
 
@@ -32,6 +33,7 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -67,6 +69,10 @@ _CHUNK = 1 << 20
 _SET_FOLDERS = "llama_cpp/lib*"
 _NATIVE_PREFIXES = ("ggml", "llama", "libggml", "libllama")
 _LICENCE_FILES = ("licen[cs]e*", "copying*", "notice*")
+# A package's version and the source package it was built from, as dpkg-query prints them.
+_PACKAGE_FIELDS = "${Package}\t${Version}\t${source:Package}\t${source:Version}\n"
+_SHARE = Path("/usr/share")
+_COMMON_LICENCE = re.compile(r"/usr/share/common-licenses/([A-Za-z0-9.+-]*[A-Za-z0-9])")
 
 # ELF64 little-endian: header fields, section header layout, dynamic tags.
 _ELF_SHOFF = struct.Struct("<Q")
@@ -639,6 +645,128 @@ def write_notices(
     _ = out.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
     print(f"notices: {len(dists)} distributions, {files} licence files")
     return len(dists)
+
+
+def _dpkg_query(*args: str) -> str:
+    """The build machine's package record on ``args``; what it does not know is left out."""
+    command = ["dpkg-query", *args]
+    result = subprocess.run(command, capture_output=True, encoding="utf-8", check=False)
+    return result.stdout
+
+
+def _system_libraries(
+    entries: Iterable[tuple[str, str, str]], native_root: Path
+) -> dict[str, Path]:
+    """The source of each bundled library that comes from the build machine's own packages.
+
+    That is every one from outside the Python environment, the interpreter and
+    the staged sets. An interpreter installed in ``/usr`` shares that folder with
+    the system's libraries, so its prefix rules none of them out.
+    """
+    prefixes = {Path(sys.prefix), Path(sys.base_prefix)} - {Path("/usr")}
+    roots = {form for root in (*prefixes, native_root) for form in (root, root.resolve())}
+    return {
+        name: Path(source)
+        for name, source, kind in entries
+        if kind != "SYMLINK"
+        and not any(
+            path.is_relative_to(root)
+            for path in (Path(source), Path(source).resolve())
+            for root in roots
+        )
+    }
+
+
+def _owning_packages(libraries: Mapping[str, Path]) -> dict[str, list[str]]:
+    """The names in ``libraries`` by the installed package that owns their files.
+
+    A package may record a file under ``/lib`` that is now in ``/usr/lib``.
+
+    Raises:
+        SystemExit: no package owns one of them.
+    """
+    real = {name: str(source.resolve()) for name, source in libraries.items()}
+    asked = {form for path in real.values() for form in (path, path.removeprefix("/usr"))}
+    owners: dict[str, str] = {}
+    for line in _dpkg_query("--search", *sorted(asked)).splitlines():
+        packages, _, path = line.rpartition(": ")
+        first = packages.split(", ", 1)[0]
+        if " " not in first:  # else "diversion by <package> from"
+            owners[path] = first
+    owned: dict[str, list[str]] = {}
+    strays: list[str] = []
+    for name, path in sorted(real.items()):
+        package = owners.get(path) or owners.get(path.removeprefix("/usr"))
+        if package:
+            owned.setdefault(package, []).append(name)
+        else:
+            strays.append(f"{name} ({libraries[name]})")
+    if strays:
+        msg = f"no installed package owns the bundled {', '.join(strays)}"
+        raise SystemExit(msg)
+    return owned
+
+
+def _copyright_text(path: Path, what: str) -> str:
+    if not path.is_file():
+        msg = f"no {what}: {path} is missing"
+        raise SystemExit(msg)
+    return path.read_text(encoding="utf-8", errors="replace").strip()
+
+
+def add_system_notices(
+    entries: Iterable[tuple[str, str, str]],
+    native_root: Path,
+    out: Path,
+    share: Path = _SHARE,
+) -> int:
+    """Append to ``out`` the notices of the system libraries among a Linux build's ``entries``.
+
+    One section per package: the bundled files, where its source is and its
+    copyright file. The common licence texts those files refer to follow, once each.
+
+    Returns:
+        The number of system libraries the sections name.
+
+    Raises:
+        SystemExit: there is none, or one has no owning package, copyright file
+            or licence text.
+    """
+    libraries = _system_libraries(entries, native_root)
+    if not libraries:
+        msg = "no system library among the bundled files"
+        raise SystemExit(msg)
+    owned = _owning_packages(libraries)
+    record = _dpkg_query("--show", f"--showformat={_PACKAGE_FIELDS}", *sorted(owned))
+    fields = {line.split("\t", 1)[0]: line.split("\t") for line in record.splitlines()}
+    sections: list[str] = []
+    for package, files in sorted(owned.items()):
+        name, version, source, source_version = fields[package.split(":", 1)[0]]
+        sections += [
+            f"== {name} {version} (system library) ==",
+            (
+                f"Bundled files: {', '.join(files)}\n"
+                f"Source: Ubuntu source package {source} {source_version}, "
+                f"from packages.ubuntu.com or https://launchpad.net/ubuntu/+source/{source}"
+            ),
+            _copyright_text(share / "doc" / name / "copyright", f"copyright file of {name}"),
+        ]
+    common: dict[Path, list[str]] = {}
+    for name in sorted({ref[1] for ref in _COMMON_LICENCE.finditer("\n".join(sections))}):
+        common.setdefault((share / "common-licenses" / name).resolve(), []).append(name)
+    for path, names in common.items():
+        title = ", ".join(names)
+        sections += [
+            f"== Licence text of {title} ==",
+            _copyright_text(path, f"common licence {title}"),
+        ]
+    with out.open("a", encoding="utf-8") as notices:
+        _ = notices.write("\n" + "\n\n".join(sections) + "\n")
+    print(
+        f"system libraries: {len(libraries)} from {len(owned)} packages, "
+        f"{len(common)} common licences"
+    )
+    return len(libraries)
 
 
 class _Args(argparse.Namespace):
