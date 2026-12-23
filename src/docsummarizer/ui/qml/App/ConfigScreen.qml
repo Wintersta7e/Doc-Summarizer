@@ -131,9 +131,11 @@ Item {
         scroller.awaitingLayout = true;
         control.forceActiveFocus(Qt.TabFocusReason);
     }
-    // A model that can be selected, else one to download, else what else there is.
+    // A model that can be selected, else one to download, else what else there is;
+    // one that did not load last time comes after the others.
     function showModels() {
-        const offers = screen.rows.map(model => screen.rowOf(model.key)?.firstAction() ?? null).filter(action => action !== null);
+        const byHope = [...screen.rows.filter(model => model.lastError === ""), ...screen.rows.filter(model => model.lastError !== "")];
+        const offers = byHope.map(model => screen.rowOf(model.key)?.firstAction() ?? null).filter(action => action !== null);
         const named = name => offers.find(action => action.objectName === name);
         screen.show(named("modelRowSelect") ?? named("modelRowDownload") ?? offers[0] ?? screen.lastingControl());
     }
@@ -141,6 +143,26 @@ Item {
         performanceAdvanced.expanded = true;
         screen.show(graphicsMode.nextItemInFocusChain(true));
     }
+
+    // A transfer turns off the button that started it, and its end takes Cancel away:
+    // the keyboard goes from the one to the other. Not after a click, where Space would
+    // cancel a transfer nobody meant to cancel.
+    function passKeyboard() {
+        const next = screen.transferring ? cancelAction : importAction;
+        if (!next.visible || !next.enabled)
+            return;
+        const gone = item => item.focus && !(item.visible && item.enabled);
+        const inList = screen.rows.map(model => screen.rowOf(model.key)?.actions().find(gone) ?? null);
+        const left = [importAction, fileAction, cancelAction, ...inList.filter(item => item !== null)].find(gone);
+        if (!(left as ConsoleButton)?.keyed)
+            return;
+        scroller.awaitingLayout = true;
+        next.forceActiveFocus(Qt.TabFocusReason);
+        next.keyed = true;
+    }
+    // Later, once each button is on or off as the new state has it.
+    onTransferringChanged: Qt.callLater(screen.passKeyboard)
+    onJobRunningChanged: Qt.callLater(screen.passKeyboard)
 
     // Every change of the list rebuilds its rows; the one with the keyboard gets it back.
     function refillRows() {
@@ -161,10 +183,12 @@ Item {
 
     // Advanced opens fresh on every visit; it is never saved.
     onVisibleChanged: {
-        if (screen.visible)
+        if (screen.visible) {
             screen.bridge.refreshModels();
-        else
+            Qt.callLater(screen.passKeyboard);
+        } else {
             performanceAdvanced.expanded = false;
+        }
     }
     Component.onCompleted: screen.refillRows()
 
@@ -354,6 +378,7 @@ Item {
                         Layout.fillWidth: true
                         spacing: 10
                         ConsoleButton {
+                            id: fileAction
                             objectName: "configModelAction"
                             visible: screen.modelAction !== ""
                             // Repair and Resume download; Verify only reads the file.

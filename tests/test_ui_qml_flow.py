@@ -94,6 +94,7 @@ from tests.models_support import (
 )
 from tests.qml_fit import fit_report
 from tests.test_e2e_flow import _WRITERS
+from tests.test_models_bridge import _save_active
 from tests.test_ui_bridge import _FakeSummarizer
 from tests.test_ui_startup import _REPORT as _GPU_MACHINE
 
@@ -787,6 +788,42 @@ def test_a_problem_that_leads_to_config_shows_the_place(
 
     assert shown in names
     assert seen == ("config", True, True)
+
+
+@pytest.mark.parametrize(
+    ("failed", "offered"),
+    [
+        (("test-model-a",), "test-model-b"),
+        (("test-model-b",), "test-model-a"),
+        (("test-model-b", "test-model-a"), "test-model-a"),
+    ],
+)
+def test_choose_a_model_offers_one_that_has_not_just_failed(
+    qapp: QGuiApplication, models_root: ModelsRoot, failed: tuple[str, ...], offered: str
+) -> None:
+    """The model that did not load is offered only when no other can be selected.
+
+    Mutation caught: the first Select of the list, which loads the failed one again.
+    """
+    entries = [model_entry("test-model-a"), model_entry("test-model-b", seed=1)]
+    models_root.use_catalog(*entries)
+    _ = seed_models(models_root, verified=entries)
+    _save_active(failed[0])
+    factory = FakeFactory()
+    factory.error = RuntimeError("no")
+    engine, bridge = create_engine(qapp, bridge=make_bridge(factory))
+    window = engine.rootObjects()[0]
+    assert isinstance(window, QQuickWindow)
+    window.requestActivate()
+    for key in failed[1:]:
+        bridge.selectModel(key)
+    assert _evaluate(window, 'runIssueAction("choose-model", "")') is True
+    _spin(50)
+    held = window.activeFocusItem()
+    place = (held.objectName(), _property(held.parentItem(), "rowKey"))
+    shiboken6.delete(engine)
+    assert factory.builds == list(failed)
+    assert place == ("modelRowSelect", offered)
 
 
 def _batch_screen(window: QQuickWindow) -> QQuickItem:

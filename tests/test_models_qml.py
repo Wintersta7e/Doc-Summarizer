@@ -11,7 +11,7 @@ import threading
 from typing import TYPE_CHECKING, cast, get_args
 
 import pytest
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QUrl
+from PySide6.QtCore import QCoreApplication, QObject, QPoint, QPointF, QRectF, Qt, QUrl
 from PySide6.QtGui import QAccessible, QGuiApplication
 from PySide6.QtTest import QTest
 
@@ -933,6 +933,80 @@ def test_a_row_gone_during_a_job_leaves_the_focus_on_a_control_that_works(
         bridge._models.rows = bridge._models.rows[:2]
         bridge._publish_models()
         assert _focused(view).objectName() == focused
+
+
+def _set_state(bridge: ConsoleBridge, state: DownloadState) -> None:
+    """Say the second model's file is in ``state``, and let the screen follow."""
+    info = idle_download_info(state=state, model_id=_B, name=_B, bytes_total=2e9)
+    bridge._set_download_info(info)
+    QCoreApplication.processEvents()
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("hand", ["key", "mouse"])
+@pytest.mark.parametrize(
+    ("starter", "rest", "job"),
+    [
+        ("configImport", "missing", "importing"),
+        ("configModelAction", "partial", "downloading"),
+        ("modelRowDownload", "missing", "downloading"),
+    ],
+)
+def test_the_keyboard_goes_to_cancel_and_back(
+    models_root: ModelsRoot, starter: str, rest: DownloadState, job: DownloadState, hand: str
+) -> None:
+    """A transfer's start gives the keyboard to Cancel, its end to the import button.
+
+    After a click it stays put, as Space would then cancel what the mouse started.
+    Mutation caught: the keyboard left on no control, or on the hidden Cancel; a
+    file still checked after its copy, which keeps the import button off a while,
+    taken for the end; Cancel given the keyboard whoever started the transfer.
+    """
+    bridge = _five(models_root)
+    (models_root.path / f"{_B}.gguf").unlink()
+    bridge.refreshModels()
+    places: list[tuple[str, bool]] = []
+
+    def note(view: QQuickView) -> None:
+        held = _focused(view)
+        places.append((held.objectName(), held.property("visualFocus") is True))
+
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        view.requestActivate()
+        _set_state(bridge, rest)
+        button = _tab_until(view, starter)
+        if hand == "mouse":
+            # Let go beside it: a click would open the dialog, or start a real job.
+            middle = button.mapToScene(button.boundingRect().center()).toPoint()
+            left, none = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+            QTest.mousePress(view, left, none, middle)
+            QTest.mouseRelease(view, left, none, QPoint(2, 2))
+        _set_state(bridge, job)
+        note(view)
+        _set_state(bridge, "verifying")
+        _set_state(bridge, "verified")
+        note(view)
+    _LOG.info("%s by %s: %s", starter, hand, places)
+    if hand == "key":
+        assert places == [("configCancel", True), ("configImport", True)]
+    else:
+        assert "configCancel" not in {name for name, _ in places}
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_transfer_takes_no_keyboard_from_elsewhere(models_root: ModelsRoot) -> None:
+    """Mutation caught: Cancel, or the import button, given the keyboard whoever has it."""
+    bridge = _five(models_root)
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        view.requestActivate()
+        _ = _tab_until(view, "configImport")
+        _ = _tab_until(view, "languageBox")
+        places: list[str] = []
+        states: tuple[DownloadState, ...] = ("importing", "verified")
+        for state in states:
+            _set_state(bridge, state)
+            places.append(_focused(view).objectName())
+    assert places == ["languageBox", "languageBox"]
 
 
 @pytest.mark.usefixtures("qapp", "screen_reader")

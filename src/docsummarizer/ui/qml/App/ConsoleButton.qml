@@ -23,6 +23,14 @@ Button {
         if (ctrl.focusReason === Qt.MouseFocusReason)
             ctrl.keyed = false;
     }
+    // A click on a button that has the keyboard already leaves its focus reason as it was.
+    PointHandler {
+        acceptedButtons: Qt.AllButtons
+        onActiveChanged: {
+            if (active)
+                ctrl.keyed = false;
+        }
+    }
 
     implicitHeight: 34
     leftPadding: 18
