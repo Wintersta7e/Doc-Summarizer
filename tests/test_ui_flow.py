@@ -3410,6 +3410,51 @@ def test_a_failed_save_is_told_until_one_works(
     assert _issue(bridge) == {}
 
 
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("on_show", ["another type", "another document", "nothing yet"])
+def test_save_elsewhere_is_for_the_summary_whose_save_failed(
+    on_show: str, models_root: ModelsRoot, tmp_path: Path
+) -> None:
+    """Its notice's button saves that very one; saving what is on show leaves the notice up.
+
+    Mutation caught: the summary on show offered under the failed one's notice;
+    the notice ended by another document's save.
+    """
+    _ = _three(models_root)
+    factory = GatedFactory()
+    first, second = _documents(tmp_path)
+    bridge = _opened(factory, first)
+    gone = str(tmp_path / "gone" / "x.txt")
+    if on_show == "another type":
+        bridge.saveSummary(gone)
+        wait_until(lambda: _kind(bridge) == "save-failed", "the save failed")
+        bridge.setSummaryType("brief")
+        _settle(bridge)
+    else:
+        _ = bridge.beginSave("txt")
+        if on_show == "nothing yet":
+            factory.models[-1].let_go.clear()
+        bridge.loadDocument(str(second))
+        wait_until(lambda: _read(bridge, "docState") == "ready", "the second read")
+        if on_show == "another document":
+            _settle(bridge)
+        bridge.saveSummary(gone, "txt")
+        wait_until(lambda: _kind(bridge) == "save-failed", "the save failed")
+    if on_show != "nothing yet":
+        bridge.saveSummary(str(tmp_path / "shown.txt"))
+        wait_until((tmp_path / "shown.txt").exists, "the one on show is saved")
+        _settle(bridge)
+    kept = _kind(bridge)
+    proposed = bridge.beginSave("md", "failed")
+    bridge.saveSummary(str(tmp_path / "rescued.md"), "md")
+    wait_until(lambda: _kind(bridge) is None, "the save ended the notice")
+    factory.models[-1].let_go.set()
+    _settle(bridge)
+
+    assert (kept, proposed.rpartition("/")[2]) == ("save-failed", "first.txt.detailed.md")
+    assert (tmp_path / "rescued.md").read_text(encoding="utf-8").startswith("# first")
+
+
 @pytest.mark.usefixtures("qapp")
 def test_an_answer_of_only_reasoning_has_its_own_words(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture

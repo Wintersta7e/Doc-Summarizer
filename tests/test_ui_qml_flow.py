@@ -643,8 +643,9 @@ class _RecordingBridge(ConsoleBridge):
         self.calls.append(("openLogFolder",))
 
     @Slot(str, result=str)
+    @Slot(str, str, result=str)
     @override
-    def beginSave(self, fmt: str) -> str:
+    def beginSave(self, fmt: str, what: str = "") -> str:
         """As with a summary on show: without one no dialog opens."""
         return f"file:///summary.{fmt}"
 

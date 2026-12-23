@@ -495,6 +495,11 @@ class _SaveOffer:
     name: str
 
 
+def _same_save(failed: _SaveOffer, saved: _SaveOffer) -> bool:
+    """Whether ``saved`` makes up for ``failed``: the same document's summary of the same type."""
+    return (failed.source, failed.result.summary_type) == (saved.source, saved.result.summary_type)
+
+
 @dataclass
 class _BatchRun:
     """One Batch run: what it was asked for and how far it is; it outlives a reload."""
@@ -1180,6 +1185,8 @@ class ConsoleBridge(QObject):
     _refused_beside: int | None = None
     # What the open Save dialog is for, whatever comes on show behind it.
     _save_offer: _SaveOffer | None = None
+    # What the last failed Save was to write: its notice offers that one again.
+    _failed_save: _SaveOffer | None = None
     # ``queued`` is itself the claim: one summary waits at most, and any other
     # state ends the wait.
     _summary_state: SummaryState = "idle"
@@ -4038,13 +4045,21 @@ class ConsoleBridge(QObject):
         )
 
     @Slot(str, result=str)
-    def beginSave(self, fmt: str) -> str:
+    @Slot(str, str, result=str)
+    def beginSave(self, fmt: str, what: str = "") -> str:
         """The file URL the Save dialog opens on, for a file of format ``fmt``.
 
         The summary on show now is what the dialog saves, whatever is on show when
-        it closes. Empty when there is none, which is told as a problem.
+        it closes; with ``what`` = ``"failed"`` it is the one the last failed Save
+        was to write. Empty when there is none, which is told as a problem.
         """
-        self._save_offer = offer = self._offer_save(fmt)
+        failed = self._failed_save if what == "failed" else None
+        if failed is None:
+            offer = self._offer_save(fmt)
+        else:
+            name = summary_filename(failed.source, failed.result.summary_type, fmt)
+            offer = replace(failed, name=name)
+        self._save_offer = offer
         if offer is None:
             return ""
         proposed = offer.source.absolute().with_name(offer.name)
@@ -4083,12 +4098,16 @@ class ConsoleBridge(QObject):
         def done(ended: tuple[str, str]) -> None:
             name, refused = ended
             if refused:
+                self._failed_save = offer
                 self._post_issue("save-failed", {"file": name, "refused": refused})
                 return
-            self._issue_event("save-succeeded")
+            if self._failed_save is None or _same_save(self._failed_save, offer):
+                self._failed_save = None
+                self._issue_event("save-succeeded")
             self.toast.emit(f"Saved: {name}")
 
         def failed(error_class: str, message: str) -> None:
+            self._failed_save = offer
             facts = {"file": path.name, "error": error_class, "message": message}
             self._post_issue("save-failed", facts)
 
