@@ -115,6 +115,60 @@ def test_names_that_differ_only_in_case_give_one_output(
     assert all(f"differs from {names[0]} only in capital letters" in p.refusal for p in others)
 
 
+@pytest.mark.parametrize(
+    ("names", "same"),
+    [
+        (("Stra\N{LATIN SMALL LETTER SHARP S}e.txt", "Strasse.txt"), False),
+        (("k\N{LATIN SMALL LETTER DOTLESS I}r.txt", "kir.txt"), False),
+        (("\xc9.txt", "\xe9.txt"), True),
+        # Both small letters have the one capital: a folder that ignores case takes them for one.
+        (("\N{GREEK CAPITAL LETTER SIGMA}.txt", "\N{GREEK SMALL LETTER FINAL SIGMA}.txt"), True),
+    ],
+)
+def test_only_capital_letters_make_two_names_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: tuple[str, str], *, same: bool
+) -> None:
+    """Catches a document refused for a name that only a search would call the same."""
+    src = tmp_path / "in"
+    src.mkdir()
+
+    def found(*_args: object, **_kwargs: object) -> list[Path]:
+        return [src / name for name in names]  # no Windows folder can hold them all
+
+    monkeypatch.setattr(io_helpers, "find_documents", found)
+    first, second = _plan(src, tmp_path / "out")
+
+    assert (first.refusal, second.refusal != "") == ("", same)
+
+
+@posix_only
+def test_a_locked_subfolder_of_the_output_refuses_only_its_own(tmp_path: Path) -> None:
+    """Catches a whole run refused, or a summary made for nothing, for one folder nobody can open.
+
+    One that lets itself be read keeps its earlier summaries on show.
+    """
+    src = _make(tmp_path / "in", "a.txt", "locked/b.txt", "locked/deep/c.txt", "read/d.txt")
+    out = _make(tmp_path / "out", "locked/old.txt", "read/d.txt.detailed.txt")
+    (out / "locked").chmod(0)
+    (out / "read").chmod(0o555)
+    try:
+        planned = _plan(src, out, recursive=True)
+    finally:
+        (out / "locked").chmod(0o755)
+        (out / "read").chmod(0o755)
+
+    why = (
+        "locked in the output folder cannot be opened; "
+        "change its permissions or choose another output folder"
+    )
+    assert [(p.name, p.exists, p.refusal) for p in planned] == [
+        ("a.txt", False, ""),
+        ("locked/b.txt", False, why),
+        ("locked/deep/c.txt", False, why),
+        ("read/d.txt", True, ""),
+    ]
+
+
 def test_an_output_that_cannot_be_written_is_refused(tmp_path: Path) -> None:
     """Catches an input that is summarized before its output's place is seen to be taken."""
     src = _make(tmp_path / "in", "a.txt", "b.txt", "sub/c.txt", "sub/d/e.txt")

@@ -211,11 +211,33 @@ def _place_refusal(place: Path, folder: Path) -> str:
     if not _within(place, folder):
         return "a link in the output folder leads outside it"
     for part in (place, *place.parents):
-        if part == folder or _finds(part.is_dir):
+        if part == folder:
             break
+        if _finds(part.is_dir):
+            if os.access(part, os.X_OK):
+                break
+            return (
+                f"{part.name} in the output folder cannot be opened; "
+                "change its permissions or choose another output folder"
+            )
         if os.path.lexists(part):
             return f"{part.name} in the output folder is not a folder; rename or move it"
     return ""
+
+
+def _case_key(name: str) -> tuple[str, str]:
+    """The same for names that differ only in capital letters.
+
+    Not `casefold`, which also takes a sharp s for "ss": no file system does.
+    A dotless i has the capital of "i", yet is another letter, so both ways count.
+    """
+    # The two small forms of the Greek sigma are one letter to a file system.
+    letters = name.replace("\N{GREEK SMALL LETTER FINAL SIGMA}", "\N{GREEK SMALL LETTER SIGMA}")
+
+    def each(change: Callable[[str], str]) -> str:
+        return "".join(new if len(new := change(char)) == 1 else char for char in letters)
+
+    return each(str.upper), each(str.lower)
 
 
 def folder_inputs(
@@ -283,7 +305,7 @@ def plan_folder_run(
         input_dir, recursive=recursive, exclude=exclude, should_cancel=should_cancel
     )
     planned: list[PlannedOutput] = []
-    names: dict[str, str] = {}
+    names: dict[tuple[str, str], str] = {}
     # Looked at once each: a resolved path is slow to come by, and files are many.
     places: dict[Path, str] = {}
     for source in sources:
@@ -302,7 +324,7 @@ def plan_folder_run(
         target = place / summary_filename(source, summary_type, fmt)
         exists = os.path.lexists(target)
         name = relative.as_posix()
-        first = names.setdefault(name.casefold(), name)
+        first = names.setdefault(_case_key(name), name)
         if first != name:
             refusal = f"its name differs from {first} only in capital letters; rename one of them"
         elif exists and _finds(target.is_dir) and not _finds(target.is_symlink):
