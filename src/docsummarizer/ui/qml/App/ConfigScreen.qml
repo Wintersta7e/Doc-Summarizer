@@ -63,7 +63,7 @@ Item {
         case "imported":
             return screen.modelUnusable ? "● CANNOT BE USED" : "● IMPORTED · not tested by DocSummarizer";
         case "damaged":
-            return "● DAMAGED · does not match the published model";
+            return "● DAMAGED · " + (info.error !== "" ? info.error : "does not match the published model");
         case "partial":
             return "● PARTIAL · " + screen.gb(info.bytesDone) + " of " + screen.gb(info.bytesTotal) + " GB";
         case "verifying":

@@ -950,7 +950,8 @@ def test_a_failed_repair_leaves_repair_on_the_card(
 ) -> None:
     """The active model's file is still damaged, so its one Repair stays, banner or no banner.
 
-    Mutation caught: a failed job that takes the card's action away.
+    Mutation caught: a failed job that takes the card's action away, or a card
+    that no longer says why the last Repair failed.
     """
     entries = _three(models_root)
     calls: list[None] = []
@@ -982,4 +983,4 @@ def test_a_failed_repair_leaves_repair_on_the_card(
         said = cast("str", _named(_screen(view), "configModelStatus").property("text"))
 
     assert offered == [("Repair", True)] * 2
-    assert said.startswith("Could not reach the download server")
+    assert said.startswith("● DAMAGED · Could not reach the download server")
