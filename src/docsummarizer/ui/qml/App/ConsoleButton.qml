@@ -11,8 +11,12 @@ Button {
     property bool keyed: false
 
     function noteKey(event: KeyEvent): void {
-        if (![Qt.Key_Tab, Qt.Key_Backtab, Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Select].includes(event.key))
+        const works = [Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Select].includes(event.key);
+        if (!works && ![Qt.Key_Tab, Qt.Key_Backtab].includes(event.key))
             return;
+        // A key held down has done its work already, perhaps on the control before this one.
+        if (works && event.isAutoRepeat)
+            event.accepted = true;
         ctrl.keyed = true;
         ctrl.focusReason = Qt.TabFocusReason;
     }

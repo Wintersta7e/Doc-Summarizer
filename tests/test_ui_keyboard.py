@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 import shiboken6
-from PySide6.QtCore import SIGNAL, QCoreApplication, QEvent, QObject, QPoint, Qt
+from PySide6.QtCore import SIGNAL, QCoreApplication, QEvent, QObject, QPoint, QRect, Qt
 from PySide6.QtGui import QAccessible, QGuiApplication, QKeyEvent
 from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QSignalSpy, QTest
@@ -46,7 +46,7 @@ from tests.test_ui_batch_qml import (
     _row,
     _show_rows,
 )
-from tests.test_ui_qml_flow import _batch_screen, _Drag
+from tests.test_ui_qml_flow import _batch_screen, _Drag, _evaluate
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -515,11 +515,17 @@ def test_a_control_of_a_hidden_screen_works_no_key(screen: str, name: str, key: 
         _visit(window, screen)
         back = part.hasActiveFocus()
         shown = window.grabWindow()
+        (bar,) = [item for item in items_of(window) if _name(item) == "Status"]
+        top = round(bar.height())
         wait_until(lambda: not bridge._active_workers, "at rest")
     assert (away, back) == (False, True)
     assert after == before
-    # One pixel's rounding is none of the user's business; a colour that changed is thousands.
-    pairs = zip(bytes(looks.constBits()), bytes(shown.constBits()), strict=True)
+    # Under the top bar, whose dot pulses. One pixel's rounding is none of the user's
+    # business; a colour that changed is thousands.
+    under = QRect(0, top, looks.width(), looks.height() - top)
+    pairs = zip(
+        bytes(looks.copy(under).constBits()), bytes(shown.copy(under).constBits()), strict=True
+    )
     assert sum(was != now for was, now in pairs) < 50
 
 
@@ -609,6 +615,111 @@ def test_only_who_works_by_keyboard_is_taken_to_stop(tmp_path: Path, start: str,
         wait_until(lambda: not bridge.property("busy"), "ended")
         _ = window.grabWindow()
     assert (place == "Stop", stopped) == ((hand == "key"),) * 2
+
+
+def _hold(window: QQuickWindow, key: Qt.Key, *, releases: bool, repeats: int = 5) -> None:
+    """Hold ``key`` until it has repeated; X11 sends a release with each repeat, Windows none."""
+    none, up, down = Qt.KeyboardModifier.NoModifier, QEvent.Type.KeyRelease, QEvent.Type.KeyPress
+    sent = [(down, False)]
+    for _ in range(repeats):
+        sent += [(up, True), (down, True)] if releases else [(down, True)]
+    for kind, repeated in [*sent, (up, False)]:
+        _ = QGuiApplication.sendEvent(window, QKeyEvent(kind, key, none, "", repeated))
+        QCoreApplication.processEvents()
+
+
+_HOLDS = pytest.mark.parametrize("releases", [False, True], ids=["windows", "x11"])
+_WORKING_KEYS = pytest.mark.parametrize("key", [Qt.Key.Key_Space, Qt.Key.Key_Return])
+
+
+@_HOLDS
+def test_a_held_key_starts_a_summary_and_leaves_it_running(*, releases: bool) -> None:
+    """Mutation caught: Stop, which has the keyboard next, worked by the same key press."""
+    bridge, model = ConsoleBridge(), ReportingModel()
+    with keyboard_window(bridge) as window:
+        bridge._set_summarizer(model)
+        hold_document(bridge, "mill.txt", "Hello world.")
+        _ = window.grabWindow()
+        _button(window, "Summarize").forceActiveFocus(Qt.FocusReason.TabFocusReason)
+        _hold(window, Qt.Key.Key_Space, releases=releases)
+        seen = (_focused(window), stop_asked(bridge))
+        model.finish()
+        wait_until(lambda: not bridge.property("busy"), "ended")
+    assert seen == ("Stop", False)
+
+
+@_HOLDS
+@_WORKING_KEYS
+def test_a_held_key_unloads_and_opens_no_dialog(key: Qt.Key, *, releases: bool) -> None:
+    """Mutation caught: Select File, which has the keyboard next, worked by the same key press."""
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        hold_document(bridge, "mill.txt", "Hello world.")
+        _ = window.grabWindow()
+        (select,) = [i for i in items_of(window) if i.objectName() == "selectFileEmpty"]
+        clicks = QSignalSpy(select, cast("bytes", cast("object", SIGNAL("clicked()"))))
+        focus(window, "unloadDocument")
+        _hold(window, key, releases=releases)
+        seen = (bridge.property("hasDoc"), focus_owner(window), clicks.count())
+    assert seen == (False, "selectFileEmpty", 0)
+
+
+@_HOLDS
+@_WORKING_KEYS
+@pytest.mark.parametrize("name", ["batchOverwriteToggle", "themeToggle", "languageBox"])
+def test_a_held_key_turns_a_control_once(name: str, key: Qt.Key, *, releases: bool) -> None:
+    """It ends as one short press leaves it, though an even number of repeats would undo it.
+
+    Mutation caught: a switch or a theme that flips with every repeat; a list
+    that opens and closes for as long as the key is down.
+    """
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        screen = "batch" if name.startswith("batch") else "config"
+        _ = window.setProperty("activeScreen", screen)
+        _ = window.grabWindow()
+        part = control(window, name)
+
+        def state() -> object:
+            if name == "languageBox":
+                return _evaluate(part, "popup.visible")
+            source, value = (bridge, "appearance") if name == "themeToggle" else (part, "checked")
+            return cast("object", source.property(value))
+
+        def changes(repeats: int) -> list[object]:
+            part.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+            seen: list[object] = [state()]
+            _hold(window, key, releases=releases, repeats=repeats)
+            return [*seen, state()]
+
+        seen = [changes(repeats) for repeats in (0, 4, 5)]
+        wait_until(lambda: not bridge._active_workers, "at rest")
+    _LOG.info("%s: %s", name, seen)
+    turns = [before != after for before, after in seen]
+    # Return does not open a list that is closed, held or not.
+    due = not (name == "languageBox" and key == Qt.Key.Key_Return)
+    assert turns == [due] * 3
+
+
+@_HOLDS
+def test_a_held_arrow_or_tab_goes_on(*, releases: bool) -> None:
+    """Mutation caught: every repeat ignored, so that a held arrow moves one language only."""
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        _ = window.setProperty("activeScreen", "config")
+        _ = window.grabWindow()
+        box = control(window, "languageBox")
+        box.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+        before = cast("int", box.property("currentIndex"))
+        _hold(window, Qt.Key.Key_Down, releases=releases)
+        moved = cast("int", box.property("currentIndex")) - before
+        order = [_owner(item) for item in tab_order(window)]
+        order = order[order.index("rail_summary") :]
+        focus(window, "rail_summary")
+        _hold(window, Qt.Key.Key_Tab, releases=releases, repeats=3)
+        reached = focus_owner(window)
+        wait_until(lambda: not bridge._active_workers, "at rest")
+    assert (moved, reached) == (6, order[4])
 
 
 def test_config_comes_back_scrolled_to_where_it_was() -> None:

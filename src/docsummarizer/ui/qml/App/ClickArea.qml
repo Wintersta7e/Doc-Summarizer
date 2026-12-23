@@ -19,12 +19,18 @@ MouseArea {
             area.activated();
     }
 
+    // A key held down has done its work already, perhaps on the control before this one.
+    function press(event: KeyEvent): void {
+        if (!event.isAutoRepeat)
+            area.activate();
+    }
+
     cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
     activeFocusOnTab: area.enabled
     onClicked: area.activated()
-    Keys.onSpacePressed: area.activate()
-    Keys.onReturnPressed: area.activate()
-    Keys.onEnterPressed: area.activate()
+    Keys.onSpacePressed: event => area.press(event)
+    Keys.onReturnPressed: event => area.press(event)
+    Keys.onEnterPressed: event => area.press(event)
     Accessible.role: Accessible.Button
     Accessible.name: area.name
     Accessible.focusable: area.enabled

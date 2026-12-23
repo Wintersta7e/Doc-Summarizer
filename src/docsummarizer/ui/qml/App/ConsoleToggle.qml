@@ -12,8 +12,18 @@ Switch {
     rightPadding: 8
     spacing: 8
 
-    Keys.onReturnPressed: ctrl.toggle()
-    Keys.onEnterPressed: ctrl.toggle()
+    // A key held down turns it once; some systems send a release with every repeat.
+    function hold(event: KeyEvent): void {
+        event.accepted = event.isAutoRepeat && [Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Select].includes(event.key);
+    }
+    function press(event: KeyEvent): void {
+        if (!event.isAutoRepeat)
+            ctrl.toggle();
+    }
+    Keys.onPressed: event => ctrl.hold(event)
+    Keys.onReleased: event => ctrl.hold(event)
+    Keys.onReturnPressed: event => ctrl.press(event)
+    Keys.onEnterPressed: event => ctrl.press(event)
 
     indicator: Rectangle {
         x: ctrl.leftPadding
