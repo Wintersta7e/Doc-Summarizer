@@ -208,6 +208,9 @@ Item {
         // Rows just rebuilt all read one height until the next frame lays them
         // out, so scrolling to one of them waits for that frame.
         property bool awaitingLayout: false
+        // The control last scrolled to. It may lose the keyboard and get it back with
+        // the window or the screen; the view stays where the user left it.
+        property Item revealed: null
 
         function reveal(item: Item) {
             let above = item;
@@ -225,6 +228,9 @@ Item {
         }
 
         onFocusedItemChanged: {
+            if (!scroller.focusedItem?.activeFocusOnTab || scroller.focusedItem === scroller.revealed)
+                return;
+            scroller.revealed = scroller.focusedItem;
             if (!scroller.awaitingLayout)
                 scroller.reveal(scroller.focusedItem);
         }
@@ -534,7 +540,7 @@ Item {
                             border.color: Theme.line2
 
                             FocusRing {
-                                visible: languageBox.visualFocus
+                                control: languageBox
                             }
                         }
                         // Stored values stay plain names; only labels are dressed up.
@@ -795,7 +801,7 @@ Item {
                                 }
 
                                 FocusRing {
-                                    visible: threadSlider.visualFocus
+                                    control: threadSlider
                                 }
                             }
                             Readout {

@@ -15,11 +15,12 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 import shiboken6
-from PySide6.QtCore import SIGNAL, QCoreApplication, Qt
-from PySide6.QtGui import QAccessible, QGuiApplication
+from PySide6.QtCore import SIGNAL, QCoreApplication, QEvent, QObject, QPoint, Qt
+from PySide6.QtGui import QAccessible, QGuiApplication, QKeyEvent
 from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QSignalSpy, QTest
 
+from docsummarizer.acquisition import idle_download_info
 from docsummarizer.model_manager import StructuredSummary, SummaryPoint, SummaryProgress
 from docsummarizer.provenance import SourceSpan
 from docsummarizer.ui.app import create_engine
@@ -30,6 +31,7 @@ from tests.models_support import (
     ReportingModel,
     hold_document,
     show_summary,
+    stop_asked,
     wait_until,
 )
 from tests.test_accessibility import _name, focus_indicator, press, tab_order
@@ -44,7 +46,7 @@ from tests.test_ui_batch_qml import (
     _row,
     _show_rows,
 )
-from tests.test_ui_qml_flow import _batch_screen
+from tests.test_ui_qml_flow import _batch_screen, _Drag
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -414,6 +416,223 @@ def test_a_summary_that_ends_takes_no_keyboard_from_elsewhere() -> None:
             QCoreApplication.processEvents()
             kept.append(focus_owner(window))
     assert kept == ["rail_summary", "selectFileLoaded"]
+
+
+def _visit(window: QQuickWindow, screen: str) -> None:
+    """Open ``screen`` by a click in the rail, which leaves the keyboard where it is."""
+    _click(window, control(window, f"rail_{screen}"))
+    assert window.property("activeScreen") == screen
+    QCoreApplication.processEvents()
+
+
+@pytest.mark.parametrize("elsewhere", ["extract", "batch", "config"])
+@pytest.mark.parametrize("ends", ["there", "before", "after"])
+def test_no_key_reaches_the_summary_from_another_screen(elsewhere: str, ends: str) -> None:
+    """Space neither stops a summary out of sight nor starts another; back there, it is as it was.
+
+    The summary ends before the user leaves, while they are away or once they are
+    back. Mutation caught: the keyboard left on Stop, or on Regenerate, of a screen
+    that is hidden; one left on the hidden Stop of a run that ended meanwhile.
+    """
+    bridge, model = ConsoleBridge(), ReportingModel()
+
+    def end() -> None:
+        model.finish()
+        wait_until(lambda: not bridge.property("busy"), "ended")
+        QCoreApplication.processEvents()
+
+    with keyboard_window(bridge) as window:
+        bridge._set_summarizer(model)
+        hold_document(bridge, "mill.txt", "Hello world.")
+        _ = window.grabWindow()
+        assert _press_button(window, "Summarize") == "Stop"
+        if ends == "before":
+            end()
+        _visit(window, elsewhere)
+        state = cast("object", bridge.property("summaryState"))
+        holder = window.activeFocusItem()
+        for key in (Qt.Key.Key_Space, Qt.Key.Key_Return):
+            press(window, key)
+            QCoreApplication.processEvents()
+        away = (holder.isVisible(), stop_asked(bridge), bridge.property("summaryState") == state)
+        if ends == "there":
+            end()
+        _visit(window, "summary")
+        back = _focused(window)
+        if ends == "after":
+            end()
+        done = cast("object", bridge.property("summaryState"))
+    assert away == (True, False, True)
+    assert back == ("Stop" if ends == "after" else "Regenerate")
+    assert done == "done"
+
+
+@pytest.mark.parametrize(
+    ("screen", "name", "key"),
+    [
+        ("batch", "batchOverwriteToggle", Qt.Key.Key_Space),
+        ("config", "_Light", Qt.Key.Key_Return),
+        ("extract", "Search the text", Qt.Key.Key_X),
+    ],
+)
+def test_a_control_of_a_hidden_screen_works_no_key(screen: str, name: str, key: Qt.Key) -> None:
+    """Nor does the search field take what is typed elsewhere; back there, it goes on.
+
+    Mutation caught: a control that keeps the keyboard with its screen out of
+    sight; one that has lost it once the user is back; a screen that comes back
+    in other colours.
+    """
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        _ = window.setProperty("activeScreen", screen)
+        hold_document(bridge, "mill.txt", "Hello world.")
+        _ = window.grabWindow()
+        if screen == "extract":
+            inputs = [i for i in items_of(window) if i.inherits("QQuickTextInput")]
+            (part,) = [item for item in inputs if _name(item) == name]
+        else:
+            part = control(window, name)
+        _visit(window, "summary")  # every screen drawn once, its backdrop too
+        _visit(window, screen)
+        part.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+
+        def state() -> tuple[object, ...]:
+            sources: tuple[tuple[QObject, str], ...] = (
+                (part, "checked"),
+                (part, "text"),
+                (bridge, "appearance"),
+            )
+            return tuple(cast("object", source.property(name)) for source, name in sources)
+
+        before, looks = state(), window.grabWindow()
+        _visit(window, "summary")
+        away = part.hasActiveFocus()
+        typed = "x" if key == Qt.Key.Key_X else ""
+        for kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            event = QKeyEvent(kind, key, Qt.KeyboardModifier.NoModifier, typed)
+            _ = QGuiApplication.sendEvent(window, event)
+        after = state()
+        _visit(window, screen)
+        back = part.hasActiveFocus()
+        shown = window.grabWindow()
+        wait_until(lambda: not bridge._active_workers, "at rest")
+    assert (away, back) == (False, True)
+    assert after == before
+    # One pixel's rounding is none of the user's business; a colour that changed is thousands.
+    pairs = zip(bytes(looks.constBits()), bytes(shown.constBits()), strict=True)
+    assert sum(was != now for was, now in pairs) < 50
+
+
+@pytest.mark.usefixtures("roomy_pool")
+def test_a_batch_out_of_sight_goes_on_whatever_key_is_pressed(tmp_path: Path) -> None:
+    """Mutation caught: Process All, which is Stop while a batch runs, worked from Summary."""
+    bridge, model = ConsoleBridge(synchronous=False), ReportingModel()
+    bridge._set_summarizer(model)
+    with keyboard_window(bridge) as window:
+        _ = window.setProperty("activeScreen", "batch")
+        screen = _batch_screen(window)
+        _choose(screen, "chooseFolder", _make(tmp_path / "in", "a.txt"))
+        wait_until(lambda: _process(screen)[1], "the folder read")
+        focus(window, "batchProcessButton")
+        press(window, Qt.Key.Key_Space)
+        wait_until(lambda: _state(bridge) == "running", "running")
+        _visit(window, "summary")
+        press(window, Qt.Key.Key_Space)
+        QCoreApplication.processEvents()
+        during = _state(bridge)
+        model.finish()
+        wait_until(lambda: _state(bridge) == "idle" and not bridge._active_workers, "ran")
+    assert during == "running"
+    assert _column(bridge, "status") == ["DONE"]
+
+
+def _hold_by_mouse(window: QQuickWindow, item: QQuickItem) -> None:
+    """Press the mouse on ``item`` and let it go elsewhere, which clicks nothing."""
+    _ = window.grabWindow()
+    middle = item.mapToScene(item.boundingRect().center()).toPoint()
+    button, none = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+    QTest.mousePress(window, button, none, middle)
+    QTest.mouseRelease(window, button, none, QPoint(2, 2))
+
+
+@pytest.mark.parametrize(
+    ("start", "hand"),
+    [
+        ("Summarize", "key"),
+        ("Summarize", "mouse"),
+        ("Select File", "key"),
+        ("Select File", "mouse"),
+        ("drop", "mouse"),
+        ("summaryType_brief", "mouse"),
+    ],
+)
+def test_only_who_works_by_keyboard_is_taken_to_stop(tmp_path: Path, start: str, hand: str) -> None:
+    """After a click or a drop Space stops nothing, on Summary too; after a key it is Stop's.
+
+    Mutation caught: Stop given the keyboard whoever started the summary; a button
+    worked by key once taken for one that always is.
+    """
+    path = tmp_path / "mill.txt"
+    _ = path.write_text("Hello world.", encoding="utf-8")
+    bridge, model = ConsoleBridge(), ReportingModel()
+    with keyboard_window(bridge) as window:
+        bridge._set_summarizer(model)
+        if start in {"Summarize", "summaryType_brief"}:
+            hold_document(bridge, "mill.txt", "Hello world.")
+            _ = window.grabWindow()
+            button = _button(window, "Summarize")
+        else:
+            button = _button(window, "Select File")
+        # Come to by Tab either way, as the window opens with the keyboard on a button.
+        before = tab_order(window)
+        before[before.index(button) - 1].forceActiveFocus(Qt.FocusReason.TabFocusReason)
+        press(window, Qt.Key.Key_Tab)
+        assert button.hasActiveFocus()
+        if start == "drop":
+            drag = _Drag(window, path)
+            assert drag.enter()
+            assert drag.drop() is not None
+        elif start == "Select File":
+            if hand == "mouse":
+                _hold_by_mouse(window, button)
+            bridge.loadDocument(str(path))  # what the dialog's OK does
+        elif hand == "mouse":
+            _click(window, button if start == "Summarize" else control(window, start))
+        else:
+            press(window, Qt.Key.Key_Space)
+        wait_until(lambda: bridge._request is not None, "running")
+        place = _focused(window)
+        press(window, Qt.Key.Key_Space)
+        QCoreApplication.processEvents()
+        stopped = stop_asked(bridge)
+        model.finish()
+        wait_until(lambda: not bridge.property("busy"), "ended")
+        _ = window.grabWindow()
+    assert (place == "Stop", stopped) == ((hand == "key"),) * 2
+
+
+def test_config_comes_back_scrolled_to_where_it_was() -> None:
+    """Mutation caught: a jump to the button last clicked, which gets the keyboard back."""
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        window.resize(1000, 520)
+        _ = window.setProperty("activeScreen", "config")
+        info = idle_download_info(state="missing", model_id="a", name="a", bytes_total=2e9)
+        bridge._set_download_info(info)
+        _hold_by_mouse(window, control(window, "configImport"))
+        assert focus_owner(window) == "configImport"
+        (config,) = [item for item in items_of(window) if item.objectName() == "configScreen"]
+        (pane,) = [item for item in config.childItems() if item.inherits("QQuickFlickable")]
+        top = cast("float", pane.property("contentY"))
+        down = 200.0
+        _ = pane.setProperty("contentY", down)
+        _visit(window, "summary")
+        _visit(window, "config")
+        _ = window.grabWindow()
+        assert focus_owner(window) == "configImport"
+        there = cast("float", pane.property("contentY"))
+        wait_until(lambda: not bridge._active_workers, "at rest")
+    assert (top, there) == (0, pytest.approx(down))
 
 
 def test_a_toast_is_told_and_fits_the_window() -> None:

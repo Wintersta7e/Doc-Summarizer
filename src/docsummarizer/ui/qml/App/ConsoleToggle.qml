@@ -44,7 +44,7 @@ Switch {
     }
     background: Item {
         FocusRing {
-            visible: ctrl.visualFocus
+            control: ctrl
         }
     }
 }

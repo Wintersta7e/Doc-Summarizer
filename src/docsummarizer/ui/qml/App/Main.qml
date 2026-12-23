@@ -193,7 +193,9 @@ ApplicationWindow {
 
             // StackLayout (not a Loader) so each screen stays alive across
             // navigation — switching tabs no longer discards the generated
-            // summary, search state, or scroll position.
+            // summary, search state, or scroll position. A screen out of sight is
+            // off, so none of its controls has the keyboard; the one that had it
+            // gets it back with its screen, unless another has taken it since.
             StackLayout {
                 id: stack
                 Layout.fillWidth: true
@@ -212,18 +214,24 @@ ApplicationWindow {
                 }
                 SummaryScreen {
                     id: summaryScreen
+                    enabled: summaryScreen.visible
                     bridge: win.bridge
                     onIssueAction: (id, arg) => win.runIssueAction(id, arg)
                     onAnnounced: words => topBar.Accessible.announce(words, Accessible.Polite)
                 }
                 ExtractScreen {
+                    id: extractScreen
+                    enabled: extractScreen.visible
                     bridge: win.bridge
                 }
                 BatchScreen {
+                    id: batchScreen
+                    enabled: batchScreen.visible
                     bridge: win.bridge
                 }
                 ConfigScreen {
                     id: configScreen
+                    enabled: configScreen.visible
                     bridge: win.bridge
                 }
             }

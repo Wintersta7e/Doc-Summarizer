@@ -7,6 +7,22 @@ import App
 Button {
     id: ctrl
     property bool primary: false
+    // Whether a key was last at work here: it pressed the button, or Tab came to it.
+    property bool keyed: false
+
+    function noteKey(event: KeyEvent): void {
+        if (![Qt.Key_Tab, Qt.Key_Backtab, Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Select].includes(event.key))
+            return;
+        ctrl.keyed = true;
+        ctrl.focusReason = Qt.TabFocusReason;
+    }
+    Keys.onPressed: event => ctrl.noteKey(event)
+    // Tab is pressed on the control before this one, and let go here.
+    Keys.onReleased: event => ctrl.noteKey(event)
+    onFocusReasonChanged: {
+        if (ctrl.focusReason === Qt.MouseFocusReason)
+            ctrl.keyed = false;
+    }
 
     implicitHeight: 34
     leftPadding: 18
@@ -46,7 +62,7 @@ Button {
         }
 
         FocusRing {
-            visible: ctrl.visualFocus
+            control: ctrl
             onAccent: ctrl.primary
         }
     }
