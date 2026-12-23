@@ -30,6 +30,7 @@ from docsummarizer.ui.bridge import (
     ConsoleBridge,
     SummaryEngine,
     _quant_label,
+    join_printed_lines,
     summary_to_variant,
 )
 
@@ -673,3 +674,83 @@ def test_batch_two_writers_appeared_during_run(tmp_path: Path, models_root: Mode
     assert row["status"] == "SKIPPED"
     assert row["reason"] == "appeared during run"
     assert sorted(out.glob("*.partial")) == []
+
+
+_FULL = "The mill by the river ground its flour all night while the baker slept on"
+_SHORT = "until the morning came."
+_ZH = "磨坊主人整夜在河边磨面粉而面包师傅一直睡到天亮才起来开店门做生意去了"
+_JA = "製粉所の主人は川のほとりで一晩中小麦粉をひきパン屋は朝まで眠っていたのだ"
+_BODY = f"{_FULL}\n" * 6 + f"{_FULL}."
+_JOINED = f"{_FULL} " * 6 + f"{_FULL}."
+
+# What a PDF gives, and what the source pane makes of it.
+_PRINTED_LINES = {
+    "running text": (_BODY, _JOINED),
+    "a heading": (f"The mill\n{_BODY}", f"The mill\n{_JOINED}"),
+    "a paragraph's short last line": (
+        f"{_FULL}\n{_SHORT}\n{_FULL}\n{_SHORT}",
+        f"{_FULL} {_SHORT}\n{_FULL} {_SHORT}",
+    ),
+    "a blank line": (f"{_BODY}\n\n{_BODY}\n \n{_BODY}", f"{_JOINED}\n\n{_JOINED}\n \n{_JOINED}"),
+    "a bulleted list": (
+        f"{_FULL}\n\u2022 {_FULL}\n{_FULL}\n- {_FULL}",
+        f"{_FULL}\n\u2022 {_FULL} {_FULL}\n- {_FULL}",
+    ),
+    "a numbered list": (
+        f"{_FULL}\n1. {_FULL}\n{_FULL}\n(2) {_FULL}\n12) {_FULL}",
+        f"{_FULL}\n1. {_FULL} {_FULL}\n(2) {_FULL}\n12) {_FULL}",
+    ),
+    "a year at a line's start": (f"{_FULL}\n1987. {_FULL}", f"{_FULL} 1987. {_FULL}"),
+    "a verse": (
+        f"{_BODY}\n\nThe river runs,\nthe mill wheel turns,\nthe candle burns.",
+        f"{_JOINED}\n\nThe river runs,\nthe mill wheel turns,\nthe candle burns.",
+    ),
+    "nothing but verse": ("The river runs by the mill,\n" * 9, "The river runs by the mill,\n" * 9),
+    "a table": (
+        f"Day Sacks\nMonday 12\nTuesday 14\n{_BODY}",
+        f"Day Sacks\nMonday 12\nTuesday 14\n{_JOINED}",
+    ),
+    "a hyphen at a line's end": (f"{_FULL} well-\nknown {_FULL}", f"{_FULL} well- known {_FULL}"),
+    "Chinese": (f"{_ZH}\n{_ZH}\n磨坊。\n{_ZH}", f"{_ZH}\u200b{_ZH}\u200b磨坊。\n{_ZH}"),
+    "a Chinese list": (
+        f"{_ZH}\n1、{_ZH}\n\uff082\uff09{_ZH}",
+        f"{_ZH}\n1、{_ZH}\n\uff082\uff09{_ZH}",
+    ),
+    "Japanese": (f"{_JA}\n{_JA}", f"{_JA}\u200b{_JA}"),
+    "Chinese before Latin": (f"{_ZH}\n{_FULL}", f"{_ZH} {_FULL}"),
+    "line ends of Windows": (
+        f"{_FULL}\r\n{_FULL}\r\n\r\n{_ZH}\r\n{_ZH}",
+        f"{_FULL} \u200b{_FULL}\r\n\r\n{_ZH}\u200b\u200b{_ZH}",
+    ),
+    "one line only": (_FULL, _FULL),
+    "no text": ("", ""),
+    "blanks only": ("\u3000" * 90 + "\n" + " " * 90, "\u3000" * 90 + "\n" + " " * 90),
+    "one endless line among printed ones": (
+        f"{_BODY}\n" + "flour " * 400,
+        f"{_BODY}\n" + "flour " * 400,
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", _PRINTED_LINES)
+def test_printed_lines_become_running_text_of_the_same_length(kind: str) -> None:
+    """Only a full line runs on into the next, and every character keeps its place.
+
+    Mutation caught: a break removed, not replaced; a blank line or a list
+    joined; a blank between two Chinese characters.
+    """
+    printed, shown = _PRINTED_LINES[kind]
+    assert join_printed_lines(printed) == shown
+    assert len(shown) == len(printed)
+
+
+@pytest.mark.parametrize("name", ["mill.txt", "mill.md", "mill.docx", "mill.rtf", "MILL.PDF"])
+def test_only_a_pdf_is_shown_without_its_printed_lines(name: str) -> None:
+    """Every other document is shown as it is, and a PDF's own text stays what it was.
+
+    Mutation caught: the lines of a text file joined.
+    """
+    bridge = ConsoleBridge()
+    bridge._current_file, bridge._extracted_text = name, _BODY
+    assert bridge.property("sourceText") == (_JOINED if name == "MILL.PDF" else _BODY)
+    assert bridge.property("extractedText") == _BODY

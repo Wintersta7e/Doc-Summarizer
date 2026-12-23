@@ -23,6 +23,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import accumulate
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar, cast
 
@@ -817,6 +818,47 @@ def _url_to_path(url: str) -> str:
     return url
 
 
+# A character printed as wide as two Latin letters, in scripts without blanks between words.
+_WIDE = re.compile("[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff01-\uff60\U00020000-\U0003ffff]")
+_LIST_ITEM = re.compile(
+    r"[-*\u00b7\u2013\u2014\u2022\u2023\u2043\u25aa\u25cf\u25e6]\s"
+    r"|[(\uff08]?\d{1,3}(?:[.)]\s|[\u3001\uff0e\uff09])"
+)
+# The least share of the usual line that a full one takes. Where even that line is narrower
+# than a column of prose, the text is verse or a list, and every break stays.
+_FULL_LINE = 0.8
+_NARROWEST_COLUMN = 40
+_NO_BLANK = "\u200b"  # takes no room
+
+
+def join_printed_lines(text: str) -> str:
+    """``text`` of a PDF, which breaks where the page did, as running text of the same length.
+
+    One character stands in for each break taken out, so a place in ``text`` is
+    the same place in the result. A break stays beside a blank line, after a line
+    clearly shorter than the usual one (a heading, a paragraph's end, a verse, a
+    table's row) and before the item of a list.
+    """
+    lines = text.split("\n")
+    bare = [line.strip() for line in lines]
+    widths = [len(line) + len(_WIDE.findall(line)) for line in bare]
+    # The usual line: half of the text stands in lines at least as wide.
+    ranked = sorted(widths, reverse=True)
+    half = sum(widths) / 2
+    usual = next(w for w, so_far in zip(ranked, accumulate(ranked), strict=True) if so_far >= half)
+    if usual < _NARROWEST_COLUMN:
+        return text
+    parts = lines[:1]
+    for n, after in enumerate(bare[1:]):
+        gap = "\n"
+        if widths[n] >= _FULL_LINE * usual and after and not _LIST_ITEM.match(after):
+            gap = _NO_BLANK if _WIDE.match(bare[n][-1]) and _WIDE.match(after) else " "
+            if lines[n].endswith("\r"):  # of a Windows line end's two, the first is the gap
+                parts[-1], gap = lines[n][:-1] + gap, _NO_BLANK
+        parts += gap, lines[n + 1]
+    return "".join(parts)
+
+
 def _stats_map(stats: DocumentStats) -> dict[str, object]:
     """``stats`` as QML reads them: no pages is -1, no encoding an empty string."""
     return {
@@ -1518,14 +1560,23 @@ class ConsoleBridge(QObject):
 
     extractedText: Property = Property(str, _get_extracted_text, notify=docChanged)
 
+    def _get_source_text(self) -> str:
+        if Path(self._current_file).suffix.lower() == ".pdf":
+            return join_printed_lines(self._extracted_text)
+        return self._extracted_text
+
+    # The document as the source pane shows it, character for character its text
+    # but for a PDF's printed line ends.
+    sourceText: Property = Property(str, _get_source_text, notify=docChanged)
+
     @Slot(int, result=int)
     def sourcePosition(self, index: int) -> int:
-        """Where the document's character ``index`` stands in a QML text item that shows it.
+        """Where the document's character ``index`` stands in a QML item showing ``sourceText``.
 
         QML counts a character outside the basic plane, such as an emoji, as two,
         and a Windows line end as one.
         """
-        before = self._extracted_text[:index]
+        before = self._get_source_text()[:index]
         astral = sum(char > "\uffff" for char in before)
         return len(before) + astral - before.count("\r\n")
 

@@ -1796,9 +1796,9 @@ _LAYOUTS = {
 }
 
 
-def _cite(bridge: ConsoleBridge, text: str, quote: str) -> None:
+def _cite(bridge: ConsoleBridge, text: str, quote: str, name: str = "report.txt") -> None:
     """Show ``text`` and a summary whose one point comes from ``quote``."""
-    hold_document(bridge, "report.txt", text)
+    hold_document(bridge, name, text)
     start = text.index(quote)
     point = SummaryPoint("A point.", SourceSpan(start, start + len(quote), quote, 1.0))
     show_summary(bridge, model_manager._make_structured("detailed", "Lead.", [point], None))
@@ -1868,6 +1868,61 @@ def test_the_source_pane_shows_the_text_as_it_is_and_finds_the_cited_sentence(
     assert due.bottom() <= area.height()
     edges = (lit.left(), lit.top(), lit.right() + 1, lit.bottom() + 1)
     assert edges == pytest.approx((due.left(), due.top(), due.right(), due.bottom()), abs=2)
+
+
+# Printed lines of a PDF around a cited sentence that runs over a line's end.
+_PRINTED = {
+    "Latin": (
+        "The mill by the river ground its flour all night. ",
+        "The cited sentence stands\nright here.",
+    ),
+    "emoji": (
+        "The \N{EAR OF RICE} mill by the river ground all night. ",
+        "The cited sentence stands\nhere.",
+    ),
+    "line ends of Windows": (
+        "The mill by the river ground its flour\r\nwhile the baker slept by the oven until dawn. ",
+        "The cited sentence, rather a long one, stands\r\nhere.",
+    ),
+    "Chinese": ("磨坊主人整夜在河边磨面粉。", "这一句话是被引用\n的句子。"),
+}
+
+
+@pytest.mark.parametrize("script", _PRINTED)
+def test_the_source_pane_joins_the_printed_lines_of_a_pdf_and_finds_the_cited_sentence(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], script: str
+) -> None:
+    """A sentence over a break taken out is lit, whole, alone and in view.
+
+    Mutation caught: a break removed, not replaced, so every place after it is off.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "summary")
+    screen = _summary_screen(window)
+    inner = screen.childItems()[0]
+    filler, cited = _PRINTED[script]
+    around = (filler * 3 + "\n") * 40
+    text = around + filler * 2 + cited + filler * 2 + "\n" + around
+    _cite(bridge, text, cited, "report.pdf")
+    _ = window.grabWindow()
+    _ = _evaluate(screen, "trace('POINT 1', points[0])")
+    area = _placed(cast("QQuickItem", _evaluate(inner, "srcFlick")))
+    lit_text = str(_evaluate(inner, "srcText.selectedText"))
+    first, last = (
+        cast("QRectF", _evaluate(inner, f"srcText.positionToRectangle(srcText.selection{end})"))
+        for end in ("Start", "End")
+    )
+    top = cast("float", _evaluate(inner, "srcFlick.contentY"))
+    lit = _drawn_apart(window, inner, area)
+
+    _LOG.info("%s: %r lit at %s, from %s to %s", script, lit_text, lit, first, last)
+    assert not {"\n", "\u2029"} & set(lit_text)
+    assert "".join(lit_text.replace("\u200b", "").split()) == "".join(cited.split())
+    assert (lit.top(), lit.bottom() + 1) == pytest.approx(
+        (first.top() - top, last.bottom() - top), abs=2
+    )
+    assert lit.top() >= 0
+    assert lit.bottom() < area.height()
 
 
 def test_the_highlight_stays_until_there_is_another(

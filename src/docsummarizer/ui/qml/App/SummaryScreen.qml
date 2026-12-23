@@ -539,7 +539,7 @@ Item {
                             color: Theme.text
                             font.family: Theme.body
                             font.pixelSize: 15
-                            text: screen.bridge.extractedText
+                            text: screen.bridge.sourceText
                         }
                     }
                 }
