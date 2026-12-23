@@ -418,13 +418,13 @@ def _native_call_ignoring_stop(plan: ComputePlan, _options: dict[str, object]) -
 def _native_load_running_no_python(_plan: ComputePlan) -> None:
     """Hold the GPU guard through a native call that runs no Python until it returns.
 
-    A model load can spend seconds like this. SIGINT is blocked on this thread
+    A model load can spend seconds like this. The signals are blocked on this thread
     first: on POSIX a signal would end the sleep early and let Python run,
     which a Windows console's Ctrl-C never does; the signal lands on another
     thread instead, as a console's always does. ``READY`` goes to stderr
     right before the call.
     """
-    _ = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    _ = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGHUP, signal.SIGTERM})
     _ = sys.stderr.write("READY\n")
     _ = sys.stderr.flush()
     native_sleep = ctypes.CDLL(None).sleep

@@ -180,32 +180,64 @@ _T = TypeVar("_T")
 # The console events a Windows console control handler is called with.
 _CTRL_C_EVENT = 0
 _CTRL_BREAK_EVENT = 1
+_ENDING_EVENTS = (2, 5, 6)  # the console closes, the user logs off, the system shuts down
+
+# The signals a closed terminal and a plain `kill` send; Windows sends the events above.
+_ENDING_SIGNALS: tuple[signal.Signals, ...] = (
+    () if sys.platform == "win32" else (signal.SIGHUP, signal.SIGTERM)
+)
 
 
-def _exit_interrupted() -> NoReturn:
-    """End the process at once with 130: only the GPU marker and live check processes go first."""
+def _exit_interrupted(code: int = EXIT_INTERRUPTED) -> NoReturn:
+    """End the process at once: only the GPU marker and live check processes go first."""
     hardware.clear_inflight_marker()  # else the next launch would suspend the GPU
     for child in multiprocessing.active_children():
         child.kill()  # an orphan prints a traceback once it finds its parent gone
-    os._exit(EXIT_INTERRUPTED)
+    os._exit(code)
+
+
+def _exit_ended(signum: int, _frame: FrameType | None = None) -> NoReturn:
+    """End the process for `signum`, with the code a shell gives a process it ended."""
+    _exit_interrupted(128 + signum)
 
 
 def _read_presses(read_end: int, on_press: Callable[[], None]) -> None:
-    """Call `on_press` for each SIGINT byte the wakeup pipe carries, until it is closed."""
+    """Act on each signal byte the wakeup pipe carries, until it is closed.
+
+    A SIGINT calls `on_press`. An ending signal that `_exit_ended` handles
+    ends the process here, as the main thread may be in a native call.
+    """
     while chunk := os.read(read_end, 64):
-        for _ in range(chunk.count(signal.SIGINT)):
-            on_press()
+        for signum in chunk:
+            if signum == signal.SIGINT:
+                on_press()
+            elif signum in _ENDING_SIGNALS and signal.getsignal(signum) is _exit_ended:
+                _exit_ended(signum)
+
+
+def _on_console_event(event: int, on_press: Callable[[], None]) -> int:
+    """Act on a Windows console event; 0, so that Windows and Python still get it.
+
+    Ctrl-C calls `on_press`. The others end the process, by Windows' own hand
+    after Ctrl-Break: the GPU marker goes first, or the next launch would
+    turn the graphics card off.
+    """
+    if event == _CTRL_C_EVENT:
+        on_press()
+    elif event == _CTRL_BREAK_EVENT:
+        hardware.clear_inflight_marker()
+    elif event in _ENDING_EVENTS:
+        _exit_interrupted()
+    return 0
 
 
 if sys.platform == "win32":
 
     def _console_handler(on_press: Callable[[], None]) -> Callable[[int], int]:
-        """A console control handler that reports each Ctrl-C to `on_press`, then passes it on."""
+        """A console control handler that gives each event to `_on_console_event`."""
 
         def handle(event: int) -> int:
-            if event == _CTRL_C_EVENT:
-                on_press()
-            return 0  # not handled: Python's own signal handler still gets it
+            return _on_console_event(event, on_press)
 
         return ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)(handle)
 
@@ -256,6 +288,7 @@ class _Stop:
     second Ctrl-C exits at once, from a thread that counts each press as it
     arrives: even while the main thread is inside a native call that runs no
     Python, where the handler would see the two presses late and as one.
+    A closed terminal and a plain `kill` exit at once too.
     """
 
     def __init__(self) -> None:
@@ -310,7 +343,10 @@ class _Stop:
 
     @contextmanager
     def installed(self) -> Generator[None, None, None]:
-        """Handle and count Ctrl-C for the block; the previous handler comes back after it.
+        """Handle Ctrl-C and the ending signals for the block; the old handlers come back after it.
+
+        An ending signal is handled only where it would end the process: under
+        `nohup` a hangup is ignored, and stays so.
 
         Off the main thread nothing is installed: Python runs signal handlers
         only on the main thread, and refuses to install one from any other.
@@ -319,10 +355,15 @@ class _Stop:
             yield
             return
         previous = signal.signal(signal.SIGINT, self.on_sigint)
+        ending = [name for name in _ENDING_SIGNALS if signal.getsignal(name) is signal.SIG_DFL]
         try:
             with _watch_presses(self.on_press):
+                for signum in ending:
+                    _ = signal.signal(signum, _exit_ended)
                 yield
         finally:
+            for signum in ending:
+                _ = signal.signal(signum, signal.SIG_DFL)
             _ = signal.signal(signal.SIGINT, previous)
 
 
@@ -482,10 +523,33 @@ class _Processing:
                     _failed(f"{number}/{len(plan)}", str(lost), lost)
                     self.counts["failed"] += 1
                     return
-                self.counts[outcome] += 1
+                if outcome != "written":  # `_summarize` counted that one as it was written
+                    self.counts[outcome] += 1
                 if outcome == "stopped":
                     return
+                if self.stop.cancel.is_set():  # Ctrl-C came while the output was written
+                    raise KeyboardInterrupt
             _status()
+
+    def _counted_publisher(
+        self, source: Path, output: PlannedOutput | None
+    ) -> Callable[[StructuredSummary], bool]:
+        """`_publisher`'s writer, counting a summary as soon as it is out.
+
+        A first Ctrl-C lets a file being written finish, so the stop line never
+        denies one. A print may block for as long as its reader likes: that one
+        it interrupts.
+        """
+        write = _publisher(source, output, self.options, separate=self.printed > 0)
+
+        def publish(result: StructuredSummary) -> bool:
+            held = contextlib.nullcontext() if output is None else self.stop.cancellable_section()
+            with held:
+                written = write(result)
+                self.counts["written"] += written
+            return written
+
+        return publish
 
     def _summarize(self, position: str, source: Path, output: PlannedOutput | None) -> Outcome:
         """Summarize one input into `output`, or to stdout without one; report it on stderr.
@@ -495,7 +559,7 @@ class _Processing:
         """
         started = time.monotonic()
         steps = _StepLine()
-        publish = _publisher(source, output, self.options, separate=self.printed > 0)
+        publish = self._counted_publisher(source, output)
 
         def attempt() -> ItemOutcome:
             return summarize_item(
@@ -513,12 +577,16 @@ class _Processing:
             outcome = attempt()
         except RuntimeError as lost:  # only a lost graphics card gets out of summarize_item
             steps.end()
+            if self.stop.cancel.is_set():  # the user had stopped the run before the card failed
+                _status("  stopped")
+                return "stopped"
             if not self.model.automatic:
                 _failed(position, "the graphics card failed; --gpu runs on nothing else", lost)
                 raise _DeviceLostError from lost
             self.stop.uninterrupted(self.model.move_to_cpu)
             outcome = attempt()
-        steps.end()
+        finally:
+            steps.end()  # whatever comes next, the stop line too, starts on its own line
         if outcome.status == "written":
             self.printed += output is None
             arrow = "" if output is None else f" → {output.target}"

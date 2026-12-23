@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, NoReturn, cast
 
 import pytest
 
-from docsummarizer import acquisition, cli, model_files
+from docsummarizer import acquisition, cli, hardware, io_helpers, model_files
 from docsummarizer.model_manager import SummarizationCancelledError
 from docsummarizer.paths import app_data_dir
 from tests import render_fakes
@@ -298,6 +298,171 @@ def test_second_ctrl_c_exits_at_once(tmp_path: Path, mode: str, gap: float) -> N
     assert code == cli.EXIT_INTERRUPTED, rest
     assert elapsed < 1.0
     assert sorted(config.glob(_MARKERS)) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ends a console by its events")
+@pytest.mark.parametrize("mode", ["gpu-summary", "gpu-load"])
+@pytest.mark.parametrize("name", ["SIGHUP", "SIGTERM"])
+def test_an_ended_terminal_leaves_no_gpu_marker(tmp_path: Path, name: str, mode: str) -> None:
+    """Closing the terminal, or a plain kill, ends the run at once and keeps the graphics card.
+
+    Catches the signal's default action: the marker of the running request
+    stays, and the next launch turns the card off for this version of the app.
+    So does a handler that waits for a model load, which runs no Python.
+    """
+    ending = signal.Signals[name]
+    config = app_data_dir("config")
+    with start_driver(mode, tmp_path) as child:
+        stderr = cast("IO[str]", child.stderr)
+        while (line := stderr.readline()) and line.strip() != "READY":
+            pass
+        held = sorted(config.glob(_MARKERS))
+        child.send_signal(ending)
+        sent = time.monotonic()
+        try:
+            code = child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            code = None
+        elapsed = time.monotonic() - sent
+
+    _LOG.info("code=%s elapsed=%.3f", code, elapsed)
+    assert held, "the native call did not hold the GPU guard"
+    assert sorted(config.glob(_MARKERS)) == []
+    assert code == 128 + ending  # what a shell reports for a process the signal ended
+    assert elapsed < 1.0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no SIGHUP")
+def test_an_ignored_hangup_stays_ignored() -> None:
+    """Catches a run started under ``nohup`` that ends with its terminal after all."""
+    hangup = signal.Signals["SIGHUP"]
+    before = signal.signal(hangup, signal.SIG_IGN)
+    try:
+        with cli._Stop().installed():
+            during = signal.getsignal(hangup)
+        after = signal.getsignal(hangup)
+    finally:
+        _ = signal.signal(hangup, before)
+
+    assert during is signal.SIG_IGN
+    assert after is signal.SIG_IGN
+
+
+def test_a_closing_console_removes_the_gpu_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Close, log-off and shutdown end the run themselves; Ctrl-Break is left to Windows.
+
+    Catches a console event that leaves the marker behind, and one counted as
+    a press of Ctrl-C.
+    """
+    presses: list[None] = []
+    cleared: list[None] = []
+    exits: list[int] = []
+    monkeypatch.setattr(hardware, "clear_inflight_marker", lambda: cleared.append(None))
+    monkeypatch.setattr(os, "_exit", exits.append)
+    seen: dict[str, tuple[int, int, int]] = {}
+    for name, event in {"ctrl-c": 0, "break": 1, "close": 2, "log-off": 5, "shutdown": 6}.items():
+        presses.clear()
+        cleared.clear()
+        exits.clear()
+        handled = cli._on_console_event(event, lambda: presses.append(None))
+        assert handled == 0, name
+        seen[name] = (len(presses), len(cleared), len(exits))
+
+    ended = (0, 1, 1)
+    assert seen == {
+        "ctrl-c": (1, 0, 0),
+        "break": (0, 1, 0),
+        "close": ended,
+        "log-off": ended,
+        "shutdown": ended,
+    }
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize("fmt", ["txt", "docx"])
+def test_ctrl_c_while_a_summary_is_written_counts_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorder: _Recorder, fmt: str
+) -> None:
+    """A Ctrl-C during the write lets it finish, counts it, and starts no other input.
+
+    Catches a stop line that denies a file the run did write, and, on Windows,
+    an interrupted Word file whose cleanup turned the stop into a failed input.
+    """
+    attempts = _ready(tmp_path, monkeypatch)
+    source = tmp_path / "in"
+    source.mkdir()
+    for name in ("a.txt", "b.txt"):
+        _ = (source / name).write_text("some text", encoding="utf-8")
+    real = io_helpers.publish
+
+    def publish_then_ctrl_c(tmp: Path, target: Path, *, replace: bool) -> bool:
+        done = real(tmp, target, replace=replace)
+        signal.raise_signal(signal.SIGINT)
+        return done
+
+    monkeypatch.setattr(io_helpers, "publish", publish_then_ctrl_c)
+    out = tmp_path / "out"
+    factory = FakeFactory()
+    with pytest.MonkeyPatch.context() as mp:
+        _ = fake_native(mp, fake_report(gpu=False), chat_format=render_fakes)
+        _ = factory.install(mp)
+        result = run_cli([str(source), "-o", str(out), "--format", fmt])
+
+    _LOG.info("stderr=%r", result.stderr)
+    assert result.code == cli.EXIT_INTERRUPTED, result.stderr
+    assert [path.name for path in out.iterdir()] == [f"a.txt.detailed.{fmt}"]
+    assert "Stopped after 1/2 (1 written)" in result.stderr
+    assert len(factory.requests) == 1
+    assert recorder.hits == 0
+    assert attempts == []
+
+
+@pytest.mark.parametrize("flags", [[], ["--gpu"]], ids=["automatic", "gpu"])
+def test_ctrl_c_as_the_card_fails_is_a_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str]
+) -> None:
+    """A card that fails after Ctrl-C ends the run as stopped, and loads nothing again.
+
+    Catches the whole model loaded onto the processor only to stop there, and
+    a `--gpu` run that reports a failure instead of the stop.
+    """
+    _ = _ready(tmp_path, monkeypatch)
+
+    def ctrl_c(_plan: ComputePlan, _options: dict[str, object]) -> None:
+        signal.raise_signal(signal.SIGINT)
+
+    factory = FakeFactory(during_request=ctrl_c, decode_code=-3)
+    with pytest.MonkeyPatch.context() as mp:
+        _ = fake_native(mp, fake_report(gpu=True), chat_format=render_fakes)
+        _ = factory.install(mp)
+        result = run_cli([str(tmp_path / _DOC), *flags])
+
+    _LOG.info("stderr=%r", result.stderr)
+    assert result.code == cli.EXIT_INTERRUPTED, result.stderr
+    assert len(factory.calls) == 1
+    assert "Stopped after 0/1 (0 written)" in result.stderr
+    assert "FAILED" not in result.stderr
+
+
+def test_the_stop_line_starts_on_its_own_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches the stop line glued to the redrawn `step 3/3` when printing is interrupted."""
+    _ = _ready(tmp_path, monkeypatch)
+
+    def interrupted(*_args: object, **_kwargs: object) -> NoReturn:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "render_summary", interrupted)
+    with pytest.MonkeyPatch.context() as mp:
+        _ = fake_native(mp, fake_report(gpu=False), chat_format=render_fakes)
+        _ = FakeFactory(progress_steps=3).install(mp)
+        result = run_cli([str(tmp_path / _DOC)], tty=True)
+
+    _LOG.info("stderr=%r", result.stderr)
+    assert result.code == cli.EXIT_INTERRUPTED
+    assert "step 3/3\nStopped after 0/1" in result.stderr
 
 
 class _ExitedError(Exception):
