@@ -1812,6 +1812,45 @@ def test_import_through_slot_refused(
 
 
 @pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize(
+    ("kind", "says"),
+    [("exists", "Another file with that name"), ("folder", "may not save files in the models")],
+)
+def test_a_refused_import_shows_the_words_of_its_cause(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str, says: str
+) -> None:
+    """The copy's own error, not a made-up one, reaches the notice and the card.
+
+    Mutation caught: a cause spelled differently on its two sides, which falls
+    back to "already in the models folder" and "missing or cannot be read".
+    """
+    models_root.use_catalog(model_entry("new-model"))
+    source = _source(tmp_path, model_bytes(seed=1))
+    bridge = make_bridge(_Factory())
+    if kind == "exists":
+        _ = (models_root.path / source.name).write_bytes(model_bytes(seed=2))
+    else:
+        real_mkdir = Path.mkdir
+
+        def mkdir(
+            path: Path, mode: int = 0o777, *, parents: bool = False, exist_ok: bool = False
+        ) -> None:
+            if path.name == ".partial":
+                raise PermissionError(errno.EACCES, "refused")
+            real_mkdir(path, mode, parents=parents, exist_ok=exist_ok)
+
+        monkeypatch.setattr(Path, "mkdir", mkdir)
+
+    bridge.importModelFile(_file_url(source))
+
+    info, issue = _info(bridge), cast("dict[str, object]", bridge.property("issue"))
+    assert (info["state"], info["errorKind"]) == ("failed", kind)
+    assert says in str(info["error"])
+    assert issue["kind"] == "download-failed"
+    assert says in str(issue["detail"])
+
+
+@pytest.mark.usefixtures("qapp")
 def test_import_through_slot_swaps_over_a_damaged_file(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
