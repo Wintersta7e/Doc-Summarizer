@@ -848,14 +848,16 @@ Item {
         property string name: ""
         property string path: ""
         property string size: ""
+        property bool link: false
         property int reason: Qt.OtherFocusReason
-        readonly property string consequence: removeDialog.size + " at " + removeDialog.path + " is deleted from this computer."
+        readonly property string consequence: removeDialog.link ? "Only the link at " + removeDialog.path + " is removed. The model file it points to stays." : removeDialog.size + " at " + removeDialog.path + " is deleted from this computer."
 
         function ask(model: var) {
             const row = screen.rowOf(model.key);
             removeDialog.key = model.key;
             removeDialog.name = model.name;
             removeDialog.path = model.path;
+            removeDialog.link = model.link;
             removeDialog.size = row.size(model.sizeBytes);
             removeDialog.reason = (row.focusedAction as ConsoleButton)?.focusReason ?? Qt.OtherFocusReason;
             removeDialog.open();

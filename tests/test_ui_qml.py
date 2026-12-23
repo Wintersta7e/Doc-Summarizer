@@ -71,6 +71,7 @@ _ROW = {
     "name": "Test model",
     "source": "catalog",
     "path": "test-model-a.gguf",
+    "link": False,
     "present": False,
     "sizeBytes": 1.0,
     "quant": "",

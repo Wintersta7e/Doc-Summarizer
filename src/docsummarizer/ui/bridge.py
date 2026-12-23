@@ -1568,6 +1568,7 @@ class ConsoleBridge(QObject):
             "name": record.name,
             "source": "local" if config is None else "catalog",
             "path": str(record.path),
+            "link": record.link,
             "present": record.present,
             "sizeBytes": float(record.size_bytes),
             "quant": _quant_label(record.path.name),

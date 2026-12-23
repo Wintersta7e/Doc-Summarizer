@@ -273,6 +273,7 @@ class ModelRecord:
         facts: The header facts; ``None`` when absent or refused.
         render: The chat-template check's verdict; ``None`` until checked.
         refusal: Why the header was refused, as a stable code; ``None`` otherwise.
+        link: Whether ``path`` is a link to a file kept elsewhere.
     """
 
     key: str
@@ -285,6 +286,7 @@ class ModelRecord:
     facts: GgufFacts | None
     render: Literal["ok", "merge_system"] | None
     refusal: str | None
+    link: bool = False
 
 
 # What a one-line name cannot hold: every space, line break and control character,
@@ -312,6 +314,7 @@ def build_model_record(path: Path, config: ModelConfig | None) -> ModelRecord:
         refusal code.
     """
     present = path.is_file()
+    link = path.is_symlink()
     facts: GgufFacts | None = None
     refusal: str | None = None
     if present:
@@ -331,6 +334,7 @@ def build_model_record(path: Path, config: ModelConfig | None) -> ModelRecord:
             facts=facts,
             render=None,
             refusal=refusal,
+            link=link,
         )
     named = "" if facts is None else facts.name or ""
     return ModelRecord(
@@ -344,6 +348,7 @@ def build_model_record(path: Path, config: ModelConfig | None) -> ModelRecord:
         facts=facts,
         render=None,
         refusal=refusal,
+        link=link,
     )
 
 

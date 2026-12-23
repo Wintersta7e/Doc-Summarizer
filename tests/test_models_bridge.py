@@ -55,6 +55,7 @@ _ROW_KEYS = {
     "name",
     "source",
     "path",
+    "link",
     "present",
     "sizeBytes",
     "quant",

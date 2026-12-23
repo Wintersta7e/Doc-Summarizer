@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import logging
+import sys
 import threading
 from typing import TYPE_CHECKING, cast, get_args
 
@@ -942,6 +943,37 @@ def test_the_remove_dialog_is_read_out_with_the_size_and_the_path(
     detail = f"0.0 MB at {models_root.path / 'broken.gguf'} is deleted from this computer."
     assert (QAccessible.Role.Button, "Delete broken", detail) in found
     assert (QAccessible.Role.StaticText, detail, "") in found
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="making a link needs a privilege there")
+@pytest.mark.usefixtures("qapp")
+def test_the_remove_dialog_of_a_link_says_that_the_model_stays(
+    models_root: ModelsRoot, tmp_path: Path
+) -> None:
+    """Removing a link frees no space and deletes no model; a file beside it is still deleted.
+
+    Mutation caught: the size of a file nobody touches, "deleted from this computer".
+    """
+    bridge = _five(models_root)
+    folder = tmp_path / "elsewhere"
+    folder.mkdir()
+    target = (models_root.path / "notes-model.gguf").rename(folder / "target.gguf")
+    link = models_root.path / "linked.gguf"
+    link.symlink_to(target)
+    bridge.refreshModels()
+    said: dict[str, str] = {}
+    for name in (link.name, "broken.gguf"):
+        with screen_view(bridge, "ConfigScreen.qml") as view:
+            view.requestActivate()
+            _click(_named(_rows(view)[name], "modelRowRemove"))
+            wait_until(functools.partial(_asking, view, "opened"), "open")
+            dialog = view.rootObject().findChild(QObject, "removeModelDialog")
+            assert dialog is not None
+            said[name] = cast("str", dialog.property("consequence"))
+
+    stays = "The model file it points to stays."
+    assert said[link.name] == f"Only the link at {link} is removed. {stays}"
+    assert said["broken.gguf"].endswith(" is deleted from this computer.")
 
 
 @pytest.mark.usefixtures("qapp", "roomy_pool")
