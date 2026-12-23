@@ -235,6 +235,7 @@ ApplicationWindow {
 
     Toast {
         id: toast
+        onAnnounced: words => topBar.Accessible.announce(words, Accessible.Polite)
     }
     Connections {
         target: win.bridge

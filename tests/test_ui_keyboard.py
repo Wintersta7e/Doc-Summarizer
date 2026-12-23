@@ -32,7 +32,7 @@ from tests.models_support import (
     show_summary,
     wait_until,
 )
-from tests.test_accessibility import focus_indicator, press, tab_order
+from tests.test_accessibility import _name, focus_indicator, press, tab_order
 from tests.test_ui_batch import _column, _make, _state
 from tests.test_ui_batch_qml import _choose, _process, _reason, _Recording, _row, _show_rows
 from tests.test_ui_qml_flow import _batch_screen
@@ -336,6 +336,34 @@ def test_a_problem_is_announced_as_it_appears() -> None:
         told = _words(spy)
     failed = "The summary failed. Nothing was lost."
     assert told == [failed, failed, "The save failed. The disk is full."]
+
+
+def test_a_toast_is_told_and_fits_the_window() -> None:
+    """Each message once, also the same one again, whole for a screen reader however long.
+
+    What the banner tells is not told again. Mutation caught: a message only
+    drawn; one as wide as its text, which loses both ends.
+    """
+    bridge, short = ConsoleBridge(), "Summary copied"
+    long = "Saved: " + "a long file name of a report " * 6 + ".docx"
+    seen: list[tuple[str, object, bool]] = []
+    with keyboard_window(bridge) as window:
+        window.resize(1000, 520)
+        wait_until(lambda: window.contentItem().width() == 1000, "laid out")
+        spy = _told(window, "toast")
+        (toast,) = [item for item in items_of(window) if item.objectName() == "toast"]
+        (words,) = [item for item in items_of(window, toast) if item.inherits("QQuickText")]
+        for message in (short, short, long):
+            bridge.toast.emit(message)
+            _ = window.grabWindow()
+            box = toast.mapRectToScene(toast.boundingRect())
+            inside = box.left() >= 0 and box.right() <= window.width()
+            seen.append((_name(words), cast("object", words.property("truncated")), inside))
+        _raise_problem(bridge)
+        told = _words(spy)
+    _LOG.info("toasts: %s", seen)
+    assert told == [short, short, long]
+    assert seen == [(short, False, True), (short, False, True), (long, True, True)]
 
 
 def test_a_summary_is_announced_by_stage_and_at_its_end() -> None:

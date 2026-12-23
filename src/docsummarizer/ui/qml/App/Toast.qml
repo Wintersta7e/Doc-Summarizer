@@ -4,7 +4,10 @@ import App
 // Bottom-center transient toast. Call show(message); it fades out after ~2.2s.
 Rectangle {
     id: toast
+    objectName: "toast"
     property string message: ""
+    // There is something to tell a screen reader; the shell, always on show, tells it.
+    signal announced(string words)
 
     anchors.horizontalCenter: parent.horizontalCenter
     anchors.bottom: parent.bottom
@@ -37,6 +40,11 @@ Rectangle {
             color: Theme.accent
         }
         Text {
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+            // Both ends of a long file name stay in the window.
+            width: Math.min(implicitWidth, toast.parent.width - 32 - 36 - row.spacing - 7)
+            elide: Text.ElideMiddle
             text: toast.message
             textFormat: Text.PlainText
             color: Theme.ink
@@ -55,5 +63,6 @@ Rectangle {
         toast.message = msg;
         toast.opacity = 1;
         hideTimer.restart();
+        toast.announced(msg);
     }
 }
