@@ -29,6 +29,7 @@ import dataclasses
 import gc
 import itertools
 import logging
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -105,6 +106,8 @@ _TEXT_TOKENS = (
 # Opaque surfaces text sits on, and translucent ones laid over them.
 _SURFACES = ("pageBg", "pageTop", "pageBottom", "shellTop", "shellBottom", "block", "hexBg")
 _TINTS = ("kpRest", "srcPane", "navOnBg")
+# Marked text and its fill, laid over the pane it is read in: a traced sentence, a match.
+_MARKS = (("markInk", "traceFill"), ("markInk", "matchFill"))
 # Text on an accent fill: the primary button and the selected segment.
 _ON_ACCENT = (("inkOnAccent", "accent"), ("inkOnAccent", "accentDeep"))
 # Control parts drawn in a token: the keyboard focus ring.
@@ -429,6 +432,12 @@ def _surfaces(theme: QObject) -> dict[str, QColor]:
     return surfaces
 
 
+def _marked(theme: QObject, ink: QColor, fill: QColor) -> float:
+    """The lowest contrast of ``ink`` on ``fill`` in a pane, over each surface behind it."""
+    pane = _color(theme, "srcPane")
+    return min(contrast(ink, _over(fill, _over(pane, _color(theme, base)))) for base in _SURFACES)
+
+
 @pytest.mark.usefixtures("qapp")
 @pytest.mark.parametrize("theme_name", THEMES)
 def test_theme_colours_meet_wcag_aa(theme_name: str) -> None:
@@ -454,8 +463,56 @@ def test_theme_colours_meet_wcag_aa(theme_name: str) -> None:
             for token, fill in _ON_ACCENT
             if (ratio := contrast(_color(theme, token), _color(theme, fill))) < _AA_TEXT
         ]
+        failing += [
+            f"{token} on {fill}: {ratio:.2f} < {_AA_TEXT}"
+            for token, fill in _MARKS
+            if (ratio := _marked(theme, _color(theme, token), _color(theme, fill))) < _AA_TEXT
+        ]
 
     assert failing == []
+
+
+_CSS_COLOUR = r"rgba\((\d+),(\d+),(\d+),([\d.]+)\)"
+
+
+def _css_colour(found: re.Match[str]) -> QColor:
+    """The colour a match of ``_CSS_COLOUR`` names."""
+    red, green, blue, alpha = (float(found[group]) for group in range(1, 5))
+    return QColor.fromRgbF(red / 255, green / 255, blue / 255, alpha)
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("theme_name", THEMES)
+def test_marked_text_meets_wcag_aa_as_it_is_drawn(theme_name: str) -> None:
+    """The sentence a point was traced to, and what a search found.
+
+    Mutation caught: a mark drawn in a colour the theme's own check does not know.
+    """
+    with _loaded("summary", theme_name) as view:
+        theme = _theme(view)
+        (source,) = [
+            item
+            for item in _items(view.contentItem())
+            if item.inherits("QQuickTextEdit") and item.isVisible()
+        ]
+        ink = cast("QColor", source.property("selectedTextColor"))
+        traced = _marked(theme, ink, cast("QColor", source.property("selectionColor")))
+    with _loaded("extract", theme_name) as view:
+        theme = _theme(view)
+        (field,) = [i for i in _controls(view) if i.inherits("QQuickTextInput")]
+        assert field.setProperty("text", "pump")
+        texts = [str(cast("object", i.property("text"))) for i in _items(view.contentItem())]
+        styles = {
+            found[0]
+            for text in texts
+            for found in re.finditer(f"background-color:{_CSS_COLOUR};color:{_CSS_COLOUR}", text)
+        }
+        (style,) = styles
+        fill, ink = (_css_colour(part) for part in re.finditer(_CSS_COLOUR, style))
+        found = _marked(theme, ink, fill)
+
+    _LOG.info("%s: traced %.2f, found %.2f", theme_name, traced, found)
+    assert min(traced, found) >= _AA_TEXT
 
 
 def _items(item: QQuickItem) -> Iterator[QQuickItem]:

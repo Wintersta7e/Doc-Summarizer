@@ -617,8 +617,8 @@ Item {
                             // set by the screen alone and outlasts the keyboard's visit.
                             selectByMouse: false
                             persistentSelection: true
-                            selectionColor: Qt.alpha(Theme.accent, 0.20)
-                            selectedTextColor: Theme.accent2
+                            selectionColor: Theme.traceFill
+                            selectedTextColor: Theme.markInk
                             textFormat: TextEdit.PlainText
                             color: Theme.text
                             font.family: Theme.body

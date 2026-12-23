@@ -55,6 +55,12 @@ QtObject {
     readonly property color brassDot: dark ? "#c7a96b" : "#b08d45"
     readonly property color brassRing: dark ? Qt.rgba(0.78, 0.66, 0.42, 0.32) : Qt.rgba(0.59, 0.47, 0.22, 0.36)
 
+    // Marked text, and what is laid under it in a pane: the sentence a point was
+    // traced to, and what a search found. The same test holds both pairs to 4.5:1.
+    readonly property color markInk: dark ? accent2 : accentDeep
+    readonly property color traceFill: Qt.alpha(accent, 0.20)
+    readonly property color matchFill: Qt.alpha(accent, 0.10)
+
     // Status colors (statusColorFor's keys: ok|warn|error)
     readonly property color statusOk: accent
     readonly property color statusWarn: brass

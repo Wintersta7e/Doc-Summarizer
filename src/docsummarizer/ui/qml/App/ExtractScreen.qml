@@ -67,8 +67,8 @@ Item {
     function escapeHtml(s) {
         return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     }
-    function cssRgba(c, a) {
-        return "rgba(" + Math.round(c.r * 255) + "," + Math.round(c.g * 255) + "," + Math.round(c.b * 255) + "," + a + ")";
+    function cssRgba(c) {
+        return "rgba(" + Math.round(c.r * 255) + "," + Math.round(c.g * 255) + "," + Math.round(c.b * 255) + "," + c.a + ")";
     }
     // Splits a line so that each second piece is a match, in the line's own letters:
     // a lower-cased copy can be longer than the line ("İ").
@@ -78,7 +78,7 @@ Item {
     function highlight(line) {
         if (screen.query === "")
             return escapeHtml(line);
-        const style = "background-color:" + cssRgba(Theme.accent, 0.10) + ";color:" + cssRgba(Theme.accent2, 1.0);
+        const style = "background-color:" + cssRgba(Theme.matchFill) + ";color:" + cssRgba(Theme.markInk);
         return line.split(screen.matcher()).map((piece, n) => n % 2 === 0 ? escapeHtml(piece) : "<span style='" + style + "'>" + escapeHtml(piece) + "</span>").join("");
     }
     function stepMatch() {
