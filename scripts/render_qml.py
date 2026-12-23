@@ -34,7 +34,7 @@ _ = os.environ.setdefault("QT_QUICK_BACKEND", "software")
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from PySide6.QtCore import Property, QEventLoop, QMetaObject, QTimer, QUrl
+from PySide6.QtCore import Property, QEventLoop, QMetaObject, QTimer, QUrl, Slot
 from PySide6.QtGui import QGuiApplication, QImage
 from PySide6.QtQuick import QQuickItem, QQuickView
 
@@ -273,6 +273,11 @@ class _PreviewBridge(ConsoleBridge):
             path = Path(folder) / SAMPLE_NAME
             _ = path.write_text(SAMPLE_SOURCE, encoding="utf-8")
             self.loadDocument(str(path))
+
+    @Slot(str, str, "QVariant")
+    @override
+    def batchScan(self, folder_path: str, out_dir: str, options: object) -> None:
+        """Keep the rows given: the sample's folder is on no disk, whatever looks for it."""
 
     def seed_batch_rows(self, rows: list[dict[str, object]]) -> None:
         self._batch_rows = rows
