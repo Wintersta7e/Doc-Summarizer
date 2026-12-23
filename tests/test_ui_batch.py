@@ -30,6 +30,7 @@ from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.app import create_engine
 from docsummarizer.ui.bridge import ConsoleBridge
 from docsummarizer.ui.issues import failure_text
+from tests.drive_support import DRIVE_ERRORS, break_looks
 from tests.models_support import WAIT_S, GatedFactory, wait_until
 from tests.test_cli import _model_ready, _summarize
 from tests.test_models_bridge import _A, _B, _started, _three
@@ -609,22 +610,26 @@ def test_batch_stop_ends_batch_and_resumes(tmp_path: Path, ending: str, *, overw
     assert _column(bridge, "status") == ["QUEUED" if overwrite else "SKIPPED"] * 4
 
 
-@pytest.mark.parametrize("trouble", ["gone", "full", "locked", "one file"])
+@pytest.mark.parametrize("trouble", ["gone", "full", "locked", "one file", *DRIVE_ERRORS])
 def test_a_lost_output_folder_ends_the_batch(
     trouble: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """No summary is made that could not be written; the run goes on once one can be.
 
-    Mutation caught: a night of summaries thrown away one by one, or a run that
-    ends because of a single file.
+    Mutation caught: a night of summaries thrown away one by one, also where
+    asking for the folder is itself an error, or a run that ends because of a
+    single file.
     """
     src, out = _make(tmp_path / "in", *(f"{n}.txt" for n in range(4))), tmp_path / "out"
     real, broken = publish_planned, True
 
     def write(item: PlannedOutput, summary: StructuredSummary, *, fmt: str, replace: bool) -> bool:
         if broken and item.name == "1.txt":
-            if trouble == "gone":
+            if trouble == "gone" or trouble in DRIVE_ERRORS:
                 shutil.rmtree(out)
+            if trouble in DRIVE_ERRORS:
+                break_looks(out, trouble, monkeypatch)
+                raise OSError(*DRIVE_ERRORS[trouble])
             if trouble == "locked":
                 monkeypatch.setattr(tempfile, "mkstemp", _no_link)
             raise OSError(errno.ENOSPC if trouble == "full" else errno.EIO, "a write failed")
@@ -644,7 +649,7 @@ def test_a_lost_output_folder_ends_the_batch(
     _LOG.info("%s: %s", trouble, why)
     assert str(out) in why
     assert said == f"Batch stopped: 1 written · 1 failed · 2 not run — {why[0].lower()}{why[1:]}"
-    assert (model.calls, out.exists()) == (2, trouble != "gone")
+    assert (model.calls, os.path.lexists(out)) == (2, trouble in {"full", "locked"})
 
     broken = False
     monkeypatch.undo()

@@ -11,6 +11,7 @@ below: the extractors' own keys, which `extract` dispatches on and
 """
 
 import codecs
+import contextlib
 import os
 import re
 import stat
@@ -313,7 +314,10 @@ def find_documents(
     if not path.is_dir():
         supported = path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSION_SET
         return [path] if supported else []
-    excluded = exclude.stat() if exclude is not None and exclude.exists() else None
+    excluded: os.stat_result | None = None
+    if exclude is not None:
+        with contextlib.suppress(OSError):  # not there, or on a drive or share that went away
+            excluded = exclude.stat()
     found: list[Path] = []
     pending = [path]
     while pending:
@@ -326,8 +330,10 @@ def find_documents(
                     continue
                 child = Path(entry.path)
                 if entry.is_dir(follow_symlinks=False):
-                    if recursive and not (
-                        excluded is not None and os.path.samestat(child.stat(), excluded)
+                    if (
+                        recursive
+                        and child != exclude
+                        and not (excluded is not None and os.path.samestat(child.stat(), excluded))
                     ):
                         pending.append(child)
                 elif (

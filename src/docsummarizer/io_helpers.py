@@ -94,11 +94,30 @@ def _write_and_publish(target: Path, data: bytes, *, replace: bool) -> bool:
         _remove_temp(tmp)
 
 
+def _finds(look: Callable[[], bool]) -> bool:
+    """What `look` answers; False where the look itself fails, as on a lost drive or share."""
+    try:
+        return look()
+    except OSError:
+        return False
+
+
+def _real_paths(*paths: str | os.PathLike[str]) -> list[Path]:
+    """`paths` without their links; as they are spelled when Windows cannot follow one of them.
+
+    It cannot on a lost drive or share. Other systems take such a path as spelled by themselves.
+    """
+    try:
+        real = [os.path.realpath(path) for path in paths]
+    except OSError:
+        real = [os.path.normpath(Path(path).absolute()) for path in paths]
+    return [Path(os.path.normcase(path)) for path in real]
+
+
 def same_file(a: str | os.PathLike[str], b: str | os.PathLike[str]) -> bool:
     """True when `a` and `b` name the same file, however each is spelled."""
-    if os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b)):
-        return True
-    return Path(a).exists() and Path(b).exists() and Path(a).samefile(b)
+    real_a, real_b = _real_paths(a, b)
+    return real_a == real_b or _finds(lambda: Path(a).samefile(b))
 
 
 def summary_filename(source: Path, summary_type: str, fmt: str) -> str:
@@ -144,8 +163,7 @@ class FolderRunRefusedError(Exception):
 
 def _within(path: Path, folder: Path) -> bool:
     """`path` is `folder` or lies under it, however either is spelled."""
-    resolved = Path(os.path.normcase(os.path.realpath(path)))
-    container = Path(os.path.normcase(os.path.realpath(folder)))
+    resolved, container = _real_paths(path, folder)
     return resolved == container or container in resolved.parents
 
 
@@ -193,7 +211,7 @@ def _place_refusal(place: Path, folder: Path) -> str:
     if not _within(place, folder):
         return "a link in the output folder leads outside it"
     for part in (place, *place.parents):
-        if part == folder or part.is_dir():
+        if part == folder or _finds(part.is_dir):
             break
         if os.path.lexists(part):
             return f"{part.name} in the output folder is not a folder; rename or move it"
@@ -251,7 +269,7 @@ def plan_folder_run(
     Raises `ScanCancelledError` once `should_cancel` says so: a slow folder can
     take minutes.
     """
-    if output_dir.exists() and not output_dir.is_dir():
+    if _finds(output_dir.exists) and not _finds(output_dir.is_dir):
         reason = (
             f"{output_dir} is a file, not a folder; "
             "rename or move it, or choose another output folder"
@@ -287,7 +305,8 @@ def plan_folder_run(
         first = names.setdefault(name.casefold(), name)
         if first != name:
             refusal = f"its name differs from {first} only in capital letters; rename one of them"
-        elif exists and target.is_dir() and not target.is_symlink():  # a link would be replaced
+        elif exists and _finds(target.is_dir) and not _finds(target.is_symlink):
+            # A link would be replaced.
             refusal = "a folder has the name of its summary; rename or move that folder"
         else:
             refusal = places[place]
@@ -306,9 +325,9 @@ def prepare_output_dir(output_dir: Path, *, overwrite: bool) -> str | None:
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
         handle, name = tempfile.mkstemp(dir=output_dir, prefix=".docsummarizer-", suffix=".partial")
+        os.close(handle)
     except OSError:
         return f"can't write to {output_dir}; choose another output folder"
-    os.close(handle)
     probe = Path(name)
     linked = output_dir / f".docsummarizer-{secrets.token_hex(8)}.partial"
     try:
@@ -332,11 +351,12 @@ def output_lost(output_dir: Path, error: OSError, *, overwrite: bool) -> str | N
     None when only the one file was refused, so that a run may go on. The folder
     is never made anew: one that is gone was on a drive that went away.
     """
-    if not output_dir.is_dir():
+    there = _finds(output_dir.is_dir)
+    if not there and error.errno not in {errno.EACCES, errno.EPERM}:
         return f"the output folder {output_dir} is gone; bring it back or choose another one"
     if error.errno in {errno.ENOSPC, errno.EDQUOT}:
         return f"there is no space left in {output_dir}; make room or choose another output folder"
-    if prepare_output_dir(output_dir, overwrite=overwrite) is not None:
+    if not there or prepare_output_dir(output_dir, overwrite=overwrite) is not None:
         return f"nothing can be written to {output_dir} any more; choose another output folder"
     return None
 
@@ -606,7 +626,7 @@ def publish_planned(
             try:
                 subfolder.mkdir()
             except OSError:
-                if not subfolder.is_dir():
+                if not _finds(subfolder.is_dir):
                     raise
             else:
                 made.append(subfolder)

@@ -18,6 +18,7 @@ from docsummarizer.io_helpers import (
     publish_planned,
 )
 from docsummarizer.model_manager import StructuredSummary
+from tests.drive_support import DRIVE_ERRORS, break_looks
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -195,6 +196,27 @@ def test_output_inside_input_is_excluded_from_the_scan(tmp_path: Path) -> None:
         planned = _plan(src, out, recursive=True)
         _LOG.info("output %s scanned: %s", out, [p.name for p in planned])
         assert [p.name for p in planned] == ["a.txt", "sub/b.md"]
+
+
+@pytest.mark.parametrize("trouble", DRIVE_ERRORS)
+@pytest.mark.parametrize("inside", [False, True])
+def test_an_output_folder_that_gives_only_errors_is_not_the_inputs_fault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trouble: str, *, inside: bool
+) -> None:
+    """Catches a lost output drive reported as an input folder that cannot be read.
+
+    The input is listed as ever; the start of the run says what is wrong.
+    """
+    src = _make(tmp_path / "in", "a.txt", "sub/b.txt")
+    out = _make((src if inside else tmp_path) / "out", "sub/old.txt")
+    break_looks(out, trouble, monkeypatch)
+
+    planned = _plan(src, out, recursive=True)
+
+    assert [(p.name, p.exists, p.refusal) for p in planned] == [
+        ("a.txt", False, ""),
+        ("sub/b.txt", False, ""),
+    ]
 
 
 def test_recursive_into_an_ancestor_is_allowed_when_no_output_lands_among_inputs(

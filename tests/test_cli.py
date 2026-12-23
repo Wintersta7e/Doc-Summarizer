@@ -50,6 +50,7 @@ from tests.cli_support import (
     settings_bytes,
     synthetic_catalog,
 )
+from tests.drive_support import DRIVE_ERRORS, break_looks
 from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
@@ -705,22 +706,26 @@ def test_an_output_that_cannot_be_written_costs_no_model_time(
     )
 
 
-@pytest.mark.parametrize("trouble", ["gone", "full", "locked", "one file"])
+@pytest.mark.parametrize("trouble", ["gone", "full", "locked", "one file", *DRIVE_ERRORS])
 def test_a_lost_output_folder_ends_the_run(
     trouble: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """No summary is made that could not be written; one refused file ends nothing.
 
-    Catches every later document summarized for a drive that went away, and a
-    final line that says nothing of the documents left out.
+    Catches every later document summarized for a drive that went away, also
+    where asking for the folder is itself an error, and a final line that says
+    nothing of the documents left out.
     """
     _model_ready(tmp_path, monkeypatch)
     docs, out = _documents(tmp_path / "in", *(f"{n}.txt" for n in range(4))), tmp_path / "out"
 
     def write(item: PlannedOutput, summary: StructuredSummary, *, fmt: str, replace: bool) -> bool:
         if item.name == "1.txt":
-            if trouble == "gone":
+            if trouble == "gone" or trouble in DRIVE_ERRORS:
                 shutil.rmtree(out)
+            if trouble in DRIVE_ERRORS:
+                break_looks(out, trouble, monkeypatch)
+                raise OSError(*DRIVE_ERRORS[trouble])
             if trouble == "locked":
                 monkeypatch.setattr(tempfile, "mkstemp", _failing(PermissionError("denied")))
             raise OSError(errno.ENOSPC if trouble == "full" else errno.EIO, "a write failed")
@@ -735,16 +740,17 @@ def test_a_lost_output_folder_ends_the_run(
         assert len(factory.requests) == 4
         assert "Done: 3 written · 0 skipped · 1 failed of 4 in " in result.stderr
         return
+    refused = f"nothing can be written to {out} any more; choose another output folder"
     why = {
-        "gone": f"the output folder {out} is gone; bring it back or choose another one",
         "full": f"there is no space left in {out}; make room or choose another output folder",
-        "locked": f"nothing can be written to {out} any more; choose another output folder",
-    }[trouble]
+        "locked": refused,
+        "refused": refused,
+    }.get(trouble, f"the output folder {out} is gone; bring it back or choose another one")
     assert len(factory.requests) == 2
     assert result.stderr.count(why) == 1
     assert f"[2/4] 1.txt\n  FAILED: {why}\nDone: " in result.stderr
     assert "Done: 1 written · 0 skipped · 1 failed · 2 not run of 4 in " in result.stderr
-    assert out.exists() == (trouble != "gone")
+    assert os.path.lexists(out) == (trouble in {"full", "locked"})
 
 
 def test_a_printed_run_leaves_earlier_summaries_out(
