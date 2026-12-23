@@ -446,6 +446,26 @@ def test_batch_failure_reason_reaches_row_and_log(
     assert issues.count() == 0
 
 
+def test_a_pdf_with_a_password_says_so_in_its_row(tmp_path: Path) -> None:
+    """Catches the row of a locked PDF that only says that something went wrong."""
+    from pypdf import PdfWriter
+
+    src = tmp_path / "in"
+    src.mkdir()
+    writer = PdfWriter()
+    _ = writer.add_blank_page(100, 100)
+    writer.encrypt("secret", algorithm="RC4-128")
+    _ = writer.write(str(src / "locked.pdf"))
+    bridge, _ = _ready()
+    bridge.batchProcess(str(src), str(tmp_path / "out"), {})
+    (row,) = _rows(bridge)
+    assert (row["status"], row["reason"]) == (
+        "FAILED",
+        "The PDF is encrypted or needs a password",
+    )
+    assert "Save a copy without the protection" in str(row["detail"])
+
+
 def test_a_file_without_text_says_why(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """The row has the words the single document's problem has; the log has one word for all.
 

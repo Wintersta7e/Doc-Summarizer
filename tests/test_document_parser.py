@@ -10,6 +10,7 @@ import logging
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, cast
+from unittest import mock
 
 import chardet
 import pytest
@@ -473,6 +474,68 @@ def test_extract_unreadable_is_not_absent(tmp_path: Path, monkeypatch: pytest.Mo
     assert result.failure is ExtractFailure.unreadable
     assert result.error_class == "PermissionError"
     assert result.message == f"Error extracting text: {denied}"
+
+
+@pytest.mark.parametrize("installed", [True, False], ids=["with AES", "without AES"])
+@pytest.mark.parametrize(
+    ("algorithm", "password"),
+    [("RC4-128", "secret"), ("AES-128", ""), ("AES-256", "secret"), ("AES-256", "")],
+)
+def test_a_protected_pdf_is_told_from_a_broken_one(
+    tmp_path: Path, algorithm: str, password: str, *, installed: bool
+) -> None:
+    """Without the AES library, which the app does not carry, a PDF fails while opened or read.
+
+    One without a password to open still reads where the library is there.
+
+    Mutation caught: only the missing password recognised; the library's own
+    message, which tells the user to install a package.
+    """
+    from pypdf import PdfWriter
+
+    plain, locked = tmp_path / "plain.pdf", tmp_path / "locked.pdf"
+    _write_pdf(plain, "first page")
+    writer = PdfWriter(clone_from=str(plain))
+    writer.encrypt(password, "owner", algorithm=algorithm)
+    _ = writer.write(str(locked))
+
+    with mock.patch.dict(sys.modules), pytest.MonkeyPatch.context() as blocked:
+        if not installed:
+            for name in [*sys.modules]:
+                if name.partition(".")[0] in {"pypdf", "cryptography"}:
+                    del sys.modules[name]
+            for name in ("cryptography", "Crypto"):
+                blocked.setitem(sys.modules, name, None)
+        result = extract(str(locked))
+
+    if installed and not password:
+        assert (result.text, result.failure) == ("first page", None)
+        return
+    assert (result.failure, result.error_class) == (ExtractFailure.unreadable, "ProtectedPdfError")
+    assert result.message is not None
+    assert "password" in result.message
+    assert "cryptography" not in result.message
+
+
+def test_a_missing_part_of_the_pdf_library_is_no_password(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches every missing decoder taken for encryption: a plain PDF can need one too."""
+    from pypdf.errors import DependencyError
+
+    target = tmp_path / "plain.pdf"
+    _write_pdf(target, "first page")
+
+    def refuse(*_args: object, **_kwargs: object) -> NoReturn:
+        msg = "no decoder"
+        raise DependencyError(msg)
+
+    monkeypatch.setattr("pypdf.PageObject.extract_text", refuse)
+    result = extract(str(target))
+    assert (result.error_class, result.message) == (
+        "DependencyError",
+        "Error extracting text: no decoder",
+    )
 
 
 def _pdf_reader_raising(message: str) -> Callable[[str], NoReturn]:

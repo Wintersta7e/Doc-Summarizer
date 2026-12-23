@@ -1120,6 +1120,31 @@ def test_a_failed_switch_is_told_until_that_model_loads(models_root: ModelsRoot)
 
 
 @pytest.mark.usefixtures("qapp")
+def test_a_pdf_with_a_password_says_so(tmp_path: Path) -> None:
+    """The user learns why, and what gets the text out; the library's words help nobody.
+
+    Mutation caught: "Something went wrong", with "File has not been decrypted" behind it.
+    """
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    _ = writer.add_blank_page(100, 100)
+    writer.encrypt("secret", algorithm="RC4-128")
+    locked = tmp_path / "locked.pdf"
+    _ = writer.write(str(locked))
+    bridge = make_bridge(FakeFactory())
+
+    bridge.loadDocument(str(locked))
+
+    issue = _issue(bridge)
+    assert (issue["kind"], issue["title"]) == ("file-unreadable", "The file could not be read")
+    assert issue["detail"] == (
+        "locked.pdf: The PDF is encrypted or needs a password. "
+        "Save a copy without the protection in a PDF program, then use that copy."
+    )
+
+
+@pytest.mark.usefixtures("qapp")
 def test_a_failed_remove_names_the_file(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
 ) -> None:

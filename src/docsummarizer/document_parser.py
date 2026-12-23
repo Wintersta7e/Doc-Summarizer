@@ -71,17 +71,39 @@ def count_words(text: str) -> int:
     return sum(1 for _ in _WORD.finditer(text))
 
 
+class ProtectedPdfError(Exception):
+    """A PDF that needs a password, or whose encryption the app cannot undo."""
+
+    def __init__(self) -> None:
+        """Say what is wrong and what helps, in words the user can be shown."""
+        super().__init__(
+            "The PDF is encrypted or needs a password. "
+            "Save a copy without the protection in a PDF program, then use that copy."
+        )
+
+
 def extract_from_pdf(file_path: str) -> str:
-    """Extract text from a PDF file."""
-    from pypdf import PdfReader
+    """Extract text from a PDF file.
 
-    reader = PdfReader(file_path)
+    Raises:
+        ProtectedPdfError: The file needs a password, or the AES part of the
+            PDF library, which the app does not carry.
+    """
+    from pypdf import PdfReader, errors
+
     text_parts: list[str] = []
-
-    for page in reader.pages:
-        page_text = page.extract_text()
-        if page_text:
-            text_parts.append(page_text)
+    encrypted = True  # a file that does not even open for want of a part is encrypted
+    try:
+        reader = PdfReader(file_path)
+        encrypted = reader.is_encrypted
+        for page in reader.pages:
+            page_text = page.extract_text()
+            if page_text:
+                text_parts.append(page_text)
+    except (errors.FileNotDecryptedError, errors.DependencyError) as e:
+        if not encrypted:
+            raise
+        raise ProtectedPdfError from e
 
     return "\n\n".join(text_parts)
 

@@ -140,10 +140,14 @@ _FAILURE_TEXT: dict[str, str] = {
     "PackageNotFoundError": "The document file is damaged",
     "TimeoutError": "Something took too long to answer",
     "ThinkingOutputError": "This model wrote its reasoning instead of a summary",
+    "ProtectedPdfError": "The PDF is encrypted or needs a password",
 }
 # What to do about an error, for a class whose own message helps nobody.
 _FAILURE_ADVICE: dict[str, str] = {
     "ThinkingOutputError": "Try again, or choose another model in Config.",
+    "ProtectedPdfError": (
+        "Save a copy without the protection in a PDF program, then use that copy."
+    ),
 }
 _UNKNOWN_FAILURE = "Something went wrong"
 
@@ -397,8 +401,9 @@ def issue_words(kind: str, facts: Mapping[str, object]) -> tuple[str, str]:
     title, detail = _copy(kind, facts)
     match kind:
         case "file-unreadable" | "save-failed" if "error" in facts:
-            cause = failure_text(str(facts["error"]))
-            message = facts["message"]
+            error = str(facts["error"])
+            cause = failure_text(error)
+            message = _FAILURE_ADVICE.get(error) or facts["message"]
             detail = detail.format(file=facts["file"], cause=cause, message=message).rstrip()
         case "file-unsupported":
             supported = ", ".join(sorted(SUPPORTED_EXTENSION_SET))
