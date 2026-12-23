@@ -49,6 +49,7 @@ from tests.test_ui_startup import _REAL_PROBE
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from PySide6.QtGui import QColor
     from PySide6.QtQuick import QQuickItem, QQuickView
 
 _LOG = logging.getLogger(__name__)
@@ -191,7 +192,7 @@ def test_config_picker_labels(models_root: ModelsRoot) -> None:
             _A: "VERIFIED",
             _B: "VERIFIED",
             _OLD: "NOT YET CHECKED",
-            "broken.gguf": "IMPORTED · not tested by DocSummarizer",
+            "broken.gguf": "CANNOT BE USED",
             "notes-model.gguf": "IMPORTED · not tested by DocSummarizer",
         }
         for key in ("broken.gguf", "notes-model.gguf"):
@@ -442,6 +443,35 @@ def test_config_without_an_engine_offers_no_download(
     assert note is None
     assert action in {"", "Verify"}
     assert about == ""
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_file_that_cannot_be_used_says_so_and_why(models_root: ModelsRoot) -> None:
+    """In the list and on the card: no word of an import, a test or memory, but the reason.
+
+    Mutation caught: the label of a usable file in either place, or its colour;
+    the memory line kept.
+    """
+    path = models_root.path / "broken.gguf"
+    _ = seed_models(models_root, local=["notes-model.gguf"], refused=[path.name])
+    _save_active(str(path.absolute()))
+    with screen_view(make_bridge(FakeFactory()), "ConfigScreen.qml") as view:
+        row, usable = (_rows(view)[name] for name in (path.name, "notes-model.gguf"))
+        card = _named(_screen(view), "configModelStatus")
+        said = [_text(row, "modelRowStatus"), cast("str", card.property("text"))]
+        why, memory = _text(row, "modelRowReason"), _text(row, "modelRowRequirement")
+        colours = [
+            cast("QColor", item.property("color")).name()
+            for item in (card, *(_named(r, "modelRowStatus") for r in (row, usable)))
+        ]
+        words = " ".join(shown_texts(view)).lower()
+    _LOG.info("row and card: %s, why: %s, colours: %s", said, why, colours)
+    assert said == ["CANNOT BE USED", "● CANNOT BE USED"]
+    assert why is not None
+    assert why.startswith("broken.gguf is not a GGUF model file.")
+    assert memory is None
+    assert colours[0] == colours[1] != colours[2]
+    assert words.count("not tested") == 1
 
 
 @pytest.mark.usefixtures("qapp")

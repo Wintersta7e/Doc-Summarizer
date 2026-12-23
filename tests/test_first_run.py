@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEventLoop, Qt, QTimer
+from PySide6.QtCore import QCoreApplication, QEventLoop, QRectF, Qt, QTimer
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickItem, QQuickView, QQuickWindow
 from PySide6.QtTest import QTest
@@ -433,6 +433,16 @@ _PANEL_ROWS: dict[str, set[str]] = {
 }
 
 
+# Every line the panel can add for this computer, long.
+_WORDY_PICK: dict[str, object] = {
+    "visible": True,
+    "recommendedId": "a-model",
+    "device": "Example Graphics Accelerator 9999 Ti OEM with a long name",
+    "ramTotalBytes": 4.0 * 2**30,
+    "belowMinimum": True,
+}
+
+
 def _state(bridge: ConsoleBridge, state: str) -> None:
     fields = {"bytesTotal": float(_BIG_BYTES), "sha256": _SHA, "allowed": True}
     _seed(bridge, state=state, **fields, **_STATE_FIELDS[state])
@@ -466,6 +476,43 @@ def test_panel_fits_and_offers_actions_in_every_state() -> None:
     assert {state: offenders for state, (_, offenders) in results.items()} == dict.fromkeys(
         _PANEL_ROWS, ()
     )
+
+
+@pytest.mark.usefixtures("qapp", "models_root")
+@pytest.mark.parametrize("state", _PANEL_ROWS)
+def test_panel_and_its_edge_stay_in_the_window(state: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """At 1000x520 the whole panel is on show, and so is each control the keyboard reaches.
+
+    With all a state can say: a long name of the graphics card, too little
+    memory, a long error. Mutation caught: the panel as tall as what it holds;
+    a control focused where nobody sees it.
+    """
+    bridge = make_bridge(_Factory())
+    with _panel_view(bridge) as view:
+        _state(bridge, state)
+        if state == "failed":
+            _seed(bridge, error="The download failed, and here is why. " * 6)
+        panel = _item(view, "firstRunPanel")
+        window = QRectF(0, 0, view.width(), view.height())
+        plain = panel.mapRectToScene(QRectF(0, 0, panel.width(), panel.height()))
+        monkeypatch.setattr(bridge, "_first_run_info", lambda: _WORDY_PICK)
+        bridge._publish_first_run()
+        _spin(50)
+        full = panel.mapRectToScene(QRectF(0, 0, panel.width(), panel.height()))
+        hidden: list[str] = []
+        controls = [i for i in items_of(view, panel) if i.isVisible() and i.activeFocusOnTab()]
+        for control in controls:
+            control.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+            _spin(20)
+            place = control.mapRectToScene(QRectF(0, 0, control.width(), control.height()))
+            if not full.contains(place):
+                hidden.append(control.objectName())
+
+    _LOG.info("%s: %s, with every line %s; %d controls", state, plain, full, len(controls))
+    assert window.contains(plain)
+    assert window.contains(full)
+    assert len(controls) >= len(_PANEL_ROWS[state])
+    assert hidden == []
 
 
 @pytest.mark.usefixtures("qapp", "models_root")

@@ -22,6 +22,8 @@ Item {
     readonly property bool jobRunning: ["downloading", "importing", "verifying"].includes(screen.modelInfo.state)
     // A job or a load writes into the folder it started in, so the folder stays until it ends.
     readonly property bool folderLocked: screen.jobRunning || ["loading", "preparing"].includes(screen.bridge.modelState)
+    // The active model's file is one from elsewhere that the app cannot load; its row says why.
+    readonly property bool modelUnusable: screen.modelInfo.state === "imported" && screen.rows.some(model => model.active && model.reason !== "")
     // The one control the model file's status allows: Verify, Repair, Resume or none.
     // A Verify or copy that found no verdict ("source") offers Verify again.
     // A damaged model no download may fetch (a retired one) can only be verified,
@@ -53,7 +55,7 @@ Item {
         case "verified":
             return "● VERIFIED" + (info.hashedAt !== "" ? " · hashed " + info.hashedAt.slice(0, 10) : "");
         case "imported":
-            return "● IMPORTED · not tested by DocSummarizer";
+            return screen.modelUnusable ? "● CANNOT BE USED" : "● IMPORTED · not tested by DocSummarizer";
         case "damaged":
             return "● DAMAGED · does not match the published model";
         case "partial":
@@ -74,8 +76,9 @@ Item {
     function modelStatusColor(): color {
         switch (screen.modelInfo.state) {
         case "verified":
-        case "imported":
             return Theme.accent;
+        case "imported":
+            return screen.modelUnusable ? Theme.statusError : Theme.accent;
         case "damaged":
         case "failed":
             return Theme.statusError;

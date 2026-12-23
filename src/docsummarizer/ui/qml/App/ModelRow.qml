@@ -19,6 +19,8 @@ RowLayout {
     property string rowKey: row.modelData.key
     readonly property bool local: row.modelData.source === "local"
     readonly property bool damaged: row.modelData.status === "damaged"
+    // A file from elsewhere that is no model the app can load; `reasonText` says why.
+    readonly property bool unusable: row.local && row.modelData.reason !== ""
     // The action that has the keyboard, if one of this row's does.
     readonly property Item focusedAction: row.actions().find(action => action.activeFocus) ?? null
 
@@ -45,6 +47,8 @@ RowLayout {
 
     // A local file was never matched against a published model, so it is never VERIFIED.
     function statusText(): string {
+        if (row.unusable)
+            return "CANNOT BE USED";
         if (row.local)
             return "IMPORTED · not tested by DocSummarizer";
         switch (row.modelData.status) {
@@ -62,6 +66,8 @@ RowLayout {
     }
 
     function statusColor(): color {
+        if (row.unusable)
+            return Theme.statusError;
         if (row.local || row.modelData.status === "verified")
             return Theme.accent;
         return row.damaged ? Theme.statusError : Theme.brass;
@@ -69,6 +75,8 @@ RowLayout {
 
     function requirement(): string {
         const model = row.modelData;
+        if (row.unusable)
+            return "";
         if (row.local)
             return "Memory requirement not rated";
         const ram = "Needs " + row.amount(model.minRamGb, true) + " RAM · this PC: " + row.amount(model.ramTotalGb, model.ramTotalGb >= 0);
@@ -139,6 +147,7 @@ RowLayout {
         Text {
             objectName: "modelRowRequirement"
             Layout.fillWidth: true
+            visible: text !== ""
             text: row.requirement()
             color: Theme.faint
             font.family: Theme.body

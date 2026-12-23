@@ -3342,6 +3342,11 @@ class ConsoleBridge(QObject):
         """Cross-platform file-URL → local-path conversion, callable from QML."""
         return _url_to_path(url)
 
+    @Slot(str, result=bool)
+    def readsFormat(self, file_path: str) -> bool:
+        """Whether the app reads files named like ``file_path`` (a URL or a path)."""
+        return Path(_url_to_path(file_path)).suffix.lower() in SUPPORTED_EXTENSION_SET
+
     @Slot(str)
     def loadDocument(self, file_path: str) -> None:
         """Extract the text of the document at ``file_path`` (a URL or a path).
@@ -3354,7 +3359,7 @@ class ConsoleBridge(QObject):
         if not path:
             return
         is_open = self._doc_state in {"extracting", "ready"}
-        if is_open and Path(path).suffix.lower() not in SUPPORTED_EXTENSION_SET:
+        if is_open and not self.readsFormat(path):
             self._refused_beside = self._doc_token
             self._post_issue("file-unsupported", {"file": Path(path).name})
             return

@@ -799,7 +799,7 @@ def test_no_fake_metadata_on_screen(
     """Both screens say what each format's document really is, and nothing made up.
 
     Mutation caught: a literal back in a header; a chip that says PDF for every
-    file; one format's parser or encoding shown for another.
+    file; one format's encoding shown for another; the library that read it named.
     """
     _, bridge, window = console
     scanned = 0
@@ -823,8 +823,9 @@ def test_no_fake_metadata_on_screen(
         assert suffix.removeprefix(".").upper() in shown["summary"], suffix
         assert ("1 PAGE · " if suffix == ".pdf" else "") + size in shown["summary"], suffix
         encoding = " · UTF-8" if suffix in encoded else ""
-        parser = document_parser._PARSER_LABELS[suffix]
-        assert f"{size}{encoding} · {parser}" in shown["extract"], suffix
+        assert f"{size}{encoding}" in shown["extract"], suffix
+        library = document_parser._PARSER_LABELS[suffix]
+        assert library not in "\n".join(shown["summary"] + shown["extract"]), suffix
     _LOG.info("texts scanned=%d hits=%s", scanned, hits)
     assert set(_WRITERS) == document_parser.SUPPORTED_EXTENSION_SET
     assert scanned
@@ -2737,6 +2738,89 @@ def test_a_drag_over_a_document_shows_where_the_file_goes(
         ("", False, False),
     ]
     assert (inside, form) == (True, _PLAIN)
+
+
+@pytest.mark.parametrize("name", ["photo.png", "a folder", "sheet.xlsx", "NEXT.TXT", "next.docx"])
+def test_a_file_that_would_be_refused_is_promised_nothing(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], tmp_path: Path, name: str
+) -> None:
+    """Held over a document, a file the app cannot read is told so; let go, it is the known problem.
+
+    Mutation caught: "Drop to replace" for a file that will replace nothing; a
+    format refused for its capitals.
+    """
+    _, bridge, window = console
+    screen = _summary_screen(window)
+    hold_document(bridge, "mill.txt", _MILL_TEXT)
+    drag = _Drag(window, tmp_path / name)
+    taken = drag.enter()
+    _ = window.grabWindow()
+    said = _said(screen, "dropReplaces")
+    inside = _inside(_text_item(screen, "dropReplaces"), window)
+    readable = name.lower().endswith((".txt", ".docx"))
+    words = "Drop to replace mill.txt" if readable else "This is not a file the app can read"
+    assert (taken, said, inside) == (True, words, True)
+    if not readable:
+        _ = drag.drop()
+        issue = cast("dict[str, object]", bridge.property("issue"))
+        assert (issue["kind"], issue["title"]) == ("file-unsupported", words)
+        assert _property(bridge, "currentFileName") == "mill.txt"
+
+
+def test_a_line_of_the_extract_is_numbered_at_its_first_row(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+) -> None:
+    """The number stands beside the row the line starts with, however many rows it takes.
+
+    Mutation caught: the number in the middle of a wrapped paragraph.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "extract")
+    hold_document(bridge, "mill.txt", "One row.\n\n" + _MILL_TEXT)
+    _ = window.grabWindow()
+    texts = [i for i in _items(window) if i.inherits("QQuickText") and i.isVisible()]
+    numbers = [next(i for i in texts if _property(i, "text") == f"00{n}") for n in (1, 2, 3)]
+    rows = [_placed(number.parentItem()) for number in numbers]
+    middles = [
+        _placed(number).center().y() - row.top() for number, row in zip(numbers, rows, strict=True)
+    ]
+    _LOG.info("lines %s, the numbers' middles below their tops: %s", rows, middles)
+    assert rows[2].height() > 2 * rows[0].height()
+    assert middles[0] == pytest.approx(rows[0].height() / 2, abs=1)
+    assert middles == pytest.approx([middles[0]] * 3, abs=1)
+
+
+@pytest.mark.parametrize("query", ["", "o"])
+def test_the_extract_keeps_the_blanks_within_a_line(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], query: str
+) -> None:
+    """Leading and repeated blanks and tabs take their room, with a search on too.
+
+    Mutation caught: a line's blanks folded into one; a Windows line end drawn as a row.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "extract")
+    lines = ["one two", "  one two", "one     two", "one\ttwo", "", "one two\r"]
+    hold_document(bridge, "mill.txt", "\n".join([*lines, "The end."]))
+    _ = window.grabWindow()
+    texts = [i for i in _items(window) if i.inherits("QQuickText") and i.isVisible()]
+    numbers = [
+        next(i for i in texts if _property(i, "text") == f"00{n + 1}") for n in range(len(lines))
+    ]
+    _ = _evaluate(numbers[0], f"screen.query = {json.dumps(query)}")
+    _ = window.grabWindow()
+    shown: list[tuple[float, float]] = []
+    for number in numbers:
+        (line,) = [i for i in number.parentItem().childItems() if i != number]
+        shown.append((line.implicitWidth(), line.implicitHeight()))
+    _LOG.info("search %r: %s", query, shown)
+    widths, heights = [w for w, _ in shown], [h for _, h in shown]
+    blank = (widths[1] - widths[0]) / 2
+    assert blank > 1
+    assert widths[2] - widths[0] == pytest.approx(4 * blank, abs=1)
+    assert widths[3] > widths[0] + blank
+    assert widths[4:] == pytest.approx([0, widths[0]], abs=0.1)
+    assert heights == pytest.approx([heights[0]] * len(lines), abs=0.1)
 
 
 @pytest.mark.parametrize(("width", "height"), _WINDOW_SIZES)

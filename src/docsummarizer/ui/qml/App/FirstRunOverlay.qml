@@ -9,8 +9,8 @@ import App
 // before anything downloads, and the actions its download state allows:
 // download, resume, use a model file already on disk, or Not now, which hands
 // the app back. Download waits up to `recommendationWaitMs` for the hardware
-// check, so a quick click fetches the model the card names. The panel scrolls
-// when the window is too short for it.
+// check, so a quick click fetches the model the card names. The panel always
+// fits the window; what it holds scrolls in it when the window is too short.
 Item {
     id: screen
 
@@ -101,33 +101,58 @@ Item {
         }
     }
 
-    Flickable {
-        id: scroller
-        anchors.fill: parent
-        clip: true
-        contentWidth: width
-        contentHeight: panel.height + 48
-        boundsBehavior: Flickable.StopAtBounds
+    // Centered panel ----------------------------------------------------- //
+    Rectangle {
+        id: panel
+        objectName: "firstRunPanel"
+        anchors.centerIn: parent
+        width: Math.min(520, screen.width - 48)
+        height: Math.min(panelCol.implicitHeight + 56, screen.height - 12)
+        radius: 6
+        color: Theme.shellTop
+        border.width: 1
+        border.color: Theme.line2
 
-        // Centered panel ------------------------------------------------- //
-        Rectangle {
-            id: panel
-            objectName: "firstRunPanel"
-            x: (scroller.width - width) / 2
-            y: Math.max(24, (scroller.height - height) / 2)
-            width: Math.min(520, scroller.width - 48)
-            height: panelCol.implicitHeight + 56
-            radius: 6
-            color: Theme.shellTop
-            border.width: 1
-            border.color: Theme.line2
+        Flickable {
+            id: scroller
+            // The control the keyboard reached is scrolled into the panel.
+            readonly property Item focusedItem: screen.Window.activeFocusItem
+
+            function revealFocused() {
+                let above = scroller.focusedItem;
+                while (above !== null && above !== panelCol)
+                    above = above.parent;
+                if (above === null)
+                    return;
+                const margin = 12;
+                const top = scroller.focusedItem.mapToItem(scroller.contentItem, 0, 0).y - margin;
+                const bottom = top + scroller.focusedItem.height + 2 * margin;
+                if (top < scroller.contentY)
+                    scroller.contentY = Math.max(0, top);
+                else if (bottom > scroller.contentY + scroller.height)
+                    scroller.contentY = Math.min(scroller.contentHeight, bottom) - scroller.height;
+            }
+
+            onFocusedItemChanged: scroller.revealFocused()
+            onHeightChanged: scroller.revealFocused()
+            onContentHeightChanged: scroller.revealFocused()
+
+            anchors.fill: parent
+            anchors.margins: 1
+            clip: true
+            contentWidth: width
+            contentHeight: panelCol.implicitHeight + 54
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar {
+                policy: ScrollBar.AlwaysOn
+                visible: scroller.contentHeight > scroller.height
+            }
 
             ColumnLayout {
                 id: panelCol
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.margins: 28
+                x: 27
+                y: 27
+                width: scroller.width - 54
                 spacing: 14
 
                 Text {

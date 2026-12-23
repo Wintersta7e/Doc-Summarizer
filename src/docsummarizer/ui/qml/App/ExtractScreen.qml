@@ -16,16 +16,22 @@ Item {
     property int activeMatch: 0
 
     function lines() {
-        return screen.bridge.extractedText.split("\n");
+        return screen.bridge.extractedText.split(/\r?\n/);
     }
-    // How much text the document gave, its encoding where one was detected, and
-    // what read it.
+    // How much text the document gave, and its encoding where one was detected.
     function statsLine() {
         const stats = screen.bridge.docStats;
         if (stats.words === undefined)
             return "";
-        const encoding = stats.encoding === "" ? "" : stats.encoding.toUpperCase() + " · ";
-        return stats.words.toLocaleString(Qt.locale(), "f", 0) + " WORDS · " + stats.chars.toLocaleString(Qt.locale(), "f", 0) + " CHARS · " + encoding + stats.parser;
+        const encoding = stats.encoding === "" ? "" : " · " + stats.encoding.toUpperCase();
+        return stats.words.toLocaleString(Qt.locale(), "f", 0) + " WORDS · " + stats.chars.toLocaleString(Qt.locale(), "f", 0) + " CHARS" + encoding;
+    }
+
+    // As high as one row of the feed, wherever a line's number stands.
+    FontMetrics {
+        id: rowMetrics
+        font.family: Theme.body
+        font.pixelSize: 13
     }
 
     // [{line, count}] and total matches, recomputed when query/text changes.
@@ -215,7 +221,11 @@ Item {
                     spacing: 14
                     Text {
                         Layout.preferredWidth: 30
+                        Layout.preferredHeight: rowMetrics.height
+                        // Beside the first row of a line that wraps.
+                        Layout.alignment: Qt.AlignTop
                         horizontalAlignment: Text.AlignRight
+                        verticalAlignment: Text.AlignVCenter
                         text: String(line.index + 1).padStart(3, "0")
                         color: Theme.dim
                         font.family: Theme.mono
@@ -224,7 +234,8 @@ Item {
                     Text {
                         Layout.fillWidth: true
                         textFormat: Text.RichText
-                        text: screen.highlight(line.modelData)
+                        // Rich text folds blanks and tabs unless told not to.
+                        text: "<span style='white-space:pre-wrap'>" + screen.highlight(line.modelData) + "</span>"
                         color: Theme.text
                         font.family: Theme.body
                         font.pixelSize: 13

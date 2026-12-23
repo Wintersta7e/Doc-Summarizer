@@ -217,16 +217,21 @@ Item {
     // ====================================================================== //
     DropArea {
         id: dropArea
+        // Whether the file held over the screen has a format the app reads.
+        property bool readable: true
         anchors.top: strip.visible ? strip.bottom : parent.top
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         // Always a copy: after a move the file's owner would delete it.
         onEntered: drag => {
-            if (screen.localFiles(drag.urls).length > 0)
+            const files = screen.localFiles(drag.urls);
+            if (files.length > 0) {
+                dropArea.readable = screen.bridge.readsFormat(files[0]);
                 drag.accept(Qt.CopyAction);
-            else
+            } else {
                 drag.accepted = false;
+            }
         }
         onDropped: drop => {
             const files = screen.localFiles(drop.urls);
@@ -943,7 +948,7 @@ Item {
         }
     }
 
-    // While a file is held over the open document: what a drop replaces.
+    // While a file is held over the open document: what a drop replaces, if anything.
     Rectangle {
         anchors.fill: loaded
         anchors.margins: -8
@@ -966,7 +971,7 @@ Item {
                 objectName: "dropReplaces"
                 anchors.centerIn: parent
                 width: Math.min(implicitWidth, parent.width - 48)
-                text: "Drop to replace " + screen.bridge.currentFileName
+                text: dropArea.readable ? "Drop to replace " + screen.bridge.currentFileName : "This is not a file the app can read"
                 textFormat: Text.PlainText
                 elide: Text.ElideMiddle
                 color: Theme.ink
