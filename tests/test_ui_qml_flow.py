@@ -8,7 +8,6 @@ nothing here instantiates a QML file on its own.
 from __future__ import annotations
 
 import dataclasses
-import http.server
 import itertools
 import json
 import logging
@@ -146,28 +145,6 @@ def qapp() -> QGuiApplication:
     app = QGuiApplication.instance() or QGuiApplication([])
     assert isinstance(app, QGuiApplication)
     return app
-
-
-@pytest.fixture
-def loopback() -> Iterator[tuple[int, list[str]]]:
-    """A loopback HTTP server that records the path of every GET it receives."""
-    hits: list[str] = []
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            hits.append(self.path)
-            self.send_response(404)
-            self.end_headers()
-
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield server.server_address[1], hits
-    server.shutdown()
-    server.server_close()
 
 
 @pytest.fixture

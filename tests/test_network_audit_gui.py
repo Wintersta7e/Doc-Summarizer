@@ -4,28 +4,38 @@
 Each flow runs the production window around a bridge started as the app
 starts it, with every connect and name lookup refused and recorded, and the
 variables a download would read (endpoint, proxy, token) pointing at a host
-outside this machine. The CLI's flows are audited in their own file.
+outside this machine. Qt opens its sockets itself, where that refusal does not
+reach, so what a rendered summary fetches is counted by a local server. The
+CLI's flows are audited in their own file.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from PySide6.QtCore import QUrl
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtQml import QQmlComponent, qmlEngine
+from PySide6.QtQuick import QQuickItem
+from typing_extensions import override
 
+from docsummarizer.model_manager import SummaryPoint
+from docsummarizer.ui.app import LocalOnlyNetworkAccessManagerFactory
 from tests.acquisition_fakes import refuse_connections
-from tests.acquisition_support import ModelsRoot, make_bridge, model_entry
+from tests.acquisition_support import ModelsRoot, make_bridge, model_entry, shown_texts
 from tests.test_bridge_acquisition import _info, _settle
-from tests.test_first_run import _first_run, _main_window
+from tests.test_first_run import _first_run, _main_window, _spin
 from tests.test_load_entry import _Factory
+from tests.test_ui_bridge import _FakeSummarizer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from docsummarizer.model_manager import ModelConfig
+    from docsummarizer.model_manager import ModelConfig, StructuredSummary, SummaryProgress
     from docsummarizer.ui.bridge import ConsoleBridge
 
 _LOG = logging.getLogger(__name__)
@@ -134,3 +144,95 @@ def test_gui_no_click_flows_open_no_socket(
         assert _summarized(bridge)
     assert {name: len(found) for name, found in per_flow.items()} == dict.fromkeys(expected, 0)
     assert attempts == []
+
+
+# How long the engine's loader threads get to ask for an image once a screen is painted.
+_LOADERS_MS = 500
+
+
+class _Echo(_FakeSummarizer):
+    """A model that repeats the document in its lead and in its one point."""
+
+    @override
+    def summarize_structured(
+        self,
+        text: str,
+        summary_type: str,
+        /,
+        *,
+        should_cancel: Callable[[], bool] | None,
+        language: str,
+        seed: int = 0,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
+    ) -> StructuredSummary:
+        answer = super().summarize_structured(
+            text,
+            summary_type,
+            should_cancel=should_cancel,
+            language=language,
+            seed=seed,
+            on_progress=on_progress,
+        )
+        return dataclasses.replace(answer, lead=text, points=[SummaryPoint(text, None)])
+
+
+@pytest.mark.usefixtures("qapp")
+def test_rendered_summary_fetches_nothing(
+    models_root: ModelsRoot,
+    loopback: tuple[int, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A document's remote images, repeated by the model, are shown as text and never fetched.
+
+    No text renderer asks for them, so an ``Image`` with a remote source in the
+    same engine keeps the engine's guard under test.
+
+    Mutation caught: an engine without its local-only network access. The
+    ``Image`` then GETs its source from the loopback server.
+    """
+    port, hits = loopback
+    host = f"http://127.0.0.1:{port}"
+    _ = models_root.install_verified()
+    attempts = refuse_connections(monkeypatch)
+    doc = tmp_path / "d.txt"
+    _ = doc.write_text(
+        f'Before <img src="{host}/doc.png"> after.\nBefore ![x]({host}/md.png) after.\n',
+        encoding="utf-8",
+    )
+    shown: dict[str, tuple[int, int]] = {}
+
+    bridge = make_bridge(lambda _record, _plan, _n_ctx: _Echo(), synchronous=False)
+    with _main_window(bridge) as window:
+        engine = qmlEngine(window)
+        assert engine is not None
+        control = QQmlComponent(engine)
+        control.setData(
+            f'import QtQuick\nImage {{ source: "{host}/control.png" }}'.encode(), QUrl()
+        )
+        image = control.create()
+        assert isinstance(image, QQuickItem), control.errorString()
+        image.setParentItem(window.contentItem())
+        _settle(bridge, lambda: _idle(bridge) and _state(bridge) == "ready")
+        bridge.loadDocument(str(doc))
+        _settle(bridge, lambda: _idle(bridge) and _summarized(bridge))
+        for screen in ("summary", "extract"):
+            _ = window.setProperty("activeScreen", screen)
+            _ = window.grabWindow()
+            _spin(_LOADERS_MS)
+            texts = shown_texts(window)
+            html, markdown = (
+                sum(f"{host}/{name}" in text for text in texts) for name in ("doc.png", "md.png")
+            )
+            shown[screen] = (html, markdown)
+        guard = engine.networkAccessManagerFactory()
+        refused = guard.refused if isinstance(guard, LocalOnlyNetworkAccessManagerFactory) else None
+
+    _LOG.info(
+        "requests=%d connections=%d refused=%s shown=%s", len(hits), len(attempts), refused, shown
+    )
+    assert hits == [], f"rendering fetched {sorted(hits)}"
+    assert attempts == []
+    assert refused, "no request reached the guard: the test proves nothing"
+    # The lead and the point on Summary, the document's own line on Extract.
+    assert shown == {"summary": (2, 2), "extract": (1, 1)}

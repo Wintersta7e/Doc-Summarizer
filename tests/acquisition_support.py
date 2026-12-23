@@ -12,8 +12,10 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import http.server
 import logging
 import tempfile
+import threading
 import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -22,6 +24,7 @@ import pytest
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEventLoop, QThreadPool, QTimer, QUrl
 from PySide6.QtQuick import QQuickItem, QQuickView, QQuickWindow
+from typing_extensions import override
 
 from docsummarizer import acquisition, hardware
 from docsummarizer.model_files import resolve_models_dir
@@ -145,6 +148,28 @@ def models_root(monkeypatch: pytest.MonkeyPatch) -> ModelsRoot:
     root = ModelsRoot(resolve_models_dir(None), monkeypatch)
     root.use_catalog(default_twin())
     return root
+
+
+@pytest.fixture
+def loopback() -> Iterator[tuple[int, list[str]]]:
+    """A loopback HTTP server that records the path of every GET it receives."""
+    hits: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            hits.append(self.path)
+            self.send_response(404)
+            self.end_headers()
+
+        @override
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server.server_address[1], hits
+    server.shutdown()
+    server.server_close()
 
 
 # How long a held worker may take to end once a test let it go.
