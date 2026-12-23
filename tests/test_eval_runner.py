@@ -292,6 +292,34 @@ def test_gated_set_is_derived(tmp_path: Path) -> None:
     assert run.gated_hash(synthetic, run.derive_gated(synthetic).files) == after_extra
 
 
+def test_the_gated_walk_parses_a_file_again_only_when_it_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when every run parses the package anew: seconds each over a copy full of mutants."""
+    root = tmp_path / "model_manager.py"
+    _ = root.write_text("from . import first_seen\n", encoding="utf-8")
+    for name in ("first_seen.py", "seen_later.py"):
+        _ = (tmp_path / name).write_text(f"# {name}\n", encoding="utf-8")
+    parsed: list[str] = []
+    real_parse = ast.parse
+
+    def counted(source: str, filename: str) -> ast.Module:
+        parsed.append(filename)
+        return real_parse(source, filename)
+
+    # Undone before the asserts: pytest parses with it too, to print a failure.
+    with monkeypatch.context() as counting:
+        counting.setattr(ast, "parse", counted)
+        first, again = run.derive_gated(tmp_path), run.derive_gated(tmp_path)
+        _ = root.write_text("from . import seen_later\n", encoding="utf-8")
+        changed = run.derive_gated(tmp_path)
+
+    assert first == again
+    assert first.files == ("first_seen.py", "model_manager.py")
+    assert changed.files == ("model_manager.py", "seen_later.py")
+    assert parsed == ["model_manager.py", "first_seen.py", "model_manager.py", "seen_later.py"]
+
+
 class _Times(NamedTuple):
     user: float
     system: float

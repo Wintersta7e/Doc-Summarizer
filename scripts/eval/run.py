@@ -33,6 +33,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import cache
 from itertools import pairwise
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import (
@@ -585,16 +586,21 @@ def _import_targets(node: ast.AST, here: tuple[str, ...]) -> list[tuple[str, ...
     return [base, *((*base, alias.name) for alias in node.names)]
 
 
-def _imported_files(package_dir: Path, rel: str) -> set[str]:
-    tree = ast.parse((package_dir / rel).read_text(encoding="utf-8"), filename=rel)
+# Remembered by the text itself: a mutation run's copy of the package holds every
+# mutant of every function, megabytes that take seconds to parse, and the
+# runner's tests ask for the same unchanged files over and over.
+@cache
+def _targets_in(source: str, rel: str) -> frozenset[tuple[str, ...]]:
+    """Package-relative module paths the file ``rel``, holding ``source``, may import."""
     here = PurePosixPath(rel).parent.parts
-    found: set[str] = set()
-    for node in ast.walk(tree):
-        for parts in _import_targets(node, here):
-            target = _module_file(package_dir, parts)
-            if target is not None:
-                found.add(target)
-    return found
+    nodes = ast.walk(ast.parse(source, filename=rel))
+    return frozenset(parts for node in nodes for parts in _import_targets(node, here))
+
+
+def _imported_files(package_dir: Path, rel: str) -> set[str]:
+    targets = _targets_in((package_dir / rel).read_text(encoding="utf-8"), rel)
+    found = (_module_file(package_dir, parts) for parts in targets)
+    return {target for target in found if target is not None}
 
 
 def derive_gated(package_dir: Path) -> Gated:
