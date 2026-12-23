@@ -15,7 +15,7 @@ import math
 import socket
 import sys
 from fractions import Fraction
-from typing import TYPE_CHECKING, NoReturn, cast
+from typing import TYPE_CHECKING, NoReturn, Protocol, cast
 
 import pytest
 from typing_extensions import override
@@ -33,6 +33,7 @@ from tests.test_eval_runner import (
     _corpus,
     _EvalLLM,
     _fake_llama,
+    _GrammarStandIn,
     _machine,
     _one_case_argv,
     _shell,
@@ -40,8 +41,9 @@ from tests.test_eval_runner import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
+    from types import ModuleType
 
     from docsummarizer.hardware import ComputePlan
     from docsummarizer.model_manager import (
@@ -425,6 +427,7 @@ def test_judge_runs_one_judge_at_a_time_and_writes_verdicts(
     ]
     assert judged["prompt_hash"] == judge.judge_prompt_hash()
     assert judged["n_ctx"] == judge.JUDGE_N_CTX
+    assert judged["grammar"] == judge.JUDGE_GRAMMAR
     assert {"commit", "dirty", "gated_hash"} <= set(judged)
     claims = [line for line in lines if line["kind"] == "claim"]
     assert [(line["run"], line["claim"], line["evidence"]) for line in claims] == [
@@ -541,6 +544,75 @@ def test_judge_counts_an_answer_of_only_reasoning_as_unparsed(
     counts = [first[name] for name in ("supported", "judged", "unparsed", "unjudged")]
     assert counts == [2, 2, 1, 0]
     assert "claims 4, judged 3, unjudged 0, unparsed 1" in out
+
+
+# --------------------------------------------------------------------------- #
+# The judge's answer, held to its two words
+# --------------------------------------------------------------------------- #
+
+
+def test_only_the_judges_are_held_to_two_words(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every call of ``--judge`` and ``--calibrate`` carries the grammar; a summary's never does.
+
+    Catches one mode left free to misspell its verdict, and the hold outliving
+    the judges: the model under test would then answer SUPPORTED to a novel.
+    """
+    built = _judges(monkeypatch)
+    eval_dir, source = _stored_run(tmp_path)
+    models = _judge_files(tmp_path, eval_dir)
+    labels = _label_file(eval_dir, [_label("The ferry sails at six.", _S, "written")])
+    assert _judge(eval_dir, source, models) == 0
+    assert _calibrate(eval_dir, labels, models) == 0
+    held = [option.get("grammar") for fake in built for option in fake.options]
+    texts = [one.text if isinstance(one, _GrammarStandIn) else one for one in held]
+    # Two judges, four claims to judge and one row to calibrate on.
+    assert texts == [judge.JUDGE_GRAMMAR] * 2 * (4 + 1)
+    stored = eval_dir / "calibration" / "calibration.json"
+    record = cast("dict[str, object]", json.loads(stored.read_text(encoding="utf-8")))
+    assert record["grammar"] == judge.JUDGE_GRAMMAR
+
+    summaries = _judges(monkeypatch, lambda _messages, _kwargs: "The ferry sails at six.")
+    under_test = _corpus(tmp_path / "tier", ("zh-lit-m",))
+    _ = run.main(_one_case_argv(under_test, models[0]))
+    _LOG.info("%s", capsys.readouterr().out)
+    options = [option for fake in summaries for option in fake.options]
+    assert options
+    assert not any("grammar" in option for option in options)
+
+
+class _GrammarLibrary(Protocol):
+    """What the real ``llama_cpp`` parses a grammar with; a null pointer is a refusal."""
+
+    llama_sampler_init_grammar: Callable[[None, bytes, bytes], object]
+    llama_sampler_free: Callable[[object], None]
+
+
+class _RealGrammar(Protocol):
+    """The two texts the real grammar object hands to the parser."""
+
+    _grammar: str
+    _root: str
+
+
+def test_the_real_library_parses_the_judge_grammar() -> None:
+    """The library builds the object without reading it, so its own parser is asked too.
+
+    Catches a grammar the parser refuses, which a judge would only meet as a
+    crash at its first claim. No model is loaded.
+    """
+    module = cast("ModuleType", pytest.importorskip("llama_cpp"))
+    library = cast("_GrammarLibrary", cast("object", module))
+    grammar = cast("_RealGrammar", run._grammar(module, judge.JUDGE_GRAMMAR))
+    parsed: list[bool] = []
+    for text in (grammar._grammar, "root ::= missing"):
+        sampler = library.llama_sampler_init_grammar(None, text.encode(), grammar._root.encode())
+        parsed.append(bool(sampler))
+        if sampler:
+            library.llama_sampler_free(sampler)
+    assert grammar._grammar == judge.JUDGE_GRAMMAR
+    assert parsed == [True, False]
 
 
 # --------------------------------------------------------------------------- #
@@ -821,11 +893,18 @@ def test_calibration_refuses_self_labelled_rows(
 _JUDGE_A, _JUDGE_B = "a" * 64, "b" * 64
 
 
-def _judged_compare_file(path: Path, supported: int, judges: Sequence[str]) -> Path:
+_HELD: Mapping[str, object] = {"grammar": judge.JUDGE_GRAMMAR}
+_FREE: Mapping[str, object] = {}  # a record written before the answer was held
+
+
+def _judged_compare_file(
+    path: Path, supported: int, judges: Sequence[str], hold: Mapping[str, object] = _HELD
+) -> Path:
     """A compare file whose every case run has two judged claims per judge."""
     judged = {
         "judges": [{"sha256": sha, "family": "f"} for sha in judges],
         "prompt_hash": judge.judge_prompt_hash(),
+        **hold,
     }
     _ = _compare_file(path, fields={"judged": judged})
     with path.open("a", encoding="utf-8") as fh:
@@ -836,12 +915,18 @@ def _judged_compare_file(path: Path, supported: int, judges: Sequence[str]) -> P
     return path
 
 
-def _calibration(eval_dir: Path, languages: Mapping[str, bool], judges: Sequence[str]) -> None:
+def _calibration(
+    eval_dir: Path,
+    languages: Mapping[str, bool],
+    judges: Sequence[str],
+    hold: Mapping[str, object] = _HELD,
+) -> None:
     folder = eval_dir / "calibration"
     folder.mkdir(exist_ok=True)
     record = {
         "judges": [{"sha256": sha, "family": "f"} for sha in judges],
         "judge_prompt_hash": judge.judge_prompt_hash(),
+        **hold,
         "languages": {
             language: {"gating": gating, "primary": _JUDGE_A}
             for language, gating in languages.items()
@@ -887,3 +972,37 @@ def test_m9_gates_only_in_calibrated_languages(
     assert row(other, primary).endswith("report")
     assert refused_code == 2
     assert "M9 needs both arms judged; arm C is not" in refused
+
+
+@pytest.mark.parametrize(
+    ("calibrated", "arms", "gates"),
+    [
+        (_HELD, (_HELD, _HELD), True),
+        (_FREE, (_FREE, _FREE), True),
+        (_FREE, (_HELD, _HELD), False),
+        (_HELD, (_FREE, _FREE), False),
+        (_HELD, (_HELD, _FREE), False),
+    ],
+    ids=["held", "older", "older-calibration", "older-files", "one-older-file"],
+)
+def test_a_held_answer_and_a_free_one_never_gate_each_other(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    calibrated: Mapping[str, object],
+    arms: tuple[Mapping[str, object], Mapping[str, object]],
+    *,
+    gates: bool,
+) -> None:
+    """A judge held to two words is another instrument than the one that spelled for itself.
+
+    Catches recalls measured on one applied to the other, and older files that
+    no longer gate among themselves.
+    """
+    pair = (_JUDGE_A, _JUDGE_B)
+    b = _judged_compare_file(tmp_path / "b.jsonl", 2, pair, arms[0])
+    c = _judged_compare_file(tmp_path / "c.jsonl", 1, pair, arms[1])
+    _calibration(tmp_path, {"en": True}, pair, calibrated)
+    code, out = _compared(tmp_path, b, c, capsys)
+    assert code == int(gates)
+    assert ("M9 gates in: en" in out) == gates
+    assert ("M9 advisory" in out) != gates

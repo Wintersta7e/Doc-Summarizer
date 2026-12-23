@@ -31,6 +31,11 @@ JUDGE_USER = (
     "Answer SUPPORTED or UNSUPPORTED."
 )
 
+# The only answers a judge can give, as a llama.cpp grammar, so no verdict is lost to
+# its spelling. The newline is no answer: some templates leave the one that opens the
+# turn to the model, and refusing it would move the first word's odds.
+JUDGE_GRAMMAR = r'root ::= "\n"? ("SUPPORTED" | "UNSUPPORTED")'
+
 Verdict = Literal["SUPPORTED", "UNSUPPORTED"]
 EvidenceSource = Literal["citation", "windows", "whole"]
 

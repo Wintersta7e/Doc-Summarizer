@@ -3849,12 +3849,15 @@ def _judge_shas(listed: object) -> frozenset[str]:
     )
 
 
-def _judged_block(results: Results) -> tuple[frozenset[str], object] | None:
-    """A judged file's judge sha256s and prompt hash; ``None`` for a file never judged."""
+def _judged_block(results: Results) -> tuple[frozenset[str], object, object] | None:
+    """A judged file's judge sha256s, prompt hash and answer grammar; ``None`` if never judged.
+
+    The grammar is ``None`` in a file whose judges spelled their verdicts themselves.
+    """
     judged = _object_dict(results.header.get("judged"))
     if judged is None:
         return None
-    return _judge_shas(judged.get("judges")), judged.get("prompt_hash")
+    return _judge_shas(judged.get("judges")), judged.get("prompt_hash"), judged.get("grammar")
 
 
 def _read_calibration(eval_dir: Path) -> dict[str, object] | None:
@@ -3873,10 +3876,16 @@ def _read_calibration(eval_dir: Path) -> dict[str, object] | None:
     return record
 
 
-def _calibrated_by(record: Mapping[str, object], block: tuple[frozenset[str], object]) -> bool:
-    """Whether a file's judges and judge prompt are the ones the calibration measured."""
+def _calibrated_by(
+    record: Mapping[str, object], block: tuple[frozenset[str], object, object]
+) -> bool:
+    """Whether a file's judges, prompt and answer grammar are the ones the calibration measured."""
     judges = _judge_shas(record.get("judges"))
-    return bool(judges) and block == (judges, record.get("judge_prompt_hash"))
+    return bool(judges) and block == (
+        judges,
+        record.get("judge_prompt_hash"),
+        record.get("grammar"),
+    )
 
 
 def _calibrated_languages(record: Mapping[str, object]) -> dict[str, str]:
@@ -3897,7 +3906,7 @@ def _m9_gating(eval_dir: Path | None, base: Results, candidate: Results) -> dict
     """Each target language where M9 gates, mapped to its primary judge's sha256.
 
     M9 gates a language only when ``calibration.json`` marks it gating and the
-    calibration's judges and prompt hash equal both arms' ``judged`` blocks;
+    calibration's judges, prompt hash and grammar equal both arms' ``judged`` blocks;
     anywhere else M9 is printed and decides nothing.
     """
     blocks = [_judged_block(arm) for arm in (base, candidate)]
@@ -3912,7 +3921,7 @@ def _m9_gating(eval_dir: Path | None, base: Results, candidate: Results) -> dict
         print("M9 advisory: no calibration.json")
         return {}
     if not (_calibrated_by(record, blocks[0]) and _calibrated_by(record, blocks[1])):
-        print("M9 advisory: the arms' judges or judge prompt differ from calibration.json's")
+        print("M9 advisory: the arms' judges, prompt or grammar differ from calibration.json's")
         return {}
     gating = _calibrated_languages(record)
     print(f"M9 gates in: {_languages(gating)}")
@@ -4706,7 +4715,7 @@ class _VocabModel(Protocol):
 
 
 class _LlamaModule(Protocol):
-    """The members of ``llama_cpp`` the budget, render and schema checks read.
+    """The members of ``llama_cpp`` the judges and the budget, render and schema checks read.
 
     Importing the package binds its ``llama_chat_format`` and ``llama_grammar``
     submodules, so the checks read them from the selected module instead of
@@ -4714,6 +4723,7 @@ class _LlamaModule(Protocol):
     """
 
     Llama: Callable[..., object]
+    LlamaGrammar: _GrammarClass
     llama_chat_format: object
     llama_grammar: object
 
@@ -5793,6 +5803,20 @@ def _ask_judge(
     return judge.parse_verdict(answer) or _UNPARSED, answer
 
 
+class _GrammarClass(Protocol):
+    """``llama_cpp.LlamaGrammar``, which keeps a grammar's text for the sampler to parse."""
+
+    def from_string(self, grammar: str, *, verbose: bool = True) -> object:
+        """The grammar object a completion takes."""
+        ...
+
+
+def _grammar(module: ModuleType, text: str) -> object:
+    """A grammar's ``text`` as the loaded library takes it on a completion."""
+    llama_cpp = cast("_LlamaModule", cast("object", module))
+    return llama_cpp.LlamaGrammar.from_string(text, verbose=False)
+
+
 def _judge_build(args: EvalArgs, model: _Judge) -> ModelBuild:
     return ModelBuild(
         model.path, model.sha256, args.n_ctx, args.threads, args.n_gpu_layers, judge=True
@@ -5807,19 +5831,21 @@ def _judge_with(
     ``items`` are (key, evidence, claim) in asking order; the verdicts are keyed
     alike and come with the plan the judge ran on.
 
-    Calls go through the completion choke point as a prose step, greedy, inside
-    the GPU call guard an entry point would enter; the model is never reset
-    between claims, so claims sharing evidence reuse its cached prefix.
+    Calls go through the completion choke point as a prose step, greedy and held
+    to the two verdicts, inside the GPU call guard an entry point would enter;
+    the model is never reset between claims, so claims sharing evidence reuse
+    its cached prefix.
     """
     from docsummarizer import hardware, model_manager
     from eval import judge
 
     verdicts: dict[tuple[int, int], tuple[str, str | None]] = {}
-    greedy = {"temperature": 0.0}
+    # The choke point passes its prose sampling on as keywords, the grammar with it.
+    held = {"temperature": 0.0, "grammar": _grammar(_llama(args), judge.JUDGE_GRAMMAR)}
     with (
         _open_summarizer(_judge_build(args, model), n_ctx=judge.JUDGE_N_CTX) as s,
         hardware.gpu_call_guard(s.plan),
-        patch.dict(model_manager._PROSE_SAMPLING, greedy),
+        patch.dict(model_manager._PROSE_SAMPLING, held),
     ):
         req = model_manager._Request(model_manager.LANGUAGE_AUTO)
         for key, evidence, claim in items:
@@ -5834,8 +5860,9 @@ def _ask_judges(
 
     Judges asked onto the card are all planned before the first one loads, so
     one that does not fit is refused before any claim is judged. The record
-    names each judge's device and layers and the library set they ran on; the
-    header of a judged file names only the summary run's.
+    names each judge's device and layers, the grammar that held their answers
+    and the library set they ran on; the header of a judged file names only the
+    summary run's.
     """
     from eval import judge
 
@@ -5855,7 +5882,11 @@ def _ask_judges(
                 "layers_total": plan.layers_total,
             }
         )
-    return verdicts, {"judges": entries, "native": _native_header()}
+    return verdicts, {
+        "judges": entries,
+        "grammar": judge.JUDGE_GRAMMAR,
+        "native": _native_header(),
+    }
 
 
 def _judge_lines(
@@ -6215,8 +6246,8 @@ def calibrate_judges(args: EvalArgs) -> int:
     judge in turn through the same load as ``--judge``. Writes
     ``<eval-dir>/calibration/calibration.json`` (and a timestamped copy): per
     language whether M9 gates, its primary judge, recalls and kappa, with the
-    judges' sha256s and the judge prompt's hash, so a changed judge or prompt
-    voids it. 2 when nothing can be calibrated.
+    judges' sha256s, the judge prompt's hash and the answer grammar, so a changed
+    judge, prompt or grammar voids it. 2 when nothing can be calibrated.
     """
     from eval import judge, metrics
 

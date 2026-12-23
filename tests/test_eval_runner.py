@@ -89,6 +89,18 @@ def _fresh_native() -> Iterator[None]:
     run._NATIVE_RUN.selection = None
 
 
+class _GrammarStandIn:
+    """``llama_cpp.LlamaGrammar`` as the runner builds it: like the real one, it keeps the text."""
+
+    def __init__(self, text: str) -> None:
+        self.text: str = text
+
+    @classmethod
+    def from_string(cls, grammar: str, *, verbose: bool = True) -> _GrammarStandIn:
+        assert not verbose
+        return cls(grammar)
+
+
 def _fake_llama(
     monkeypatch: pytest.MonkeyPatch,
     chat_format: object = render_fakes,
@@ -104,6 +116,7 @@ def _fake_llama(
     monkeypatch.setattr(pkg, "__version__", "0.3.35", raising=False)
     monkeypatch.setattr(pkg, "llama_supports_gpu_offload", lambda: False, raising=False)
     monkeypatch.setattr(pkg, "llama_chat_format", chat_format, raising=False)
+    monkeypatch.setattr(pkg, "LlamaGrammar", _GrammarStandIn, raising=False)
     monkeypatch.setitem(sys.modules, "llama_cpp", pkg)
     return pkg
 

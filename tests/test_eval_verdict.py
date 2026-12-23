@@ -1634,9 +1634,10 @@ def test_verdict_command_says_whether_faithfulness_gated(
     [
         {"judges": [{"sha256": _JUDGE}], "prompt_hash": "reworded"},
         {"judges": [{"sha256": "another"}], "prompt_hash": "asked"},
+        {"judges": [{"sha256": _JUDGE}], "prompt_hash": "asked", "grammar": "held"},
         None,
     ],
-    ids=["prompt", "judge", "unjudged"],
+    ids=["prompt", "judge", "grammar", "unjudged"],
 )
 def test_verdict_command_refuses_files_that_gate_differently(
     wide: _Campaign,
