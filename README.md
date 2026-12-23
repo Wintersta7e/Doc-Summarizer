@@ -60,7 +60,7 @@ has more parts to summarize, so it takes longer.
 
 | | Minimum | Recommended |
 |---|---------|-------------|
-| OS | Windows 11 (10 not tested) · Linux | Latest |
+| OS | Windows 11 (10 not tested) · Linux with glibc ≥ 2.35 (Ubuntu 22.04, Debian 12 or newer) | Latest |
 | RAM | 8 GB (may be slow) | 16 GB+ |
 | Storage | 4 GB free | 8 GB free |
 | CPU | 4 cores, x86-64 with SSE4.2 (AVX2 for a source install) | 8+ performance cores |

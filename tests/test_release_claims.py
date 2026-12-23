@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, cast
 from packaging.markers import Marker
 
 import check_binary
+import release_gate
 import stage_native
 from docsummarizer.acquisition import DISK_HEADROOM_BYTES
 from docsummarizer.model_manager import CATALOG
@@ -299,6 +300,22 @@ def test_linux_clause_matches_manifest() -> None:
     hits = _hits(_read("README.md"), _LINUX_CPU_ONLY_CLAIMS)
     _LOG.info("linux_vulkan=%s claims: %s", ships_vulkan, hits)
     assert hits == ([] if ships_vulkan else list(_LINUX_CPU_ONLY_CLAIMS))
+
+
+_GLIBC_FLOOR = re.compile(r"2\.\d+")
+
+
+def test_readme_states_glibc_floor() -> None:
+    """README states one glibc floor, and the image the release is built on can keep it.
+
+    Removing the floor, writing it in a form the release gate cannot read, stating
+    a second one, or raising it above ``GLIBC_TARGET`` fails this test.
+    """
+    floor = release_gate.readme_glibc_floor(_read("README.md"))
+    _LOG.info("glibc floor: %s; build target: %s", floor, release_gate.GLIBC_TARGET)
+    assert floor is not None, "README states no glibc floor, or more than one"
+    assert _GLIBC_FLOOR.fullmatch(floor), f"not a glibc version: {floor}"
+    assert tuple(int(part) for part in floor.split(".")) <= release_gate.GLIBC_TARGET
 
 
 # What the one-file executable unpacks into the temporary folder at each start, measured
