@@ -1726,6 +1726,138 @@ def test_a_file_found_by_a_refresh_says_that_nothing_loads_it(
     assert (_state(bridge)[1], factory.builds) == ("ready", [_A])
 
 
+def _no_connection() -> Path:
+    reason = "tls"
+    raise AcquisitionError(reason)
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("way", ["retry", "refresh", "select", "check"])
+@pytest.mark.parametrize("checked", [False, True])
+def test_a_failed_download_is_over_once_its_model_loads(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, way: str, *, checked: bool
+) -> None:
+    """The file came another way: the card, the row and the notice all stop asking for it.
+
+    Mutation caught: a model that works, under the red words of the download it did not need.
+    """
+    entries = _three(models_root, unchecked="" if checked else _A)
+    path = models_root.file(entries[_A])
+    aside = path.rename(path.with_suffix(".aside"))
+    factory = FakeFactory()
+    bridge = make_bridge(factory)
+    _on_download(monkeypatch, _no_connection)
+    bridge.beginDownload(_A)
+    failed = _info(bridge)["errorKind"], bool(_column(bridge, "lastError")[_A])
+    _ = aside.rename(path)
+
+    if way in {"refresh", "select"}:
+        bridge.refreshModels()
+    if way == "select":
+        bridge.selectModel(_A)
+    elif way == "check":
+        bridge.checkModel()
+    else:
+        bridge.beginDownload(_A)
+
+    info = _info(bridge)
+    assert failed == ("tls", True)
+    assert (factory.builds, _state(bridge)[1]) == ([_A], "ready")
+    assert (info["modelId"], info["state"], info["error"]) == (_A, "verified", "")
+    assert _column(bridge, "lastError")[_A] == ""
+    assert _told(bridge) == []
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("in_use", [False, True])
+def test_a_failed_download_is_over_once_its_file_is_good(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, *, in_use: bool
+) -> None:
+    """A look at the folder finds the file: nothing on the screens says it did not come.
+
+    Mutation caught: the notice gone, the row still red; a card left at the old
+    words, or at another model than the one that is missing.
+    """
+    entries = _three(models_root)
+    path = models_root.file(entries[_B])
+    aside = path.rename(path.with_suffix(".aside"))
+    if not in_use:
+        models_root.file(entries[_A]).unlink()
+    bridge = make_bridge(FakeFactory())
+    _on_download(monkeypatch, _no_connection)
+    bridge.beginDownload(_B)
+    bridge.refreshModels()
+    kept = bool(_column(bridge, "lastError")[_B])
+    _ = aside.rename(path)
+
+    bridge.refreshModels()
+
+    info = _info(bridge)
+    assert kept
+    assert _column(bridge, "lastError")[_B] == ""
+    assert (info["modelId"], info["error"]) == (_A, "")
+    assert info["state"] == ("verified" if in_use else "missing")
+    assert "download-failed" not in [kind for kind, _ in _told(bridge)]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_check_that_could_not_finish_outlives_the_listing_after_it(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The record of an earlier check is no answer to the one the user just asked for.
+
+    Mutation caught: the failed check forgotten, since the file's old status is good.
+    """
+    _ = _three(models_root)
+    bridge = make_bridge(FakeFactory())
+
+    def held(*_args: object, **_kwargs: object) -> str:
+        raise PermissionError
+
+    monkeypatch.setattr(bridge_mod, "verify", held)
+    bridge.verifyModel()
+    bridge.refreshModels()
+
+    info = _info(bridge)
+    assert _column(bridge, "status")[_A] == "verified"
+    assert (info["state"], info["errorKind"]) == ("failed", "source")
+    assert _column(bridge, "lastError")[_A] == info["error"]
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("key", [_A, _B])
+def test_a_refused_import_is_not_the_fault_of_the_model_that_loads(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, key: str
+) -> None:
+    """The card spoke of the chosen file while no model was in use; now it is the model's own.
+
+    Mutation caught: the model at work shown as failed, for a file it never met.
+    """
+    _ = _three(models_root)
+    factory = FakeFactory()
+    factory.error = MemoryError()
+    bridge = make_bridge(factory)
+
+    def refused(*_args: object, **_kwargs: object) -> tuple[Path, ModelConfig | None]:
+        reason = "source"
+        raise AcquisitionError(reason)
+
+    monkeypatch.setattr(bridge_mod, "import_file", refused)
+    bridge.importModelFile(str(tmp_path / "chosen.gguf"))
+    before = _info(bridge)["state"], _info(bridge)["errorKind"]
+    factory.error = None
+
+    if key == _A:
+        bridge.beginDownload(key)
+    else:
+        bridge.selectModel(key)
+
+    info = _info(bridge)
+    assert before == ("failed", "source")
+    assert _state(bridge)[1] == "ready"
+    assert (info["modelId"], info["state"], info["error"]) == (key, "verified", "")
+
+
 @pytest.mark.usefixtures("qapp", "roomy_pool")
 def test_a_removal_the_close_drops_was_told_and_is_logged(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch

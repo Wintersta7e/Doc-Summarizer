@@ -442,12 +442,14 @@ class _JobFailure:
     """The last acquisition job failed: the map's model then, the error's kind and words.
 
     ``chosen_file`` marks a failed import: its words are about the file the user
-    chose, so no listed model's row shows them.
+    chose, so no listed model's row shows them. ``check`` marks a Verify that
+    could not finish: the file's status is from before it, so it answers nothing.
     """
 
     model_id: str
     error: tuple[str, str]
     chosen_file: bool = False
+    check: bool = False
 
 
 @dataclass(frozen=True)
@@ -1590,6 +1592,16 @@ class ConsoleBridge(QObject):
 
         self._drop_issues(settled)
 
+    def _end_settled_failure(self) -> bool:
+        """Forget why a job failed once the listing on show has its model's file, and good."""
+        failure = self._job_failure
+        if failure is None or failure.chosen_file or failure.check:
+            return False
+        if self._models.statuses.get(failure.model_id) not in LOADABLE_STATUSES:
+            return False
+        self._job_failure = None
+        return True
+
     def _post_issue(self, kind: str, detail: Mapping[str, object]) -> None:
         """Report a problem in the words and with the actions its kind has.
 
@@ -2339,11 +2351,15 @@ class ConsoleBridge(QObject):
             if models_dir != self._models_dir():
                 log_debug("Listing the models: dropped, the models folder changed")
                 return
+            settled = False
             if isinstance(listing, _Listing):
                 self._models.keep(number, listing)
                 self._end_settled_issues()
+                settled = self._end_settled_failure()
             then(listing)
             self._publish_models()
+            if settled:  # the download map may still show it
+                self._refresh_download_info()
 
         work = functools.partial(_list_folder, models_dir)
         self._run("Listing the models", work, done, on_failed=on_failed)
@@ -3160,6 +3176,10 @@ class ConsoleBridge(QObject):
         self._settle_ram(job, loaded=loaded is not None)
         if loaded is not None:
             _ = self._models.last_errors.pop(request.record.key, None)
+            failure = self._job_failure
+            # The map is this model's from here on, and no chosen file's.
+            if failure and (failure.chosen_file or failure.model_id == request.record.key):
+                self._job_failure = None
             self._keep_loaded(job, loaded)
             self._issue_event("failed-key-loaded", request.record.key)
             self._issue_event("model-ready")
@@ -3491,7 +3511,7 @@ class ConsoleBridge(QObject):
         elif isinstance(result, OSError) or result == "unchecked":
             # Unreadable, or changed while it was hashed: nothing was recorded.
             text = _error_text("source", "gate")
-            self._job_failure = _JobFailure(entry.id, ("source", text))
+            self._job_failure = _JobFailure(entry.id, ("source", text), check=True)
         self._publish_job_end(entry)
         self._relist()
 
