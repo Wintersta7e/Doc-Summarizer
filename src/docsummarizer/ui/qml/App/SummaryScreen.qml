@@ -97,6 +97,11 @@ Item {
         srcText.text = screen.renderSource();
     }
 
+    // Of what is dragged here, the files on this machine: not text, nor a web address.
+    function localFiles(urls: var): var {
+        return Array.from(urls, url => url.toString()).filter(url => url.startsWith("file:"));
+    }
+
     // The formats the app reads, as the drop zone names them.
     function formatNames() {
         return screen.bridge.supportedExtensions.map(ext => ext.slice(1).toUpperCase());
@@ -230,20 +235,27 @@ Item {
     }
 
     // ====================================================================== //
-    //  Empty / file-drop state
+    //  File drop, with a document open too, and the empty state
     // ====================================================================== //
     DropArea {
+        id: dropArea
         anchors.top: strip.visible ? strip.bottom : parent.top
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        enabled: !screen.bridge.hasDoc
-        onEntered: dropZone.dragging = true
-        onExited: dropZone.dragging = false
+        // Always a copy: after a move the file's owner would delete it.
+        onEntered: drag => {
+            if (screen.localFiles(drag.urls).length > 0)
+                drag.accept(Qt.CopyAction);
+            else
+                drag.accepted = false;
+        }
         onDropped: drop => {
-            dropZone.dragging = false;
-            if (drop.hasUrls)
-                screen.bridge.loadDocument(drop.urls[0].toString());
+            const files = screen.localFiles(drop.urls);
+            drop.accept(Qt.CopyAction);
+            screen.bridge.loadDocument(files[0]);
+            if (files.length > 1)
+                screen.bridge.toast("Only the first of " + files.length + " files is read here; use Batch for a whole folder");
         }
 
         Rectangle {
@@ -257,7 +269,7 @@ Item {
             color: dragging ? Theme.navOnBg : "transparent"
             border.width: 1
             border.color: dragging ? Theme.accent : Theme.line2
-            property bool dragging: false
+            readonly property bool dragging: dropArea.containsDrag
             readonly property bool extracting: screen.bridge.docState === "extracting"
 
             ColumnLayout {
@@ -350,6 +362,7 @@ Item {
     //  Loaded state
     // ====================================================================== //
     ColumnLayout {
+        id: loaded
         anchors.top: strip.visible ? strip.bottom : parent.top
         anchors.left: parent.left
         anchors.right: parent.right
@@ -362,9 +375,12 @@ Item {
         RowLayout {
             Layout.fillWidth: true
             spacing: 16
+            // The file's name gives way, so the buttons beside it stay in the window.
             ColumnLayout {
+                Layout.fillWidth: true
                 spacing: 5
                 RowLayout {
+                    Layout.fillWidth: true
                     spacing: 10
                     Rectangle {
                         radius: 2
@@ -383,8 +399,11 @@ Item {
                         }
                     }
                     Text {
+                        Layout.fillWidth: true
+                        Layout.maximumWidth: Math.ceil(implicitWidth)
                         text: screen.bridge.currentFileName.toUpperCase()
                         textFormat: Text.PlainText
+                        elide: Text.ElideMiddle
                         color: Theme.faint
                         font.family: Theme.mono
                         font.pixelSize: 9
@@ -404,8 +423,12 @@ Item {
                     }
                 }
                 Text {
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                    Layout.fillWidth: true
                     text: screen.bridge.currentFileName
                     textFormat: Text.PlainText
+                    elide: Text.ElideMiddle
                     color: Theme.ink
                     font.family: Theme.serif
                     font.pixelSize: 33
@@ -419,8 +442,10 @@ Item {
                     font.letterSpacing: 1
                 }
             }
-            Item {
-                Layout.fillWidth: true
+            ConsoleButton {
+                objectName: "selectFileLoaded"
+                text: "Select File"
+                onClicked: openDialog.open()
             }
             SegmentedControl {
                 options: screen.bridge.summaryTypes
@@ -931,6 +956,40 @@ Item {
                 primary: screen.summaryShown
                 enabled: screen.summaryShown
                 onClicked: saveDialog.open()
+            }
+        }
+    }
+
+    // While a file is held over the open document: what a drop replaces.
+    Rectangle {
+        anchors.fill: loaded
+        anchors.margins: -8
+        visible: dropArea.containsDrag && screen.bridge.hasDoc
+        radius: 3
+        color: Theme.overlay
+        border.width: 1
+        border.color: Theme.accent
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 32, dropLine.implicitWidth + 48)
+            height: 64
+            radius: 3
+            color: Theme.block
+            border.width: 1
+            border.color: Theme.line2
+            Text {
+                id: dropLine
+                objectName: "dropReplaces"
+                anchors.centerIn: parent
+                width: Math.min(implicitWidth, parent.width - 48)
+                text: "Drop to replace " + screen.bridge.currentFileName
+                textFormat: Text.PlainText
+                elide: Text.ElideMiddle
+                color: Theme.ink
+                font.family: Theme.serif
+                font.pixelSize: 25
+                font.weight: Font.DemiBold
             }
         }
     }

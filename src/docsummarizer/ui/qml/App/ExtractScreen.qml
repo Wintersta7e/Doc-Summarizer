@@ -99,12 +99,18 @@ Item {
         RowLayout {
             Layout.fillWidth: true
             spacing: 16
+            // The file's name gives way, so the controls beside it stay in the window.
             ColumnLayout {
+                Layout.fillWidth: true
                 spacing: 5
                 SectionLabel {
                     text: "RAW EXTRACTION"
                 }
                 Text {
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                    Layout.fillWidth: true
+                    elide: Text.ElideMiddle
                     text: screen.bridge.currentFileName !== "" ? screen.bridge.currentFileName : "No document loaded"
                     textFormat: Text.PlainText
                     color: Theme.ink
@@ -119,9 +125,6 @@ Item {
                     font.pixelSize: 9
                     font.letterSpacing: 1
                 }
-            }
-            Item {
-                Layout.fillWidth: true
             }
             // Search field with glyph + inline count.
             Rectangle {

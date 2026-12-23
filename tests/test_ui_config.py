@@ -6,7 +6,6 @@ from __future__ import annotations
 import contextlib
 import logging
 from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -20,16 +19,16 @@ from PySide6.QtCore import (
     Qt,
     QTimer,
     QtMsgType,
-    QUrl,
     qInstallMessageHandler,
 )
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtQml import QQmlApplicationEngine, QQmlEngine, QQmlExpression
+from PySide6.QtQml import QQmlEngine, QQmlExpression
 from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QTest
 
 from docsummarizer import hardware, native
 from docsummarizer.settings import Settings, load_settings, save_settings
+from docsummarizer.ui.app import create_engine
 from docsummarizer.ui.bridge import ConsoleBridge
 from tests.acquisition_support import install_verified
 from tests.test_ui_bridge import _FakeSummarizer
@@ -41,7 +40,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.usefixtures("models_root")
 
 _LOG = logging.getLogger(__name__)
-_QML_DIR = Path(__file__).resolve().parents[1] / "src" / "docsummarizer" / "ui" / "qml"
 _SECTIONS = ("configModel", "configLanguage", "configPerformance", "configAppearance")
 _MAX_TABS = 40
 _DRAG_STEPS = 5
@@ -100,13 +98,12 @@ def _config(
         synchronous=True,
         hardware_probe=lambda: report,
     )
-    engine = QQmlApplicationEngine()
+    app = QGuiApplication.instance()
+    assert isinstance(app, QGuiApplication)
+    engine, _ = create_engine(app, bridge=bridge)
     try:
         bridge.start_up()
         assert bridge.property("cpuCount") == report.cpu_logical
-        engine.addImportPath(str(_QML_DIR))
-        engine.setInitialProperties({"bridge": bridge})
-        engine.load(QUrl.fromLocalFile(str(_QML_DIR / "App" / "Main.qml")))
         window = engine.rootObjects()[0]
         assert isinstance(window, QQuickWindow)
         window.resize(1240, 1600)  # every card on screen, so the mouse reaches the slider

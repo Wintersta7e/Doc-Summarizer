@@ -7,15 +7,16 @@ import QtQuick.Shapes
 import App
 
 // Application shell: persistent top bar + LCARS rail + a screen Loader, with the
-// first-run panel on top. The 1240px design width is the minimum;
-// the window is resizable.
+// first-run panel on top. Every screen fits the minimum size, which a 1366x768
+// laptop at 125 % scaling still has room for. The loader shows the window, once
+// it has sized it to the screen; the size here is the design's.
 ApplicationWindow {
     id: win
-    visible: true
+    visible: false
     width: 1240
     height: 760
     minimumWidth: 1000
-    minimumHeight: 640
+    minimumHeight: 520
     title: "DocSummarizer — Abstract Console"
     color: Theme.pageBg
 

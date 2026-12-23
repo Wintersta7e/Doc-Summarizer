@@ -947,6 +947,9 @@ class ConsoleBridge(QObject):
     # Goes up with every load and unload: a result that started under another
     # number is about a document that is gone.
     _doc_token: int = 0
+    # The document that was open when a file was last refused beside it: the end of
+    # its reading says nothing about that file, whose problem stays.
+    _refused_beside: int | None = None
     # ``queued`` is itself the claim: one summary waits at most, and any other
     # state ends the wait.
     _summary_state: SummaryState = "idle"
@@ -3333,10 +3336,16 @@ class ConsoleBridge(QObject):
         """Extract the text of the document at ``file_path`` (a URL or a path).
 
         It takes the place of the one on show whatever else runs; a summary of
-        that one is stopped.
+        that one is stopped. What by its name is nothing the app reads, as most
+        folders are, is told without costing the open document its place.
         """
         path = _url_to_path(file_path)
         if not path:
+            return
+        is_open = self._doc_state in {"extracting", "ready"}
+        if is_open and Path(path).suffix.lower() not in SUPPORTED_EXTENSION_SET:
+            self._refused_beside = self._doc_token
+            self._post_issue("file-unsupported", {"file": Path(path).name})
             return
         self._replace_document(Path(path).name, "extracting")
 
@@ -3402,7 +3411,8 @@ class ConsoleBridge(QObject):
             return
         self._extracted_text = extraction.text
         self._doc_stats = stats
-        self._issue_event("extracted")
+        if token != self._refused_beside:
+            self._issue_event("extracted")
         self._set_doc_state("ready")
         self.summarize()  # every document gets one summary unasked
 

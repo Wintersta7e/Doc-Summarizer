@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import http.server
 import itertools
+import json
 import logging
 import re
 import threading
@@ -19,9 +20,14 @@ from typing import TYPE_CHECKING, cast
 import pytest
 import shiboken6
 from PySide6.QtCore import (
+    QCoreApplication,
     QEventLoop,
+    QMargins,
     QMessageLogContext,
+    QMimeData,
     QObject,
+    QPointF,
+    QRect,
     QRectF,
     Qt,
     QTimer,
@@ -30,14 +36,24 @@ from PySide6.QtCore import (
     Slot,
     qInstallMessageHandler,
 )
-from PySide6.QtGui import QFont, QFontMetricsF, QGuiApplication, QTextDocument
+from PySide6.QtGui import (
+    QDragEnterEvent,
+    QDragLeaveEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QFont,
+    QFontMetricsF,
+    QGuiApplication,
+    QScreen,
+    QTextDocument,
+)
 from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
 from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlEngine, QQmlExpression
 from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QTest
 from typing_extensions import override
 
-from docsummarizer import document_parser, hardware, model_manager, native
+from docsummarizer import document_parser, hardware, io_helpers, model_manager, native
 from docsummarizer.acquisition import (
     AcquisitionCancelledError,
     AcquisitionError,
@@ -53,7 +69,11 @@ from docsummarizer.model_manager import (
 )
 from docsummarizer.provenance import SourceSpan
 from docsummarizer.ui import bridge as bridge_mod
-from docsummarizer.ui.app import LocalOnlyNetworkAccessManagerFactory, create_engine
+from docsummarizer.ui.app import (
+    LocalOnlyNetworkAccessManagerFactory,
+    create_engine,
+    initial_window_size,
+)
 from docsummarizer.ui.bridge import ConsoleBridge
 from docsummarizer.ui.issues import ISSUE_ACTION_LABELS
 from tests.acquisition_support import fake_report, make_bridge, model_entry
@@ -65,8 +85,10 @@ from tests.models_support import (
     ReportingModel,
     hold_document,
     show_summary,
+    stop_asked,
     wait_until,
 )
+from tests.qml_fit import fit_report
 from tests.test_e2e_flow import _WRITERS
 from tests.test_ui_bridge import _FakeSummarizer
 from tests.test_ui_startup import _REPORT as _GPU_MACHINE
@@ -837,7 +859,7 @@ def _placed(item: QQuickItem) -> QRectF:
 
 
 # What a window can be: as small as it goes, and as it opens.
-_WINDOW_SIZES = ((1000, 640), (1240, 760))
+_WINDOW_SIZES = ((1000, 520), (1240, 760))
 # QML's ScrollBar.AlwaysOn.
 _ALWAYS_ON = 2
 
@@ -1650,7 +1672,7 @@ def _scroll_area(item: QQuickItem) -> QQuickItem | None:
     return None
 
 
-@pytest.mark.parametrize(("width", "height"), [(1000, 520), (1240, 760)])
+@pytest.mark.parametrize(("width", "height"), _WINDOW_SIZES)
 @pytest.mark.parametrize("kind", ["degraded", "detailed", "structured"])
 def test_long_summary_never_covers_footer(
     console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
@@ -1664,7 +1686,6 @@ def test_long_summary_never_covers_footer(
     Mutation caught: the lead outside the scroll area; sections that do not scroll.
     """
     _, bridge, window = console
-    assert window.setProperty("minimumHeight", height)
     window.resize(width, height)
     _ = window.setProperty("activeScreen", "summary")
     screen = _summary_screen(window)
@@ -2037,3 +2058,623 @@ def test_a_running_summary_is_told_once_and_without_old_figures(
     telling = [text for text in texts if re.search(r"summar|generat", text, re.IGNORECASE)]
     assert seen == [(True, 1), (False, 0), (True, 1)]
     assert telling == ["Starting the summary", "Regenerate", "Save Summary"]
+
+
+# As long as a file system lets a name be, or nearly.
+_LONG_NAME = "minutes-of-the-river-mill-" * 8 + "final.txt"
+
+
+def _fit_loaded(bridge: ConsoleBridge) -> None:
+    text = "\n".join([_MILL_TEXT] * 20)
+    words = document_parser.count_words(text)
+    bridge._doc_stats = {
+        "format": "TXT",
+        "pages": 1200,
+        "words": words,
+        "chars": len(text),
+        "encoding": "utf-8",
+        "parser": "plain text",
+    }
+    hold_document(bridge, _LONG_NAME, text)
+
+
+def _fit_waiting(bridge: ConsoleBridge) -> None:
+    _fit_loaded(bridge)
+    bridge.summarize()
+
+
+def _fit_shown(bridge: ConsoleBridge) -> None:
+    _fit_loaded(bridge)
+    bridge._set_summarizer(_FakeSummarizer())  # no strip above: the model is there
+    show_summary(bridge, _mill_summary("structured"))
+    bridge.dismissIssue()
+
+
+def _fit_told(bridge: ConsoleBridge) -> None:
+    _fit_shown(bridge)
+    actions = [bridge._action("summarize-again"), bridge._action("open-log-folder")]
+    bridge._raise_issue("summary-failed", "A title " * 20, "A detail " * 200, actions)
+
+
+def _fit_batch(bridge: ConsoleBridge) -> None:
+    row = {"status": "QUEUED", "tokens": 0, "reason": "", "step": ""}
+    bridge._batch_rows = [{"name": f"{number}-{_LONG_NAME}", **row} for number in range(40)]
+    bridge.batchRowsChanged.emit()
+
+
+# What each case has on show, and on which screen.
+_FIT_CASES: dict[str, tuple[str, Callable[[ConsoleBridge], None] | None]] = {
+    "summary, empty": ("summary", None),
+    "summary, a document that waits": ("summary", _fit_waiting),
+    "summary, one on show": ("summary", _fit_shown),
+    "summary, one on show and a problem": ("summary", _fit_told),
+    "extract": ("extract", _fit_loaded),
+    "extract and a problem": ("extract", _fit_told),
+    "batch": ("batch", _fit_batch),
+    "config": ("config", None),
+}
+
+
+@pytest.mark.usefixtures("models_root")
+def test_every_screen_fits_minimum_size(qapp: QGuiApplication) -> None:
+    """At the smallest window every control of every screen is in it, or can be scrolled to.
+
+    The first run counts as a screen. Mutation caught: a minimum height the
+    footer needs but a small laptop does not have.
+    """
+    reports: dict[str, tuple[int, tuple[str, ...]]] = {}
+    smallest: set[tuple[int, int]] = set()
+    for name, (screen, prepare) in {**_FIT_CASES, "first run": ("summary", None)}.items():
+        bridge = make_bridge(GatedFactory()) if name == "first run" else ConsoleBridge()
+        engine, _ = create_engine(qapp, bridge=bridge)
+        try:
+            window = engine.rootObjects()[0]
+            assert isinstance(window, QQuickWindow)
+            smallest.add((window.minimumWidth(), window.minimumHeight()))
+            window.resize(1000, 520)
+            _ = window.setProperty("activeScreen", screen)
+            if prepare is not None:
+                prepare(bridge)
+            wait_until(lambda w=window: w.contentItem().height() == 520, f"{name} laid out")
+            _ = window.grabWindow()
+            (panel,) = [i for i in _items(window) if i.objectName() == "firstRunOverlay"]
+            assert panel.isVisible() is (name == "first run"), name
+            report = fit_report(window)
+            reports[name] = (report.controls, report.offenders)
+        finally:
+            shiboken6.delete(engine)
+    _LOG.info("controls and those out of reach: %s", reports)
+    assert smallest == {(1000, 520)}
+    assert all(controls for controls, _ in reports.values())
+    assert {name: out for name, (_, out) in reports.items() if out} == {}
+
+
+def test_initial_window_size() -> None:
+    """The window opens at its design size, or at what the screen has, never under its minimum."""
+    sizes = {room: initial_window_size(*room) for room in ((1093, 535), (2560, 1400), (800, 400))}
+    assert sizes == {(1093, 535): (1093, 535), (2560, 1400): (1240, 760), (800, 400): (1000, 520)}
+
+
+@pytest.mark.parametrize("told", [True, False], ids=["frame known", "frame not known yet"])
+def test_the_window_opens_inside_the_screen(
+    qapp: QGuiApplication, monkeypatch: pytest.MonkeyPatch, *, told: bool
+) -> None:
+    """On a 1366x768 laptop at 125 % the whole window, frame included, is above the task bar.
+
+    Some systems tell the frame's size only once the window is on show; a title
+    bar is allowed for there. Mutation caught: the frame left out of the sum, a
+    window that opens as tall as its design, one that is never shown.
+    """
+    frame = QMargins(1, 31, 1, 1) if told else QMargins()
+    room = _small_room()
+
+    def margins(_window: QQuickWindow) -> QMargins:
+        return frame
+
+    monkeypatch.setattr(QScreen, "availableGeometry", _small_room)
+    monkeypatch.setattr(QQuickWindow, "frameMargins", margins)
+    engine, _ = create_engine(qapp)
+    try:
+        window = engine.rootObjects()[0]
+        assert isinstance(window, QQuickWindow)
+        inside, shown = window.geometry(), window.isVisible()
+    finally:
+        shiboken6.delete(engine)
+    outside = inside.marginsAdded(QMargins(1, 31, 1, 1))
+    _LOG.info("room %s, window %s, with its frame %s", room, inside, outside)
+    assert shown
+    assert inside.width() >= 1000
+    assert inside.height() >= 520
+    assert room.contains(outside if told else inside.marginsAdded(QMargins(0, 31, 0, 0)))
+    if told:
+        assert (inside.width(), inside.height()) == initial_window_size(1091, 534)
+
+
+def test_a_window_that_was_never_shown_knows_its_frame(
+    qapp: QGuiApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The size fits the frame the system really draws, not the one assumed without it.
+
+    Mutation caught: the frame read before the window exists, when it is always nothing.
+    """
+    monkeypatch.setattr(QScreen, "availableGeometry", _small_room)
+    engine, _ = create_engine(qapp)
+    try:
+        window = engine.rootObjects()[0]
+        assert isinstance(window, QQuickWindow)
+        frame, height = window.frameMargins(), window.height()
+    finally:
+        shiboken6.delete(engine)
+    _LOG.info("frame %s, height %d of %d", frame, height, _small_room().height())
+    assert not frame.isNull()
+    assert height == _small_room().height() - frame.top() - frame.bottom()
+
+
+def _small_room(_screen: QScreen | None = None) -> QRect:
+    """What a 1366x768 laptop at 125 % leaves above its task bar."""
+    return QRect(40, 0, 1093, 566)
+
+
+class _Drag:
+    """What the desktop drags over the middle of ``window``; with ``shift`` it means to move it."""
+
+    def __init__(
+        self, window: QQuickWindow, *files: Path | str, text: str = "", shift: bool = False
+    ) -> None:
+        self._window: QQuickWindow = window
+        self._mime: QMimeData = QMimeData()
+        if files:
+            self._mime.setUrls(
+                [QUrl.fromLocalFile(str(f)) if isinstance(f, Path) else QUrl(f) for f in files]
+            )
+        if text:
+            self._mime.setText(text)
+        self._at: QPointF = QPointF(window.width() / 2, window.height() / 2)
+        self._keys: Qt.KeyboardModifier = (
+            Qt.KeyboardModifier.ShiftModifier if shift else Qt.KeyboardModifier.NoModifier
+        )
+
+    def _send(self, kind: type[QDropEvent]) -> QDropEvent:
+        event = kind(
+            self._at,
+            Qt.DropAction.CopyAction | Qt.DropAction.MoveAction,
+            self._mime,
+            Qt.MouseButton.LeftButton,
+            self._keys,
+        )
+        _ = QCoreApplication.sendEvent(self._window, event)
+        return event
+
+    def enter(self) -> bool:
+        """Come over the window; whether it would take a drop there."""
+        return [self._send(kind).isAccepted() for kind in (QDragEnterEvent, QDragMoveEvent)][-1]
+
+    def leave(self) -> None:
+        """Go away again."""
+        _ = QCoreApplication.sendEvent(self._window, QDragLeaveEvent())
+
+    def drop(self) -> Qt.DropAction | None:
+        """Let go; what the window says it did with it, or None when it took nothing."""
+        event = self._send(QDropEvent)
+        return event.dropAction() if event.isAccepted() else None
+
+
+def _both_screens(window: QQuickWindow) -> str:
+    """Every text on show on the Summary and the Extract screen, in lower case."""
+    texts: list[str] = []
+    for screen in ("extract", "summary"):
+        _ = window.setProperty("activeScreen", screen)
+        _ = window.grabWindow()
+        texts += _shown_texts(window.contentItem())
+    return "\n".join(texts).lower()
+
+
+def _hold_files(
+    monkeypatch: pytest.MonkeyPatch, read_on: threading.Event, write_on: threading.Event
+) -> None:
+    """Have every document but the old one read after ``read_on``, every save after ``write_on``."""
+    extract, export = document_parser.extract, io_helpers.export_summary
+
+    def held(path: str) -> document_parser.Extraction:
+        assert "old" in path or read_on.wait(WAIT_S)
+        return extract(path)
+
+    def exported(*args: object, **kwargs: object) -> object:
+        assert write_on.wait(WAIT_S)
+        return cast("Callable[..., object]", export)(*args, **kwargs)
+
+    monkeypatch.setattr(document_parser, "extract", held)
+    monkeypatch.setattr(bridge_mod, "export_summary", exported)
+
+
+def _open_and_trace(window: QQuickWindow, bridge: ConsoleBridge, document: Path) -> str:
+    """Summarize ``document``, trace a point and scroll its text; what both screens said."""
+    bridge.loadDocument(str(document))
+    wait_until(lambda: _property(bridge, "summaryState") == "done", "summarized")
+    said = _both_screens(window)
+    screen = _summary_screen(window)
+    _ = _evaluate(screen, "trace('POINT 1', points[0])")
+    _ = _evaluate(screen.childItems()[0], "srcFlick.contentY = 40")
+    return said
+
+
+def _called_off_once(window: QQuickWindow, bridge: ConsoleBridge) -> str:
+    """What both screens say once a summary that waits is stopped; it is then asked for again."""
+    waits = _property(bridge, "summaryState") == "queued"
+    if waits:
+        bridge.cancelSummarize()
+    said = _both_screens(window)
+    if waits:
+        bridge.summarize()
+    return said
+
+
+def _begin(
+    during: str, bridge: ConsoleBridge, factory: GatedFactory, saved: Path, let_go: threading.Event
+) -> None:
+    """Have ``bridge``, whose document is summarized, busy with ``during`` until ``let_go``."""
+    if during == "a summary":
+        model = factory.models[0]
+        model.started.clear()
+        model.let_go = let_go
+        bridge.regenerate()
+        assert model.started.wait(WAIT_S)
+    elif during == "a save":
+        bridge.saveSummary(saved.as_uri())
+    elif during == "a load":
+        factory.gates[factory.builds[0]] = let_go
+        bridge.setGpuMode("off")  # the model is built anew for the processor
+        wait_until(lambda: _property(bridge, "modelState") == "loading", "loading")
+
+
+@pytest.mark.usefixtures("roomy_pool")
+@pytest.mark.parametrize("during", ["nothing", "a summary", "a save", "a load"])
+def test_drop_on_loaded_document_replaces_it(
+    qapp: QGuiApplication,
+    models_root: ModelsRoot,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    during: str,
+) -> None:
+    """A file dropped on the document takes its place, whatever runs, and is summarized unasked.
+
+    From the drop on nothing of the old document is on show. A save goes on with
+    the summary it began with. Mutation caught: a drop taken only while no
+    document is open; the old summary, trace or place in the text left behind.
+    """
+    traces = ("miller", "old-mill")
+    let_go, read_on, saves = threading.Event(), threading.Event(), during == "a save"
+    _hold_files(monkeypatch, read_on, let_go)
+    _ = models_root.install_verified()
+    old, new, saved = (tmp_path / name for name in ("old-mill.txt", "new #1 100%.txt", "kept.txt"))
+    _ = old.write_text("The miller of the past.\n" * 200, encoding="utf-8")
+    _ = new.write_text("The baker of today.\n" * 200, encoding="utf-8")
+    factory = GatedFactory()
+    bridge = make_bridge(factory, synchronous=False, report=_GPU_MACHINE)
+    engine, _ = create_engine(qapp, bridge=bridge)
+    toasts: list[str] = []
+    _ = bridge.toast.connect(toasts.append)
+    try:
+        window = engine.rootObjects()[0]
+        assert isinstance(window, QQuickWindow)
+        screen = _summary_screen(window)
+        inner = screen.childItems()[0]
+        before = _open_and_trace(window, bridge, old)
+        _begin(during, bridge, factory, saved, let_go)
+
+        drag = _Drag(window, new, shift=True)
+        taken = (drag.enter(), drag.drop())
+        stopped = stop_asked(bridge)
+        reading = _both_screens(window)
+        read_on.set()
+        wait_until(lambda: _property(bridge, "docState") == "ready", "the new one read")
+        waiting = _called_off_once(window, bridge)
+        place = (_property(screen, "activePoint"), _evaluate(inner, "srcFlick.contentY"))
+        let_go.set()
+        wait_until(lambda: _property(bridge, "summaryState") == "done", "the new one summarized")
+        wait_until(lambda: not bridge._active_workers, "everything ended")
+        after = _both_screens(window)
+    finally:
+        let_go.set()
+        read_on.set()
+        shiboken6.delete(engine)
+
+    _LOG.info("during %s: taken=%s, stopped=%s, toasts=%s", during, taken, stopped, toasts)
+    assert all(trace in before for trace in (*traces, "the lead"))
+    assert taken == (True, Qt.DropAction.CopyAction)  # a move would delete the user's file
+    assert stopped is (during == "a summary")
+    assert [t for t in (*traces, "the lead") if t in reading] == []
+    assert f"extracting text from {new.name}" in reading
+    assert [t for t in traces if t in waiting + after] == []
+    assert "the lead" not in waiting or during in {"nothing", "a save"}
+    assert place == ("", 0)
+    assert all(trace in after for trace in ("baker", "the lead"))
+    assert [text for model in factory.models for text in model.texts][-1].startswith("The baker")
+    assert (toasts, saved.exists()) == (["Saved: kept.txt"] * saves, saves)
+
+
+def test_a_drop_of_several_takes_the_first_and_says_so(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], tmp_path: Path
+) -> None:
+    """Of several files the first is read, one line names Batch for the rest; one file needs none.
+
+    Mutation caught: the last file read, or no word about the others.
+    """
+    _, bridge, window = console
+    toasts: list[str] = []
+    _ = bridge.toast.connect(toasts.append)
+    files = [tmp_path / name for name in ("first.txt", "second.pdf", "third.docx")]
+    for file in files:
+        _ = file.write_text(file.stem, encoding="utf-8")
+    read: list[str] = []
+    for count, loaded in itertools.product((1, 3), (False, True)):
+        bridge.unloadDocument()
+        if loaded:
+            hold_document(bridge, "mill.txt", _MILL_TEXT)
+        drag = _Drag(window, "https://example.com/page", *files[:count])
+        assert drag.enter()
+        assert drag.drop() is not None
+        wait_until(lambda: _property(bridge, "docState") == "ready", "read")
+        read.append(_property(bridge, "extractedText"))
+    _LOG.info("read %s, told %s", read, toasts)
+    assert read == ["first"] * 4
+    assert toasts == ["Only the first of 3 files is read here; use Batch for a whole folder"] * 2
+
+
+@pytest.mark.parametrize("loaded", [True, False])
+def test_what_is_no_file_cannot_be_dropped(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], *, loaded: bool
+) -> None:
+    """Text and a web address are refused while they are dragged, and change nothing if let go.
+
+    Mutation caught: a web address opened as a file, which throws the document away.
+    """
+    _, bridge, window = console
+    if loaded:
+        hold_document(bridge, "mill.txt", _MILL_TEXT)
+    before = _both_screens(window)
+    toasts: list[str] = []
+    _ = bridge.toast.connect(toasts.append)
+    for drag in (_Drag(window, text="some words"), _Drag(window, "https://example.com/a.txt")):
+        assert not drag.enter()
+        assert _both_screens(window) == before
+        assert drag.drop() is None
+    assert _both_screens(window) == before
+    assert (toasts, bridge.property("issue"), bridge.property("hasDoc")) == ([], {}, loaded)
+
+
+@pytest.mark.parametrize("what", ["a folder", "an unsupported file"])
+def test_a_drop_that_gives_no_text_says_so(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], tmp_path: Path, what: str
+) -> None:
+    """A folder or a file of another kind is told like one that was selected, by its own name.
+
+    No document is open, so nothing keeps its place. Mutation caught: the
+    refusal that spares an open document applied without one.
+    """
+    _, bridge, window = console
+    hold_document(bridge, "mill.txt", _MILL_TEXT)
+    bridge.unloadDocument()
+    dropped = tmp_path / ("reports" if what == "a folder" else "photo.png")
+    if what == "a folder":
+        dropped.mkdir()
+    else:
+        _ = dropped.write_bytes(b"no text")
+    drag = _Drag(window, dropped)
+    assert drag.enter()
+    _ = drag.drop()
+    wait_until(lambda: _property(bridge, "docState") == "failed", "looked at")
+    issue = cast("dict[str, object]", bridge.property("issue"))
+    seen = _both_screens(window)
+    _LOG.info("%s: %s", what, issue)
+    assert issue["kind"] == "file-unsupported"
+    assert dropped.name in seen
+    assert [trace for trace in ("mill", "miller") if trace in seen] == []
+
+
+@dataclasses.dataclass
+class _Held:
+    """A running app whose reads, saves and model wait for the test's word."""
+
+    window: QQuickWindow
+    bridge: ConsoleBridge
+    factory: GatedFactory
+    read_on: threading.Event = dataclasses.field(default_factory=threading.Event)
+    let_go: threading.Event = dataclasses.field(default_factory=threading.Event)
+
+    def let_all_go(self) -> None:
+        """Hold nothing any more."""
+        self.read_on.set()
+        self.let_go.set()
+
+    def ended(self) -> None:
+        """Wait for the document's summary, and for everything else that runs."""
+        wait_until(lambda: _property(self.bridge, "summaryState") == "done", "summarized")
+        wait_until(lambda: not self.bridge._active_workers, "everything ended")
+
+    def kept(self) -> tuple[list[str], bool]:
+        """What the bridge says of the document and its summary, and whether that was stopped."""
+        facts = ("currentFileName", "docState", "extractedText", "summaryState", "summary")
+        return [_property(self.bridge, fact) for fact in facts], stop_asked(self.bridge)
+
+    def problem(self) -> object:
+        """The kind of the problem on show, if there is one."""
+        return cast("dict[str, object]", self.bridge.property("issue")).get("kind")
+
+    def offer(self, how: str, path: Path) -> None:
+        """Give the Summary screen ``path``: dropped on it, or chosen in its file dialog."""
+        if how == "a drop":
+            drag = _Drag(self.window, path)
+            assert (drag.enter(), drag.drop()) == (True, Qt.DropAction.CopyAction)
+            return
+        inner = _summary_screen(self.window).childItems()[0]
+        _ = _evaluate(inner, f"openDialog.selectedFile = {json.dumps(path.as_uri())}")
+        _ = _evaluate(inner, "openDialog.accepted()")
+
+
+@pytest.fixture
+def held(
+    qapp: QGuiApplication, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[_Held]:
+    """An app with a verified model, on show, until the test ends."""
+    _ = models_root.install_verified()
+    factory = GatedFactory()
+    bridge = make_bridge(factory, synchronous=False, report=_GPU_MACHINE)
+    engine, _ = create_engine(qapp, bridge=bridge)
+    window = engine.rootObjects()[0]
+    assert isinstance(window, QQuickWindow)
+    app = _Held(window, bridge, factory)
+    _hold_files(monkeypatch, app.read_on, app.let_go)
+    yield app
+    app.let_all_go()
+    shiboken6.delete(engine)
+
+
+@pytest.mark.usefixtures("roomy_pool")
+@pytest.mark.parametrize("how", ["a drop", "Select File"])
+@pytest.mark.parametrize("what", ["a folder", "an unsupported file"])
+@pytest.mark.parametrize("during", ["nothing", "a summary", "the reading"])
+def test_a_file_the_app_cannot_read_costs_no_open_document(
+    held: _Held, tmp_path: Path, during: str, what: str, how: str
+) -> None:
+    """A folder or a file of another kind is told, and the document and what runs for it stay.
+
+    The problem outlives the end of a reading that began before it; a file the
+    app reads still replaces the document and ends it. Mutation caught: the
+    name not looked at first; the running summary stopped for nothing.
+    """
+    reads = during == "the reading"
+    # Only a name with "old" in it is read at once.
+    old, new = tmp_path / ("mill.txt" if reads else "old-mill.txt"), tmp_path / "new.TXT"
+    _ = old.write_text("The miller of the past.\n" * 200, encoding="utf-8")
+    _ = new.write_text("The baker of today.\n" * 200, encoding="utf-8")
+    refused = tmp_path / ("reports" if what == "a folder" else "photo.png")
+    if what == "a folder":
+        refused.mkdir()
+    else:
+        _ = refused.write_bytes(b"no text")
+    if reads:
+        held.bridge.loadDocument(str(old))
+    else:
+        _ = _open_and_trace(held.window, held.bridge, old)
+        _begin(during, held.bridge, held.factory, tmp_path / "kept.txt", held.let_go)
+    before, calls = held.kept(), sum(len(model.texts) for model in held.factory.models)
+
+    held.offer(how, refused)
+    assert held.kept() == before
+    told, seen = [held.problem()], _both_screens(held.window)
+    held.let_all_go()
+    held.ended()
+    told.append(held.problem())
+    ended = _both_screens(held.window)
+    asked = sum(len(model.texts) for model in held.factory.models) - calls
+    held.offer(how, new)
+    held.ended()
+    told.append(held.problem())
+
+    _LOG.info("during %s, %s by %s: %s, told %s", during, what, how, before[0][:2], told)
+    assert before[0][:2] == [old.name, "extracting" if reads else "ready"]
+    assert told == ["file-unsupported", "file-unsupported", None]
+    assert all(name in seen for name in (old.name, refused.name))
+    assert "miller" in ended
+    assert asked == reads
+    assert _property(held.bridge, "extractedText").startswith("The baker")
+
+
+def test_a_drag_over_a_document_shows_where_the_file_goes(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], tmp_path: Path
+) -> None:
+    """While a file is over the document the screen says what a drop replaces, and only then.
+
+    Mutation caught: a mark that stays after the drag left, or shows without a document.
+    """
+    _, bridge, window = console
+    screen = _summary_screen(window)
+    mark = _text_item(screen, "dropReplaces")
+    drag = _Drag(window, tmp_path / "next.txt")
+    seen: list[tuple[str, bool, object]] = []
+    for name in ("", "<b>mill.txt"):
+        if name:
+            hold_document(bridge, name, _MILL_TEXT)
+        for step in (drag.enter, drag.leave):
+            _ = step()
+            zone = _evaluate(screen.childItems()[0], "dropZone.visible && dropZone.dragging")
+            seen.append((_said(screen, "dropReplaces"), mark.isVisible(), zone))
+    _ = drag.enter()
+    _ = window.grabWindow()
+    inside, form = _inside(mark, window), _text_format(mark)
+    _ = drag.drop()
+    seen.append((_said(screen, "dropReplaces"), mark.isVisible(), False))
+    _LOG.info("while dragged, after it left: %s", seen)
+    assert seen == [
+        ("", False, True),
+        ("", False, False),
+        ("Drop to replace <b>mill.txt", True, False),
+        ("", False, False),
+        ("", False, False),
+    ]
+    assert (inside, form) == (True, _PLAIN)
+
+
+@pytest.mark.parametrize(("width", "height"), _WINDOW_SIZES)
+@pytest.mark.parametrize("screen", ["summary", "extract"])
+def test_a_long_file_name_pushes_nothing_out(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+    screen: str,
+    width: int,
+    height: int,
+) -> None:
+    """A long name gives way in the middle, whole for a screen reader; a short one is whole.
+
+    Mutation caught: the name drawn in full, which pushes the header's buttons
+    out of the window.
+    """
+    _, bridge, window = console
+    window.resize(width, height)
+    _ = window.setProperty("activeScreen", screen)
+    found: dict[str, tuple[list[object], list[object]]] = {}
+    for name in ("notes.txt", _LONG_NAME):
+        _fit_loaded(bridge)
+        hold_document(bridge, name, _MILL_TEXT)
+        wait_until(lambda: window.contentItem().width() == width, "laid out")
+        _ = window.grabWindow()
+        named = [
+            item
+            for item in _items(window)
+            if item.inherits("QQuickText")
+            and item.isVisible()
+            and _property(item, "text").lower() == name
+        ]
+        assert len(named) == (2 if screen == "summary" else 1)
+        assert all(_evaluate(item, "elide") == Qt.TextElideMode.ElideMiddle.value for item in named)
+        assert name in [_evaluate(item, "Accessible.name") for item in named]
+        texts = [i for i in _items(window) if i.inherits("QQuickText") and i.isVisible()]
+        out = [_property(i, "text") for i in texts if not _inside(i, window)]
+        # The lines of a list or a pane are cut off by it, not by the window.
+        out = [text for text in out if "miller" not in text]
+        found[name] = ([item.property("truncated") for item in named], [*out])
+        assert fit_report(window).offenders == (), name
+    _LOG.info("%s at %d: cut short, and out of the window: %s", screen, width, found)
+    count = 2 if screen == "summary" else 1
+    assert found["notes.txt"] == ([False] * count, [])
+    assert found[_LONG_NAME] == ([True] * count, [])
+
+
+def test_another_file_can_be_selected_over_a_document(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+) -> None:
+    """The header of an open document has Select File, which opens the file dialog.
+
+    Mutation caught: the button gone, so only Unload or a drop leads to another file.
+    """
+    _, bridge, window = console
+    screen = _summary_screen(window)
+    hold_document(bridge, "mill.txt", _MILL_TEXT)
+    _ = window.grabWindow()
+    (button,) = [i for i in _items_under(screen) if i.objectName() == "selectFileLoaded"]
+    inner = screen.childItems()[0]
+    before = _evaluate(inner, "openDialog.visible")
+    QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=_placed(button).center().toPoint())
+    opened = _evaluate(inner, "openDialog.visible")
+    _ = _evaluate(inner, "openDialog.close()")
+    assert (_property(button, "text"), before, opened) == ("Select File", False, True)

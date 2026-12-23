@@ -47,9 +47,6 @@ def _named(root: QQuickItem, name: str) -> QQuickItem:
 def test_config_fits_1000x520(qapp: QGuiApplication) -> None:
     """Every Config control is on screen or reachable by scrolling, Advanced shut and open.
 
-    ``Main.qml`` keeps its own minimum height (640); lowering it to 520 is the
-    window shell's change, so this test lowers it on the instance only.
-
     Mutation caught: Config's ``Flickable`` with ``contentHeight: height`` (no
     scrolling): the cards below the fold become offenders.
     """
@@ -57,7 +54,6 @@ def test_config_fits_1000x520(qapp: QGuiApplication) -> None:
     try:
         window = engine.rootObjects()[0]
         assert isinstance(window, QQuickWindow)
-        assert window.setProperty("minimumHeight", _HEIGHT)
         window.resize(_WIDTH, _HEIGHT)
         assert window.setProperty("activeScreen", "config")
         _spin()

@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, cast, final
 from PySide6.QtCore import (
     QEventLoop,
     QIODevice,
+    QMargins,
     QMessageLogContext,
     QObject,
     QTimer,
@@ -56,6 +57,11 @@ if TYPE_CHECKING:
 _QML_DIR = Path(__file__).parent / "qml"
 _MAIN_QML = _QML_DIR / "App" / "Main.qml"
 _LOCAL_SCHEMES = frozenset({"file", "qrc"})
+# What the window opens at where the screen has room, and the least it can be.
+_DESIGN_SIZE = (1240, 760)
+_SMALLEST_SIZE = (1000, 520)
+# A title bar's room, for a system that tells the frame only of a window on show.
+_ASSUMED_FRAME = QMargins(0, 40, 0, 0)
 SMOKE_TEST_FLAG = "--smoke-test"
 SMOKE_RESULT_FLAG = "--smoke-result"
 # The exit status for a command line the app cannot run.
@@ -137,10 +143,35 @@ class _LocalOnlyEngine(QQmlApplicationEngine):
         self.setNetworkAccessManagerFactory(self._network_guard)
 
 
+def initial_window_size(available_width: int, available_height: int) -> tuple[int, int]:
+    """The width and height the window opens at in a room of this size, its frame left out."""
+    return (
+        max(_SMALLEST_SIZE[0], min(_DESIGN_SIZE[0], available_width)),
+        max(_SMALLEST_SIZE[1], min(_DESIGN_SIZE[1], available_height)),
+    )
+
+
+def _show_on_screen(app: QGuiApplication, window: QQuickWindow) -> None:
+    """Show ``window`` in the middle of the primary screen, frame and footer inside it.
+
+    The place is set with the size: only both together keep the whole window,
+    title bar and footer, inside the room the task bar leaves.
+    """
+    window.create()  # from here on a window that was never shown knows its frame
+    frame = window.frameMargins()
+    room = app.primaryScreen().availableGeometry()
+    room = room.marginsRemoved(_ASSUMED_FRAME if frame.isNull() else frame)
+    width, height = initial_window_size(room.width(), room.height())
+    left = room.x() + max(0, (room.width() - width) // 2)
+    top = room.y() + max(0, (room.height() - height) // 2)
+    window.setGeometry(left, top, width, height)
+    window.show()
+
+
 def create_engine(
     app: QGuiApplication, *, bridge: ConsoleBridge | None = None
 ) -> tuple[QQmlApplicationEngine, ConsoleBridge]:
-    """Build the QML engine + bridge and load the root window.
+    """Build the QML engine + bridge, load the root window and show it.
 
     Returns the engine and bridge (kept alive by the caller); ``bridge`` stands in
     for the one built here. Closing the window tells what runs to end, before
@@ -170,6 +201,7 @@ def create_engine(
         bridge.begin_quit()
 
     _ = window.closing.connect(closing)
+    _show_on_screen(app, window)
     return engine, bridge
 
 

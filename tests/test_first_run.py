@@ -22,9 +22,8 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEventLoop, Qt, QTimer, QUrl
+from PySide6.QtCore import QCoreApplication, QEventLoop, Qt, QTimer
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickItem, QQuickView, QQuickWindow
 from PySide6.QtTest import QTest
 
@@ -32,6 +31,7 @@ from docsummarizer import acquisition, hardware
 from docsummarizer.acquisition import AcquisitionError
 from docsummarizer.settings import load_settings, save_settings
 from docsummarizer.ui import bridge as bridge_mod
+from docsummarizer.ui.app import create_engine
 from docsummarizer.ui.bridge import ConsoleBridge
 from tests.acquisition_fakes import FakeHub, count_connections
 from tests.acquisition_support import (
@@ -353,11 +353,10 @@ def _main_window(bridge: ConsoleBridge) -> Generator[QQuickWindow, None, None]:
     Yields:
         The shown window.
     """
-    engine = QQmlApplicationEngine()
+    app = QGuiApplication.instance()
+    assert isinstance(app, QGuiApplication)
+    engine, _ = create_engine(app, bridge=bridge)
     try:
-        engine.addImportPath(str(_QML_DIR))
-        engine.setInitialProperties({"bridge": bridge})
-        engine.load(QUrl.fromLocalFile(str(_QML_DIR / "App" / "Main.qml")))
         window = engine.rootObjects()[0]
         assert isinstance(window, QQuickWindow)
         _spin()
@@ -1054,7 +1053,6 @@ def test_strip_matches_panel_after_not_now(
     document = tmp_path / "notes.txt"
     _ = document.write_text("A short note.", encoding="utf-8")
     with _main_window(bridge) as window:
-        assert window.setProperty("minimumHeight", _HEIGHT)
         window.resize(_WIDTH, _HEIGHT)
         overlay, bar = _item(window, "firstRunOverlay"), _item(window, "modelStrip")
         for state in _PANEL_ROWS:
