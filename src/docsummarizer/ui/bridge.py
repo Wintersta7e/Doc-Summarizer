@@ -318,6 +318,9 @@ _FOLDER_ISSUES: tuple[str, ...] = (
 _STRIP_ACTIONS: frozenset[str] = frozenset({"download-model", "retry-download"})
 _FOLDER_LOCKED = "The models folder cannot change while a model is loading, copied or checked"
 _JOB_RUNNING = "Another model file is being downloaded, copied or checked. Try again after that."
+# What the model strip and card say of a file that nothing loads, as when it came by hand.
+_NOT_CHECKED = "This model file has not been checked yet."
+_NOT_LOADED = "This model file has not been loaded yet."
 _NO_SUCH_FOLDER = "That folder does not exist"
 # What the screens call each file format a summary is written in.
 _EXPORT_FORMAT_LABELS = {"txt": "Text", "md": "Markdown", "docx": "Word document"}
@@ -2231,7 +2234,7 @@ class ConsoleBridge(QObject):
         else:
             resolution = resolve_active_model(self._settings.active_model, self._models.rows)
             found = resolution.record if isinstance(resolution, Resolved) else None
-            stale = self._active is not None and found is None
+            stale = found != self._active
             if self._failure is not None and self._models_dir().is_dir():
                 stale = True
                 self._folder_reads()
@@ -2240,7 +2243,7 @@ class ConsoleBridge(QObject):
                 self._clear_issue("model-file-missing")
             self._active_missing = resolution if isinstance(resolution, Missing) else None
         self._publish_active()
-        if stale:  # the download map still names the lost model, or the folder's old failure
+        if stale:  # the download map still names another file, or the folder's old failure
             self._refresh_download_info()
 
     def _refresh_status(self, key: str) -> None:
@@ -2397,7 +2400,8 @@ class ConsoleBridge(QObject):
         Repair failed stays ``damaged`` while a model is in use: its next step is
         that Repair. An unchecked file reads as ``verifying``: its load hashes it
         before anything calls it good or bad, so ``unchecked`` never reaches the
-        screens. One the gate's hash could not finish reads as ``failed``.
+        screens. One the gate's hash could not finish reads as ``failed``, and
+        so does a file that nothing loads.
         """
         if self._failure is not None:
             return "failed", self._failure
@@ -2407,20 +2411,29 @@ class ConsoleBridge(QObject):
         if failure is not None:
             repairable = status == "damaged" and self._loaded is not None
             return ("damaged" if repairable else "failed"), failure
-        if status != "unchecked":
-            return status, ("", "")
-        if self._gate_failure is not None:
+        if status == "unchecked" and self._gate_failure is not None:
             return "failed", self._gate_failure
-        return "verifying", ("", "")
+        if self._unloaded(status):
+            return "failed", ("source", _NOT_CHECKED if status == "unchecked" else _NOT_LOADED)
+        return ("verifying" if status == "unchecked" else status), ("", "")
+
+    def _unloaded(self, status: FileStatus) -> bool:
+        """Whether a file of ``status`` waits for a load that nobody asked for.
+
+        One came into the folder by hand, and listing the folder loads nothing.
+        A file that was checked and then failed to load has had its load.
+        """
+        if self._current_request() is not None or self._engine_error is not None:
+            return False
+        good = status in {"verified", "imported"} and self.load_error is None
+        return good or status == "unchecked"
 
     def _unread_model(self) -> ModelRecord | None:
-        """The active model whose load could not hash its file, if a new load may read it now."""
+        """The active model if its file waits for a load to read it: none came, or none could."""
         record = self._active
-        if record is None or self._gate_failure is None or self._engine_error is not None:
+        if record is None or self._acq is not None:
             return None
-        if self._acq is not None:
-            return None
-        return record if _row_status(record, self._models_dir()) == "unchecked" else None
+        return record if self._unloaded(_row_status(record, self._models_dir())) else None
 
     def _job_failure_of(self, subject: _Subject) -> tuple[str, str] | None:
         """How the last acquisition job for ``subject`` failed, if it did."""
@@ -2683,6 +2696,8 @@ class ConsoleBridge(QObject):
         stop = trigger in _STOPPING_TRIGGERS or (waiting is not None and waiting.stop)
         self._pending = _LoadRequest(target, trigger, on_loaded, on_failed, stop=stop)
         self._publish_models()  # its row offers no Select from here on
+        if self._active is not None and self._active.key == target.key:
+            self._refresh_download_info()  # a file that nothing loaded is being read now
         if self._slot_holder is None:
             self._pump()
         elif stop:
@@ -3077,16 +3092,14 @@ class ConsoleBridge(QObject):
 
         An id outside the catalog, or retired, is refused before any check and
         changes nothing. One acquisition job runs at a time: a click while one
-        runs is ignored. A damaged file is repaired; one the last load could not
-        read to its end is loaded again, which reads it again; a good file, or
-        one its load will check, is left alone. A downloaded file loads only
-        when no model is loaded, loading or waiting.
+        runs is ignored. A damaged file is repaired; one that no load has read
+        to its end is loaded, which reads it. A file that is here already counts
+        as downloaded, and a downloaded one loads only when no model is loaded,
+        loading or waiting.
         """
         unread = self._unread_model()
         if unread is not None and unread.key == (model_id or self._subject().model_id):
-            log_info(f"retry {unread.key}: reading the file again")
-            self._job_failure = None
-            self.request_load(unread, "startup")
+            self._load_unread(unread)
             return
         entry = downloadable_entry(model_id or self._subject().model_id, CATALOG)
         if entry is None:
@@ -3105,10 +3118,17 @@ class ConsoleBridge(QObject):
             return
         if status not in {"missing", "partial"}:
             log_info(f"download {entry.id}: the file is {status}; nothing to download")
+            self._list_models(functools.partial(self._on_acquired, entry.id))
             return
         self._job_failure = None
         job = _AcquisitionJob("download", entry)
         self._start_transfer(job, functools.partial(self._on_download_done, entry))
+
+    def _load_unread(self, record: ModelRecord) -> None:
+        """Load the active model ``record``, whose file no load has read to its end."""
+        log_info(f"retry {record.key}: loading the file that is here")
+        self._job_failure = None
+        self.request_load(record, "startup")
 
     def _start_transfer(
         self,
@@ -3260,6 +3280,7 @@ class ConsoleBridge(QObject):
     def verifyModel(self) -> None:
         """Hash the active catalog model's file in full on a daemon job: no connection, no load.
 
+        A file that waits for a load gets that instead, which hashes it first.
         A local model has no published hash to check it against, and one job
         runs at a time: either way the click is logged and starts nothing.
         """
@@ -3267,6 +3288,10 @@ class ConsoleBridge(QObject):
         entry = None if record is None else record.config
         if record is None or entry is None or not self._in_folder(record):
             log_info("verify: no catalog model is active")
+            return
+        unread = self._unread_model()
+        if unread is not None:
+            self._load_unread(unread)
             return
         if self._acq is not None:
             log_info(f"verify {entry.id}: ignored, a {self._acq.kind} job is running")
@@ -3605,7 +3630,10 @@ class ConsoleBridge(QObject):
         )
 
     def _on_acquired(self, key: str, listing: _Listing | OSError) -> None:
-        """Publish the new file's state; load it when nothing is loaded, loading or waiting."""
+        """Publish the new file's state; load it when nothing is loaded, loading or waiting.
+
+        The user asked for this model, so once it loads it is the one to start with.
+        """
         if isinstance(listing, OSError):
             self._on_job_listing_failed(listing)
             return
@@ -3616,8 +3644,8 @@ class ConsoleBridge(QObject):
             return
         self._active, self._active_missing = record, None
         self._publish_active()
-        self._refresh_download_info()
-        self.request_load(record, "acquired")
+        saved = functools.partial(self._persist_active_model, record, replace=True)
+        self.request_load(record, "acquired", on_loaded=saved)
 
     # -- document + summary ------------------------------------------------- #
     @Slot(str, result=str)

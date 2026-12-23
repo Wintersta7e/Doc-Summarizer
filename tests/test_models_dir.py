@@ -333,9 +333,12 @@ def test_a_missing_models_folder_is_reported_until_one_is_there(
         _ = ModelsRoot(gone, models_root.monkeypatch).write_verified(entries[_A])
         bridge.refreshModels()
 
-    assert (_info(bridge)["state"], _info(bridge)["errorKind"]) == ("verified", "")
+    # A refresh loads nothing, and the map says so instead of a load that never comes.
+    chosen = way_out == "choose"
+    shown = ("verified", "") if chosen else ("failed", "source")
+    assert (_info(bridge)["state"], _info(bridge)["errorKind"]) == shown
     assert _info(bridge)["modelId"] == _A
-    assert factory.builds == ([_A] if way_out == "choose" else [])
+    assert factory.builds == ([_A] if chosen else [])
 
 
 def _unreadable(bridge: ConsoleBridge, folder: Path) -> None:

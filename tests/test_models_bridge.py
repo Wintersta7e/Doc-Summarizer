@@ -1639,6 +1639,92 @@ def test_a_failed_repair_of_the_loaded_model_can_be_repeated(
     assert _state(bridge)[1] == "ready"
 
 
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("saved", ["missing", "damaged"])
+@pytest.mark.parametrize("loads", [True, False])
+def test_the_model_the_user_got_is_the_one_to_start_with(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, saved: str, *, loads: bool
+) -> None:
+    """A downloaded model that loads takes the place of a saved one that is of no use.
+
+    Mutation caught: a session that works, then a start that asks for the lost
+    model again; a model saved though it does not load.
+    """
+    entries = _three(models_root)
+    models_root.file(entries[_B]).unlink()
+    if saved == "missing":
+        models_root.file(entries[_A]).unlink()
+    else:
+        _ = models_root.write_damaged(entries[_A], smaller=False)
+    factory = FakeFactory()
+    factory.error = None if loads else RuntimeError("no")
+    bridge = make_bridge(factory)
+    _on_download(monkeypatch, lambda: models_root.write_verified(entries[_B]))
+
+    bridge.beginDownload(_B)
+
+    assert factory.builds == [_B]
+    assert load_settings().active_model == (_B if loads else _A)
+    if loads:
+        assert _state(make_bridge(FakeFactory())) == (entries[_B].name, "ready")
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_file_put_there_by_hand_is_checked_and_loaded_by_download(
+    models_root: ModelsRoot,
+) -> None:
+    """The button still offers a download when the file has come by itself: the click loads it.
+
+    Mutation caught: a click that only the log hears of.
+    """
+    entries = _three(models_root, unchecked=_A)
+    path = models_root.file(entries[_A])
+    data = path.read_bytes()
+    path.unlink()
+    factory = FakeFactory()
+    bridge = make_bridge(factory)
+    assert (_info(bridge)["state"], factory.builds) == ("missing", [])
+    _ = path.write_bytes(data)
+
+    bridge.beginDownload(_A)
+
+    assert factory.builds == [_A]
+    assert (_info(bridge)["state"], _state(bridge)) == ("verified", (entries[_A].name, "ready"))
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("click", ["beginDownload", "verifyModel"])
+@pytest.mark.parametrize("checked", [False, True])
+def test_a_file_found_by_a_refresh_says_that_nothing_loads_it(
+    models_root: ModelsRoot, click: str, *, checked: bool
+) -> None:
+    """Listing the folder loads nothing, so the model must not read as on its way.
+
+    Mutation caught: ``verifying`` or ``verified`` with nothing running, which
+    reads as a load that never ends and locks the folder.
+    """
+    entries = _three(models_root, unchecked="" if checked else _A)
+    path = models_root.file(entries[_A])
+    aside = path.rename(path.with_suffix(".aside"))
+    factory = FakeFactory()
+    bridge = make_bridge(factory)
+    _ = aside.rename(path)
+
+    bridge.refreshModels()
+    info, state, builds = _info(bridge), _state(bridge), list(factory.builds)
+    if click == "beginDownload":
+        bridge.beginDownload(_A)
+    else:
+        bridge.verifyModel()
+
+    words = "This model file has not been loaded yet." if checked else "not been checked yet"
+    assert (info["state"], info["errorKind"], info["allowed"]) == ("failed", "source", True)
+    assert words in str(info["error"])
+    assert (state, builds) == ((entries[_A].name, "missing"), [])
+    assert (_info(bridge)["state"], _info(bridge)["error"]) == ("verified", "")
+    assert (_state(bridge)[1], factory.builds) == ("ready", [_A])
+
+
 def test_last_error_copy_total() -> None:
     """Every kind of load failure has words for its row."""
     kinds = typing.get_args(LoadErrorKind)
