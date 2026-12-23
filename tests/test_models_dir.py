@@ -662,9 +662,10 @@ def test_a_batch_waiting_for_its_reload_ends(
     """The graphics card fails mid-batch around the change: the batch still ends, once.
 
     ``refused``: the change came first, so the old model's reload never starts.
-    ``dropped``: the reload already waited behind a removal. With the model in
-    the new folder the batch goes on there, on the processor. Mutation caught:
-    a continuation nobody calls, which leaves the rows queued for ever.
+    ``dropped``: the reload already waited behind a removal. A folder with the
+    model in it is a change of model like any other: the batch ends, and that
+    copy loads, on the processor. Mutation caught: a continuation nobody calls,
+    which leaves the rows queued for ever.
     """
     entry = default_twin()
     _save_active(entry.id)
@@ -708,11 +709,13 @@ def test_a_batch_waiting_for_its_reload_ends(
 
     there = case == "model there"
     rows = cast("list[dict[str, object]]", bridge.property("batchRows"))
-    assert [row["status"] for row in rows] == ["DONE" if there else "QUEUED"] * 3
+    first = "QUEUED" if case == "dropped" else "STOPPED"  # there the card failed first
+    assert [row["status"] for row in rows] == [first, "QUEUED", "QUEUED"]
     assert completions.count() == 1
     result = cast("dict[str, object]", completions.at(0)[0])
-    assert (result["written"], result["total"]) == (3 if there else 0, 3)
+    assert (result["written"], result["total"]) == (0, 3)
     assert (len(factory.gpu), len(factory.cpu)) == (1, int(there))
+    assert all(engine.calls == [] for engine in factory.cpu)
     assert bridge._resume_after_reload is None
 
 

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtTest import QSignalSpy
 from typing_extensions import override
 
 from docsummarizer import hardware
@@ -512,6 +513,108 @@ def test_batch_goes_on_when_its_reload_is_called_off(
     assert completions == [(3, 3)]
     assert engine.calls == ["Alpha", "Bravo", "Bravo", "Charlie"]
     assert (len(factory.gpu), factory.cpu) == (1, [])
+
+
+_BY_USER, _BY_MODEL = "you stopped it", "the model was switched, repaired or released"
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize(
+    ("in_call", "in_reload", "cause"),
+    [
+        (["stop"], [], _BY_USER),
+        (["release"], [], _BY_MODEL),
+        ([], ["stop"], _BY_USER),
+        ([], ["release", "stop"], _BY_MODEL),
+        (["stop"], ["release"], _BY_USER),
+        ([], ["stop", "fails"], _BY_USER),
+        ([], ["quit"], None),
+        ([], ["stop", "quit"], None),
+        (["quit"], [], None),
+        (["stop", "quit"], [], None),
+    ],
+    ids=[
+        "call: stop",
+        "call: release",
+        "reload: stop",
+        "reload: release, stop",
+        "call: stop, reload: release",
+        "reload: stop, fails",
+        "reload: quit",
+        "reload: stop, quit",
+        "call: quit",
+        "call: stop, quit",
+    ],
+)
+def test_a_batch_told_to_end_around_a_lost_card_ends_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    in_call: list[str],
+    in_reload: list[str],
+    cause: str | None,
+) -> None:
+    """The card fails in the second file; what ends the batch comes before that or in the reload.
+
+    Mutation caught: a batch that goes on after its reload in spite of a Stop, one
+    that ends twice or never, or a later cause told in place of the first.
+    """
+    factory = _Factory()
+    factory.gpu_raises["Bravo"] = RuntimeError(_FATAL)
+    bridge, _ = _loaded(monkeypatch, factory)
+    engine = factory.gpu[0]
+    failing, call_ends = threading.Event(), threading.Event()
+    building, build_ends = threading.Event(), threading.Event()
+
+    def hold_call() -> bool:
+        if engine.calls[-1] == "Bravo":
+            failing.set()
+            assert call_ends.wait(WAIT_S)
+        return True
+
+    def hold_build() -> None:
+        building.set()
+        assert build_ends.wait(WAIT_S)
+
+    engine.busy, factory.on_build = hold_call, hold_build
+    if "fails" in in_reload:
+        factory.cpu_build_error = RuntimeError("the CPU build failed")
+    complete, toasts = QSignalSpy(bridge.batchComplete), QSignalSpy(bridge.toast)
+    act: dict[str, Callable[[], None]] = {
+        "stop": bridge.cancelBatch,
+        "release": bridge.release_model,
+        "quit": bridge.begin_quit,
+        "fails": lambda: None,
+    }
+    out = tmp_path / "out"
+    try:
+        bridge.batchProcess(str(_folder(tmp_path)), str(out), {})
+        wait_until(failing.is_set, "in the call")
+        for step in in_call:
+            act[step]()
+        call_ends.set()
+        if "quit" not in in_call:
+            wait_until(building.is_set, "reloading")
+        for step in in_reload:
+            act[step]()
+    finally:
+        call_ends.set()
+        build_ends.set()
+    _idle(bridge)
+
+    rows = cast("list[dict[str, object]]", bridge.property("batchRows"))
+    states = [row["status"] for row in rows]
+    # Told to end before the card failed, the file was stopped; a quit leaves its row alone.
+    stopped = "PROCESSING" if "quit" in in_call else "STOPPED"
+    assert states == ["DONE", stopped if in_call else "QUEUED", "QUEUED"]
+    assert (complete.count(), bridge.property("batchState")) == (1, "idle")
+    assert bridge._resume_after_reload is None
+    said = [str(cast("list[object]", toasts.at(i))[0]) for i in range(toasts.count())]
+    ends = [text.partition(" — ")[2] for text in said if text.startswith("Batch")]
+    assert ends == ([] if cause is None else [cause])
+    assert [engine.calls for engine in factory.gpu + factory.cpu if engine.calls] == [
+        ["Alpha", "Bravo"]
+    ]
+    assert [path.name for path in out.iterdir()] == ["a.txt.detailed.txt"]
 
 
 @pytest.mark.usefixtures("qapp", "roomy_pool")

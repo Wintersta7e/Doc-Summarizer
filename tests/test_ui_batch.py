@@ -20,13 +20,14 @@ from PySide6.QtTest import QSignalSpy
 from typing_extensions import override
 
 from docsummarizer.io_helpers import EXPORT_FORMATS, plan_folder_run
-from docsummarizer.model_manager import SummaryProgress
+from docsummarizer.model_manager import SummarizationCancelledError, SummaryProgress
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.app import create_engine
 from docsummarizer.ui.bridge import ConsoleBridge
 from docsummarizer.ui.issues import failure_text
-from tests.models_support import WAIT_S, wait_until
+from tests.models_support import WAIT_S, GatedFactory, wait_until
 from tests.test_cli import _model_ready, _summarize
+from tests.test_models_bridge import _A, _B, _started, _three
 from tests.test_ui_bridge import _CountingSummarizer
 from tests.test_ui_qml_flow import _button, _evaluate, _items
 
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
 
     from docsummarizer.io_helpers import PlannedOutput
     from docsummarizer.model_manager import StructuredSummary
+    from tests.acquisition_support import ModelsRoot
 
 _LOG = logging.getLogger(__name__)
 
@@ -220,6 +222,7 @@ def test_batch_contract_members() -> None:
         "batchComplete(QVariantMap)",
         "batchProcess(QString,QString,QVariant)",
         "batchScan(QString,QString,QVariant)",
+        "cancelBatch()",
         "defaultBatchOutput(QString)",
     } <= methods
 
@@ -245,6 +248,36 @@ class _Stepping(_CountingSummarizer):
         return super().summarize_structured(
             text, summary_type, should_cancel=should_cancel, language=language, seed=seed
         )
+
+
+class _Stoppable(_CountingSummarizer):
+    """Runs ``hook`` in each call; one told to stop "stops", "finishes" all the same or "breaks"."""
+
+    def __init__(self, hook: Callable[[str], None], ending: str = "stops") -> None:
+        super().__init__(hook)
+        self.ending: str = ending
+
+    @override
+    def summarize_structured(
+        self,
+        text: str,
+        summary_type: str,
+        /,
+        *,
+        should_cancel: Callable[[], bool] | None,
+        language: str,
+        seed: int = 0,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
+    ) -> StructuredSummary:
+        assert should_cancel is not None
+        result = super().summarize_structured(
+            text, summary_type, should_cancel=should_cancel, language=language, seed=seed
+        )
+        if should_cancel() and self.ending == "stops":
+            raise SummarizationCancelledError
+        if should_cancel() and self.ending == "breaks":
+            raise RuntimeError(self.ending)
+        return result
 
 
 def _ready(
@@ -447,6 +480,129 @@ def test_a_file_without_text_says_why(tmp_path: Path, caplog: pytest.LogCaptureF
         assert str(row["detail"]) not in caplog.text
 
 
+@pytest.mark.parametrize("ending", ["stops", "finishes", "breaks"])
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_batch_stop_ends_batch_and_resumes(tmp_path: Path, ending: str, *, overwrite: bool) -> None:
+    """Stop leaves nothing half done; Process All goes on with what is not finished, once.
+
+    Mutation caught: a batch that runs its other files in spite of Stop, writes
+    the stopped one, or with Replace starts over at the first file.
+    """
+    names = ("a.txt", "b.txt", "c.txt", "d.txt")
+    src, out = _make(tmp_path / "in", *names), tmp_path / "out"
+    if overwrite:
+        _ = _make(out, *(f"{name}.detailed.txt" for name in names))
+    texts: list[str] = []
+    stops = True
+
+    def during(text: str) -> None:
+        texts.append(text.removeprefix("text of "))
+        if stops and texts[-1] == "b.txt":
+            raise ValueError(_QUOTED)
+        if stops and texts[-1] == "c.txt":
+            bridge.cancelBatch()
+            assert _state(bridge) == "stopping"
+
+    bridge, _ = _ready(_Stoppable(during, ending))
+    complete, toasts = QSignalSpy(bridge.batchComplete), QSignalSpy(bridge.toast)
+    options = {"overwrite": overwrite}
+    before = {path.name: path.read_bytes() for path in out.glob("*")}
+    bridge.batchProcess(str(src), str(out), options)
+
+    assert texts == ["a.txt", "b.txt", "c.txt"]
+    assert _column(bridge, "status") == ["DONE", "FAILED", "STOPPED", "QUEUED"]
+    assert (_rows(bridge)[2]["reason"], _rows(bridge)[2]["step"]) == ("", "")
+    result = cast("dict[str, object]", _said(complete)[0])
+    counts = [result[name] for name in ("written", "failed", "stopped", "notRun", "total")]
+    assert (complete.count(), counts) == (1, [1, 1, 1, 1, 4])
+    assert _said(toasts) == ["Batch stopped: 1 written · 1 stopped · 1 not run — you stopped it"]
+    assert (_state(bridge), bridge.property("busy")) == ("idle", False)
+    first = "a.txt.detailed.txt"
+    after = {path.name: path.read_bytes() for path in out.glob("*")}
+    assert after.pop(first) != before.pop(first, b"")
+    assert after == before
+
+    stops = False
+    states = QSignalSpy(bridge.batchStateChanged)
+    bridge.cancelBatch()  # nothing runs
+    assert states.count() == 0
+    kept = (out / first).stat().st_mtime_ns
+    bridge.batchProcess(str(src), str(out), options)
+    assert texts[3:] == ["b.txt", "c.txt", "d.txt"]
+    assert _column(bridge, "status") == ["SKIPPED", "DONE", "DONE", "DONE"]
+    bridge.batchProcess(str(src), str(out), options)
+    assert (len(texts), _column(bridge, "status")) == (6, ["SKIPPED"] * 4)
+    assert (out / first).stat().st_mtime_ns == kept
+    bridge.batchScan(str(src), str(out), options)  # asked for anew
+    assert _column(bridge, "status") == ["QUEUED" if overwrite else "SKIPPED"] * 4
+
+
+def test_a_broken_input_under_a_stop_is_failed_and_the_last(tmp_path: Path) -> None:
+    """Mutation caught: a file that gave no text called stopped, or the next one started."""
+    src = _make(tmp_path / "in", "a.txt", "b.txt")
+    _ = (src / "a.txt").write_text(" ", encoding="utf-8")
+    bridge, model = _ready()
+
+    def stop(_done: int, _total: int, _name: str) -> None:
+        bridge.cancelBatch()
+
+    _ = bridge.batchProgress.connect(stop)
+    toasts = QSignalSpy(bridge.toast)
+    bridge.batchProcess(str(src), str(tmp_path / "out"), {})
+    assert (_column(bridge, "status"), model.calls) == (["FAILED", "QUEUED"], 0)
+    assert _said(toasts) == ["Batch stopped: 0 written · 1 not run — you stopped it"]
+
+
+_MODEL_GONE = "the model was switched, repaired or released"
+
+
+@pytest.mark.usefixtures("roomy_pool")
+@pytest.mark.parametrize("change", ["switch", "release", "file", "stop, switch", "switch, stop"])
+def test_a_change_of_model_ends_a_running_batch(
+    models_root: ModelsRoot, tmp_path: Path, change: str
+) -> None:
+    """The file in the call stops, the change goes ahead, and the first cause is the one told.
+
+    ``file`` is what a repair does with the file in use. Mutation caught: a
+    switch that waits for the last file, or a toast that blames the user for it.
+    """
+    _ = _three(models_root)
+    factory = GatedFactory()
+    bridge = _started(factory)
+    model = factory.models[0]
+    model.let_go.clear()
+    complete, toasts = QSignalSpy(bridge.batchComplete), QSignalSpy(bridge.toast)
+    moved: list[bool] = []
+    src = _make(tmp_path / "in", "a.txt", "b.txt", "c.txt")
+    bridge.batchProcess(str(src), str(tmp_path / "out"), {})
+    wait_until(model.started.is_set, "in the call")
+    try:
+        for step in change.split(", "):
+            match step:
+                case "stop":
+                    bridge.cancelBatch()
+                case "switch":
+                    bridge.selectModel(_B)
+                case "release":
+                    bridge.release_model()
+                case _:
+                    path = bridge._models.rows[0].path
+                    assert bridge.run_model_file_op(path, lambda: moved.append(model.closed))
+        assert _state(bridge) == "stopping"
+    finally:
+        model.let_go.set()
+    wait_until(lambda: not (bridge._active_workers or bridge.property("busy")), "over")
+
+    assert _column(bridge, "status") == ["STOPPED", "QUEUED", "QUEUED"]
+    assert (model.texts, model.closed, model.closed_in_call) == (["text of a.txt"], True, False)
+    cause = "you stopped it" if change.startswith("stop") else _MODEL_GONE
+    said = [text for text in _said(toasts) if str(text).startswith("Batch")]
+    assert said == [f"Batch stopped: 0 written · 1 stopped · 2 not run — {cause}"]
+    assert (complete.count(), list((tmp_path / "out").iterdir())) == (1, [])
+    assert factory.builds == ([_A, _B] if "switch" in change else [_A])
+    assert moved == ([True] if change == "file" else [])
+
+
 def _no_link(*_args: object, **_kwargs: object) -> NoReturn:
     raise PermissionError(errno.EPERM, "no links here")
 
@@ -515,7 +671,7 @@ def _plan_held(
 
 
 @pytest.mark.usefixtures("roomy_pool")
-@pytest.mark.parametrize("then", ["runs", "refused", "quit"])
+@pytest.mark.parametrize("then", ["runs", "refused", "quit", "stop"])
 def test_a_big_folder_is_planned_beside_the_window(
     then: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -536,6 +692,8 @@ def test_a_big_folder_is_planned_beside_the_window(
         assert (_state(bridge), bridge.property("busy")) == ("running", True)
         if then == "quit":
             bridge.begin_quit()
+        if then == "stop":
+            bridge.cancelBatch()
     finally:
         let_go.set()
     wait_until(lambda: not bridge._active_workers, "the batch ended")
@@ -544,8 +702,8 @@ def test_a_big_folder_is_planned_beside_the_window(
     assert threads != [threading.get_ident()]
     assert (_state(bridge), bridge.property("busy")) == ("idle", False)
     ran = then == "runs"
-    rows = {"runs": ["DONE", "DONE"], "refused": [], "quit": ["QUEUED", "QUEUED"]}
-    assert _column(bridge, "status") == rows[then]
+    left = [] if then == "refused" else ["QUEUED", "QUEUED"]
+    assert _column(bridge, "status") == (["DONE", "DONE"] if ran else left)
     assert (model.calls, bridge.property("batchRefusal") != "") == (2 * ran, then == "refused")
     # A run that never started has no end to tell of.
     assert (complete.count(), (tmp_path / "out").exists()) == (then != "refused", ran)

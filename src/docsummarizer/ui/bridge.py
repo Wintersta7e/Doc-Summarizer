@@ -328,11 +328,13 @@ _BATCH_COUNTS = {
     "stopped": "STOPPED",
     "notRun": "QUEUED",
 }
-BatchEndCause = Literal["error", "reload"]
+BatchEndCause = Literal["error", "model", "reload", "stop"]
 # Why a batch ended before its last file.
 _BATCH_END_CAUSES: dict[BatchEndCause, str] = {
     "error": "an error ended the run",
+    "model": "the model was switched, repaired or released",
     "reload": "the model could not be loaded again",
+    "stop": "you stopped it",
 }
 # With no model to rebuild, a graphics-mode change is only saved.
 _SAVE_ONLY_STATES: frozenset[ModelState] = frozenset({"missing", "downloading", "failed"})
@@ -480,7 +482,7 @@ class _BatchRun:
     on_gpu: bool = False
     # The input that runs stops, and no other starts.
     cancel: threading.Event = field(default_factory=threading.Event)
-    # What ended it before its last file, if anything did.
+    # What ended it before its last file: the first cause counts. A quit gives none.
     cause: BatchEndCause | None = None
 
 
@@ -951,10 +953,12 @@ class _BatchRequest:
     fmt: str
     recursive: bool
     overwrite: bool
+    # What the runs since the last scan wrote: finished, so not replaced again.
+    finished: frozenset[Path] = frozenset()
 
     def skips(self, item: PlannedOutput) -> bool:
         """Whether the run leaves ``item`` alone, as its output is there already."""
-        return item.exists and not self.overwrite
+        return item.exists and (not self.overwrite or item.target in self.finished)
 
 
 def _batch_request(
@@ -1161,6 +1165,8 @@ class ConsoleBridge(QObject):
     _batch_refusal: str = ""
     # Goes up with every scan: the rows an older one brings are not shown.
     _scan_generation: int = 0
+    # The outputs written since the last scan: Process All goes on without them.
+    _batch_finished: frozenset[Path] = frozenset()
     # The clock a summary's reports are timed by, and the one that says when it started.
     _clock: Callable[[], float] = time.monotonic
     _wall_clock: Callable[[], float] = time.time
@@ -1887,7 +1893,7 @@ class ConsoleBridge(QObject):
         return self._batch_rows
 
     # One map per file, in the order they run: name, status, reason, detail, seconds, step.
-    # ``status`` is QUEUED, SKIPPED, PROCESSING, DONE or FAILED.
+    # ``status`` is QUEUED, SKIPPED, PROCESSING, DONE, FAILED or STOPPED.
     batchRows: Property = Property(list, _get_batch_rows, notify=batchRowsChanged)
 
     def _get_batch_refusal(self) -> str:
@@ -2651,7 +2657,7 @@ class ConsoleBridge(QObject):
         )
 
     def release_model(self) -> None:
-        """Free the loaded model; a running summary is stopped, and waits for the next one."""
+        """Free the loaded model; a batch ends, a running summary waits for the next one."""
         self._stop_for_model_change()
         self._enqueue(self._unload)
 
@@ -3902,8 +3908,10 @@ class ConsoleBridge(QObject):
         """Stop the running summary because its model goes; it runs again on the next one.
 
         One already stopped stays as that left it, so the user's Stop holds. One
-        that waits is left alone: it runs on the next model anyway.
+        that waits is left alone: it runs on the next model anyway. A batch ends,
+        also one that only waits for its reload.
         """
+        self._stop_batch("model")
         request = self._request
         if request is not None and not request.cancel.is_set():
             self._stop_running(request, then="queued")
@@ -4136,6 +4144,7 @@ class ConsoleBridge(QObject):
         if self._batch is not None:
             return
         self._scan_generation += 1
+        self._batch_finished = frozenset()
         request = _batch_request(folder_path, out_dir, options, self._summary_type)
         self._run(
             "Batch scan",
@@ -4171,8 +4180,10 @@ class ConsoleBridge(QObject):
         off the GUI thread, while the batch already holds the slot. An output is
         ``<name>.<type>.<format>``, and one that exists is left alone, its input
         skipped without inference, unless ``overwrite`` is set.
+        What the runs since the last ``batchScan`` wrote is finished and left
+        alone in any case, so a run that was stopped goes on where it was.
         ``batchRows`` shows each file as it goes from QUEUED over PROCESSING to
-        DONE, FAILED or SKIPPED: ``reason`` says why it was skipped or failed, or
+        DONE, FAILED, STOPPED or SKIPPED: ``reason`` says why it was skipped or failed, or
         carries a DONE summary's notes; ``detail`` is a failure's own message,
         which can quote the document; ``seconds`` is what a DONE file took;
         ``step`` is ``"k/m"`` while a many-step summary runs, else ``""``. A run
@@ -4187,7 +4198,8 @@ class ConsoleBridge(QObject):
             log_info(f"Batch not started: the model is {self._get_model_state()}")
             return
         self._scan_generation += 1  # a scan still under way must not replace the run's rows
-        request = _batch_request(folder_path, out_dir, options, self._summary_type)
+        asked = _batch_request(folder_path, out_dir, options, self._summary_type)
+        request = replace(asked, finished=self._batch_finished)
         run = _BatchRun(request, [], [], self._settings.output_language)
         self._set_batch(run)
         self._claim_slot("batch")
@@ -4243,12 +4255,20 @@ class ConsoleBridge(QObject):
                 _log_batch_failure(run, index, error_class)
                 failed = _failed_row(failure_text(error_class), message)
                 self._on_batch_row(run, _RowChange(index, failed))
-        run.cause = "error"
+        run.cause = run.cause or "error"
         self._end_batch(run)
         self._fail_holder("Batch", error_class, message)
 
     def _end_batch(self, run: _BatchRun) -> None:
-        """Nothing of ``run`` runs any more: say what became of it."""
+        """Nothing of ``run`` runs any more: say what became of it.
+
+        A file still under way was stopped, and nothing was written for it. A
+        quit leaves its row alone.
+        """
+        for index, row in enumerate(self._batch_rows):
+            if row["status"] == "PROCESSING" and not self._quitting:
+                stopped = _RowChange(index, {"status": "STOPPED", "reason": "", "step": ""})
+                self._on_batch_row(run, stopped)
         self._set_batch(None)
         ended = [row["status"] for row in self._batch_rows]
         counts = {name: ended.count(status) for name, status in _BATCH_COUNTS.items()}
@@ -4259,8 +4279,13 @@ class ConsoleBridge(QObject):
             self.toast.emit(_batch_end_toast(counts, run.cause))
 
     def _on_batch_leg_done(self, run: _BatchRun, stop: tuple[int, _GpuFatal] | None) -> None:
-        """Finish the batch, or hand the slot to a processor reload that resumes it."""
-        if stop is None:
+        """Finish the batch, or hand the slot to a processor reload that resumes it.
+
+        One told to end does so here: the model reloads for whatever comes next.
+        """
+        if stop is None or run.cancel.is_set():
+            if stop is not None:
+                self._on_gpu_fatal("batch", stop[1], None)
             self._end_batch(run)
         else:
             start, fatal = stop
@@ -4270,17 +4295,30 @@ class ConsoleBridge(QObject):
         self._release_slot()  # what waits takes it: the reload, or a summary
 
     def _resume_batch(self, run: _BatchRun, start: int, *, loaded: bool) -> None:
-        """Go on from the ``start``-th file on the reloaded model; without one, end there.
+        """Go on from the ``start``-th file on the reloaded model; without one, or stopped, end.
 
         The files from ``start`` on stay queued when nothing loaded: they never ran.
         """
         summarizer = self._get_summarizer() if loaded else None
-        if summarizer is None:
-            run.cause = "reload"
+        if summarizer is None or run.cancel.is_set():
+            run.cause = run.cause or "reload"
             self._end_batch(run)
             return
         self._claim_slot("batch")
         self._start_batch_leg(run, start, summarizer)
+
+    @Slot()
+    def cancelBatch(self) -> None:
+        """The user's Stop: the file under way is given up, no other starts, the rest can resume."""
+        self._stop_batch("stop")
+
+    def _stop_batch(self, cause: BatchEndCause) -> None:
+        """Tell the batch to end, if there is one; the first ``cause`` it gets is its cause."""
+        run = self._batch
+        if run is not None and not run.cancel.is_set():
+            run.cause = cause
+            run.cancel.set()
+            self.batchStateChanged.emit()
 
     def _on_batch_row(self, run: _BatchRun, posted: object) -> None:
         """Show what became of one row. The rows change here alone, on the GUI thread."""
@@ -4289,6 +4327,8 @@ class ConsoleBridge(QObject):
         rows[change.index] = {**rows[change.index], **change.values}
         self._batch_rows = rows
         self.batchRowsChanged.emit()
+        if change.values.get("status") == "DONE":
+            self._batch_finished |= {run.planned[change.index].target}
         if change.values.get("status") == "PROCESSING":
             done, name = run.to_run.index(change.index), run.planned[change.index].name
             self.batchProgress.emit(done, len(run.to_run), name)
@@ -4304,7 +4344,7 @@ class ConsoleBridge(QObject):
 
         Returns where a fatal graphics-card error stopped the leg: that input
         goes back to the queue, for one retry after the reload. A cancelled run
-        ends where it is and leaves the rows as they are.
+        ends where it is and leaves the row of its file to ``_end_batch``.
         """
         request = run.request
         for place in range(start, len(run.to_run)):
@@ -4330,7 +4370,8 @@ class ConsoleBridge(QObject):
                 )
             except RuntimeError as exc:  # summarize_item raises only what `fatal` accepted
                 run.retried.add(index)
-                post(_RowChange(index, _planned_row(request, item)))
+                if not run.cancel.is_set():  # a run told to end stopped the file here
+                    post(_RowChange(index, _planned_row(request, item)))
                 return place, _GpuFatal(type(exc).__name__)
             if outcome.status == "stopped":
                 break
@@ -4357,6 +4398,8 @@ class ConsoleBridge(QObject):
         for running in (self._request, self._batch, self._acq):
             if running is not None:
                 running.cancel.set()
+        if self._batch is not None and self._slot_holder != "batch":
+            self._end_batch(self._batch)  # it waited for a reload, which now resumes nothing
 
     @Slot()
     def shutdown(self) -> None:
