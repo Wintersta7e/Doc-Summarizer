@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import logging
+import os
 import sys
 from typing import TYPE_CHECKING
 
@@ -194,6 +197,26 @@ def test_an_output_that_cannot_be_written_is_refused(tmp_path: Path) -> None:
 
 
 @posix_only
+def test_a_link_to_a_locked_folder_is_not_called_a_file(tmp_path: Path) -> None:
+    """Catches "is not a folder" said of a link whose end nobody may look at."""
+    src = _make(tmp_path / "in", "gone/a.txt", "sub/b.txt")
+    out = _make(tmp_path / "out", "shut/deep/old.txt")
+    (out / "gone").symlink_to(out / "nowhere", target_is_directory=True)
+    (out / "sub").symlink_to(out / "shut" / "deep", target_is_directory=True)
+    (out / "shut").chmod(0)
+    try:
+        refusals = [p.refusal for p in _plan(src, out, recursive=True)]
+    finally:
+        (out / "shut").chmod(0o755)
+
+    why = (
+        "sub in the output folder cannot be opened; "
+        "change its permissions or choose another output folder"
+    )
+    assert refusals == ["gone in the output folder is not a folder; rename or move it", why]
+
+
+@posix_only
 def test_a_link_out_of_the_output_folder_is_refused(tmp_path: Path) -> None:
     """Catches a summary made for a subfolder that the writer refuses; a linked target is fine."""
     src = _make(tmp_path / "in", "a.txt", "sub/b.txt")
@@ -298,6 +321,49 @@ def test_output_inside_input_is_excluded_from_the_scan(tmp_path: Path) -> None:
         planned = _plan(src, out, recursive=True)
         _LOG.info("output %s scanned: %s", out, [p.name for p in planned])
         assert [p.name for p in planned] == ["a.txt", "sub/b.md"]
+
+
+def test_no_look_reaches_a_broken_drive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a Python whose looks go past `break_looks`, so that its tests break nothing."""
+    out = _make(tmp_path / "out", "sub/old.txt")
+    file = out / "sub" / "old.txt"
+    looks = {
+        "exists": out.exists,
+        "is_dir": out.is_dir,
+        "is_file": file.is_file,
+        "os.path.lexists": lambda: os.path.lexists(out),
+    }
+    break_looks(out, "stale", monkeypatch)
+
+    found: list[str] = []
+    for name, look in looks.items():
+        with contextlib.suppress(OSError):
+            if look():
+                found.append(name)
+    assert found == []
+
+
+@pytest.mark.parametrize("name", ["out", "out/sub"])
+def test_a_drive_that_comes_and_goes_makes_no_folder_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Catches "is not a folder" put together from one look that answered and one that failed."""
+    src = _make(tmp_path / "in", "sub/b.txt")
+    out = _make(tmp_path / "out", "sub/old.txt")
+    real, looks = os.stat, 0
+
+    def look(path: int | str | os.PathLike[str], **options: bool) -> os.stat_result:
+        nonlocal looks
+        if path == tmp_path / name and options.get("follow_symlinks", True):
+            looks += 1
+            if (looks == 1) == (name == "out/sub"):
+                raise OSError(errno.EIO, "Input/output error")
+        return real(path, **options)
+
+    monkeypatch.setattr(os, "stat", look)
+
+    assert [p.refusal for p in _plan(src, out, recursive=True)] == [""]
+    assert looks
 
 
 @pytest.mark.parametrize("trouble", DRIVE_ERRORS)

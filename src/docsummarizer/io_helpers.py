@@ -16,6 +16,7 @@ import io
 import os
 import re
 import secrets
+import stat
 import string
 import sys
 import tempfile
@@ -101,6 +102,14 @@ def _finds(look: Callable[[], bool]) -> bool:
         return look()
     except OSError:
         return False
+
+
+def _mode(look: Callable[[], os.stat_result]) -> int:
+    """The file mode `look` gives; 0 where nothing is there or the look itself fails."""
+    try:
+        return look().st_mode
+    except OSError:
+        return 0
 
 
 def _real_paths(*paths: str | os.PathLike[str]) -> list[Path]:
@@ -217,15 +226,21 @@ def _place_refusal(place: Path, folder: Path) -> str:
     for part in (place, *place.parents):
         if part == folder:
             break
-        if _finds(part.is_dir):
-            if os.access(part, os.X_OK):
-                break
-            return (
-                f"{part.name} in the output folder cannot be opened; "
-                "change its permissions or choose another output folder"
-            )
-        if os.path.lexists(part):
+        try:
+            is_folder, opens = stat.S_ISDIR(part.stat().st_mode), os.access(part, os.X_OK)
+        except OSError as error:
+            if not _finds(part.is_symlink):
+                continue  # not there, or on a lost drive: the start of the run finds out
+            # A link: to nothing, or to a place that cannot be looked at.
+            is_folder, opens = not isinstance(error, FileNotFoundError), False
+        if not is_folder:
             return f"{part.name} in the output folder is not a folder; rename or move it"
+        if opens:
+            break
+        return (
+            f"{part.name} in the output folder cannot be opened; "
+            "change its permissions or choose another output folder"
+        )
     return ""
 
 
@@ -307,7 +322,9 @@ def plan_folder_run(
     Raises `ScanCancelledError` once `should_cancel` says so: a slow folder can
     take minutes.
     """
-    if _finds(output_dir.exists) and not _finds(output_dir.is_dir):
+    # One look for both questions: a drive may go away between two.
+    there = _mode(output_dir.stat)
+    if there and not stat.S_ISDIR(there):
         reason = (
             f"{output_dir} is a file, not a folder; "
             "rename or move it, or choose another output folder"
@@ -343,7 +360,7 @@ def plan_folder_run(
         first = names.setdefault(_case_key(name), name)
         if first != name:
             refusal = f"its name differs from {first} only in capital letters; rename one of them"
-        elif exists and _finds(target.is_dir) and not _finds(target.is_symlink):
+        elif exists and stat.S_ISDIR(_mode(target.lstat)):
             # A link would be replaced.
             refusal = "a folder has the name of its summary; rename or move that folder"
         else:
