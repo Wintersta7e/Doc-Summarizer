@@ -34,7 +34,15 @@ from tests.models_support import (
 )
 from tests.test_accessibility import _name, focus_indicator, press, tab_order
 from tests.test_ui_batch import _column, _make, _state
-from tests.test_ui_batch_qml import _choose, _process, _reason, _Recording, _row, _show_rows
+from tests.test_ui_batch_qml import (
+    _EVERY_STATUS,
+    _choose,
+    _process,
+    _reason,
+    _Recording,
+    _row,
+    _show_rows,
+)
 from tests.test_ui_qml_flow import _batch_screen
 
 if TYPE_CHECKING:
@@ -643,3 +651,33 @@ def test_a_running_batch_leaves_the_list_where_the_keys_put_it() -> None:
         assert focus_owner(window) == "batchList"
     assert places[0] > 0
     assert places == [places[0]] * 4
+
+
+def test_a_screen_reader_is_told_how_far_a_batch_is() -> None:
+    """The counts, the files done, the share of them and the bar, each as it is drawn.
+
+    Mutation caught: a number that is only drawn, a bar without a value.
+    """
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        _ = window.setProperty("activeScreen", "batch")
+        _show_rows(bridge, _EVERY_STATUS)
+        bridge.batchProgress.emit(1, 5, "b.txt")
+        _ = window.grabWindow()
+        told: dict[str, str] = {}
+        values: dict[str, float] = {}
+        for item in items_of(window):
+            name = item.objectName()
+            if name in {"batchCounts", "batchDone", "batchPercent", "batchBar"}:
+                accessible = QAccessible.queryAccessibleInterface(item)
+                assert accessible.isValid(), name
+                told[name] = accessible.text(QAccessible.Text.Name)
+                if accessible.role() == QAccessible.Role.ProgressBar:
+                    values[name] = item.property("value")
+    assert told == {
+        "batchCounts": "3 to run (1 failed, 1 stopped) · 1 skipped · 1 done",
+        "batchDone": "1 / 5",
+        "batchPercent": "20%",
+        "batchBar": "Overall progress",
+    }
+    assert values == {"batchBar": pytest.approx(0.2)}

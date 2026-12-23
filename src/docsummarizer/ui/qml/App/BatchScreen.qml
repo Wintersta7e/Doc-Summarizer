@@ -433,41 +433,54 @@ Item {
                 font.pixelSize: 10
                 font.letterSpacing: 1.3
             }
-            Rectangle {
+            ProgressBar {
+                id: bar
+                objectName: "batchBar"
                 Layout.fillWidth: true
                 Layout.preferredHeight: 3
-                radius: 1.5
-                color: Theme.block
-                Rectangle {
-                    width: parent.width * screen.progress
-                    height: parent.height
+                Accessible.name: "Overall progress"
+                value: screen.progress
+                background: Rectangle {
                     radius: 1.5
-                    gradient: Gradient {
-                        orientation: Gradient.Horizontal
-                        GradientStop {
-                            position: 0
-                            color: Theme.accentDeep
+                    color: Theme.block
+                }
+                contentItem: Item {
+                    Rectangle {
+                        width: parent.width * bar.position
+                        height: parent.height
+                        radius: 1.5
+                        gradient: Gradient {
+                            orientation: Gradient.Horizontal
+                            GradientStop {
+                                position: 0
+                                color: Theme.accentDeep
+                            }
+                            GradientStop {
+                                position: 1
+                                color: Theme.accent2
+                            }
                         }
-                        GradientStop {
-                            position: 1
-                            color: Theme.accent2
-                        }
-                    }
-                    Behavior on width {
-                        NumberAnimation {
-                            duration: 500
+                        Behavior on width {
+                            NumberAnimation {
+                                duration: 500
+                            }
                         }
                     }
                 }
             }
             Text {
                 objectName: "batchCounts"
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
                 text: screen.countsText()
                 color: Theme.faint
                 font.family: Theme.mono
                 font.pixelSize: 11
             }
             Text {
+                objectName: "batchDone"
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
                 visible: screen.totalCount > 0
                 text: screen.doneCount + " / " + screen.totalCount
                 color: Theme.accent
@@ -475,6 +488,9 @@ Item {
                 font.pixelSize: 11
             }
             Text {
+                objectName: "batchPercent"
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
                 text: Math.round(screen.progress * 100) + "%"
                 color: Theme.accent
                 font.family: Theme.mono
