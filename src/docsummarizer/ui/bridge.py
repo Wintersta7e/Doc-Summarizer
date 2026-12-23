@@ -536,6 +536,9 @@ class _BatchRun:
     cause: BatchEndCause | None = None
     # Why its output folder takes no more summaries, once a write has failed for that.
     lost: str = ""
+    # Whether that folder was there when a worker last looked: a share that does
+    # not answer would hold the window up.
+    out_there: bool = False
 
 
 @dataclass(frozen=True)
@@ -1078,22 +1081,20 @@ def _plan_batch(
         return f"Can't read {request.folder}: {error.strerror}"
 
 
-def _prepare_batch(
-    request: _BatchRequest, cancelled: Callable[[], bool]
-) -> tuple[list[PlannedOutput] | str | None, str]:
+def _prepare_batch(run: _BatchRun) -> tuple[list[PlannedOutput] | str | None, str]:
     """The plan of a run about to start, and why its output folder cannot take it.
 
     The output folder is made here, unless nothing would be written into it.
     """
+    request, cancelled = run.request, run.cancel.is_set
     plan = _plan_batch(request, cancelled)
-    if (
-        plan is None
-        or isinstance(plan, str)
-        or cancelled()
-        or all(request.skips(item) for item in plan)
-    ):
+    if plan is None or isinstance(plan, str) or all(request.skips(item) for item in plan):
         return plan, ""
-    return plan, prepare_output_dir(request.out, overwrite=request.overwrite) or ""
+    refusal = None
+    if not cancelled():
+        refusal = prepare_output_dir(request.out, overwrite=request.overwrite)
+    run.out_there = os.path.lexists(request.out)
+    return plan, refusal or ""
 
 
 def _planned_row(request: _BatchRequest, planned: PlannedOutput) -> dict[str, object]:
@@ -1135,17 +1136,16 @@ def _reread_batch(
 
     A file that ran keeps the row it has in ``shown``, by name, while it and
     its summary are as they were. An input that changed since is not finished
-    any more; a summary that changed is somebody's work, so it still is.
+    any more; a summary that changed is somebody's work, so it still is, and so
+    is one whose input is only away for now.
     """
     plan = _plan_batch(request, cancelled)
     if plan is None or isinstance(plan, str):
         return plan
-    same = {
-        item.target
-        for item in plan
-        if item.target in files and files[item.target].source == _stamp(item.source)
-    }
-    request = replace(request, finished=request.finished & same)
+    now = {item.target: _stamp(item.source) for item in plan if item.target in files}
+    same = {target for target, source in now.items() if files[target].source == source}
+    changed = {target for target in now.keys() - same if now[target] is not None}
+    request = replace(request, finished=request.finished - changed)
     rows: list[dict[str, object]] = []
     for item in plan:
         unchanged = item.target in same and files[item.target].target == _stamp(item.target)
@@ -4568,7 +4568,7 @@ class ConsoleBridge(QObject):
         self._claim_slot("batch")
         self._run(
             "Batch plan",
-            functools.partial(_prepare_batch, request, run.cancel.is_set),
+            functools.partial(_prepare_batch, run),
             functools.partial(self._on_batch_planned, run, summarizer),
             on_failed=self._on_batch_plan_broken,
             waits_on_quit=True,
@@ -4607,9 +4607,16 @@ class ConsoleBridge(QObject):
     def _start_batch_leg(self, run: _BatchRun, start: int, summarizer: SummaryEngine) -> None:
         """Run the batch from its ``start``-th file on; the caller holds the slot."""
         run.on_gpu = self._on_gpu()
+
+        def work(post: Callable[[_RowChange], None]) -> tuple[int, _GpuFatal] | None:
+            try:
+                return self._run_batch(run, start, summarizer, post)
+            finally:
+                run.out_there = os.path.lexists(run.request.out)
+
         self._run_posting(
             "Batch",
-            lambda post: self._run_batch(run, start, summarizer, post),
+            work,
             functools.partial(self._on_batch_leg_done, run),
             functools.partial(self._on_batch_row, run),
             on_failed=functools.partial(self._on_batch_broken, run),
@@ -4642,7 +4649,7 @@ class ConsoleBridge(QObject):
         out = str(run.request.out)
         result = {**counts, "total": len(ended), "outFolder": out}
         # A run stopped early never made the folder, and one on a drive can be gone.
-        if os.path.lexists(out):
+        if run.out_there:
             result["outUrl"] = QUrl.fromLocalFile(out).toString()
         self.batchComplete.emit(result)
         if not self._quitting:

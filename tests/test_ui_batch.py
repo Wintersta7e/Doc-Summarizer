@@ -241,6 +241,27 @@ def test_a_folder_read_again_keeps_what_is_unchanged(tmp_path: Path, *, overwrit
     assert mine.read_text(encoding="utf-8") == "my own words"
 
 
+def test_a_finished_file_that_was_away_is_still_finished(tmp_path: Path) -> None:
+    """Catches Replace over a summary its user edited, because its document was gone for a look."""
+    src, out = _make(tmp_path / "in", "a.txt", "b.txt"), tmp_path / "out"
+    bridge, model = _ready()
+    options: dict[str, object] = {"overwrite": True}
+    again = {**options, "again": True}
+    bridge.batchProcess(str(src), str(out), options)
+    mine = out / "b.txt.detailed.txt"
+    _ = mine.write_text("my own words", encoding="utf-8")
+
+    away = (src / "b.txt").rename(tmp_path / "b.txt")
+    bridge.batchScan(str(src), str(out), again)
+    assert _column(bridge, "name") == ["a.txt"]
+    _ = away.rename(src / "b.txt")
+    bridge.batchScan(str(src), str(out), again)
+    bridge.batchProcess(str(src), str(out), options)
+
+    assert (_column(bridge, "status"), model.calls) == (["SKIPPED", "SKIPPED"], 2)
+    assert mine.read_text(encoding="utf-8") == "my own words"
+
+
 def test_default_batch_output_is_summaries_subfolder(tmp_path: Path) -> None:
     bridge = ConsoleBridge(synchronous=True)
     assert bridge.defaultBatchOutput("") == ""
@@ -952,6 +973,36 @@ def test_batch_complete_reports_counts_and_toasts_info(tmp_path: Path) -> None:
     assert _said(toasts) == ["Batch finished: 2 written · 1 skipped · 0 failed"]
     assert (issues.count(), states, at_the_end) == (0, ["running", "idle"], [("idle", True)])
     assert bridge.property("busy") is False
+
+
+@pytest.mark.usefixtures("roomy_pool")
+@pytest.mark.parametrize("ending", ["finished", "broken"])
+def test_the_end_of_a_batch_asks_no_drive_on_the_windows_thread(
+    ending: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a window that hangs at the end of a run while a share does not answer."""
+    src, out = _make(tmp_path / "in", "a.txt"), tmp_path / "out"
+    real, asked = os.path.lexists, set[int]()
+
+    def lexists(path: str | os.PathLike[str]) -> bool:
+        if str(path) == str(out):
+            asked.add(threading.get_ident())
+        return real(path)
+
+    def broken(*_args: object, **_kwargs: object) -> NoReturn:
+        raise ValueError(_QUOTED)
+
+    monkeypatch.setattr(os.path, "lexists", lexists)
+    if ending == "broken":
+        monkeypatch.setattr(bridge_mod, "summarize_item", broken)
+    bridge, _ = _ready(synchronous=False)
+    complete = QSignalSpy(bridge.batchComplete)
+    bridge.batchProcess(str(src), str(out), {})
+    wait_until(lambda: complete.count() == 1, "the batch ended")
+
+    result = cast("dict[str, object]", _said(complete)[0])
+    assert result["outUrl"] == QUrl.fromLocalFile(str(out)).toString()
+    assert threading.get_ident() not in asked
 
 
 def test_batch_worker_error_names_not_run_in_toast(

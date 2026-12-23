@@ -10,12 +10,14 @@ from typing import TYPE_CHECKING
 import pytest
 
 from docsummarizer import io_helpers
+from docsummarizer.document_parser import ScanCancelledError
 from docsummarizer.io_helpers import (
     EXPORT_FORMATS,
     FolderRunRefusedError,
     PlannedOutput,
     plan_folder_run,
     publish_planned,
+    render_summary,
 )
 from docsummarizer.model_manager import StructuredSummary
 from tests.drive_support import DRIVE_ERRORS, break_looks
@@ -228,6 +230,48 @@ def test_summaries_of_an_earlier_run_are_no_inputs(tmp_path: Path, fmt: str) -> 
     assert names == [odd, renamed.name, mine, "sub/c.md"]
     with pytest.raises(FolderRunRefusedError, match="is a summary this app wrote"):
         _ = _plan(earlier, tmp_path / "out", recursive=True)
+
+
+@pytest.mark.parametrize("fmt", ["txt", "md"])
+@pytest.mark.parametrize("mark", [b"", b"\xef\xbb\xbf"])
+@pytest.mark.parametrize("line_end", [b"\n", b"\r\n"])
+def test_a_summary_an_editor_saved_again_is_no_input(
+    tmp_path: Path, fmt: str, mark: bytes, line_end: bytes
+) -> None:
+    """Catches a summary taken for a document because an editor changed its line ends."""
+    src = _make(tmp_path / "in", "a.txt")
+    summary = StructuredSummary(
+        "brief", "Lead.", [], None, "Lead.", 1, 0, cut_short=False, degraded_reason=None
+    )
+    text = render_summary(summary, source_name="a.txt", fmt=fmt)
+    saved = mark + text.encode().replace(b"\n", line_end)
+    _ = (src / f"a.txt.brief.{fmt}").write_bytes(saved)
+
+    assert [p.name for p in _plan(src, tmp_path / "out")] == ["a.txt"]
+
+
+def test_a_stop_ends_the_look_for_earlier_summaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a Stop that waits until the last file on a slow drive has been opened."""
+    src = _make(tmp_path / "in", "a.txt", "b.txt", "c.txt")
+    opened: list[Path] = []
+
+    def look(path: Path) -> bool:
+        opened.append(path)
+        return False
+
+    monkeypatch.setattr(io_helpers, "_is_summary", look)
+    with pytest.raises(ScanCancelledError):
+        _ = plan_folder_run(
+            src,
+            tmp_path / "out",
+            summary_type="brief",
+            fmt="txt",
+            recursive=False,
+            should_cancel=lambda: bool(opened),
+        )
+    assert opened == [src / "a.txt"]
 
 
 def test_exists_reports_an_existing_target(tmp_path: Path) -> None:

@@ -8,6 +8,7 @@ target and goes through `publish`, so no file is ever half-written or
 replaced unless the caller asked for that.
 """
 
+import codecs
 import contextlib
 import errno
 import html
@@ -199,9 +200,12 @@ def _is_summary(path: Path) -> bool:
     else:
         header = summary_txt(source_name, "", summary_type)
     start = header.encode("utf-8", errors="replace")
+    # An editor may have added a byte order mark, and a byte to each line end.
+    longest = len(codecs.BOM_UTF8) + len(start) + start.count(b"\n")
     try:
         with path.open("rb") as file:
-            return file.read(len(start)) == start
+            found = file.read(longest).removeprefix(codecs.BOM_UTF8)
+        return found.replace(b"\r\n", b"\n").startswith(start)
     except OSError:
         return False  # the run says what is wrong with it
 
@@ -249,12 +253,18 @@ def folder_inputs(
 ) -> list[Path]:
     """The documents a folder gives, without this app's own summaries of them.
 
-    Raises `FolderRunRefusedError` when there is none.
+    Raises `FolderRunRefusedError` when there is none, and `ScanCancelledError`
+    once `should_cancel` says so.
     """
     found = find_documents(
         input_dir, recursive=recursive, exclude=exclude, should_cancel=should_cancel
     )
-    sources = [path for path in found if not _is_summary(path)]
+    sources: list[Path] = []
+    for path in found:
+        if should_cancel is not None and should_cancel():
+            raise ScanCancelledError
+        if not _is_summary(path):
+            sources.append(path)
     if sources:
         return sources
     if found:
