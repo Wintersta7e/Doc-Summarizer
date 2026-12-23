@@ -914,6 +914,39 @@ def test_config_model_control_per_state(
 
 
 @pytest.mark.usefixtures("qapp")
+def test_verified_label_only_for_verified_state(models_root: ModelsRoot) -> None:
+    """AC-P1-5-24: of all download states only ``verified`` says VERIFIED, with the day of the hash.
+
+    The folder is empty, so no row of the list below may say it either. Every
+    state carries a hash date. Mutation caught: any other state sharing the
+    verified line, as every file present did in v2.0.1.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    bridge = make_bridge(_Factory())
+    lines: dict[str, str] = {}
+    labelled: dict[str, list[str]] = {}
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        for state in acquisition.DOWNLOAD_STATES:
+            info = acquisition.idle_download_info(
+                state=state, model_id=entry.id, name=entry.name, bytes_total=2e9
+            )
+            info["hashedAt"] = "2026-01-02T03:04:05Z"
+            bridge._set_download_info(info)
+            assert _info(bridge)["state"] == state
+            lines[state], _, _ = _config_model(view)
+            found = [text for text in shown_texts(view) if "VERIFIED" in text]
+            if found:
+                labelled[state] = found
+
+    _LOG.info("states driven: %d; lines %s; VERIFIED in %s", len(lines), lines, labelled)
+    assert len(lines) == len(acquisition.DOWNLOAD_STATES) > 0
+    assert labelled == {"verified": ["● VERIFIED · hashed 2026-01-02"]}
+    # No two lines alike: the screen followed every state.
+    assert len(set(lines.values())) == len(lines)
+
+
+@pytest.mark.usefixtures("qapp")
 def test_config_after_verify_without_verdict(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -6,15 +6,16 @@ from __future__ import annotations
 import dataclasses
 import logging
 import threading
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, get_args
 
 import pytest
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 
-from docsummarizer.acquisition import verify
+from docsummarizer.acquisition import FileStatus, read_sidecar, sidecar_path, verify
 from docsummarizer.model_manager import build_model_record
+from docsummarizer.paths import redirected_app_data
 from docsummarizer.settings import load_settings
 from tests.acquisition_support import (
     ModelsRoot,
@@ -118,6 +119,13 @@ def _text(row: QQuickItem, name: str) -> str | None:
     """What ``row``'s text ``name`` says; ``None`` when it is hidden."""
     item = _named(row, name)
     return cast("str", item.property("text")) if item.isVisible() else None
+
+
+def _says_verified(view: QQuickView) -> list[str]:
+    """The rows on show that say VERIFIED anywhere."""
+    texts = {key: shown_texts(view, row) for key, row in _rows(view).items()}
+    _LOG.info("row texts: %s", texts)
+    return [key for key, shown in texts.items() if any("VERIFIED" in text for text in shown)]
 
 
 def _asking(view: QQuickView, prop: str = "visible") -> bool:
@@ -224,6 +232,60 @@ def test_config_picker_labels(models_root: ModelsRoot) -> None:
         _click(_named(view.contentItem(), "removeModelConfirm"))
         wait_until(lambda: not _asking(view), "closed")
         assert list(_rows(view)) == [_A, _B, _OLD, "notes-model.gguf"]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_picker_verified_only_with_a_completed_hash(models_root: ModelsRoot) -> None:
+    """AC-P1-5-24: of a row per file status, only the file whose hash matched says VERIFIED.
+
+    The damaged file has a record too: its hash ended, with another result.
+    Mutation caught: an unchecked, partial, damaged or missing file's row
+    that says VERIFIED.
+    """
+    good, unchecked, damaged, partial, _missing = entries = [
+        model_entry(f"test-model-{name}", seed=seed)
+        for seed, name in enumerate(["good", "unchecked", "damaged", "partial", "missing"])
+    ]
+    models_root.use_catalog(*entries)
+    _ = seed_models(models_root, verified=[good], unchecked=[unchecked], local=["notes-model.gguf"])
+    _ = models_root.write_damaged(damaged, smaller=False)
+    _ = models_root.write_partial(partial, 40)
+    _save_active(good.id)
+    bridge = make_bridge(FakeFactory())
+    listed = cast("list[dict[str, object]]", bridge.property("models"))
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        assert len(_rows(view)) == len(listed)
+        assert _says_verified(view) == [good.id]
+    assert {row["status"] for row in listed} == set(get_args(FileStatus))
+    records = {entry.id: read_sidecar(models_root.file(entry)) for entry in entries}
+    assert [key for key, record in records.items() if record] == [good.id, damaged.id]
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("record", ["removed", "signed elsewhere"])
+def test_picker_drops_verified_without_its_own_record(
+    record: str, models_root: ModelsRoot, tmp_path: Path
+) -> None:
+    """AC-P1-5-24: a file whose record is gone, or signed with another key, is not VERIFIED.
+
+    The bytes stay the published ones and the model stays loaded. Mutation
+    caught: presence taken for a check; a record accepted whoever signed it.
+    """
+    entry = model_entry(_A)
+    models_root.use_catalog(entry)
+    path = models_root.write_verified(entry)
+    _save_active(_A)
+    bridge = make_bridge(FakeFactory())
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        assert _says_verified(view) == [_A]
+        if record == "removed":
+            sidecar_path(path).unlink()
+        else:
+            with redirected_app_data(tmp_path / "elsewhere"):
+                assert verify(entry, path, models_root.path) == "verified"
+            assert sidecar_path(path).exists()
+        bridge.refreshModels()
+        assert _says_verified(view) == []
 
 
 @pytest.mark.usefixtures("qapp")
