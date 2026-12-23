@@ -43,7 +43,8 @@ Item {
     readonly property bool summaryAsked: ["queued", "running", "stopping"].includes(screen.bridge.summaryState)
     // Read once per change: each look at the bridge's list copies all of it.
     property var rows: []
-    // How many rows have each status, and how many of the waiting ones replace a summary.
+    // How many rows have each status, how many of the waiting ones replace a summary,
+    // and how many of the skipped ones can have none.
     readonly property var tally: {
         const found = {
             QUEUED: 0,
@@ -52,13 +53,16 @@ Item {
             DONE: 0,
             FAILED: 0,
             STOPPED: 0,
-            replacing: 0
+            replacing: 0,
+            refused: 0
         };
         for (const row of screen.rows) {
             found[row.status] += 1;
             // A waiting file has a reason only when its summary is there already.
             if (row.status === "QUEUED" && row.reason !== "")
                 found.replacing += 1;
+            if (row.status === "SKIPPED" && row.refused)
+                found.refused += 1;
         }
         return found;
     }
@@ -172,6 +176,8 @@ Item {
         // What to do next depends on what is in the folder now.
         if (screen.openCount === 0 && screen.scanning)
             return "Reading the folder…";
+        if (screen.openCount === 0 && screen.tally.refused > 0)
+            return "Nothing is left to run, but not every file has a summary: a row says why.";
         if (screen.openCount === 0)
             return screen.overwrite ? "Every file is done. Choose the folder again to start over." : "Every summary already exists. Turn on Replace existing to write them again.";
         switch (screen.bridge.modelState) {
@@ -495,6 +501,7 @@ Item {
                     name: "",
                     status: "QUEUED",
                     reason: "",
+                    refused: false,
                     detail: "",
                     seconds: 0,
                     step: ""

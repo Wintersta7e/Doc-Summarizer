@@ -105,6 +105,7 @@ def test_batch_scan_lists_without_slot_or_busy(tmp_path: Path) -> None:
         "name": "Alpha.txt",
         "status": "QUEUED",
         "reason": "",
+        "refused": False,
         "detail": "",
         "seconds": 0.0,
         "step": "",

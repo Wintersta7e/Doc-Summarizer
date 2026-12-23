@@ -333,6 +333,30 @@ def test_a_problem_shown_during_a_scan_does_not_end_it(
         let_go.set()
 
 
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_file_that_can_have_no_summary_is_left_out_and_says_why(
+    tmp_path: Path, *, overwrite: bool
+) -> None:
+    """The model is not asked for it, and the line does not say that all have a summary.
+
+    Mutation caught: a folder in the summary's place that fails the file after its
+    call, or that passes for the summary.
+    """
+    src = _make(tmp_path / "in", "a.txt", "b.txt")
+    (src / "summaries" / "a.txt.detailed.txt").mkdir(parents=True)
+    bridge, model = _ready()
+    with batch_window(bridge) as (window, screen):
+        assert screen.setProperty("overwrite", overwrite)
+        _choose(screen, "chooseFolder", src)
+        assert _column(bridge, "status") == ["SKIPPED", "QUEUED"]
+        assert (_process(screen), _reason(screen)) == (("Process All", True), "")
+        assert "a folder has the name" in _row_line(_row_items(window, screen)[0])
+        _click(window, _part(screen, "batchProcessButton"))
+        assert (model.calls, _column(bridge, "status")) == (1, ["SKIPPED", "DONE"])
+        line = "Nothing is left to run, but not every file has a summary: a row says why."
+        assert (_process(screen)[1], _reason(screen)) == (False, line)
+
+
 def test_a_scan_that_breaks_leaves_no_other_folders_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

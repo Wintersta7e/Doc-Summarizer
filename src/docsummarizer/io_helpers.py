@@ -111,7 +111,8 @@ class PlannedOutput:
     (a dangling link or a folder of that name counts); whether that skips
     the input or replaces the target is the caller's overwrite choice.
     `folder` is the run's output folder; `target` lies in it or in a
-    subfolder that may not exist yet.
+    subfolder that may not exist yet. `refusal` says why no summary can be
+    written to `target`, for the user; the input is left out of the run.
     """
 
     source: Path
@@ -119,6 +120,7 @@ class PlannedOutput:
     target: Path
     exists: bool
     folder: Path
+    refusal: str = ""
 
 
 FolderRunRefusal = Literal[
@@ -143,6 +145,18 @@ def _within(path: Path, folder: Path) -> bool:
     return resolved == container or container in resolved.parents
 
 
+def _place_refusal(place: Path, folder: Path) -> str:
+    """Why no summary can go into `place`, in the output folder `folder` as it is, or `""`."""
+    if not _within(place, folder):
+        return "a link in the output folder leads outside it"
+    for part in (place, *place.parents):
+        if part == folder or part.is_dir():
+            break
+        if os.path.lexists(part):
+            return f"{part.name} in the output folder is not a folder; rename or move it"
+    return ""
+
+
 def plan_folder_run(
     input_dir: Path,
     output_dir: Path,
@@ -158,6 +172,11 @@ def plan_folder_run(
     would land among the inputs and be read by the next run (reachable only
     with `recursive` and `output_dir` an ancestor of `input_dir`). An output
     folder inside the input folder is left out of the scan.
+
+    An input whose own output cannot be written is planned with a `refusal`. So
+    is one whose name differs from an earlier one's only in capital letters:
+    where the output's file system takes both for one name, the second summary
+    would replace the first.
     """
     if output_dir.exists() and not output_dir.is_dir():
         reason = "a folder input needs an output folder"
@@ -172,17 +191,31 @@ def plan_folder_run(
         reason = f"No supported documents found in: {input_dir} ({supported})"
         raise FolderRunRefusedError(reason, kind="no_documents")
     planned: list[PlannedOutput] = []
+    names: dict[str, str] = {}
+    # Looked at once each: a resolved path is slow to come by, and files are many.
+    places: dict[Path, str] = {}
     for source in sources:
         relative = source.relative_to(input_dir)
-        target = output_dir / relative.parent / summary_filename(source, summary_type, fmt)
-        if _within(target, input_dir) and not (exclude is not None and _within(target, exclude)):
-            reason = (
-                "the output would land among the inputs and be read as one by the next run; "
-                "choose another output folder"
-            )
-            raise FolderRunRefusedError(reason, kind="output_inside_recursive")
+        place = output_dir / relative.parent
+        if place not in places:
+            if _within(place, input_dir) and not (exclude is not None and _within(place, exclude)):
+                reason = (
+                    "the output would land among the inputs and be read as one by the next run; "
+                    "choose another output folder"
+                )
+                raise FolderRunRefusedError(reason, kind="output_inside_recursive")
+            places[place] = _place_refusal(place, output_dir)
+        target = place / summary_filename(source, summary_type, fmt)
         exists = os.path.lexists(target)
-        planned.append(PlannedOutput(source, relative.as_posix(), target, exists, output_dir))
+        name = relative.as_posix()
+        first = names.setdefault(name.casefold(), name)
+        if first != name:
+            refusal = f"its name differs from {first} only in capital letters; rename one of them"
+        elif exists and target.is_dir() and not target.is_symlink():  # a link would be replaced
+            refusal = "a folder has the name of its summary; rename or move that folder"
+        else:
+            refusal = places[place]
+        planned.append(PlannedOutput(source, name, target, exists, output_dir, refusal))
     return planned
 
 

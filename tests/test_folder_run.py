@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from docsummarizer import io_helpers
 from docsummarizer.io_helpers import FolderRunRefusedError, PlannedOutput, plan_folder_run
 
 if TYPE_CHECKING:
@@ -83,6 +84,60 @@ def test_exists_counts_dangling_links_and_folders(tmp_path: Path) -> None:
 
     _LOG.info("exists: %s", [p.exists for p in planned])
     assert [p.exists for p in planned] == [True, True, False]
+
+
+@pytest.mark.parametrize("deep", [False, True])
+def test_names_that_differ_only_in_case_give_one_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, deep: bool
+) -> None:
+    """Catches two inputs whose summaries are one file where the output ignores case."""
+    src, out = tmp_path / "in", tmp_path / "out"
+    src.mkdir()
+    names = ["Sub/a.txt", "sub/a.txt"] if deep else ["A.txt", "a.TXT", "a.txt"]
+
+    def found(*_args: object, **_kwargs: object) -> list[Path]:
+        return [src / name for name in names]  # no Windows folder can hold them all
+
+    monkeypatch.setattr(io_helpers, "find_documents", found)
+    first, *others = _plan(src, out, recursive=deep)
+
+    _LOG.info("refused: %s", [(p.name, p.refusal) for p in others])
+    assert first.refusal == ""
+    assert len(others) == len(names) - 1
+    assert all(f"differs from {names[0]} only in capital letters" in p.refusal for p in others)
+
+
+def test_an_output_that_cannot_be_written_is_refused(tmp_path: Path) -> None:
+    """Catches an input that is summarized before its output's place is seen to be taken."""
+    src = _make(tmp_path / "in", "a.txt", "b.txt", "sub/c.txt", "sub/d/e.txt")
+    out = _make(tmp_path / "out", "b.txt.detailed.txt", "sub")
+    (out / "a.txt.detailed.txt").mkdir()
+
+    planned = _plan(src, out, recursive=True)
+
+    _LOG.info("refusals: %s", [(p.name, p.refusal) for p in planned])
+    in_the_way = "sub in the output folder is not a folder; rename or move it"
+    assert [p.refusal for p in planned] == [
+        "a folder has the name of its summary; rename or move that folder",
+        "",
+        in_the_way,
+        in_the_way,
+    ]
+
+
+@posix_only
+def test_a_link_out_of_the_output_folder_is_refused(tmp_path: Path) -> None:
+    """Catches a summary made for a subfolder that the writer refuses; a linked target is fine."""
+    src = _make(tmp_path / "in", "a.txt", "sub/b.txt")
+    out, elsewhere = tmp_path / "out", tmp_path / "elsewhere"
+    out.mkdir()
+    elsewhere.mkdir()
+    (out / "sub").symlink_to(elsewhere, target_is_directory=True)
+    (out / "a.txt.detailed.txt").symlink_to(elsewhere, target_is_directory=True)
+
+    refusals = [p.refusal for p in _plan(src, out, recursive=True)]
+
+    assert refusals == ["", "a link in the output folder leads outside it"]
 
 
 def test_exists_reports_an_existing_target(tmp_path: Path) -> None:

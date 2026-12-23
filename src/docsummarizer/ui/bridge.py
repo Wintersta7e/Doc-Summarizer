@@ -1013,7 +1013,9 @@ class _BatchRequest:
     finished: frozenset[Path] = frozenset()
 
     def skips(self, item: PlannedOutput) -> bool:
-        """Whether the run leaves ``item`` alone, as its output is there already."""
+        """Whether the run leaves ``item`` alone: its output is there already, or cannot be."""
+        if item.refusal:
+            return True
         return item.exists and (not self.overwrite or item.target in self.finished)
 
 
@@ -1072,13 +1074,15 @@ def _planned_row(request: _BatchRequest, planned: PlannedOutput) -> dict[str, ob
 
     An output that already exists was found by the planner, before any
     inference: one that ``request`` skips starts ``SKIPPED`` and is left alone.
+    ``refused`` tells an input that can have no summary from one that has it.
     """
     skipped = request.skips(planned)
     replaces = _REPLACES if planned.exists else ""
     return {
         "name": planned.name,
         "status": "SKIPPED" if skipped else "QUEUED",
-        "reason": SKIPPED_EXISTS if skipped else replaces,
+        "reason": planned.refusal or (SKIPPED_EXISTS if skipped else replaces),
+        "refused": planned.refusal != "",
         "detail": "",
         "seconds": 0.0,
         "step": "",
