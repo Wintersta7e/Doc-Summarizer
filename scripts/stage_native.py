@@ -78,7 +78,6 @@ _QT_DISTRIBUTIONS = ("pyside6", "shiboken6")
 _QT_COMMERCIAL = "licenseref-qt-commercial"
 _QT_NOTICE = "(its licence is in the section on Qt for Python and Qt)"
 QT_LICENCES = Path(__file__).resolve().parents[1] / "assets" / "licences"
-# A package's version and the source package it was built from, as dpkg-query prints them.
 # The parts of Qt for Python the app uses. PyInstaller's hooks collect every QML module
 # and plugin of Qt; a build ships these and G4 fails on any other, so a new Qt release
 # brings no part unseen. QML modules by folder: what the app's QML imports and what
@@ -124,6 +123,7 @@ QT_PYTHON_MODULES = ("QtCore", "QtGui", "QtNetwork", "QtOpenGL", "QtQml", "QtQui
 _QT_FILE = re.compile(r"^PySide6/(?:Qt/)?(?:(qml|plugins)/)?(?:(.+)/)?([^/]+)$")
 _LIBRARY_FILE = re.compile(r"^PySide6/(?:Qt/lib/)?[^/]+\.(?:dll|so)(?:\.|$)", re.IGNORECASE)
 
+# A package's version and the source package it was built from, as dpkg-query prints them.
 _PACKAGE_FIELDS = "${Package}\t${Version}\t${source:Package}\t${source:Version}\n"
 _SHARE = Path("/usr/share")
 _COMMON_LICENCE = re.compile(r"/usr/share/common-licenses/([A-Za-z0-9.+-]*[A-Za-z0-9])")
