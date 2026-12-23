@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
-from docsummarizer import acquisition, cli, model_files, model_manager, native
+from docsummarizer import acquisition, cli, io_helpers, model_files, model_manager, native
 from docsummarizer.cli import (
     EXIT_INTERRUPTED,
     EXIT_OK,
@@ -52,6 +52,7 @@ from tests.gguf_writer import write_model_gguf
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from types import ModuleType
 
     from docsummarizer.hardware import HardwareReport
     from tests.cli_support import CliResult
@@ -132,6 +133,20 @@ def _local_saved(_folder: Path, mp: pytest.MonkeyPatch) -> None:
     mp.setattr(cli, "load_settings", lambda: saved)
 
 
+# The folder no user may open in the cases below, as the refusal must name it.
+_LOCKED = "docs/locked"
+
+
+def _locked(where: ModuleType, call: str) -> Callable[[Path, pytest.MonkeyPatch], object]:
+    """A setup with two documents and a filesystem that denies `_LOCKED` to `where.call`."""
+
+    def setup(folder: Path, mp: pytest.MonkeyPatch) -> None:
+        _ = _write("doc.txt", "docs/a.txt")(folder, mp)
+        mp.setattr(where, call, _failing(PermissionError(errno.EACCES, "denied", _LOCKED)))
+
+    return setup
+
+
 # (case id, argv, setup run in the working folder first, or None)
 _REFUSALS: list[tuple[str, list[str], Callable[[Path, pytest.MonkeyPatch], object] | None]] = [
     ("no input and no action", [], None),
@@ -163,6 +178,16 @@ _REFUSALS: list[tuple[str, list[str], Callable[[Path, pytest.MonkeyPatch], objec
     ("-m a refused file", ["doc.txt", "-m", "refused.gguf"], _write("doc.txt", "refused.gguf")),
     ("an unwritable output", ["doc.txt", "-o", "out/"], _unwritable),
     ("-r into an ancestor of the input", ["o/i", "-o", "o", "-r"], _write("o/i/i/x.txt")),
+    ("an empty input", [""], _write("doc.txt")),
+    ("an empty -o", ["doc.txt", "-o", ""], _write("doc.txt")),
+    ("a locked subfolder", ["docs", "-r"], _locked(cli, "find_documents")),
+    (
+        "a locked subfolder of a folder run",
+        ["docs", "-r", "-o", "out"],
+        _locked(io_helpers, "find_documents"),
+    ),
+    ("a locked output folder", ["doc.txt", "-o", "out.txt"], _locked(cli, "same_file")),
+    ("an output name no folder takes", ["doc.txt", "-o", f"{'n' * 300}.txt"], _write("doc.txt")),
 ]
 if sys.platform != "win32":  # Windows publishes with a rename, never a hard link
     _REFUSALS.append(("skip mode without hard links", ["docs", "-o", "linkout"], _no_links))
@@ -200,6 +225,10 @@ def test_refusals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert reached == (0, 0, 0, 0)
     assert _SUGGESTION in stderr[_DOCUMENT_LIKE_OUTPUT]
     assert not (tmp_path / "new.md").exists()
+    locked = [case_id for case_id in stderr if "locked" in case_id]
+    assert len(locked) == 3
+    for case_id in locked:
+        assert stderr[case_id] == f"Error: can't open {_LOCKED}: denied\n", case_id
 
 
 def _two_documents(folder: Path) -> Path:
@@ -618,6 +647,27 @@ def test_folder_run_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert counts == (2, 2)
     assert "a second summary" in planned.read_text(encoding="utf-8")
     assert (user_file.read_bytes(), user_file.stat().st_mtime_ns) == before
+
+
+def test_a_name_too_long_for_its_summary_costs_no_model_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A document whose summary name no folder takes fails before its request, alone.
+
+    Catches a write that fails after the whole summary has run.
+    """
+    _model_ready(tmp_path, monkeypatch)
+    docs = _documents(tmp_path / "in", "a.txt")
+    monkeypatch.setattr(cli, "_NAME_MAX", len("a.txt.detailed.txt") + 1)
+    _ = _documents(docs, "long.txt")
+
+    result, factory = _summarize([str(docs), "-o", str(tmp_path / "out")])
+
+    assert result.code == cli.EXIT_FAILED, result.stderr
+    assert len(factory.requests) == 1
+    assert "FAILED: could not write " in result.stderr
+    assert "the file name is too long" in result.stderr
+    assert "Done: 1 written · 0 skipped · 1 failed of 2" in result.stderr
 
 
 def test_cli_format_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

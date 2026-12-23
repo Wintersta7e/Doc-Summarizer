@@ -9,6 +9,7 @@ connection attempt and never reaches a real server.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import signal
@@ -50,7 +51,7 @@ if TYPE_CHECKING:
     from typing import IO
 
     from docsummarizer.acquisition import ErrorKind
-    from docsummarizer.model_manager import ModelConfig
+    from docsummarizer.model_manager import ModelConfig, ModelRecord
     from tests.cli_support import CliResult
 
 _LOG = logging.getLogger(__name__)
@@ -356,6 +357,149 @@ def test_damaged_file_is_repaired_after_consent(
     assert len(swaps) == 1
     assert setup.status() == "verified"
     assert setup.path.read_bytes() == setup.data
+
+
+@pytest.mark.parametrize("tty", [False, True], ids=["off a console", "on a console"])
+def test_a_damaged_model_is_called_damaged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, tty: bool
+) -> None:
+    """Catches a damaged file that is in the folder reported as never downloaded."""
+    setup = _setup(tmp_path, monkeypatch)
+    _ = setup.path.write_bytes(setup.data + b"x")
+    attempts = _no_network(monkeypatch)
+
+    result = run_cli([setup.doc], stdin_lines=["n\n"], tty=tty)
+
+    _LOG.info("stderr=%r", result.stderr)
+    assert result.code == cli.EXIT_UNAVAILABLE
+    assert f"{setup.entry.name} is damaged and must be downloaded again" in result.stderr
+    assert "is not downloaded" not in result.stderr
+    assert attempts == []
+
+
+@pytest.mark.parametrize("download_only", [False, True], ids=["run", "download-only"])
+def test_a_saved_models_folder_that_is_gone_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, download_only: bool
+) -> None:
+    """Catches a download offered into a folder that is not there, such as an unplugged drive's."""
+    setup = _setup(tmp_path, monkeypatch)
+    gone = tmp_path / "unplugged" / "models"
+    _save(models_dir=str(gone))
+    attempts = _no_network(monkeypatch)
+
+    argv = ["--download-only"] if download_only else [setup.doc]
+    result = run_cli(argv, stdin_lines=_YES, tty=True)
+
+    _LOG.info("stderr=%r", result.stderr)
+    assert result.code == (cli.EXIT_FAILED if download_only else cli.EXIT_UNAVAILABLE)
+    assert f"the saved models folder {gone} is not there" in result.stderr
+    assert str(settings_path()) in result.stderr
+    assert _PROMPT_END not in result.stderr
+    assert not gone.exists()
+    assert attempts == []
+
+
+@pytest.mark.parametrize("download_only", [False, True], ids=["run", "download-only"])
+def test_a_model_file_that_cannot_be_read_is_said_in_words(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, download_only: bool
+) -> None:
+    """Catches a denied model file ending the run in a traceback at its first check."""
+    setup = _setup(tmp_path, monkeypatch)
+    _ = setup.path.write_bytes(setup.data)
+
+    def denied(*_args: object, **_kwargs: object) -> NoReturn:
+        raise PermissionError(errno.EACCES, "denied", str(setup.path))
+
+    monkeypatch.setattr(acquisition, "_hash_file", denied)
+
+    result = run_cli(["--download-only"] if download_only else [setup.doc])
+
+    _LOG.info("stderr=%r", result.stderr)
+    assert result.code == (cli.EXIT_FAILED if download_only else cli.EXIT_UNAVAILABLE)
+    assert f"Error: could not read {setup.path}: denied" in result.stderr
+
+
+def test_a_checked_model_that_cannot_be_read_is_not_called_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches "model file missing" for a file that is there and denied."""
+    setup = _setup(tmp_path, monkeypatch)
+    _ = present_verified(setup.entry, setup.data)
+    real = model_manager.build_model_record
+
+    def denied(path: Path, config: ModelConfig | None) -> ModelRecord:
+        if path == setup.path:
+            raise PermissionError(errno.EACCES, "denied")
+        return real(path, config)
+
+    monkeypatch.setattr(model_files, "build_model_record", denied)
+
+    result = run_cli([setup.doc])
+
+    assert result.code == cli.EXIT_FAILED
+    assert f"Error loading model: {setup.path} could not be read" in result.stderr
+
+
+def test_a_models_folder_that_cannot_be_listed_is_said_in_words(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a denied models folder ending the list in a traceback."""
+    setup = _setup(tmp_path, monkeypatch)
+
+    def denied(*_args: object, **_kwargs: object) -> NoReturn:
+        raise PermissionError(errno.EACCES, "denied", str(setup.models))
+
+    monkeypatch.setattr(model_files, "list_models", denied)
+
+    result = run_cli(["--list-models"])
+
+    assert result.code == cli.EXIT_FAILED
+    assert result.stderr == f"Error: could not read {setup.models}: denied\n"
+
+
+@pytest.mark.parametrize("tty", [False, True], ids=["off a console", "on a console"])
+def test_a_retry_wait_is_shown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, tty: bool
+) -> None:
+    """A dropped download says it waits and for how long: once per wait, or counting down.
+
+    Catches thirty silent seconds under an unmoving percentage, and a shorter
+    line redrawn over a longer one with the end of the old one still showing.
+    """
+    setup = _setup(tmp_path, monkeypatch)
+    total = setup.entry.size_bytes
+
+    def download(
+        entry: ModelConfig,
+        models_dir: Path,
+        *,
+        on_progress: Callable[[acquisition.TransferProgress], None],
+        should_cancel: Callable[[], bool],
+    ) -> Path:
+        assert not should_cancel()
+        on_progress(acquisition.TransferProgress(total // 2, total, 0.0, None))
+        for left in (2.0, 1.0):
+            on_progress(acquisition.TransferProgress(total // 2, total, 0.0, None, 2, left))
+        for left in (4.0, 3.0):
+            on_progress(acquisition.TransferProgress(total // 2, total, 0.0, None, 3, left))
+        path = models_dir / entry.filename
+        _ = path.write_bytes(setup.data)
+        assert acquisition.verify(entry, path, models_dir) == "verified"
+        return path
+
+    monkeypatch.setattr(acquisition, "download", download)
+
+    result = run_cli(["--download-only"], tty=tty)
+
+    _LOG.info("stderr=%r", result.stderr)
+    assert result.code == cli.EXIT_OK, result.stderr
+    wait = "Download interrupted; trying again in {} s"
+    shown = [left for left in (2, 1, 4, 3) if wait.format(left) in result.stderr]
+    assert shown == ([2, 1, 4, 3] if tty else [2, 4])
+    if tty:
+        drawn = result.stderr.split("\r")
+        widths = [len(line) for line in drawn if line.startswith("Download")]
+        assert widths == sorted(widths)
 
 
 def test_fresh_machine_targets_default_model(

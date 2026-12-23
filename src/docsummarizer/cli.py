@@ -64,7 +64,13 @@ from docsummarizer.model_manager import (
     resolve_n_ctx,
 )
 from docsummarizer.non_thinking import ChatFormatModule, check_render, refusal_message
-from docsummarizer.settings import GPU_MODE_AUTO, GPU_MODE_OFF, Settings, load_settings
+from docsummarizer.settings import (
+    GPU_MODE_AUTO,
+    GPU_MODE_OFF,
+    Settings,
+    load_settings,
+    settings_path,
+)
 
 # The process exit codes: every input summarized; an input or the model failed,
 # or what was printed did not all reach its reader; a usage error, refused
@@ -511,6 +517,10 @@ class _Processing:
             if exists:
                 _status(f"  skipped: {SKIPPED_EXISTS}")
                 self.counts["skipped"] += 1
+            elif output is not None and _name_too_long(output.target):
+                reason = f"could not write {output.target}: the file name is too long"
+                _failed(f"{number}/{len(plan)}", reason, "name")
+                self.counts["failed"] += 1
             else:
                 try:
                     outcome = self._summarize(f"{number}/{len(plan)}", source, output)
@@ -795,6 +805,23 @@ def _refuse(message: str) -> NoReturn:
     _stop(EXIT_USAGE, message)
 
 
+def _denied(error: OSError, path: Path | str) -> str:
+    """The file or folder `error` names, `path` when it names none, and what went wrong."""
+    named = cast("str | None", error.filename)
+    return f"{named or path}: {error.strerror or error}"
+
+
+# The longest file name a folder takes: bytes on Linux, UTF-16 units elsewhere.
+_NAME_MAX = 255
+
+
+def _name_too_long(target: Path) -> bool:
+    """No folder takes `target`'s name, so a summary written to it would be lost."""
+    if sys.platform == "linux":
+        return len(os.fsencode(target.name)) > _NAME_MAX
+    return len(target.name.encode("utf-16-le", "surrogatepass")) // 2 > _NAME_MAX
+
+
 def _names_a_directory(value: str) -> bool:
     """`-o` names a directory: an existing one, or a path ending in a separator."""
     return (
@@ -833,10 +860,15 @@ def _output_format(args: CliArgs, *, folder_input: bool) -> str:
 
 
 def _single_file_target(input_path: Path, output: str, summary_type: str, fmt: str) -> Path:
-    """A named file's output under `-o`; exits 2 when it would replace the input."""
+    """A named file's output under `-o`; exits 2 when it cannot be that file.
+
+    Its name is too long, or it would replace the input.
+    """
     out = Path(output)
     if _names_a_directory(output):
         out /= summary_filename(input_path, summary_type, fmt)
+    if _name_too_long(out):
+        _refuse(f"can't write {out}: the file name is too long; name a shorter one with -o")
     if same_file(out, input_path):
         _refuse("the output would replace the input file; choose another output")
     return out
@@ -893,7 +925,12 @@ def _check_run(args: CliArgs, input_path: Path, summary_type: str) -> _CheckedRu
     """Check the input, the output, the format and `-m` before any model step.
 
     Exits 2 on a refusal, and 0 when a folder run has nothing left to write.
+    Raises `OSError` for a path the user may not open.
     """
+    if not args.input:  # an unset variable in a script; Path("") is the current folder
+        _refuse("the input is empty; name a file or a folder")
+    if args.output is not None and not args.output:
+        _refuse("-o is empty; name a file or a folder")
     sources = _find_inputs(input_path, recursive=args.recursive)
     folder_run = input_path.is_dir() and args.output is not None
     fmt = _output_format(args, folder_input=input_path.is_dir())
@@ -1029,20 +1066,36 @@ _PROGRESS_STEP = 10
 
 
 class _ProgressLine:
-    """A download's progress on stderr: redrawn in place on a console, else every 10 %."""
+    """A download's progress on stderr: redrawn in place on a console, else every 10 %.
+
+    A wait before another attempt counts down on a console, else is said once.
+    """
 
     def __init__(self) -> None:
         self._console: bool = sys.stderr.isatty()
         self._shown: int = -1
+        self._width: int = 0  # of the longest line drawn: a shorter one must cover its end
+        self._waiting_for: int | None = None  # the attempt the last report waited for
 
     def __call__(self, progress: acquisition.TransferProgress) -> None:
-        """Show `progress`; off a console, only when it reaches the next whole step."""
+        """Show `progress`; off a console, only a new wait or the next whole step."""
+        waited_for = self._waiting_for
         percent = 100 * progress.bytes_done // max(progress.bytes_total, 1)
-        text = (
-            f"Downloading: {percent}% ({progress.bytes_done:,} of {progress.bytes_total:,} bytes)"
-        )
+        if progress.retry_in_seconds is None:
+            self._waiting_for = None
+            text = (
+                f"Downloading: {percent}% "
+                f"({progress.bytes_done:,} of {progress.bytes_total:,} bytes)"
+            )
+        else:
+            self._waiting_for = progress.attempt
+            text = f"Download interrupted; trying again in {progress.retry_in_seconds:.0f} s"
         if self._console:
-            _say(f"\r{text}")
+            self._width = max(self._width, len(text))
+            _say(f"\r{text.ljust(self._width)}")
+        elif self._waiting_for is not None:
+            if self._waiting_for != waited_for:
+                _status(text)
         elif percent // _PROGRESS_STEP > self._shown:
             self._shown = percent // _PROGRESS_STEP
             _status(text)
@@ -1087,23 +1140,44 @@ def _fetch(
     progress.end()
 
 
-def _ask_to_download(entry: ModelConfig, folder: Path, hint: str) -> None:
+@contextmanager
+def _reading(path: Path, code: int) -> Generator[None, None, None]:
+    """Exit `code`, saying which file or folder and why, when the one read here is denied."""
+    try:
+        yield
+    except OSError as denied:
+        _stop(code, f"could not read {_denied(denied, path)}")
+
+
+def _check_models_folder(settings: Settings, folder: Path, code: int) -> None:
+    """Exit `code` when the saved models folder is gone: no download could go there."""
+    if settings.models_dir is not None and not folder.is_dir():
+        _stop(
+            code,
+            f"the saved models folder {folder} is not there; connect its drive, or change "
+            f"models_dir in {settings_path()}",
+        )
+
+
+def _ask_to_download(
+    entry: ModelConfig, folder: Path, status: acquisition.FileStatus, hint: str
+) -> None:
     """Ask on the console before `entry` is downloaded; exit 3 when it cannot or may not be."""
+    state = (
+        "is damaged and must be downloaded again" if status == "damaged" else "is not downloaded"
+    )
     if acquisition.is_offline():
         _stop(
             EXIT_UNAVAILABLE,
-            f"{entry.name} is not downloaded, and offline mode (HF_HUB_OFFLINE) forbids "
-            "downloading it",
+            f"{entry.name} {state}, and offline mode (HF_HUB_OFFLINE) forbids downloading it",
         )
     if not (sys.stdin.isatty() and sys.stderr.isatty()):
-        _stop(
-            EXIT_UNAVAILABLE, f"{entry.name} is not downloaded; `{hint}` fetches it into {folder}"
-        )
+        _stop(EXIT_UNAVAILABLE, f"{entry.name} {state}; `{hint}` fetches it into {folder}")
     part = acquisition.partial_path(entry, folder)
     done = part.stat().st_size if part.is_file() else 0
     need = entry.size_bytes - (done if done <= entry.size_bytes else 0)
     prompt = (
-        f"{entry.name} is not downloaded. Download {need / 10**9:.1f} GB ({need:,} bytes) "
+        f"{entry.name} {state}. Download {need / 10**9:.1f} GB ({need:,} bytes) "
         f"from {acquisition.download_host()}? This is a one-time download. [y/N] "
     )
     _say(_terminal_safe(prompt))
@@ -1150,20 +1224,24 @@ def _choose_model(args: CliArgs, settings: Settings, stop: _Stop) -> ModelRecord
 
     A catalog file this installation has not checked yet is hashed once first.
     One that is missing or damaged is downloaded only after a yes on the
-    console; else the run exits 3.
+    console; else the run exits 3, as it does when the saved models folder is
+    gone or something in it cannot be read.
     """
     if args.model is not None and _is_model_path(args.model):
         return stop.uninterrupted(partial(_model_file, args.model))
     folder = model_files.resolve_models_dir(settings.models_dir)
-    record = stop.uninterrupted(partial(_run_target, args.model, settings.active_model, folder))
-    status = acquisition.load_gate(
-        record.config,
-        record.path,
-        folder,
-        on_verifying=lambda: _status(
-            f"Checking {record.name} once: this installation has not checked the file yet"
-        ),
-    )
+    with _reading(folder, EXIT_UNAVAILABLE):
+        _check_models_folder(settings, folder, EXIT_UNAVAILABLE)
+        record = stop.uninterrupted(partial(_run_target, args.model, settings.active_model, folder))
+    with _reading(record.path, EXIT_UNAVAILABLE):
+        status = acquisition.load_gate(
+            record.config,
+            record.path,
+            folder,
+            on_verifying=lambda: _status(
+                f"Checking {record.name} once: this installation has not checked the file yet"
+            ),
+        )
     if status in acquisition.LOADABLE_STATUSES:
         return record
     entry = record.config
@@ -1173,9 +1251,10 @@ def _choose_model(args: CliArgs, settings: Settings, stop: _Stop) -> ModelRecord
     if fetchable is None:
         _stop(EXIT_UNAVAILABLE, f"{entry.name} is no longer offered, and its file is {status}")
     hint = "docsummarizer-cli --download-only" + (f" -m {args.model}" if args.model else "")
-    _ask_to_download(fetchable, folder, hint)
+    _ask_to_download(fetchable, folder, status, hint)
     _fetch(fetchable, folder, status, code=EXIT_UNAVAILABLE, stop=stop)
-    return stop.uninterrupted(partial(_run_target, entry.id, None, folder))
+    with _reading(folder, EXIT_UNAVAILABLE):
+        return stop.uninterrupted(partial(_run_target, entry.id, None, folder))
 
 
 def _download_target(model_id: str | None, active: str | None, folder: Path) -> ModelConfig:
@@ -1208,18 +1287,22 @@ def _download_only(args: CliArgs, stop: _Stop) -> int:
     """Fetch, check or repair one catalog model's file; 0 only when it ends verified."""
     settings = load_settings()
     folder = model_files.resolve_models_dir(settings.models_dir)
-    entry = _download_target(args.model, settings.active_model, folder)
+    with _reading(folder, EXIT_FAILED):
+        entry = _download_target(args.model, settings.active_model, folder)
+        _check_models_folder(settings, folder, EXIT_FAILED)
     path = folder / entry.filename
-    status = acquisition.file_status(folder, entry, path)
-    if status in {"verified", "unchecked"}:
-        _status(f"Checking {entry.name}")
-        status = acquisition.verify(entry, path, folder)
+    with _reading(path, EXIT_FAILED):
+        status = acquisition.file_status(folder, entry, path)
+        if status in {"verified", "unchecked"}:
+            _status(f"Checking {entry.name}")
+            status = acquisition.verify(entry, path, folder)
     if status in {"missing", "partial", "damaged"}:
         fetchable = acquisition.downloadable_entry(entry.id, model_manager.CATALOG)
         if fetchable is None:
             _refuse(f"{entry.name} is no longer offered for download")
         _fetch(fetchable, folder, status, code=EXIT_FAILED, stop=stop)
-        status = acquisition.file_status(folder, entry, path)
+        with _reading(path, EXIT_FAILED):
+            status = acquisition.file_status(folder, entry, path)
     if status != "verified":
         _stop(EXIT_FAILED, f"{path} changed while it was checked; run the command again")
     _status(f"{entry.name} is ready in {folder}")
@@ -1261,6 +1344,13 @@ def _gpu_refusal(reason: PlanReason) -> str:
     return "--gpu cannot run: " + _REASON_LINES[reason].removeprefix("CPU plan: ")
 
 
+def _no_facts(record: ModelRecord) -> str:
+    """Why nothing is known of `record`'s file: refused, there but denied, or not there."""
+    if record.refusal is not None:
+        return refusal_message(record.refusal, record.path.name)
+    return f"{record.path} could not be read" if record.present else "model file missing"
+
+
 def _load_summarizer(
     args: CliArgs,
     settings: Settings,
@@ -1274,9 +1364,7 @@ def _load_summarizer(
     """
     facts = record.facts
     if facts is None:
-        why = record.refusal
-        shown = "model file missing" if why is None else refusal_message(why, record.path.name)
-        _stop(EXIT_FAILED, shown, label=_LOAD_FAILED)
+        _stop(EXIT_FAILED, _no_facts(record), label=_LOAD_FAILED)
     ceiling = hardware.max_ctx(facts, report.ram_total)
     own_ctx = record.config.n_ctx if record.config is not None else local_n_ctx(facts.trained_ctx)
     n_ctx = resolve_n_ctx(own_ctx, ceiling)
@@ -1375,16 +1463,18 @@ def _list_models(stop: _Stop) -> int:
     """
     settings = load_settings()
     models_dir = model_files.resolve_models_dir(settings.models_dir)
-    records = stop.uninterrupted(
-        lambda: model_files.list_models(
-            models_dir, model_manager.CATALOG, chat_format=_chat_format()
+    with _reading(models_dir, EXIT_FAILED):
+        records = stop.uninterrupted(
+            lambda: model_files.list_models(
+                models_dir, model_manager.CATALOG, chat_format=_chat_format()
+            )
         )
-    )
     resolution = model_files.resolve_active_model(settings.active_model, records)
     active = resolution.record.key if isinstance(resolution, model_files.Resolved) else None
     lines: list[str] = []
     for record in records:
-        status = acquisition.file_status(models_dir, record.config, record.path)
+        with _reading(record.path, EXIT_FAILED):
+            status = acquisition.file_status(models_dir, record.config, record.path)
         named = (record.key, record.name, str(record.size_bytes), record.license or "")
         fields = tuple(_terminal_safe(field) for field in named)
         mark = "*" if record.key == active else ""
@@ -1405,7 +1495,10 @@ def _run(args: CliArgs) -> int:
             return _download_only(args, stop)
 
     summary_type = args.type or SUMMARY_TYPE_DETAILED
-    checked = _check_run(args, Path(args.input), summary_type)
+    try:
+        checked = _check_run(args, Path(args.input), summary_type)
+    except OSError as denied:
+        _refuse(f"can't open {_denied(denied, args.input)}")
 
     counts: Counter[Outcome] = Counter()
     with stop.installed():  # from the model step on, Ctrl-C is the run's Stop
