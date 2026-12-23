@@ -7,6 +7,7 @@ bakery and a river ferry.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
@@ -19,23 +20,30 @@ from typing import TYPE_CHECKING, NoReturn, cast
 import pytest
 from typing_extensions import override
 
-from docsummarizer import hardware, model_manager, native, non_thinking, provenance
+from docsummarizer import gguf, hardware, model_manager, native, non_thinking, provenance
 from eval import judge, metrics, run
+from tests.gguf_writer import write_model_gguf
 from tests.test_eval_runner import (
+    _CARD,
     _COMPARE_CASES,
+    _app_load,
     _built,
     _compare_file,
     _compared,
     _corpus,
     _EvalLLM,
     _fake_llama,
+    _machine,
+    _one_case_argv,
     _shell,
+    _WarmingLLM,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
     from pathlib import Path
 
+    from docsummarizer.hardware import ComputePlan
     from docsummarizer.model_manager import (
         CreateChatCompletionResponse,
         CreateChatCompletionStreamResponse,
@@ -340,6 +348,11 @@ def _judge_files(tmp_path: Path, eval_dir: Path, listed: int = 2) -> list[Path]:
         model = tmp_path / name
         _ = model.write_bytes(f"GGUF stand-in {name}".encode())
         models.append(model)
+    _list_judges(eval_dir, models[:listed])
+    return models
+
+
+def _list_judges(eval_dir: Path, models: Sequence[Path]) -> None:
     entries = [
         {
             "path": model.name,
@@ -347,17 +360,16 @@ def _judge_files(tmp_path: Path, eval_dir: Path, listed: int = 2) -> list[Path]:
             "licence": "project",
             "family": f"family-{model.stem}",
         }
-        for model in models[:listed]
+        for model in models
     ]
     (eval_dir / "judges").mkdir()
     _ = (eval_dir / "judges" / "judges.json").write_text(
         json.dumps({"judges": entries}), encoding="utf-8"
     )
-    return models
 
 
-def _judge(eval_dir: Path, source: Path, models: Sequence[Path]) -> int:
-    argv = ["--eval-dir", str(eval_dir), "--judge", source.name]
+def _judge(eval_dir: Path, source: Path, models: Sequence[Path], *flags: str) -> int:
+    argv = ["--eval-dir", str(eval_dir), "--judge", source.name, *flags]
     for model in models:
         argv += ["--judge-model", str(model)]
     return run.main(argv)
@@ -406,9 +418,10 @@ def test_judge_runs_one_judge_at_a_time_and_writes_verdicts(
     assert [json.dumps(line) for line in lines[1 : len(stored)]] == stored[1:]
     judged = cast("dict[str, object]", lines[0]["judged"])
     shas = [hashlib.sha256(model.read_bytes()).hexdigest() for model in models]
+    on_cpu = {"backend": "cpu", "layers_on_gpu": 0, "layers_total": 0}
     assert judged["judges"] == [
-        {"sha256": shas[0], "family": "family-g1"},
-        {"sha256": shas[1], "family": "family-g2"},
+        {"sha256": shas[0], "family": "family-g1", **on_cpu},
+        {"sha256": shas[1], "family": "family-g2", **on_cpu},
     ]
     assert judged["prompt_hash"] == judge.judge_prompt_hash()
     assert judged["n_ctx"] == judge.JUDGE_N_CTX
@@ -531,6 +544,116 @@ def test_judge_counts_an_answer_of_only_reasoning_as_unparsed(
 
 
 # --------------------------------------------------------------------------- #
+# Judges on the graphics card
+# --------------------------------------------------------------------------- #
+
+# What a load leaves free, and one micro-batch's fixed share of the buffers.
+_CARD_BASE = 2**30 + 32 * 2**20
+
+
+def _unrated_judges(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, eval_dir: Path, free: int, tokens: int = 16
+) -> tuple[list[Path], list[tuple[ComputePlan, int]], _WarmingLLM]:
+    """Two listed judges of an architecture the app does not rate, and a card with ``free`` bytes.
+
+    Their headers are real files read by the app's reader; the second has ``tokens``
+    tokens. The runner's own load site runs, up to the factory whose calls are returned.
+    """
+    fake = _WarmingLLM()
+    fake.respond = _by_keyword
+    calls = _app_load(monkeypatch, _machine(dataclasses.replace(_CARD, vram_free=free)), fake)
+    monkeypatch.setattr(model_manager, "inspect_gguf", gguf.inspect_gguf)
+    models = [
+        write_model_gguf(tmp_path / f"{name}.gguf", architecture="glm4", name=name, n_tokens=size)
+        for name, size in (("g1", 16), ("g2", tokens))
+    ]
+    _list_judges(eval_dir, models)
+    return models, calls, fake
+
+
+def test_unrated_judges_run_wholly_on_the_card_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--n-gpu-layers -1`` puts both judges on the card, and only the judges.
+
+    Catches the judge's rating reaching the same file as the model under test,
+    through the constant or through the header reader's memo, and a judged file
+    that passes the judge's device off as the summary run's.
+    """
+    eval_dir, source = _stored_run(tmp_path)
+    models, calls, _ = _unrated_judges(monkeypatch, tmp_path, eval_dir, _CARD.vram_free)
+    labels = _label_file(eval_dir, [_label("The ferry sails at six.", _S, "written")])
+    assert _calibrate(eval_dir, labels, models) == 0
+    assert [(plan.device, plan.reason) for plan, _ in calls] == [(None, "model_unrated")] * 2
+
+    record: dict[str, object] = {}
+    for mode in ("judge", "calibrate"):
+        calls.clear()
+        if mode == "judge":
+            assert _judge(eval_dir, source, models, "--n-gpu-layers", "-1") == 0
+            header = _judged(eval_dir)[0]
+            record = cast("dict[str, object]", header.pop("judged"))
+            assert header == json.loads(source.read_text(encoding="utf-8").splitlines()[0])
+        else:
+            assert _calibrate(eval_dir, labels, models, "--n-gpu-layers", "-1") == 0
+            stored = eval_dir / "calibration" / "calibration.json"
+            record = cast("dict[str, object]", json.loads(stored.read_text(encoding="utf-8")))
+        _LOG.info("%s: %s\n%s", mode, calls, record)
+        placed = [(p.device, p.n_gpu_layers, p.layers_on_gpu, p.layers_total) for p, _ in calls]
+        assert placed == [(_CARD, -1, 3, 3)] * 2
+        assert [n_ctx for _, n_ctx in calls] == [judge.JUDGE_N_CTX] * 2
+        for entry in cast("list[dict[str, object]]", record["judges"]):
+            where = (entry["backend"], entry["layers_on_gpu"], entry["layers_total"])
+            assert where == ("gpu:Test GPU A", 3, 3)
+        assert record["native"] == run._native_header()
+
+    calls.clear()
+    _ = capsys.readouterr()
+    under_test = _corpus(tmp_path / "tier", ("zh-lit-m",))
+    for model in models:
+        code = run.main(_one_case_argv(under_test, model, "--n-gpu-layers", "-1"))
+        out = capsys.readouterr().out
+        _LOG.info("%s under test: %s", model.name, out)
+        assert (code, calls) == (2, [])
+        assert "(model_unrated)" in out
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        # The weights alone would fit: only the cache of the window does not.
+        (_CARD_BASE + 200 * 2**10, 16, "-1", "2 of the 3 layers of judge g1.gguf"),
+        # The first judge fits, the second does not: the first is not asked either.
+        (_CARD_BASE + 2**20, 4096, "-1", "judge g2.gguf on the CPU (gpu_too_small)"),
+        (_CARD.vram_free, 16, "2", "2 of the 3 layers of judge g1.gguf"),
+    ],
+    ids=["cache", "second", "part-asked"],
+)
+def test_a_judge_not_wholly_on_the_card_is_refused_before_any_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: tuple[int, int, str, str],
+) -> None:
+    """Catches a judge run half on the processor, and a misfit found after the first one's claims.
+
+    A case is the card's free bytes, the second judge's tokens, the layers asked
+    for and the words of the refusal.
+    """
+    free, tokens, layers, words = case
+    eval_dir, source = _stored_run(tmp_path)
+    models, calls, fake = _unrated_judges(monkeypatch, tmp_path, eval_dir, free, tokens)
+    code = _judge(eval_dir, source, models, "--n-gpu-layers", layers)
+    out = capsys.readouterr().out
+    _LOG.info("%s\nfactory calls: %s", out, calls)
+    assert code == 2
+    assert f"refused: --n-gpu-layers {layers}: " in out
+    assert words in out
+    assert (calls, fake.completions) == ([], 0)
+    assert not list((eval_dir / "results").glob("*-judge-*"))
+
+
+# --------------------------------------------------------------------------- #
 # run.py --calibrate, kappa and M9's calibrated gating
 # --------------------------------------------------------------------------- #
 
@@ -604,8 +727,8 @@ def _label_file(eval_dir: Path, rows: Sequence[Mapping[str, object]]) -> Path:
     return path
 
 
-def _calibrate(eval_dir: Path, labels: Path, models: Sequence[Path]) -> int:
-    argv = ["--eval-dir", str(eval_dir), "--calibrate", str(labels)]
+def _calibrate(eval_dir: Path, labels: Path, models: Sequence[Path], *flags: str) -> int:
+    argv = ["--eval-dir", str(eval_dir), "--calibrate", str(labels), *flags]
     for model in models:
         argv += ["--judge-model", str(model)]
     return run.main(argv)

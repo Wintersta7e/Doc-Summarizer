@@ -52,6 +52,7 @@ from typing_extensions import override
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+    from contextlib import AbstractContextManager
     from fractions import Fraction
     from types import ModuleType
 
@@ -1234,7 +1235,9 @@ class ModelBuild:
     """The model file a run loads, and the developer's overrides of the app's load.
 
     ``None`` leaves a value to the app: the context its load job sizes, the
-    thread count and the GPU layers its compute plan picks.
+    thread count and the GPU layers its compute plan picks. A ``judge`` is no
+    model under test: asked onto the card, it goes there whole or not at all,
+    whether or not the app rates its architecture.
     """
 
     model: Path
@@ -1242,6 +1245,7 @@ class ModelBuild:
     n_ctx: int | None
     threads: int | None
     n_gpu_layers: int | None
+    judge: bool = False
 
 
 @dataclass(frozen=True)
@@ -1299,7 +1303,8 @@ def _overridden_plan(planner: _Planner, build: ModelBuild) -> ComputePlan:
     """The app's plan, with ``--n-gpu-layers`` and ``--threads`` applied over it.
 
     Layers on a GPU need the plan's device: on a CPU plan they are refused,
-    never built as a CPU load that claims offloaded layers.
+    never built as a CPU load that claims offloaded layers. A judge's layers
+    must all be asked for and all fit the card's free memory.
     """
     from docsummarizer import hardware
 
@@ -1308,9 +1313,18 @@ def _overridden_plan(planner: _Planner, build: ModelBuild) -> ComputePlan:
     plan = planner.plan(request)
     if layers is not None and layers != 0:
         if plan.device is None:
-            msg = f"--n-gpu-layers {layers}: the app plans this machine on the CPU ({plan.reason})"
+            whose = f"judge {build.model.name}" if build.judge else "this machine"
+            msg = f"--n-gpu-layers {layers}: the app plans {whose} on the CPU ({plan.reason})"
             raise _RefusedError(msg)
         on_gpu = plan.layers_total if layers < 0 else min(layers, plan.layers_total)
+        placed = min(on_gpu, plan.layers_on_gpu)
+        if build.judge and placed < plan.layers_total:
+            msg = (
+                f"--n-gpu-layers {layers}: {placed} of the {plan.layers_total} layers of judge "
+                f"{build.model.name} would run on the card, {plan.device.vram_free} bytes free; "
+                "a judge runs wholly on the card (-1) or wholly on the CPU (0)"
+            )
+            raise _RefusedError(msg)
         plan = replace(plan, n_gpu_layers=layers, layers_on_gpu=on_gpu)
     if build.threads is not None:
         plan = replace(plan, n_threads=build.threads, n_threads_batch=build.threads)
@@ -1331,17 +1345,39 @@ def _print_build(model: RunnerModel, ceiling: int | None, *, layers_set: bool) -
     )
 
 
-def build_summarizer(build: ModelBuild, *, n_ctx: int | None = None) -> RunnerModel:
-    """Load the model the way the app's load job does: the runner's one load site.
+def _rated_record(record: ModelRecord) -> ModelRecord:
+    """``record`` with an unrated architecture's memory counted as a dense model's.
 
-    The record, its context, the compute plan and the load sequence (crash
-    guard, warm-up, CPU fallback) are the app's, so a run measures the load
-    users get. ``n_ctx``, else ``build.n_ctx``, replaces the computed context;
-    the build's plan overrides turn the fallback off, so a failing override is
-    an error, never a quiet CPU run.
+    Every layer then counts as full attention, the most a cache can take. The
+    header is read past the reader's memo, which would keep the rating for
+    every later read of the file, the app's included.
     """
+    from docsummarizer import gguf, model_manager
+
+    facts = record.facts
+    if facts is None or facts.attention_layers is not None:
+        return record
+    dense = gguf.DENSE_ARCHITECTURES | {facts.architecture}
+    unmemoized = gguf._inspect.__wrapped__
+    with patch.multiple(gguf, DENSE_ARCHITECTURES=dense, _inspect=unmemoized):
+        return model_manager.build_model_record(record.path, record.config)
+
+
+@dataclass(frozen=True)
+class _PlannedLoad:
+    """One load, decided and not yet made."""
+
+    record: ModelRecord
+    planner: _Planner
+    plan: ComputePlan
+    ceiling: int | None
+    overrides: tuple[str, ...]
+
+
+def _plan_load(build: ModelBuild, *, n_ctx: int | None = None) -> _PlannedLoad:
+    """The app's record, context and plan for ``build``, its overrides applied; loads nothing."""
     from docsummarizer import __version__, hardware
-    from docsummarizer.model_manager import CATALOG, build_model_record, summarizer_factory
+    from docsummarizer.model_manager import CATALOG, build_model_record
 
     selection = _NATIVE_RUN.selection
     if selection is None:
@@ -1357,6 +1393,8 @@ def build_summarizer(build: ModelBuild, *, n_ctx: int | None = None) -> RunnerMo
     )
     entry = next((config for config in CATALOG if config.sha256 == build.sha256), None)
     record = build_model_record(build.model, entry)
+    if build.judge and build.n_gpu_layers not in {None, 0}:
+        record = _rated_record(record)
     facts = record.facts
     if facts is None:
         msg = f"model refused: {record.refusal or 'model file missing'}"
@@ -1371,19 +1409,36 @@ def build_summarizer(build: ModelBuild, *, n_ctx: int | None = None) -> RunnerMo
     }
     overrides = tuple(name for name, is_set in set_by_flag.items() if is_set)
     planner = _Planner(report, facts, context, hardware.gpu_guard_check(__version__).suspended)
+    return _PlannedLoad(record, planner, _overridden_plan(planner, build), ceiling, overrides)
+
+
+def build_summarizer(build: ModelBuild, *, n_ctx: int | None = None) -> RunnerModel:
+    """Load the model the way the app's load job does: the runner's one load site.
+
+    The record, its context, the compute plan and the load sequence (crash
+    guard, warm-up, CPU fallback) are the app's, so a run measures the load
+    users get. ``n_ctx``, else ``build.n_ctx``, replaces the computed context;
+    the build's plan overrides turn the fallback off, so a failing override is
+    an error, never a quiet CPU run.
+    """
+    from docsummarizer import hardware
+    from docsummarizer.model_manager import summarizer_factory
+
+    load = _plan_load(build, n_ctx=n_ctx)
+    planner = load.planner
     start = time.perf_counter()
     loaded = hardware.build_summarizer(
         summarizer_factory,
-        record,
-        n_ctx=context,
-        plan=_overridden_plan(planner, build),
+        load.record,
+        n_ctx=planner.n_ctx,
+        plan=load.plan,
         allow_fallback=build.threads is None and build.n_gpu_layers is None,
         on_preparing=lambda: print("warming up the model on the GPU"),
         plan_cpu=lambda: planner.plan(hardware.REQUEST_AUTO, hardware.REASON_FALLBACK_LOAD),
-        ceiling=ceiling,
+        ceiling=load.ceiling,
     )
-    model = RunnerModel(loaded, time.perf_counter() - start, overrides, report)
-    _print_build(model, ceiling, layers_set=build.n_gpu_layers not in {None, 0})
+    model = RunnerModel(loaded, time.perf_counter() - start, load.overrides, planner.report)
+    _print_build(model, load.ceiling, layers_set=build.n_gpu_layers not in {None, 0})
     return model
 
 
@@ -2440,7 +2495,7 @@ def build_parser() -> argparse.ArgumentParser:
     _ = parser.add_argument(
         "--n-gpu-layers",
         type=int,
-        help="layers to offload, 0 for the CPU (default: the app's plan)",
+        help="layers to offload, -1 all, 0 none; a judge takes no other (default: the app's plan)",
     )
     _ = parser.add_argument("--n-ctx", type=int, help="context window (default: the app's)")
     _ = parser.add_argument(
@@ -4420,24 +4475,27 @@ def _runstats_leg(
 
 
 @contextmanager
-def _check_summarizer(
-    args: EvalArgs, model: Path, *, n_ctx: int | None = None, sha256: str | None = None
+def _open_summarizer(
+    build: ModelBuild, *, n_ctx: int | None = None
 ) -> Generator[Summarizer, None, None]:
-    """A check's model, built by the app's load sequence and closed when the check ends.
+    """``build``'s model, built by the app's load sequence and closed at the end.
 
-    ``n_ctx`` replaces the context the app would give it; ``sha256`` is the
-    file's, when the caller has already hashed it.
+    ``n_ctx`` replaces the context the app would give it.
 
     Yields:
         The summarizer, after a library set is selected (``_llama``).
     """
-    digest = sha256 or _file_sha256(model)
-    build = ModelBuild(model, digest, args.n_ctx, args.threads, args.n_gpu_layers)
     summarizer = build_summarizer(build, n_ctx=n_ctx).loaded.summarizer
     try:
         yield summarizer
     finally:
         summarizer.close()
+
+
+def _check_summarizer(args: EvalArgs, model: Path) -> AbstractContextManager[Summarizer]:
+    """A check's model, open until the check ends."""
+    digest = _file_sha256(model)
+    return _open_summarizer(ModelBuild(model, digest, args.n_ctx, args.threads, args.n_gpu_layers))
 
 
 def check_runstats(args: EvalArgs) -> int:
@@ -5735,12 +5793,19 @@ def _ask_judge(
     return judge.parse_verdict(answer) or _UNPARSED, answer
 
 
+def _judge_build(args: EvalArgs, model: _Judge) -> ModelBuild:
+    return ModelBuild(
+        model.path, model.sha256, args.n_ctx, args.threads, args.n_gpu_layers, judge=True
+    )
+
+
 def _judge_with(
     args: EvalArgs, model: _Judge, items: Sequence[tuple[tuple[int, int], str, str]]
-) -> dict[tuple[int, int], tuple[str, str | None]]:
+) -> tuple[dict[tuple[int, int], tuple[str, str | None]], ComputePlan]:
     """Every claim's verdict by one judge, built at the judge window and closed after.
 
-    ``items`` are (key, evidence, claim) in asking order; the verdicts are keyed alike.
+    ``items`` are (key, evidence, claim) in asking order; the verdicts are keyed
+    alike and come with the plan the judge ran on.
 
     Calls go through the completion choke point as a prose step, greedy, inside
     the GPU call guard an entry point would enter; the model is never reset
@@ -5752,14 +5817,45 @@ def _judge_with(
     verdicts: dict[tuple[int, int], tuple[str, str | None]] = {}
     greedy = {"temperature": 0.0}
     with (
-        _check_summarizer(args, model.path, n_ctx=judge.JUDGE_N_CTX, sha256=model.sha256) as s,
+        _open_summarizer(_judge_build(args, model), n_ctx=judge.JUDGE_N_CTX) as s,
         hardware.gpu_call_guard(s.plan),
         patch.dict(model_manager._PROSE_SAMPLING, greedy),
     ):
         req = model_manager._Request(model_manager.LANGUAGE_AUTO)
         for key, evidence, claim in items:
             verdicts[key] = _ask_judge(s, req, judge.judge_messages(evidence, claim))
-    return verdicts
+    return verdicts, s.plan
+
+
+def _ask_judges(
+    args: EvalArgs, judges: Sequence[_Judge], items: Sequence[tuple[tuple[int, int], str, str]]
+) -> tuple[dict[str, dict[tuple[int, int], tuple[str, str | None]]], dict[str, object]]:
+    """Each judge's verdicts by its sha256, asked one judge at a time, and who judged where.
+
+    Judges asked onto the card are all planned before the first one loads, so
+    one that does not fit is refused before any claim is judged. The record
+    names each judge's device and layers and the library set they ran on; the
+    header of a judged file names only the summary run's.
+    """
+    from eval import judge
+
+    if args.n_gpu_layers not in {None, 0}:
+        for model in judges:
+            _ = _plan_load(_judge_build(args, model), n_ctx=judge.JUDGE_N_CTX)
+    verdicts: dict[str, dict[tuple[int, int], tuple[str, str | None]]] = {}
+    entries: list[dict[str, object]] = []
+    for model in judges:
+        verdicts[model.sha256], plan = _judge_with(args, model, items)
+        entries.append(
+            {
+                "sha256": model.sha256,
+                "family": model.family,
+                "backend": backend_name(plan),
+                "layers_on_gpu": plan.layers_on_gpu,
+                "layers_total": plan.layers_total,
+            }
+        )
+    return verdicts, {"judges": entries, "native": _native_header()}
 
 
 def _judge_lines(
@@ -5829,13 +5925,13 @@ def judge_results(args: EvalArgs) -> int:
         for judged in runs
         for claim, evidence in judged.pairs
     ]
-    verdicts = {model.sha256: _judge_with(args, model, items) for model in judges}
+    verdicts, judged_on = _ask_judges(args, judges, items)
 
     git = git_state(_REPO)
     header = {
         **results.header,
         "judged": {
-            "judges": [{"sha256": model.sha256, "family": model.family} for model in judges],
+            **judged_on,
             "prompt_hash": judge.judge_prompt_hash(),
             "n_ctx": judge.JUDGE_N_CTX,
             **_scored_by(git),
@@ -6146,7 +6242,7 @@ def calibrate_judges(args: EvalArgs) -> int:
         for index, label_set in enumerate(sets)
         for row_index, row in enumerate(label_set.rows)
     ]
-    verdicts = {model.sha256: _judge_with(args, model, items) for model in judges}
+    verdicts, judged_on = _ask_judges(args, judges, items)
 
     def where(key: tuple[int, int]) -> str:
         return f"{sets[key[0]].language}.jsonl line {sets[key[0]].rows[key[1]].line}"
@@ -6166,7 +6262,7 @@ def calibrate_judges(args: EvalArgs) -> int:
         languages[label_set.language] = _calibration_entry(result)
     record = {
         "kind": "calibration",
-        "judges": [{"sha256": model.sha256, "family": model.family} for model in judges],
+        **judged_on,
         "judge_prompt_hash": judge.judge_prompt_hash(),
         "languages": languages,
         **_scored_by(git_state(_REPO)),
