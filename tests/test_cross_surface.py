@@ -13,11 +13,12 @@ import dataclasses
 import logging
 import re
 import sys
+import threading
 from typing import TYPE_CHECKING, TypedDict, cast
 
 import pytest
 from PySide6.QtGui import QGuiApplication
-from typing_extensions import Unpack
+from typing_extensions import Unpack, override
 
 from docsummarizer import acquisition, cli, io_helpers, model_manager
 from docsummarizer.model_manager import (
@@ -158,6 +159,29 @@ class _Fixed:
 
     def close(self) -> None:
         pass
+
+
+class _StopPressed(_Fixed):
+    """``_Fixed``, with Stop pressed while the call runs; the call ends as it would anyway."""
+
+    def __init__(
+        self,
+        stop: threading.Event,
+        results: Mapping[str, StructuredSummary],
+        error: Exception | None,
+    ) -> None:
+        super().__init__(results, error=error)
+        self.stop: threading.Event = stop
+
+    @override
+    def summarize_structured(
+        self,
+        text: str,
+        summary_type: str = SUMMARY_TYPE_DETAILED,
+        **options: Unpack[_Options],
+    ) -> StructuredSummary:
+        self.stop.set()
+        return super().summarize_structured(text, summary_type, **options)
 
 
 def _respond(summary_type: str) -> Respond:
@@ -558,11 +582,87 @@ def test_item_step_stops_without_publishing(tmp_path: Path) -> None:
     assert published == []
 
 
-def test_item_step_reraises_only_what_the_caller_recovers_from(tmp_path: Path) -> None:
+@pytest.mark.parametrize("pressed", [False, True], ids=["no stop", "stop pressed"])
+@pytest.mark.parametrize("ending", ["stops", "finishes", "breaks"])
+def test_item_step_publishes_nothing_after_a_stop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, ending: str, *, pressed: bool
+) -> None:
+    """Catches a call that outlives the Stop and is published, or is reported as a failure.
+
+    A call can finish or break before it notices the Stop. Without one, each
+    ending keeps its own outcome.
+    """
+    doc = _source(tmp_path, "A document about a river mill.")
+    summary = _result(SUMMARY_TYPE_DETAILED, "The mill grinds barley", [])
+    message = "A document about a river mill, inside an exception message."
+    error = {"stops": SummarizationCancelledError(), "breaks": RuntimeError(message)}.get(ending)
+    results = {SUMMARY_TYPE_DETAILED: summary}
+    stop = threading.Event()
+    engine = _StopPressed(stop, results, error) if pressed else _Fixed(results, error=error)
+    published: list[StructuredSummary] = []
+
+    def publish(result: StructuredSummary) -> bool:
+        published.append(result)
+        return True
+
+    outcome = io_helpers.summarize_item(
+        engine,
+        doc,
+        summary_type=SUMMARY_TYPE_DETAILED,
+        language=LANGUAGE_AUTO,
+        publish=publish,
+        should_cancel=stop.is_set,
+    )
+
+    _LOG.info("%s, pressed %s: %s", ending, pressed, outcome)
+    logged = [r.getMessage() for r in caplog.records if r.name == "DocSummarizer"]
+    stopped = io_helpers.ItemOutcome("stopped", "", (), None)
+    if pressed or ending == "stops":
+        assert outcome == stopped
+    elif ending == "finishes":
+        assert outcome == io_helpers.ItemOutcome("written", "", (), summary)
+    else:
+        assert outcome == io_helpers.ItemOutcome("failed", message, (), None, "RuntimeError")
+    assert published == ([summary] if ending == "finishes" and not pressed else [])
+    # What broke is in the log either way, by its class alone.
+    assert logged == (["Summarizing an input failed (RuntimeError)"] if ending == "breaks" else [])
+
+
+@pytest.mark.parametrize("ending", ["written", "breaks"])
+def test_a_stop_during_the_write_reports_what_is_on_disk(tmp_path: Path, ending: str) -> None:
+    """Catches a file already written called stopped, or a write that broke called failed."""
+    doc = _source(tmp_path, "A document about a river mill.")
+    summary = _result(SUMMARY_TYPE_DETAILED, "The mill grinds barley", [])
+    stop = threading.Event()
+
+    def publish(_result: StructuredSummary) -> bool:
+        stop.set()
+        if ending == "breaks":
+            msg = "No space left on device"
+            raise OSError(msg)
+        return True
+
+    outcome = io_helpers.summarize_item(
+        _Fixed({SUMMARY_TYPE_DETAILED: summary}),
+        doc,
+        summary_type=SUMMARY_TYPE_DETAILED,
+        language=LANGUAGE_AUTO,
+        publish=publish,
+        should_cancel=stop.is_set,
+    )
+
+    assert outcome.status == ("written" if ending == "written" else "stopped")
+
+
+@pytest.mark.parametrize("pressed", [False, True], ids=["no stop", "stop pressed"])
+def test_item_step_reraises_only_what_the_caller_recovers_from(
+    tmp_path: Path, *, pressed: bool
+) -> None:
     """Catches a fatal error turned into one failed input, and every error re-raised.
 
     A broken model that fails one input would fail every input after it; the
-    caller recovers from that (a reload), so the item step must not bury it.
+    caller recovers from that (a reload), so the item step must not bury it,
+    not even under a Stop.
     """
     doc = _source(tmp_path, "A document about a river mill.")
     fatal = RuntimeError("llama_decode returned -3")
@@ -577,6 +677,7 @@ def test_item_step_reraises_only_what_the_caller_recovers_from(tmp_path: Path) -
             summary_type=SUMMARY_TYPE_DETAILED,
             language=LANGUAGE_AUTO,
             publish=lambda _r: True,
+            should_cancel=lambda: pressed,
             fatal=is_fatal,
         )
     other = io_helpers.summarize_item(

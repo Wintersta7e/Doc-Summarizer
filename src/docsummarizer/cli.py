@@ -53,7 +53,6 @@ from docsummarizer.model_manager import (
     ModelConfig,
     ModelRecord,
     StructuredSummary,
-    SummarizationCancelledError,
     Summarizer,
     SummaryProgress,
     build_model_record,
@@ -314,13 +313,10 @@ def _publisher(
     options: RunOptions,
     *,
     separate: bool,
-    stopped: Callable[[], bool],
 ) -> Callable[[StructuredSummary], bool]:
-    """Write a result to `output`, or print it, in the run's format; nothing once `stopped`."""
+    """Write a result to `output`, or print it, in the run's format."""
 
     def publish(result: StructuredSummary) -> bool:
-        if stopped():  # a summary that finished just after Ctrl-C is not kept
-            raise SummarizationCancelledError
         if output is None:
             name = _terminal_safe(source.name)
             rendering = render_summary(result, source_name=name, fmt=options.fmt)
@@ -427,10 +423,7 @@ class _Processing:
         """
         started = time.monotonic()
         steps = _StepLine()
-        cancelled = self.stop.cancel.is_set
-        publish = _publisher(
-            source, output, self.options, separate=self.printed > 0, stopped=cancelled
-        )
+        publish = _publisher(source, output, self.options, separate=self.printed > 0)
 
         def attempt() -> ItemOutcome:
             return summarize_item(
@@ -439,7 +432,7 @@ class _Processing:
                 summary_type=self.options.summary_type,
                 language=self.options.language,
                 publish=publish,
-                should_cancel=cancelled,
+                should_cancel=self.stop.cancel.is_set,
                 on_progress=steps,
                 fatal=self.model.lost_device,
             )

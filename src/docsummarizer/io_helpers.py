@@ -499,10 +499,17 @@ def summarize_item(
     """Extract, summarize and publish one input; the one path of Batch and the CLI.
 
     `publish` writes or prints the result and returns False when its target
-    appeared during the run. A stop request gives `stopped`; any other
-    failure gives `failed` and leaves the rest of a run going, except one
-    `fatal` accepts: that is raised, for the caller to recover from.
+    appeared during the run. Once `should_cancel` says so, the outcome is
+    `stopped` however the call ends: a summary that finished anyway is not
+    published, and an error is only logged. Without a stop an error gives
+    `failed` and leaves the rest of a run going. One that `fatal` accepts is
+    raised, stopped or not, for the caller to recover from.
     """
+
+    def stopped() -> bool:
+        return should_cancel is not None and should_cancel()
+
+    nothing_kept = ItemOutcome("stopped", "", (), None)
     text, error = extract_text(str(source))
     if error:
         return ItemOutcome("failed", error, (), None)
@@ -515,16 +522,19 @@ def summarize_item(
             language=language,
             on_progress=on_progress,
         )
+        if stopped():
+            return nothing_kept
         written = publish(result)
     except SummarizationCancelledError:
-        return ItemOutcome("stopped", "", (), None)
+        return nothing_kept
     except Exception as exc:  # one bad input must not end the run
         if fatal is not None and fatal(exc):
             raise  # a broken model would fail every input after this one
         error_class = type(exc).__name__
         # The class only: an exception's message can carry document text.
         get_logger().warning("Summarizing an input failed (%s)", error_class)
-        return ItemOutcome("failed", str(exc), (), result, error_class)
+        failed = ItemOutcome("failed", str(exc), (), result, error_class)
+        return nothing_kept if stopped() else failed
     if not written:
         return ItemOutcome("skipped", SKIPPED_APPEARED, (), result)
     return ItemOutcome("written", "", _notes(result), result)

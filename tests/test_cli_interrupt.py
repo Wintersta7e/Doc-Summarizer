@@ -115,16 +115,18 @@ def _wait_for(flag: Callable[[], bool]) -> bool:
     return False
 
 
-@pytest.mark.parametrize("ending", ["raises", "returns"])
+@pytest.mark.parametrize("ending", ["raises", "returns", "breaks"])
 def test_first_ctrl_c_stops_the_summary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorder: _Recorder, ending: str
 ) -> None:
     """The first Ctrl-C in a summary sets the flag the model polls; nothing is written.
 
     `returns` is a model that finishes its summary after the flag was set: the
-    finished summary is not published either. Catches a first hit that raises
-    KeyboardInterrupt (the model never sees the flag), a summary request
-    started without the flag, and a summary published after the stop.
+    finished summary is not published either. `breaks` is one that fails
+    instead: the user stopped the run, so it does not end as a failed one.
+    Catches a first hit that raises KeyboardInterrupt (the model never sees
+    the flag), a summary request started without the flag, a summary published
+    after the stop, and a failure reported after it.
     """
     attempts = _ready(tmp_path, monkeypatch)
     target = tmp_path / "summary.txt"
@@ -136,6 +138,9 @@ def test_first_ctrl_c_stops_the_summary(
         seen.append(should_cancel is not None and _wait_for(should_cancel))
         if seen[-1] and ending == "raises":
             raise SummarizationCancelledError
+        if ending == "breaks":
+            msg = "model step failed"
+            raise RuntimeError(msg)
 
     factory = FakeFactory(during_request=interrupted)
     with pytest.MonkeyPatch.context() as mp:
