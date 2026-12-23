@@ -585,7 +585,9 @@ def test_batch_stop_ends_batch_and_resumes(tmp_path: Path, ending: str, *, overw
     result = cast("dict[str, object]", _said(complete)[0])
     counts = [result[name] for name in ("written", "failed", "stopped", "notRun", "total")]
     assert (complete.count(), counts) == (1, [1, 1, 1, 1, 4])
-    assert _said(toasts) == ["Batch stopped: 1 written · 1 stopped · 1 not run — you stopped it"]
+    assert _said(toasts) == [
+        "Batch stopped: 1 written · 1 failed · 1 stopped · 1 not run — you stopped it"
+    ]
     assert (_state(bridge), bridge.property("busy")) == ("idle", False)
     first = "a.txt.detailed.txt"
     after = {path.name: path.read_bytes() for path in out.glob("*")}
@@ -641,7 +643,7 @@ def test_a_lost_output_folder_ends_the_batch(
     why = str(_rows(bridge)[1]["reason"])
     _LOG.info("%s: %s", trouble, why)
     assert str(out) in why
-    assert said == f"Batch stopped: 1 written · 2 not run — {why[0].lower()}{why[1:]}"
+    assert said == f"Batch stopped: 1 written · 1 failed · 2 not run — {why[0].lower()}{why[1:]}"
     assert (model.calls, out.exists()) == (2, trouble != "gone")
 
     broken = False
@@ -664,7 +666,7 @@ def test_a_broken_input_under_a_stop_is_failed_and_the_last(tmp_path: Path) -> N
     toasts = QSignalSpy(bridge.toast)
     bridge.batchProcess(str(src), str(tmp_path / "out"), {})
     assert (_column(bridge, "status"), model.calls) == (["FAILED", "QUEUED"], 0)
-    assert _said(toasts) == ["Batch stopped: 0 written · 1 not run — you stopped it"]
+    assert _said(toasts) == ["Batch stopped: 0 written · 1 failed · 1 not run — you stopped it"]
 
 
 _MODEL_GONE = "the model was switched, repaired or released"
@@ -973,7 +975,9 @@ def test_batch_worker_error_names_not_run_in_toast(
     assert "batch file 1/3 failed: ValueError" in caplog.text
     assert _QUOTED not in caplog.text
     assert (result["failed"], result["notRun"]) == (1, 2)
-    assert _said(toasts) == ["Batch stopped: 0 written · 2 not run — an error ended the run"]
+    assert _said(toasts) == [
+        "Batch stopped: 0 written · 1 failed · 2 not run — an error ended the run"
+    ]
     assert cast("dict[str, object]", bridge.property("issue"))["kind"] == "uncaught"
     assert (bridge.property("busy"), bridge.property("batchState")) == (False, "idle")
 
@@ -992,6 +996,8 @@ def test_batch_end_toast_names_what_did_not_run() -> None:
     assert lost == "Batch stopped: 2 written · 4 not run — the model could not be loaded again"
     last = bridge_mod._batch_end_toast({**counts, "stopped": 1}, None)
     assert last == "Batch stopped: 2 written · 1 stopped · 0 not run"
+    some = bridge_mod._batch_end_toast({**counts, "failed": 5, "stopped": 1, "notRun": 3}, "stop")
+    assert some == "Batch stopped: 2 written · 5 failed · 1 stopped · 3 not run — you stopped it"
 
 
 @pytest.mark.usefixtures("roomy_pool")

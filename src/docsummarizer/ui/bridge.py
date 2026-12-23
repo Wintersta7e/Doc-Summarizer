@@ -1216,13 +1216,12 @@ def _batch_end_toast(counts: Mapping[str, int], cause: BatchEndCause | None, los
 
     ``lost`` says what ended a run without a ``cause``.
     """
-    written, not_run = counts["written"], counts["notRun"]
+    written, failed, not_run = counts["written"], counts["failed"], counts["notRun"]
     if not (counts["stopped"] or not_run):
-        skipped, failed = counts["skipped"], counts["failed"]
-        return f"Batch finished: {written} written · {skipped} skipped · {failed} failed"
-    stopped = f" · {counts['stopped']} stopped" if counts["stopped"] else ""
+        return f"Batch finished: {written} written · {counts['skipped']} skipped · {failed} failed"
+    unfinished = "".join(f" · {counts[end]} {end}" for end in ("failed", "stopped") if counts[end])
     why = lost if cause is None else _BATCH_END_CAUSES[cause]
-    ended = f"Batch stopped: {written} written{stopped} · {not_run} not run"
+    ended = f"Batch stopped: {written} written{unfinished} · {not_run} not run"
     return f"{ended} — {why}" if why else ended
 
 
@@ -1256,7 +1255,7 @@ class ConsoleBridge(QObject):
     savedFlash: Signal = Signal()
     batchProgress: Signal = Signal(int, int, str)
     # A map: how many files were written, skipped, failed, stopped and notRun, their total,
-    # and the output folder as outFolder and outUrl.
+    # and the output folder as outFolder and, when it is there, outUrl.
     batchComplete: Signal = Signal(dict)
     # The rows, or why there are none.
     batchRowsChanged: Signal = Signal()
@@ -4627,8 +4626,11 @@ class ConsoleBridge(QObject):
         ended = [row["status"] for row in self._batch_rows]
         counts = {name: ended.count(status) for name, status in _BATCH_COUNTS.items()}
         out = str(run.request.out)
-        url = QUrl.fromLocalFile(out).toString()
-        self.batchComplete.emit({**counts, "total": len(ended), "outFolder": out, "outUrl": url})
+        result = {**counts, "total": len(ended), "outFolder": out}
+        # A run stopped early never made the folder, and one on a drive can be gone.
+        if os.path.lexists(out):
+            result["outUrl"] = QUrl.fromLocalFile(out).toString()
+        self.batchComplete.emit(result)
         if not self._quitting:
             self.toast.emit(_batch_end_toast(counts, run.cause, run.lost))
 

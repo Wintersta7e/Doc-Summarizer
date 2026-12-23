@@ -30,7 +30,7 @@ from tests.test_ui_bridge import _CountingSummarizer
 from tests.test_ui_qml_flow import _APP_QML, _batch_screen, _evaluate, _items_under, _property
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
     from pathlib import Path
 
     from docsummarizer.io_helpers import PlannedOutput
@@ -742,3 +742,36 @@ def test_the_same_folder_again_keeps_the_output_folder_picked(tmp_path: Path) ->
             _choose(screen, "chooseFolder", folder)
             outs.append(_property(screen, "outDir"))
     assert outs == [str(tmp_path / "mine"), str(other / "summaries")]
+
+
+@pytest.mark.parametrize("end", ["stopped before it was made", "lost in the run"])
+def test_a_folder_that_is_not_there_is_not_offered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, end: str
+) -> None:
+    """Mutation caught: Open Output Folder shown with nothing for it to open."""
+    src, out = _make(tmp_path / "in", "a.txt", "b.txt"), tmp_path / "out"
+    lost = end == "lost in the run"
+
+    def lose(_text: str) -> None:
+        if lost:
+            out.rmdir()
+
+    bridge, _ = _ready(_CountingSummarizer(lose))
+    plan = bridge_mod._plan_batch
+
+    def stop_in_plan(
+        request: bridge_mod._BatchRequest, cancelled: Callable[[], bool]
+    ) -> list[PlannedOutput] | str | None:
+        planned = plan(request, cancelled)
+        bridge.cancelBatch()
+        return planned
+
+    ends = QSignalSpy(bridge.batchComplete)
+    with batch_window(bridge) as (window, screen):
+        _choose(screen, "chooseFolder", src)
+        _choose(screen, "chooseOutput", out)
+        if not lost:
+            monkeypatch.setattr(bridge_mod, "_plan_batch", stop_in_plan)
+        _click(window, _part(screen, "batchProcessButton"))
+        shown = _part(screen, "batchOpenOutputButton").isVisible()
+    assert (ends.count(), out.exists(), shown) == (1, False, False)
