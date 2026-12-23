@@ -2,8 +2,8 @@
 """Background workers for the Qt UI.
 
 Long operations (model load, summarize, batch) run on a ``QThreadPool`` so the
-UI thread stays responsive; a model download, import or hash runs on a daemon
-thread instead, so quitting never waits for it. A worker never touches QML
+UI thread stays responsive; a document's read and a model download, import or
+hash run on a daemon thread instead, so quitting never waits for them. A worker never touches QML
 directly — it reports back via signals, which Qt delivers on the receiver's
 (UI) thread.
 """
@@ -101,19 +101,24 @@ def _call_and_report(signals: WorkerSignals, fn: Callable[[], object]) -> None:
 
 @final
 class Worker(QRunnable):
-    """Run ``fn()`` off the UI thread, reporting via signals.
+    """Run ``fn()`` off the UI thread, reporting via signals: in a pool, or as a thread's target.
 
     Emits ``signals.done(result)`` on success or ``signals.failed(error_class,
-    message)`` on any exception — the pool thread never crashes on a backend error.
+    message)`` on any exception — the thread never crashes on a backend error.
     ``finished`` is set after that, whatever happened. ``waits_on_quit`` marks work
     the app may not quit under: it uses the model or its file, or writes the user's.
+    ``own_thread`` marks work that may never end, such as a read from a share that
+    went away: it takes no pool thread, and the process ends without it.
     """
 
-    def __init__(self, fn: Callable[[], object], *, waits_on_quit: bool = False) -> None:
-        """Wrap ``fn``; nothing runs until the pool calls :meth:`run`."""
+    def __init__(
+        self, fn: Callable[[], object], *, waits_on_quit: bool = False, own_thread: bool = False
+    ) -> None:
+        """Wrap ``fn``; nothing runs until something calls :meth:`run`."""
         super().__init__()
         self.fn = fn
         self.waits_on_quit = waits_on_quit
+        self.own_thread = own_thread
         self.finished = threading.Event()
         self.signals = WorkerSignals()
 

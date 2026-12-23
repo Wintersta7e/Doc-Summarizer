@@ -24,7 +24,7 @@ from eval import run
 from tests.acquisition_support import install_verified
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
 from tests.gguf_writer import write_model_gguf
-from tests.models_support import stop_asked, wait_until
+from tests.models_support import read_document, stop_asked, wait_until
 from tests.test_hardware import indexed_card
 from tests.test_load_entry import (
     _GIB,
@@ -76,7 +76,7 @@ def _open(bridge: ConsoleBridge, tmp_path: Path) -> None:
     _settle(bridge, LOAD_WAIT_MS)
     doc = tmp_path / "d.txt"
     _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
-    bridge.loadDocument(str(doc))
+    read_document(bridge, doc)
     _idle(bridge)  # its first summary included
 
 
@@ -236,7 +236,7 @@ def test_graphics_change_never_stops_a_job(tmp_path: Path) -> None:
     _idle(bridge)
     doc = tmp_path / "d.txt"
     _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
-    bridge.loadDocument(str(doc))
+    read_document(bridge, doc)
     _idle(bridge)
     states: list[object] = []
     _ = bridge.summaryChanged.connect(lambda: states.append(_summary_state(bridge)))

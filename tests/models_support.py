@@ -6,7 +6,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from PySide6.QtCore import QCoreApplication
@@ -42,6 +42,12 @@ def wait_until(done: Callable[[], bool], what: str) -> None:
             pytest.fail(f"never {what}")
         QCoreApplication.processEvents()
         time.sleep(0.002)
+
+
+def read_document(bridge: ConsoleBridge, document: Path) -> None:
+    """Load ``document`` and wait for its text or its failure: no pool holds that read."""
+    bridge.loadDocument(str(document))
+    wait_until(lambda: cast("object", bridge.property("docState")) != "extracting", "read")
 
 
 def hold_document(bridge: ConsoleBridge, name: str = "", text: str = "text") -> None:

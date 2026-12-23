@@ -1394,7 +1394,10 @@ class ConsoleBridge(QObject):
 
         _ = worker.signals.done.connect(on_success)
         _ = worker.signals.failed.connect(on_failure)
-        self._pool.start(worker)
+        if worker.own_thread:
+            threading.Thread(target=worker.run, name=op, daemon=True).start()
+        else:
+            self._pool.start(worker)
 
     def _report_error(self, op: str, error_class: str, message: str) -> None:
         """Show an error ``op`` did not foresee; the slot is its holder's to free."""
@@ -3721,11 +3724,15 @@ class ConsoleBridge(QObject):
 
         # Reading never takes the slot, so it can end during another's call.
         token = self._doc_token
-        self._run(
+
+        def done(result: tuple[Extraction, dict[str, object]]) -> None:
+            self._on_extracted(token, *result)
+
+        self._start_worker(
             "extract",
-            work,
-            lambda result: self._on_extracted(token, *result),
-            on_failed=functools.partial(self._on_extract_crashed, token),
+            Worker(work, own_thread=True),
+            done,
+            functools.partial(self._on_extract_crashed, token),
         )
 
     @Slot()
@@ -4581,7 +4588,8 @@ class ConsoleBridge(QObject):
         """Quit: end what runs, wait for what uses the model or writes a file, free the model.
 
         The wait has no limit, since a model freed under a running call crashes
-        the process. Nothing waits for a transfer, a listing or the start-up read.
+        the process. Nothing here waits for a document's read, a transfer, a
+        listing or the start-up read.
         """
         self.begin_quit()
         waiting = [worker for worker in self._active_workers if worker.waits_on_quit]

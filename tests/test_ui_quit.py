@@ -40,9 +40,9 @@ _ROOT = Path(__file__).resolve().parents[1]
 
 # The app as it starts, on a fake machine and model. Once the case's work runs,
 # the user closes the window. "load" ends its build only after the event loop
-# did. "probe", "listing" and "reading" end only after the app's objects are
-# gone, which is as late as a worker can end. Python's own complaints go to stdout,
-# so a traceback is one of the lines the test compares.
+# did. "probe" and "listing" end only after the app's objects are gone, which is
+# as late as a worker can end; "reading" never does. Python's own complaints go to
+# stdout, so a traceback is one of the lines the test compares.
 _DRIVER = """
 import faulthandler, os, sys, threading, time
 import shiboken6
@@ -86,7 +86,12 @@ def outlive(*_args, **_kwargs):
     while shiboken6.isValid(signals):
         time.sleep(0.005)
     say("worker outlived the app")
-    raise OSError if case == "reading" else SystemError
+    raise SystemError
+
+
+def stall(_path):
+    started.set()
+    threading.Event().wait()
 
 
 def probe():
@@ -100,7 +105,7 @@ if case != "listing":
     install_verified()
 else:
     bridge_mod._list_folder = outlive
-document_parser.extract = outlive
+document_parser.extract = stall
 app = QGuiApplication([])
 app.aboutToQuit.connect(loop_ended.set)
 bridge = bridge_mod.ConsoleBridge(summarizer_factory=build, hardware_probe=probe)
@@ -144,7 +149,7 @@ sys.exit(code)
     [
         ("load", ["model built", "model closed", "loop ended"]),
         ("dialog", ["model built", "model closed", "loop ended"]),
-        ("reading", ["model built", "model closed", "loop ended", "worker outlived the app"]),
+        ("reading", ["model built", "model closed", "loop ended"]),
         ("probe", ["loop ended", "worker outlived the app"]),
         ("listing", ["loop ended", "worker outlived the app"]),
     ],
@@ -154,8 +159,9 @@ def test_closing_the_window_ends_the_process(
 ) -> None:
     """The model a load finishes during the quit is closed; late workers end without a traceback.
 
-    Mutation caught: a built model whose result nothing delivers once the event
-    loop has ended; a worker that reports to an app that is gone.
+    A document whose read never ends holds nothing open. Mutation caught: a built
+    model whose result nothing delivers once the event loop has ended; a worker
+    that reports to an app that is gone; a document read in Qt's pool.
     """
     driver = tmp_path / "driver.py"
     _ = driver.write_text(_DRIVER, encoding="utf-8")

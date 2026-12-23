@@ -1423,6 +1423,33 @@ def test_a_superseded_extraction_changes_nothing(
 
 
 @pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_stalled_read_never_holds_up_the_next_document(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """More stalled reads than the pool has threads, and the next document opens and is summarized.
+
+    Mutation caught: documents read in the pool that everything else runs in.
+    """
+    first, stalled = _documents(tmp_path)
+    started, let_go = _hold_extraction(monkeypatch, stalled.name)
+    bridge, _ = _scripted(synchronous=False)
+    threads = bridge._pool.maxThreadCount()
+    bridge._pool.setMaxThreadCount(2)
+    try:
+        for _ in range(3):
+            bridge.loadDocument(str(stalled))
+        assert started.wait(WAIT_S)
+        bridge.loadDocument(str(first))
+        wait_until(lambda: _summary(bridge) != {}, "the readable one is summarized")
+        held = len(bridge._active_workers)
+    finally:
+        let_go.set()
+        wait_until(lambda: not bridge._active_workers, "the stalled reads ended")
+        bridge._pool.setMaxThreadCount(threads)
+    assert (held, _read(bridge, "currentFileName")) == (3, first.name)
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
 def test_an_extraction_never_frees_the_slot(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

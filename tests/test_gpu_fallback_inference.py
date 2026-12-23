@@ -21,7 +21,7 @@ from typing_extensions import override
 from docsummarizer import hardware
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.bridge import ConsoleBridge
-from tests.models_support import WAIT_S, seed_models, wait_until
+from tests.models_support import WAIT_S, read_document, seed_models, wait_until
 from tests.test_load_entry import _GIB, _record, _with_free_ram
 from tests.test_models_bridge import _HeldListings
 from tests.test_ui_bridge import _FakeSummarizer
@@ -155,7 +155,7 @@ def _open(bridge: ConsoleBridge, tmp_path: Path) -> None:
     """Load a document; its first summary runs by itself, to its end."""
     doc = tmp_path / "doc.txt"
     _ = doc.write_text("Alpha is a document about a river mill.", encoding="utf-8")
-    bridge.loadDocument(str(doc))
+    read_document(bridge, doc)
     _idle(bridge)
 
 

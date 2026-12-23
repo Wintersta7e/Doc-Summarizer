@@ -26,6 +26,7 @@ from docsummarizer.model_manager import SummaryPoint
 from docsummarizer.ui.app import LocalOnlyNetworkAccessManagerFactory
 from tests.acquisition_fakes import refuse_connections
 from tests.acquisition_support import ModelsRoot, make_bridge, model_entry, shown_texts
+from tests.models_support import read_document
 from tests.test_bridge_acquisition import _info, _settle
 from tests.test_first_run import _first_run, _main_window, _spin
 from tests.test_load_entry import _Factory
@@ -125,7 +126,7 @@ def test_gui_no_click_flows_open_no_socket(
         )
         flow(
             "open a document",
-            lambda: bridge.loadDocument(str(doc)),
+            lambda: read_document(bridge, doc),
             lambda: bridge.property("hasDoc") is True,
         )
         if start != "missing":
@@ -214,7 +215,7 @@ def test_rendered_summary_fetches_nothing(
         assert isinstance(image, QQuickItem), control.errorString()
         image.setParentItem(window.contentItem())
         _settle(bridge, lambda: _idle(bridge) and _state(bridge) == "ready")
-        bridge.loadDocument(str(doc))
+        read_document(bridge, doc)
         _settle(bridge, lambda: _idle(bridge) and _summarized(bridge))
         for screen in ("summary", "extract"):
             _ = window.setProperty("activeScreen", screen)
