@@ -33,9 +33,13 @@ from tests.models_support import (
     wait_until,
 )
 from tests.test_accessibility import press, tab_order
+from tests.test_ui_batch import _column, _make, _state
+from tests.test_ui_batch_qml import _choose, _process, _reason, _Recording
+from tests.test_ui_qml_flow import _batch_screen
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from pathlib import Path
 
 _LOG = logging.getLogger(__name__)
 
@@ -377,3 +381,67 @@ def test_a_screen_reader_can_read_the_lead() -> None:
             if item.inherits("QQuickText") and item.property("text") == "The mill closed."
         ]
     assert names == ["The mill closed."]
+
+
+def _read_out(window: QQuickWindow, name: str) -> tuple[str, QAccessible.Role]:
+    """What a screen reader says of the control called ``name``."""
+    told = QAccessible.queryAccessibleInterface(control(window, name))
+    return told.text(QAccessible.Text.Name).strip(), told.role()
+
+
+@pytest.mark.usefixtures("roomy_pool")
+def test_batch_controls_reachable_by_tab(tmp_path: Path) -> None:
+    """Before a run, while a document's summary has the model, and after a run.
+
+    Mutation caught: a Batch control the keyboard cannot reach, or one a screen
+    reader cannot name.
+    """
+    bridge, model = _Recording(synchronous=False), ReportingModel()
+    bridge._set_summarizer(model)
+    types = cast("list[str]", bridge.property("summaryTypes"))
+    formats = cast("list[dict[str, str]]", bridge.property("exportFormats"))
+    idle = {
+        "batchFolderButton",
+        "batchOutputButton",
+        "batchProcessButton",
+        "batchRecursiveToggle",
+        "batchOverwriteToggle",
+        *(f"batchTypeControl_{kind}" for kind in types),
+        *(f"batchFormatControl_{entry['ext']}" for entry in formats),
+    }
+    names: dict[str, str] = {}
+
+    def walk() -> set[str]:
+        _ = window.grabWindow()
+        found = {name for name in tab_cycle(window, 100) if name.startswith("batch")}
+        names.update({name: _read_out(window, name)[0] for name in found})
+        return found
+
+    with keyboard_window(bridge) as window:
+        _ = window.setProperty("activeScreen", "batch")
+        screen = _batch_screen(window)
+        _choose(screen, "chooseFolder", _make(tmp_path / "in", "a.txt"))
+        wait_until(lambda: _process(screen)[1], "the folder read")
+        before = walk()
+        assert before == idle
+
+        hold_document(bridge)
+        bridge.summarize()
+        wait_until(lambda: _reason(screen).startswith("A summary is running."), "summarizing")
+        during = walk()
+        assert during == (idle - {"batchProcessButton"}) | {"batchStopSummary"}
+        focus(window, "batchStopSummary")
+        press(window, Qt.Key.Key_Space)
+        model.finish()
+        wait_until(lambda: _process(screen)[1], "the model free")
+
+        focus(window, "batchProcessButton")
+        press(window, Qt.Key.Key_Space)
+        model.finish()
+        wait_until(lambda: _state(bridge) == "idle" and not bridge._active_workers, "ran")
+        after = walk()
+    _LOG.info("before: %s; during: %s; after: %s; names: %s", before, during, after, names)
+    assert after == (idle - {"batchProcessButton"}) | {"batchOpenOutputButton"}
+    assert [name for name, words in names.items() if not words] == []
+    assert (bridge.stops, len(bridge.asked)) == (["summary"], 1)
+    assert _column(bridge, "status") == ["DONE"]
