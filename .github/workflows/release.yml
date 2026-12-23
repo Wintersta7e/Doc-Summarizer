@@ -118,13 +118,15 @@ jobs:
         run: python scripts/stage_native.py --legacy
 
       # The lock carries the gui extra: without PySide6 the build still exits 0
-      # and the binary dies on start. Regenerate it from the repository root with
+      # and the binary dies on start. uv.lock constrains it, so the release ships the
+      # versions CI tests. Regenerate it from the repository root with
+      #   uv export --locked --all-extras --no-emit-project --no-hashes -o build/tested.txt
       #   printf '%s\n' pyinstaller==6.22.2 pyinstaller-hooks-contrib packaging |
       #   uv pip compile pyproject.toml - --extra gui --extra runtime --universal
       #   --python-version 3.12 --generate-hashes
       #   --no-emit-package llama-cpp-python --only-binary llama-cpp-python
       #   --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
-      #   -o release-requirements.txt
+      #   --constraint build/tested.txt -o release-requirements.txt
       # The CPU wheel installs next, by the hash native-libs.json pins.
       - name: Install the locked release environment
         run: python -m pip install --require-hashes -r release-requirements.txt

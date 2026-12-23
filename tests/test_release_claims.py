@@ -13,7 +13,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 _LOG = logging.getLogger(__name__)
 
@@ -224,6 +224,31 @@ def test_readme_says_cli_comes_with_source_install() -> None:
     """
     readme = _read("README.md")
     assert _hits(readme, _CLI_VIA_SOURCE_CLAIMS) == list(_CLI_VIA_SOURCE_CLAIMS)
+
+
+_CI_PIN = re.compile(r'^name = "([^"]+)"\nversion = "([^"]+)"$', re.MULTILINE)
+_RELEASE_PIN = re.compile(r"^([a-z0-9.-]+)==([^ ;\\]+)", re.MULTILINE)
+
+
+def test_release_lock_ships_what_ci_tests() -> None:
+    """A package both lock files name has one version: the download ships what CI tested.
+
+    Compiling the release lock without ``uv.lock``'s versions as constraints takes
+    the newest ones and fails this test, and so does updating ``uv.lock`` alone.
+    """
+    tested: dict[str, set[str]] = {}
+    for name, version in cast("list[tuple[str, str]]", _CI_PIN.findall(_read("uv.lock"))):
+        tested.setdefault(name, set()).add(version)
+    shipped = cast("list[tuple[str, str]]", _RELEASE_PIN.findall(_read("release-requirements.txt")))
+    shared = [(name, version) for name, version in shipped if name in tested]
+    _LOG.info("tested: %s, shipped: %s, both: %s", len(tested), len(shipped), len(shared))
+    assert shared, "the lock files share no package"
+    moved = [
+        f"{name}: ships {version}, CI tests {', '.join(sorted(tested[name]))}"
+        for name, version in shared
+        if version not in tested[name]
+    ]
+    assert not moved, moved
 
 
 _PRE_COMMIT = ".pre-commit-config.yaml"
