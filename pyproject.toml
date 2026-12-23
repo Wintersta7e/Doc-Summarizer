@@ -244,7 +244,7 @@ extend-ignore-names = [
     # 87 hits: bootstrap() must pin sys.path and app data before any first-party
     # import (test_bootstrap_points_app_data_at_the_eval_dir).
     "PLC0415",
-    # 15 hits: the budget check drives the Summarizer's private step builders
+    # 16 hits: the budget check drives the Summarizer's private step builders
     # with a private request and reads its scaffold budgets, so it never
     # re-types a prompt; a case run counts its parts at the private part cutter
     # and records each call's step at the private completion choke point; the
@@ -337,7 +337,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 635 hits: white-box tests of module-private helpers and bridge state; making
+# 636 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
@@ -345,7 +345,7 @@ reportPrivateUsage = false
 [[tool.basedpyright.executionEnvironments]]
 root = "scripts/eval"
 extraPaths = ["src", "scripts"]
-# 31 hits, 29 in run.py: the budget check drives the Summarizer's private step
+# 32 hits, 30 in run.py: the budget check drives the Summarizer's private step
 # builders with a private request so it never re-types a prompt and reads the
 # scaffold budgets they must fit; a case run counts its parts at the private
 # part cutter and records each call's step at the private completion choke point;

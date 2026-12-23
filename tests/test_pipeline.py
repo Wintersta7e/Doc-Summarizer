@@ -21,6 +21,7 @@ from docsummarizer import model_manager
 from docsummarizer.model_manager import (
     _AUTO_LANGUAGE_DIRECTIVE,
     _DETAILED_JSON_INSTRUCTION,
+    _DETAILED_MAP_INSTRUCTION,
     _QUOTE_CLAUSE,
     _STRUCTURED_JSON_INSTRUCTION,
     _SUMMARY_INSTRUCTIONS,
@@ -668,7 +669,7 @@ def _check_map_and_consolidation_bounds(summary_type: str, ct_reply: str, n: int
     sections = dict.fromkeys(("PURPOSE", "METHOD", "RESULTS"), SECTION_POINT_MAX)
     if summary_type == SUMMARY_TYPE_DETAILED:
         expected, expected_ct = {"points": MAP_POINT_COUNT}, {"select": n}
-        template = _DETAILED_JSON_INSTRUCTION
+        template = _DETAILED_MAP_INSTRUCTION
     else:
         expected = {**sections, "CONCLUSIONS": MAP_CONCLUSIONS}
         expected_ct = {**sections, "conclusions": CONCLUSIONS_MAX}
@@ -692,6 +693,46 @@ def _check_map_and_consolidation_bounds(summary_type: str, ct_reply: str, n: int
     for name, points in result.sections.items():
         assert len(points) <= (CONCLUSIONS_MAX if name == "CONCLUSIONS" else SECTION_POINT_MAX)
     assert 1 <= len(result.sections["CONCLUSIONS"]) <= CONCLUSIONS_MAX
+
+
+def test_only_a_detailed_map_part_is_asked_for_points_from_end_to_end() -> None:
+    """A Detailed map part's prompt names its beginning, middle and end; the single pass's does not.
+
+    Mutation caught: the map text used for the single pass, the single pass's
+    text for a map part, or Structured's map text changed with Detailed's.
+    """
+    stretches = ("beginning", "middle", "end", "in document order")
+
+    def asked(text: str, summary_type: str, reply: str) -> list[str]:
+        llm = ScriptLLM(consolidate(reply, DETAILED_CT_REPLY))
+        result = make_summarizer(llm, 4096).summarize_structured(text, summary_type)
+        found = steps(llm.calls, summary_type, result.parts_total)
+        return [
+            call.user.split("\n\nDocument:\n")[0]
+            for call, step in zip(llm.calls, found, strict=True)
+            if step in {"J1", "JM"}
+        ]
+
+    single = (
+        "Summarize the document as a JSON object of the form "
+        '{"lead": "<one-sentence overview>", "points": [{"text": "<key point>", '
+        '"quote": "<verbatim supporting sentence from the document>"}]}. '
+        "Provide exactly 3 points, each with a verbatim quote."
+    )
+    assert asked(short_document(), SUMMARY_TYPE_DETAILED, DETAILED_REPLY) == [single]
+    maps = asked(long_document(), SUMMARY_TYPE_DETAILED, DETAILED_REPLY)
+    assert len(maps) > 1
+    assert set(maps) == {_filled(_DETAILED_MAP_INSTRUCTION, MAP_POINT_COUNT, MAP_CONCLUSIONS)}
+    places = [maps[0].rfind(word) for word in stretches[:3]]
+    assert -1 not in places
+    assert places == sorted(places)
+    assert stretches[3] in maps[0]
+    # The form holds one point per stretch, as many as a part is asked for.
+    assert _DETAILED_MAP_INSTRUCTION.count('"quote"') == MAP_POINT_COUNT
+    structured = asked(long_document(), SUMMARY_TYPE_STRUCTURED, _overflow(SUMMARY_TYPE_STRUCTURED))
+    expected = _filled(_STRUCTURED_JSON_INSTRUCTION, MAP_POINT_COUNT, MAP_CONCLUSIONS)
+    assert set(structured) == {expected}
+    assert not any(word in expected for word in stretches[1:2] + stretches[3:])
 
 
 _UNUSABLE = (("parse", answer(JUNK_REPLY)), ("empty", answer(EMPTY_REPLY)), ("error", fail_json))

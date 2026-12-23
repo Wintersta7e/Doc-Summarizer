@@ -689,6 +689,20 @@ _DETAILED_JSON_INSTRUCTION = (
     '"quote": "<verbatim supporting sentence from the document>"}]}. '
     "Provide exactly {N} points, each with a verbatim quote."
 )
+# A Detailed map part's text. A model asked only for points quotes each part's
+# start, so a two-part document's last third went uncited: this one's form holds
+# one point per stretch of the part, MAP_POINT_COUNT in all.
+_DETAILED_MAP_INSTRUCTION = (
+    "Read the document to its end, then summarize it as a JSON object of the form "
+    '{"lead": "<one-sentence overview>", "points": ['
+    '{"text": "<key point from the beginning of the document>", '
+    '"quote": "<verbatim supporting sentence from the beginning>"}, '
+    '{"text": "<key point from the middle of the document>", '
+    '"quote": "<verbatim supporting sentence from the middle>"}, '
+    '{"text": "<key point from the end of the document>", '
+    '"quote": "<verbatim supporting sentence from the end>"}]}. '
+    "Provide exactly {N} points in document order, each with a verbatim quote."
+)
 _STRUCTURED_JSON_INSTRUCTION = (
     "Summarize the document as a JSON object of the form "
     '{"sections": {"PURPOSE": [{"text": "...", "quote": "<verbatim sentence>"}], '
@@ -877,9 +891,16 @@ def _consolidation_schema(summary_type: str, points: int, conclusion_max: int) -
 
 
 def _json_instruction(summary_type: str) -> str:
-    """The single-pass and map text of ``summary_type``, its counts not yet filled."""
+    """The single-pass text of ``summary_type``, its counts not yet filled."""
     if summary_type == SUMMARY_TYPE_DETAILED:
         return _DETAILED_JSON_INSTRUCTION
+    return _STRUCTURED_JSON_INSTRUCTION
+
+
+def _map_instruction(summary_type: str) -> str:
+    """The map step's text of ``summary_type``: Structured shares its single pass's."""
+    if summary_type == SUMMARY_TYPE_DETAILED:
+        return _DETAILED_MAP_INSTRUCTION
     return _STRUCTURED_JSON_INSTRUCTION
 
 
@@ -2361,9 +2382,7 @@ class Summarizer:
         conclusions. An unusable part is logged by its class and counted, and its
         prose partial joins the pool as context.
         """
-        instruction = _fill_counts(
-            _json_instruction(summary_type), MAP_POINT_COUNT, MAP_CONCLUSIONS
-        )
+        instruction = _fill_counts(_map_instruction(summary_type), MAP_POINT_COUNT, MAP_CONCLUSIONS)
         brief = _SUMMARY_INSTRUCTIONS[SUMMARY_TYPE_BRIEF]
         mapped: list[StructuredSummary | str] = []
         for i, (text, base) in enumerate(parts, 1):

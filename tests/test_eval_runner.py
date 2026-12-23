@@ -3302,11 +3302,11 @@ def test_budget_rows_cover_every_step_and_directive() -> None:
     _LOG.info("budget rows: %s", len(rows))
     names = [name for name, _path, _step in run.BUDGET_STEPS]
     directives = ("German", "auto", "40-char cuneiform")
-    assert len(set(names)) == 10
+    assert len(set(names)) == 11
     assert {(row.step, row.directive) for row in rows} == {
         (name, directive) for name in names for directive in directives
     }
-    assert len(rows) == len(captured) == 30
+    assert len(rows) == len(captured) == 33
     limits = {
         "prose": model_manager._SCAFFOLD_TOKENS,
         "json": model_manager._STRUCTURED_SCAFFOLD_TOKENS,
@@ -3330,6 +3330,8 @@ def test_budget_rows_cover_every_step_and_directive() -> None:
             else:
                 fields = '"lead" and every "text"' if summary_type == "detailed" else 'every "text"'
                 assert "\n\nDocument:\n" in user, row
+                mapped = row.step == "json map detailed"
+                assert ("in document order" in user) == mapped, row
             assert _QUOTE_CLAUSE_END in user, row
             if row.directive == "auto":
                 assert user.endswith(_QUOTE_CLAUSE_END), row

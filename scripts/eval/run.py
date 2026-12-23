@@ -4111,20 +4111,26 @@ def _json_step(summary_type: str) -> _BudgetStep:
     return lambda s, req: s._summarize_points(req, summary_type, [("", 0)])
 
 
+def _map_step(summary_type: str) -> _BudgetStep:
+    return lambda s, req: s._map_parts(req, summary_type, [("", 0)])
+
+
 def _consolidation_step(summary_type: str) -> _BudgetStep:
     return lambda s, req: s._consolidate(req, summary_type, [])
 
 
 # Every step that builds a prompt, as (name, path, the call that builds it). The
-# path names the scaffold constant its prompt must fit: prose or JSON. A JSON
-# document's single pass and each map step share one prompt shape, as do a
-# prose single step and each map step. Consolidation's pool of points stands
-# where a document would.
+# path names the scaffold constant its prompt must fit: prose or JSON. A
+# Structured document's single pass and each map step share one prompt shape, as
+# do a prose single step and each map step; a Detailed map step has its own.
+# Consolidation's pool of points stands where a document would.
 _BUDGET_TYPES = ("brief", "detailed", "structured")
 BUDGET_STEPS: tuple[tuple[str, str, _BudgetStep], ...] = (
     *((f"prose once {t}", "prose", _prose_once(t)) for t in _BUDGET_TYPES),
     *((f"prose reduce {t}", "prose", _prose_reduce(t)) for t in _BUDGET_TYPES),
-    *((f"json single/map {t}", "json", _json_step(t)) for t in ("detailed", "structured")),
+    ("json single detailed", "json", _json_step("detailed")),
+    ("json map detailed", "json", _map_step("detailed")),
+    ("json single/map structured", "json", _json_step("structured")),
     *(
         (f"json consolidation {t}", "json", _consolidation_step(t))
         for t in ("detailed", "structured")
