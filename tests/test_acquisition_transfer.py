@@ -27,9 +27,9 @@ from __future__ import annotations
 import ast
 import contextlib
 import errno
-import functools
 import hashlib
 import itertools
+import json
 import logging
 import shutil
 import socket
@@ -364,21 +364,6 @@ def test_offline_mode_refuses_without_connecting(
     assert list(models.iterdir()) == []
 
 
-# Paths opened while a test records, one list per recording test.
-_OPEN_LOGS: list[list[str]] = []
-
-
-def _record_open(event: str, args: tuple[object, ...]) -> None:
-    if event == "open" and _OPEN_LOGS:
-        _OPEN_LOGS[-1].append(str(args[0]))
-
-
-@functools.cache
-def _install_open_recorder() -> None:
-    """Audit every ``open``: ``builtins.open``, ``io.open`` and ``os.open``, on any thread."""
-    sys.addaudithook(_record_open)
-
-
 def test_request_carries_no_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HF_TOKEN", "hf_test_token")
     hf_home = tmp_path / "hf"
@@ -389,18 +374,17 @@ def test_request_carries_no_credentials(tmp_path: Path, monkeypatch: pytest.Monk
     netrc = tmp_path / ".netrc"
     _ = netrc.write_text("machine 127.0.0.1 login someone password secret\n")
     models = _models(tmp_path)
-    _install_open_recorder()
-    opened: list[str] = []
     with FakeHub(_files(_BIG)) as hub:
         _use(monkeypatch, hub)
-        _OPEN_LOGS.append(opened)
-        try:
-            _ = _fetch(_BIG_ENTRY, models)
-        finally:
-            _ = _OPEN_LOGS.pop()
+        # A child: an audit hook cannot be removed again (see `_no_audit_hook`).
+        with run_child("download-opens", *_child_args(hub, models, _BIG_ENTRY)[1:]) as child:
+            assert child.stdout is not None
+            answer = cast("str", child.stdout.read())  # a text pipe, typed IO[Any]
+    assert child.returncode == 0
+    opened = cast("list[str]", json.loads(answer))
     secrets = [path for path in opened if path in {str(token), str(netrc)}]
     _LOG.info("%d opens recorded; of the token or netrc: %s", len(opened), secrets)
-    assert opened
+    assert str(partial_path(_BIG_ENTRY, models)) in opened
     assert secrets == []
     assert all("authorization" not in headers for _, headers in hub.requests)
     assert all("cookie" not in headers for _, headers in hub.requests)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import inspect
+import json
 import os
 import re
 import socket
@@ -359,6 +360,18 @@ def release_child(child: subprocess.Popen[str]) -> str:
     return answer
 
 
+def _record_opens() -> list[str]:
+    """Return a list that collects every path this process opens from now on, on any thread."""
+    opened: list[str] = []
+
+    def record(event: str, args: tuple[object, ...]) -> None:
+        if event == "open":
+            opened.append(str(args[0]))
+
+    sys.addaudithook(record)
+    return opened
+
+
 def main(argv: Sequence[str]) -> int:
     """Run a child mode.
 
@@ -366,11 +379,13 @@ def main(argv: Sequence[str]) -> int:
     line or the end of stdin, release it, say ``released`` and exit.
     ``download <url> <models_dir> <sha256> <size> <filename> <repo_id> <revision>``:
     download that entry from the hub at ``url``.
+    ``download-opens <the same arguments>``: the same download, then print the
+    paths opened meanwhile as one JSON list.
     ``record <path>``: say ``ready``; at a line on stdin, record a hash for the
     file at ``path``, say ``recorded`` and exit.
     """
     mode, *rest = argv
-    if mode == "download":
+    if mode in {"download", "download-opens"}:
         url, models_dir, sha256, size, filename, repo_id, revision = rest
         os.environ["HF_ENDPOINT"] = url
         entry = dataclasses.replace(
@@ -382,7 +397,10 @@ def main(argv: Sequence[str]) -> int:
             revision=revision,
             retired=False,
         )
+        opened = _record_opens() if mode == "download-opens" else None
         _ = download(entry, Path(models_dir), on_progress=lambda _p: None, should_cancel=bool)
+        if opened is not None:
+            _ = sys.stdout.write(json.dumps(opened))
         return 0
     if mode == "hold-lock":
         models_dir, stem = rest

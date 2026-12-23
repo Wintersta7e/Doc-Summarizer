@@ -14,7 +14,7 @@ import importlib.util
 import logging
 import os
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 from hypothesis import settings
@@ -72,6 +72,25 @@ def _no_outside_network() -> Iterator[None]:
     """
     with pytest.MonkeyPatch.context() as patch:
         block_network(patch)
+        yield
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_audit_hook() -> Iterator[None]:
+    """Refuse an audit hook in the test process; a test that needs one starts a child.
+
+    No hook can be removed again. On Python 3.11 ``sys.settrace`` calls the
+    hooks while it holds a process-wide "being installed" flag; a hook written
+    in Python lets another thread in there, and a thread that starts under
+    coverage then dies on the flag, in whatever test runs next.
+    """
+
+    def refuse(_hook: object) -> NoReturn:
+        msg = "an audit hook stays for the whole test session: install it in a child process"
+        raise RuntimeError(msg)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "addaudithook", refuse)
         yield
 
 
