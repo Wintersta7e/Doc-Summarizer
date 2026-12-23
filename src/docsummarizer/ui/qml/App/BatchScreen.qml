@@ -539,7 +539,7 @@ Item {
                     step: ""
                 }
                 readonly property string line: screen.rowLine(row.entry)
-                // The error's own message, which can quote the document, comes second.
+                // The error's own message, which can quote the document, comes last.
                 readonly property string full: [row.line, row.entry.status === "FAILED" ? row.entry.detail : ""].filter(words => words !== "").join("\n")
                 width: ListView.view ? ListView.view.width : 0
                 height: Math.max(64, title.height + (row.line === "" ? 0 : 3 + note.height) + 20)
@@ -556,7 +556,7 @@ Item {
                 ToolTip {
                     id: tip
                     objectName: "batchRowDetail"
-                    text: row.full
+                    text: [title.truncated ? title.text : "", row.full].filter(words => words !== "").join("\n")
                     visible: hover.hovered && tip.text !== ""
                     delay: 400
                     width: Math.min(tip.implicitWidth, row.width)
@@ -596,6 +596,7 @@ Item {
                     spacing: 3
                     Text {
                         id: title
+                        objectName: "batchRowName"
                         width: parent.width
                         height: Math.ceil(implicitHeight)
                         text: row.entry.name
@@ -603,7 +604,8 @@ Item {
                         color: Theme.inkSoft
                         font.family: Theme.body
                         font.pixelSize: 13
-                        elide: Text.ElideRight
+                        // A path with subfolders has the file's name at its end.
+                        elide: Text.ElideMiddle
                     }
                     Text {
                         id: note

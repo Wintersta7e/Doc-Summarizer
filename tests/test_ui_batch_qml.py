@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING, NoReturn, cast
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QObject, Qt, QUrl, Slot
-from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QWindow
+from PySide6.QtCore import QObject, QPointF, QRect, Qt, QUrl, Slot
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QImage, QWindow
 from PySide6.QtQml import QQmlComponent, QQmlEngine
 from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QSignalSpy, QTest
@@ -182,6 +182,29 @@ def test_every_row_says_what_became_of_its_file() -> None:
     }
     assert texts
     assert not [text for text in texts if "TOK" in text or "undefined" in text]
+
+
+def test_long_paths_can_be_told_apart() -> None:
+    """Two files deep in one folder: each row draws its file's name, and holds all of it on hover.
+
+    Mutation caught: a path cut at its end, where the name is.
+    """
+    deep = "/".join(["Correspondence and reports of the second quarter"] * 4)
+    names = [f"{deep}/minutes.txt", f"{deep}/budget.txt", "short.txt"]
+    bridge, _ = _ready()
+    with batch_window(bridge) as (window, screen):
+        drawn: list[QImage] = []
+        hover: list[str] = []
+        for name in names:  # one at a time, so that each is drawn in the same place
+            _show_rows(bridge, ({**_row("QUEUED"), "name": name},))
+            (item,) = _row_items(window, screen)
+            title = _part(item, "batchRowName")
+            hover.append(_hover_text(item))
+            at = title.mapToScene(QPointF(0, 0)).toPoint()
+            size = title.size().toSize()
+            drawn.append(window.grabWindow().copy(QRect(at, size)))
+    assert drawn[0] != drawn[1]
+    assert hover == [*names[:2], ""]
 
 
 def test_status_chip_labels_every_status() -> None:
