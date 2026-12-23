@@ -33,7 +33,9 @@ inspected and a local copy placed without inspecting the copy;
 under a catalog filename, where the hash check would brand the model damaged;
 ``test_import_cancel_and_failures_delete_the_copy`` and
 ``test_import_sweeps_only_unlocked_leftovers`` catch a copy left in
-``.partial`` or one deleted under a running import.
+``.partial`` or one deleted under a running import;
+``test_a_taken_name_is_refused_before_the_copy`` catches gigabytes copied before
+the name is looked at, and another model called the same one.
 
 ``test_writes_stay_in_app_data_and_models_dir`` catches a write under the
 user's home (a hub cache) or into the models folder used before a change.
@@ -996,7 +998,7 @@ def _local_exists_row(tmp_path: Path) -> str:
     inspect, calls = _inspector(models, models / source.name)
     with pytest.raises(AcquisitionError) as refused:
         _ = _import(source, models, inspect)
-    assert (refused.value.kind, refused.value.reason) == ("exists", "")
+    assert (refused.value.kind, refused.value.reason) == ("exists", "name-taken")
     assert snapshot(models) == before
     return f"{refused.value}, inspected {[path.name for path, _, _ in calls]}"
 
@@ -1029,6 +1031,84 @@ def test_import_never_takes_a_catalog_name(tmp_path: Path) -> None:
     _LOG.info("again: %s", second.name)
     assert second == models / "test-model-local-2.gguf"
     assert second.read_bytes() == unpinned
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ("other-size", "exists: name-taken"),
+        ("other-bytes", "exists: name-taken"),
+        ("dangling-link", "exists: name-taken"),
+        ("same-bytes", "exists"),
+    ],
+)
+def test_a_taken_name_is_refused_before_the_copy(tmp_path: Path, row: str, expected: str) -> None:
+    models, source = _arrange_import(tmp_path, "my-notes-model.gguf", _IMPORT)
+    dest = models / source.name
+    if row == "dangling-link":
+        try:
+            dest.symlink_to(tmp_path / "gone")
+        except OSError:
+            pytest.skip("this platform cannot create a symlink here")
+    else:
+        held = {"other-size": _LOCAL, "other-bytes": _IMPORT[:-1] + b"?", "same-bytes": _IMPORT}
+        _ = dest.write_bytes(held[row])
+    before = [(p.name, p.lstat().st_mtime_ns) for p in models.iterdir()]
+    inspect, calls = _inspector(models, dest)
+    with pytest.raises(AcquisitionError) as refused:
+        _ = _import(source, models, inspect, ())
+    _LOG.info("%s -> %s", row, refused.value)
+    assert str(refused.value) == expected
+    assert [path for path, _, _ in calls] == [source]
+    # No .partial folder either: nothing was copied.
+    assert [(p.name, p.lstat().st_mtime_ns) for p in models.iterdir()] == before
+
+
+def test_comparing_a_taken_name_can_be_cancelled(tmp_path: Path) -> None:
+    models, source = _arrange_import(tmp_path, "my-notes-model.gguf", _IMPORT)
+    _ = (models / source.name).write_bytes(_IMPORT)
+    reports: list[int] = []
+    with pytest.raises(AcquisitionCancelledError):
+        _ = import_file(
+            source,
+            models,
+            (),
+            inspect=lambda _path: None,
+            on_progress=lambda progress: reports.append(progress.bytes_done),
+            should_cancel=lambda: bool(reports),
+        )
+    assert reports == [_MIB]
+
+
+def test_a_name_taken_during_the_copy_is_refused_after_it(tmp_path: Path) -> None:
+    models, source = _arrange_import(tmp_path, "my-notes-model.gguf", _IMPORT)
+    dest = models / source.name
+
+    def on_progress(_progress: TransferProgress) -> None:
+        if not dest.exists():
+            _ = dest.write_bytes(_LOCAL)
+
+    with pytest.raises(AcquisitionError) as refused:
+        _ = import_file(
+            source,
+            models,
+            (),
+            inspect=lambda _path: None,
+            on_progress=on_progress,
+            should_cancel=lambda: False,
+        )
+    assert (refused.value.kind, refused.value.reason) == ("exists", "name-taken")
+    assert dest.read_bytes() == _LOCAL
+    assert _import_leftovers(models) == []
+
+
+def test_a_pinned_file_needs_no_free_name(tmp_path: Path) -> None:
+    """Another file under the source's name does not stop a catalog model: it has its own name."""
+    models, source = _arrange_import(tmp_path, "my-notes-model.gguf", _IMPORT)
+    _ = (models / source.name).write_bytes(_LOCAL)
+    dest = models / _IMPORT_ENTRY.filename
+    assert _import(source, models, lambda _path: None) == (dest, _IMPORT_ENTRY)
+    assert (models / source.name).read_bytes() == _LOCAL
 
 
 def test_a_leftover_that_cannot_be_deleted_stops_no_import(

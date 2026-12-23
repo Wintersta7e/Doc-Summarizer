@@ -206,7 +206,8 @@ class AcquisitionError(Exception):
     """A failed acquisition step: ``kind`` names the failure, ``reason`` refines it.
 
     ``reason`` is the incompatibility code for ``incompatible``, a ``TlsReason``
-    for ``tls``, ``denied`` for a ``folder`` the app may not write to, and
+    for ``tls``, ``denied`` for a ``folder`` the app may not write to,
+    ``name-taken`` for an ``exists`` that is another file of that name, and
     empty otherwise.
     """
 
@@ -1471,24 +1472,52 @@ def _local_name(name: str, models_dir: Path, catalog: Sequence[CatalogEntry]) ->
     return candidate
 
 
-def _place_local(
+def _same_bytes(
+    path: Path,
+    other: Path,
+    size: int,
+    on_progress: Callable[[TransferProgress], None],
+    should_cancel: Callable[[], bool],
+) -> bool:
+    """Whether ``other`` holds the ``size`` bytes of ``path``; not when either cannot be read.
+
+    Stops at the first block that differs, so only equal files are read whole.
+    """
+    throttle = _ProgressThrottle(on_progress, total=size)
+    done = 0
+    try:
+        if other.stat().st_size != size:
+            return False
+        with path.open("rb") as file, other.open("rb") as other_file:
+            while block := file.read(_HASH_BLOCK):
+                if should_cancel():
+                    raise AcquisitionCancelledError
+                if other_file.read(_HASH_BLOCK) != block:
+                    return False
+                done += len(block)
+                throttle.report(done)
+    except OSError:
+        return False
+    return True
+
+
+def _free_name(
     name: str,
     models_dir: Path,
     catalog: Sequence[CatalogEntry],
-    copy: Path,
-    inspect: Callable[[Path], object],
+    same_bytes: Callable[[Path], bool],
 ) -> Path:
-    """Inspect the copy, then place it under a free non-catalog name, never over a file."""
+    """Where a local file called ``name`` goes; ``exists`` when a file is there already.
+
+    The reason is ``name-taken`` unless ``same_bytes`` says it is the same model.
+    """
     dest = models_dir / _local_name(name, models_dir, catalog)
-    _inspect(inspect, copy)
-    if _stat_or_none(dest, follow=False) is not None:
-        taken: ErrorKind = "exists"
-        raise AcquisitionError(taken)
-    try:
-        _ = copy.replace(dest)
-    except OSError as exc:
-        raise _write_error(dest, exc) from exc
-    return dest
+    with _refusals_named(dest):
+        is_free = _stat_or_none(dest, follow=False) is None
+    if is_free:
+        return dest
+    taken: ErrorKind = "exists"
+    raise AcquisitionError(taken, "" if same_bytes(dest) else "name-taken")
 
 
 def import_file(
@@ -1504,13 +1533,14 @@ def import_file(
 
     ``inspect`` (a GGUF header check) runs on the source before a byte is
     copied, then on the copy before a local file is placed, so nothing
-    unchecked is ever selectable. A copy whose size and sha256 match an entry
-    of ``catalog`` (retired included) becomes that entry: placed and recorded,
-    or left as the entry's part when an unverified file sits at its name (the
-    caller swaps it in with ``swap_in(..., source="import")``). Any other file
-    keeps its name, unless that is a catalog filename, and gets no sidecar.
-    The source is only read. Returns ``(path, entry)``, ``entry`` ``None`` for
-    a local file.
+    unchecked is ever selectable. A taken name is refused before the copy, and
+    again after it, in case it was taken meanwhile. A copy whose size and
+    sha256 match an entry of ``catalog`` (retired included) becomes that entry:
+    placed and recorded, or left as the entry's part when an unverified file
+    sits at its name (the caller swaps it in with ``swap_in(...,
+    source="import")``). Any other file keeps its name, unless that is a
+    catalog filename, and gets no sidecar. The source is only read. Returns
+    ``(path, entry)``, ``entry`` ``None`` for a local file.
 
     Raises ``AcquisitionError`` (``folder``, ``source``, ``exists``,
     ``incompatible``, ``disk``, ``locked``) or ``AcquisitionCancelledError``;
@@ -1518,6 +1548,13 @@ def import_file(
     """
     size = _import_size(source, models_dir)
     _inspect(inspect, source)
+
+    def same_bytes(file: Path, dest: Path) -> bool:
+        return _same_bytes(file, dest, size, on_progress, should_cancel)
+
+    # A source as large as a pinned file may be that model, which has a name of its own.
+    if all(entry.size_bytes != size for entry in catalog):
+        _ = _free_name(source.name, models_dir, catalog, functools.partial(same_bytes, source))
     with _refusals_named(models_dir):
         free = shutil.disk_usage(models_dir).free
     if free < size + DISK_HEADROOM_BYTES:
@@ -1534,7 +1571,12 @@ def import_file(
                     (c for c in catalog if (c.size_bytes, c.sha256) == (size, digest)), None
                 )
                 if entry is None:
-                    placed = _place_local(source.name, models_dir, catalog, copy, inspect)
+                    _inspect(inspect, copy)
+                    placed = _free_name(
+                        source.name, models_dir, catalog, functools.partial(same_bytes, copy)
+                    )
+                    with _refusals_named(placed):
+                        _ = copy.replace(placed)
                 else:
                     placed = _place_pinned(entry, models_dir, copy)
             finally:
