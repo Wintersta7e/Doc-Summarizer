@@ -35,8 +35,8 @@ def redirected_app_data(root: Path) -> Generator[None, None, None]:
         _ = _redirects.pop()
 
 
-def app_data_dir(subpath: str) -> Path:
-    r"""Return the per-user data dir for `subpath`, creating it if missing.
+def app_data_path(subpath: str) -> Path:
+    r"""Return where the per-user data dir for `subpath` is, creating nothing.
 
     - Windows: `%LOCALAPPDATA%\DocSummarizer\<subpath>`
     - macOS:   `~/Library/Application Support/DocSummarizer/<subpath>`
@@ -56,6 +56,11 @@ def app_data_dir(subpath: str) -> Path:
         base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
         root = base / _APP_NAME
 
-    target = root / subpath
+    return root / subpath
+
+
+def app_data_dir(subpath: str) -> Path:
+    """Return `app_data_path(subpath)`, creating the folder if missing."""
+    target = app_data_path(subpath)
     target.mkdir(parents=True, exist_ok=True)
     return target

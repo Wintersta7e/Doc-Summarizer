@@ -17,7 +17,8 @@ write through a link into the folder it points at.
 Repair: ``test_repair_resumes_a_smaller_download`` catches the app's own
 interrupted download fetched again from zero;
 ``test_repair_never_adopts_a_symlink_or_a_foreign_file`` catches a link or a
-file the app did not download moved into the part and appended to;
+file the app did not download, whatever an unsigned record beside it says,
+moved into the part and appended to;
 ``test_swap_refused_keeps_part_and_completes_without_a_connection`` catches a
 refused replace that loses the verified part.
 
@@ -80,6 +81,7 @@ from tests.acquisition_fakes import (
     payload,
     refuse_connections,
     run_child,
+    signed,
     snapshot,
 )
 from tests.acquisition_support import (
@@ -127,7 +129,7 @@ def _arrange_current(models: Path, sha256: str) -> None:
     path = _write(models)
     st = path.stat()
     record = _valid_sidecar(size_bytes=st.st_size, mtime_ns=st.st_mtime_ns, sha256=sha256)
-    _ = sidecar_path(path).write_text(json.dumps(record), encoding="utf-8")
+    _ = sidecar_path(path).write_text(json.dumps(signed(record)), encoding="utf-8")
 
 
 def _arrange_stale(models: Path) -> None:
@@ -231,7 +233,7 @@ def _valid_sidecar(**changes: object) -> dict[str, object]:
 def test_read_sidecar_rules(tmp_path: Path) -> None:
     path = tmp_path / _ENTRY.filename
     side = sidecar_path(path)
-    _ = side.write_text(json.dumps(_valid_sidecar(future_key=[1, 2])), encoding="utf-8")
+    _ = side.write_text(json.dumps(signed(_valid_sidecar(future_key=[1, 2]))), encoding="utf-8")
     assert read_sidecar(path) == Sidecar(
         filename=_ENTRY.filename,
         size_bytes=len(_DATA),
@@ -244,12 +246,12 @@ def test_read_sidecar_rules(tmp_path: Path) -> None:
         "absent": None,
         "not-json": b"{",
         "not-an-object": b"[]",
-        "wrong-type": json.dumps(_valid_sidecar(size_bytes="4096")).encode(),
-        "bool-as-int": json.dumps(_valid_sidecar(mtime_ns=True)).encode(),
-        "upper-hex": json.dumps(_valid_sidecar(sha256=_ENTRY.sha256.upper())).encode(),
-        "short-hex": json.dumps(_valid_sidecar(sha256="ab" * 31)).encode(),
-        "unknown-source": json.dumps(_valid_sidecar(source="cloud")).encode(),
-        "other-file": json.dumps(_valid_sidecar(filename="other.gguf")).encode(),
+        "wrong-type": json.dumps(signed(_valid_sidecar(size_bytes="4096"))).encode(),
+        "bool-as-int": json.dumps(signed(_valid_sidecar(mtime_ns=True))).encode(),
+        "upper-hex": json.dumps(signed(_valid_sidecar(sha256=_ENTRY.sha256.upper()))).encode(),
+        "short-hex": json.dumps(signed(_valid_sidecar(sha256="ab" * 31))).encode(),
+        "unknown-source": json.dumps(signed(_valid_sidecar(source="cloud"))).encode(),
+        "other-file": json.dumps(signed(_valid_sidecar(filename="other.gguf"))).encode(),
     }
     for shape, raw in invalid.items():
         side.unlink(missing_ok=True)
@@ -311,9 +313,11 @@ def test_acquisition_never_reads_settings() -> None:
 
 
 def test_write_sidecar_leaves_no_temp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    path = _write(tmp_path)
+    models = tmp_path / "models"
+    models.mkdir()
+    path = _write(models)
     written = acquisition._write_sidecar(path, sha256=_ENTRY.sha256, source="download")
-    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name, sidecar_path(path).name]
+    assert sorted(p.name for p in models.iterdir()) == [path.name, sidecar_path(path).name]
     assert read_sidecar(path) == written
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", written.hashed_at)
     prior = sidecar_path(path).read_bytes()
@@ -325,7 +329,7 @@ def test_write_sidecar_leaves_no_temp_file(tmp_path: Path, monkeypatch: pytest.M
     with pytest.raises(OSError, match="no space left"):
         _ = acquisition._write_sidecar(path, sha256=_OTHER_SHA, source="existing")
     assert sidecar_path(path).read_bytes() == prior
-    assert not list(tmp_path.glob(".sidecar-*"))
+    assert not list(models.glob(".sidecar-*"))
 
 
 def _spy_hashes(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
@@ -547,7 +551,8 @@ def _repair_files() -> dict[str, bytes]:
 
 def _with_sidecar(path: Path, source: str) -> None:
     """A stale sidecar beside ``path`` naming ``source``: what an interrupted copy leaves."""
-    _ = sidecar_path(path).write_text(json.dumps(_valid_sidecar(source=source)), encoding="utf-8")
+    record = signed(_valid_sidecar(source=source))
+    _ = sidecar_path(path).write_text(json.dumps(record), encoding="utf-8")
 
 
 def _unlocked_files(root: Path) -> dict[str, tuple[bytes, int]]:
@@ -595,10 +600,13 @@ def _arrange_unadoptable(case: str, models: Path, elsewhere: Path) -> Path:
     _ = dest.write_bytes(_REPAIR[:_PREFIX])
     if case == "existing-sidecar":
         _with_sidecar(dest, "existing")
+    if case == "foreign-sidecar":
+        record = json.dumps(_valid_sidecar(source="download"))
+        _ = sidecar_path(dest).write_text(record, encoding="utf-8")
     return dest
 
 
-@pytest.mark.parametrize("case", ["symlink", "no-sidecar", "existing-sidecar"])
+@pytest.mark.parametrize("case", ["symlink", "no-sidecar", "existing-sidecar", "foreign-sidecar"])
 def test_repair_never_adopts_a_symlink_or_a_foreign_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:

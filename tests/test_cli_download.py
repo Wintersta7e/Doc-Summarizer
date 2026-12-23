@@ -22,6 +22,7 @@ import pytest
 
 from docsummarizer import acquisition, cli, model_files, model_manager
 from docsummarizer.acquisition import AcquisitionError
+from docsummarizer.paths import app_data_dir
 from docsummarizer.settings import settings_path
 from tests import render_fakes
 from tests.acquisition_fakes import (
@@ -404,6 +405,20 @@ def test_saved_model_is_never_substituted(tmp_path: Path, monkeypatch: pytest.Mo
     assert unset.code == cli.EXIT_OK, unset.stderr
     assert [key for key, _plan, _n_ctx in setup.factory.calls] == [setup.entry.id]
     assert attempts == []
+
+
+def test_download_only_ends_ready_without_a_usable_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A key file that cannot sign leaves no record; the run still knows what it hashed."""
+    setup = _setup(tmp_path, monkeypatch)
+    _ = (app_data_dir("config") / "verification-key").write_bytes(b"")
+    with _hub(setup, monkeypatch):
+        result = run_cli(["--download-only"])
+    _LOG.info("exit %d: %s", result.code, result.stderr)
+    assert result.code == cli.EXIT_OK, result.stderr
+    assert setup.path.read_bytes() == setup.data
+    assert not acquisition.sidecar_path(setup.path).exists()
 
 
 # A hash block small enough that the test file takes several.

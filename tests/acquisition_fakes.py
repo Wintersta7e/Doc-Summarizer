@@ -27,7 +27,14 @@ from typing import TYPE_CHECKING, NamedTuple, NoReturn, Self, cast
 from typing_extensions import override
 
 from docsummarizer import acquisition
-from docsummarizer.acquisition import CatalogEntry, _PartLock, download
+from docsummarizer.acquisition import (
+    CatalogEntry,
+    _PartLock,
+    _signature,
+    _signing_key,
+    _write_sidecar,
+    download,
+)
 from docsummarizer.model_manager import CATALOG, ModelConfig
 
 if TYPE_CHECKING:
@@ -35,6 +42,13 @@ if TYPE_CHECKING:
 
     import pytest
     import trustme
+
+
+def signed(record: dict[str, object]) -> dict[str, object]:
+    """``record`` as this install would have written it: with its signature."""
+    key = _signing_key(create=True)
+    assert key is not None
+    return {**record, "mac": _signature(record, key)}
 
 
 def refuse_connections(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -352,6 +366,8 @@ def main(argv: Sequence[str]) -> int:
     line or the end of stdin, release it, say ``released`` and exit.
     ``download <url> <models_dir> <sha256> <size> <filename> <repo_id> <revision>``:
     download that entry from the hub at ``url``.
+    ``record <path>``: say ``ready``; at a line on stdin, record a hash for the
+    file at ``path``, say ``recorded`` and exit.
     """
     mode, *rest = argv
     if mode == "download":
@@ -375,6 +391,14 @@ def main(argv: Sequence[str]) -> int:
             _ = sys.stdout.flush()
             _ = sys.stdin.readline()
         _ = sys.stdout.write("released\n")
+        _ = sys.stdout.flush()
+        return 0
+    if mode == "record":
+        _ = sys.stdout.write("ready\n")
+        _ = sys.stdout.flush()
+        _ = sys.stdin.readline()
+        _ = _write_sidecar(Path(rest[0]), sha256="0" * 64, source="existing")
+        _ = sys.stdout.write("recorded\n")
         _ = sys.stdout.flush()
         return 0
     msg = f"unknown child mode: {mode}"

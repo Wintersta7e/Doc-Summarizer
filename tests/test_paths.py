@@ -27,6 +27,15 @@ def test_app_data_dir_linux(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     assert d.exists()
 
 
+def test_app_data_path_creates_nothing(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    with paths.redirected_app_data(root):
+        assert paths.app_data_path("widgets") == root / "widgets"
+        assert not root.exists()
+        assert paths.app_data_dir("widgets") == root / "widgets"
+    assert (root / "widgets").is_dir()
+
+
 def test_app_data_dir_darwin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setenv("HOME", str(tmp_path))

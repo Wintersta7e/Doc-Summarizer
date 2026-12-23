@@ -7,7 +7,9 @@ small JSON record a full hash leaves beside the file; status never hashes.
 Only ``verify`` (and the load gate, through it) reads a whole file. A
 resumable part is guarded by a sibling lock file, so a second window is
 refused at once instead of waiting. Every function takes the resolved
-``models_dir``: this module reads no settings.
+``models_dir``: this module reads no settings. A sidecar counts only when this
+install signed it, with a key it keeps in app data: a models folder may come
+from someone else, records included.
 Catalog entries arrive as arguments, typed by ``CatalogEntry``.
 """
 
@@ -17,10 +19,12 @@ import contextlib
 import errno
 import functools
 import hashlib
+import hmac
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -54,6 +58,7 @@ import truststore
 
 from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.logger import get_logger
+from docsummarizer.paths import app_data_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -248,6 +253,88 @@ def sidecar_path(path: Path) -> Path:
     return path.with_name(path.name + ".verified.json")
 
 
+_KEY_FILE = "verification-key"
+_KEY_BYTES = 32
+# The signing key by key file: app data can be redirected, and each root has its
+# own. Kept keyed into an HMAC, whose repr does not show it.
+_keys: dict[Path, hmac.HMAC] = {}
+# The key files already reported as unusable.
+_key_faults: set[Path] = set()
+# What this process hashed itself while it had no key to sign a sidecar with, by
+# model file: without it, a file just hashed would still read as unchecked.
+_session_records: dict[Path, Sidecar] = {}
+
+
+def _create_key(path: Path) -> None:
+    """Put a new random key at ``path``, unless another process gets there first.
+
+    The key is complete on disk before it has its name, and a link never
+    replaces a file: no reader sees half a key, and the first one stays.
+    ``mkstemp`` makes the file for this user only.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".key-", suffix=".tmp")
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            _ = file.write(secrets.token_bytes(_KEY_BYTES))
+            file.flush()
+            os.fsync(file.fileno())
+        with contextlib.suppress(FileExistsError):
+            path.hardlink_to(temp)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _signing_key(*, create: bool) -> hmac.HMAC | None:
+    """This install's key, made on first use if ``create``; ``None`` when there is none to use.
+
+    A key file that cannot be read, made or used is reported once and left as it is.
+    """
+    path = app_data_path("config") / _KEY_FILE
+    if path in _keys:
+        return _keys[path]
+    try:
+        if create and not path.exists():
+            _create_key(path)
+        key = path.read_bytes()
+    except OSError as exc:
+        if create or not isinstance(exc, FileNotFoundError):
+            _report_key_fault(path, type(exc).__name__)
+        return None
+    if len(key) != _KEY_BYTES:
+        _report_key_fault(path, f"{len(key)} bytes")
+        return None
+    _keys[path] = hmac.new(key, digestmod="sha256")
+    return _keys[path]
+
+
+def _report_key_fault(path: Path, fault: str) -> None:
+    if path in _key_faults:
+        return
+    _key_faults.add(path)
+    # App data that takes no key may take no log either; the model still loads.
+    with contextlib.suppress(OSError):
+        logger = get_logger()
+        logger.warning(
+            "%s is unusable (%s): no model check is remembered after this session", path.name, fault
+        )
+
+
+def _signature(record: dict[str, object], key: hmac.HMAC) -> str:
+    """The MAC of ``record``, every field but ``mac``: its JSON in ASCII, keys sorted."""
+    mac = key.copy()
+    mac.update(json.dumps(record, sort_keys=True).encode("ascii"))
+    return mac.hexdigest()
+
+
+def _signed_here(record: dict[str, object], mac: object) -> bool:
+    if not isinstance(mac, str) or _SHA256_HEX.fullmatch(mac) is None:
+        return False
+    key = _signing_key(create=False)
+    return key is not None and hmac.compare_digest(mac, _signature(record, key))
+
+
 def _sidecar_fields(data: dict[str, object], filename: str) -> Sidecar | None:
     name, size, mtime = data.get("filename"), data.get("size_bytes"), data.get("mtime_ns")
     sha, source, hashed_at = data.get("sha256"), data.get("source"), data.get("hashed_at")
@@ -270,15 +357,20 @@ def _sidecar_fields(data: dict[str, object], filename: str) -> Sidecar | None:
 def read_sidecar(path: Path) -> Sidecar | None:
     """Return ``path``'s sidecar, or ``None`` when it is absent, unreadable or invalid.
 
-    Unknown keys are tolerated; a sidecar naming another file is invalid.
+    One this install did not sign is invalid, and so is one naming another
+    file. Unknown keys are tolerated, under the signature like the rest.
     """
     try:
         data = cast("object", json.loads(sidecar_path(path).read_bytes()))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    return _sidecar_fields(cast("dict[str, object]", data), path.name)
+        if isinstance(data, dict):
+            record = cast("dict[str, object]", data)
+            mac = record.pop("mac", None)
+            if _signed_here(record, mac):
+                return _sidecar_fields(record, path.name)
+    # A record from elsewhere can be nested deeper than the parser goes.
+    except (OSError, ValueError, RecursionError):
+        pass
+    return _session_records.get(path)
 
 
 def _write_sidecar(
@@ -289,7 +381,8 @@ def _write_sidecar(
     The record is written to a temporary file beside it and renamed over the
     old one, so a reader never sees half a sidecar; the temporary file is
     removed on any failure. A link's sidecar sits beside the link and is keyed
-    on the target's ``stat``.
+    on the target's ``stat``. With no key to sign it, nothing is written: this
+    process alone remembers the record.
     """
     if st is None:
         st = path.stat()
@@ -301,11 +394,17 @@ def _write_sidecar(
         source=source,
         hashed_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
+    key = _signing_key(create=True)
+    if key is None:
+        _session_records[path] = sidecar
+        return sidecar
+    record = asdict(sidecar)
+    text = json.dumps({**record, "mac": _signature(record, key)})
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".sidecar-", suffix=".tmp")
     os.close(fd)
     temp = Path(name)
     try:
-        _ = temp.write_text(json.dumps(asdict(sidecar)), encoding="utf-8")
+        _ = temp.write_text(text, encoding="utf-8")
         _ = temp.replace(sidecar_path(path))
     except BaseException:
         temp.unlink(missing_ok=True)
@@ -453,9 +552,10 @@ def load_gate(
 ) -> FileStatus:
     """Return the status a model may be loaded on, hashing an ``unchecked`` file first.
 
-    Blocks for a full hash when the catalog file has no current sidecar (a
-    file from before sidecars existed): call it off the GUI thread. The hash
-    then records a sidecar, so the next call costs one ``stat``. Every other
+    Blocks for a full hash when the catalog file has no current sidecar of
+    this install's (a file from before sidecars existed, or a folder from
+    another computer): call it off the GUI thread. The hash then records a
+    sidecar, so the next call costs one ``stat``. Every other
     status, and every local file, is returned without hashing. Build the model
     only on a status in ``LOADABLE_STATUSES``.
     """
