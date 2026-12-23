@@ -1187,7 +1187,7 @@ def _break_summary(monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge, _docu
 
 def _break_batch(monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge, document: Path) -> None:
     monkeypatch.setattr(ConsoleBridge, "_run_batch", _broken)
-    bridge.batchProcess(str(document.parent), str(document.parent / "out"))
+    bridge.batchProcess(str(document.parent), str(document.parent / "out"), {})
 
 
 def _break_file_op(_monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge, document: Path) -> None:
@@ -1424,7 +1424,7 @@ def test_an_extraction_never_frees_the_slot(
 
     bridge.loadDocument(str(document))
     assert reading.wait(WAIT_S)
-    bridge.batchProcess(str(folder), str(tmp_path / "out"))
+    bridge.batchProcess(str(folder), str(tmp_path / "out"), {})
     assert model.started.wait(WAIT_S)
     bridge.request_load(bridge._models.rows[1], "graphics")
     let_go.set()
@@ -1938,7 +1938,7 @@ def _hold_slot(
     _ = (folder / "item.txt").write_text("ITEM", encoding="utf-8")
     model = factory.models[0]
     model.let_go.clear()
-    bridge.batchProcess(str(folder), str(tmp_path / "out"))
+    bridge.batchProcess(str(folder), str(tmp_path / "out"), {})
     assert model.started.wait(WAIT_S)
     return model.let_go.set
 
@@ -3760,7 +3760,7 @@ def _hold_work(
             assert model.started.wait(WAIT_S)
         case "batch":
             model.let_go = awaited
-            bridge.batchProcess(*_batch_folder(folder))
+            bridge.batchProcess(*_batch_folder(folder), {})
             assert model.started.wait(WAIT_S)
         case "save":
             hold_document(bridge)
@@ -3861,14 +3861,14 @@ def test_shutdown_waits_for_worker_before_close(
 @pytest.mark.usefixtures("qapp", "roomy_pool")
 @pytest.mark.parametrize(
     ("ending", "states"),
-    [("stops", ["PROCESSING", "QUEUED"]), ("finishes", ["DONE", "QUEUED"])],
+    [("stops", ["PROCESSING", "QUEUED"]), ("finishes", ["PROCESSING", "QUEUED"])],
 )
 def test_a_batch_leaves_its_loop_at_the_quit(
     models_root: ModelsRoot, tmp_path: Path, ending: str, states: list[str]
 ) -> None:
     """The input the quit stopped did not fail, and the next one never starts.
 
-    An input whose summary came through all the same is written, and says so.
+    A summary that came through all the same is not written, as after any Stop.
     Mutation caught: the flag never set; a stopped input counted as failed.
     """
     _ = _three(models_root)
@@ -3877,7 +3877,7 @@ def test_a_batch_leaves_its_loop_at_the_quit(
     model = factory.models[0]
     model.let_go, model.ending = awaited, ending
     folder, out = _batch_folder(tmp_path)
-    bridge.batchProcess(folder, out)
+    bridge.batchProcess(folder, out, {})
     assert model.started.wait(WAIT_S)
 
     try:
@@ -3923,7 +3923,7 @@ def test_a_quit_during_a_batchs_reload_ends_the_batch_there(
 
     monkeypatch.setattr(factory.models[0], "summarize_structured", card_lost)
     factory.gates[_A] = awaited
-    bridge.batchProcess(*_batch_folder(tmp_path))
+    bridge.batchProcess(*_batch_folder(tmp_path), {})
     wait_until(lambda: len(factory.builds) == 2, "reloading")
     batch = bridge._batch
     assert batch is not None

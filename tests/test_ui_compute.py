@@ -297,7 +297,7 @@ def test_graphics_change_during_a_batch_waits_for_it(tmp_path: Path) -> None:
     entered, release = _hold(factory.models[0])
     calls: list[int] = []
     try:
-        bridge.batchProcess(str(folder), str(tmp_path / "out"))
+        bridge.batchProcess(str(folder), str(tmp_path / "out"), {})
         assert entered.wait(WAIT_S)
         bridge.setGpuMode("off")
         _read_document(bridge, tmp_path)

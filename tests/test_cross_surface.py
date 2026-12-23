@@ -251,8 +251,7 @@ def _save(bridge: ConsoleBridge, doc: Path, summary_type: str, *targets: Path) -
 
 
 def _batch(bridge: ConsoleBridge, folder: Path, summary_type: str, out: Path) -> None:
-    bridge.setSummaryType(summary_type)
-    bridge.batchProcess(str(folder), str(out))
+    bridge.batchProcess(str(folder), str(out), {"summaryType": summary_type})
 
 
 @pytest.mark.usefixtures("qapp")

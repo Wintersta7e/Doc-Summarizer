@@ -3,24 +3,38 @@
 
 from __future__ import annotations
 
+import errno
 import logging
+import os
 import sys
 import threading
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NoReturn, cast
 
 import pytest
+import shiboken6
+from PySide6.QtCore import QMetaObject, Qt, QUrl
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QSignalSpy
+from typing_extensions import override
 
 from docsummarizer.io_helpers import EXPORT_FORMATS, plan_folder_run
+from docsummarizer.model_manager import SummaryProgress
 from docsummarizer.ui import bridge as bridge_mod
+from docsummarizer.ui.app import create_engine
 from docsummarizer.ui.bridge import ConsoleBridge
+from docsummarizer.ui.issues import failure_text
 from tests.models_support import WAIT_S, wait_until
+from tests.test_cli import _model_ready, _summarize
+from tests.test_ui_bridge import _CountingSummarizer
+from tests.test_ui_qml_flow import _button, _evaluate, _items
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from docsummarizer.io_helpers import PlannedOutput
+    from docsummarizer.model_manager import StructuredSummary
 
 _LOG = logging.getLogger(__name__)
 
@@ -47,6 +61,10 @@ def _make(root: Path, *names: str) -> Path:
 
 def _rows(bridge: ConsoleBridge) -> list[dict[str, object]]:
     return cast("list[dict[str, object]]", bridge.property("batchRows"))
+
+
+def _state(bridge: ConsoleBridge) -> object:
+    return cast("object", bridge.property("batchState"))
 
 
 def _column(bridge: ConsoleBridge, name: str) -> list[object]:
@@ -195,8 +213,375 @@ def test_batch_contract_members() -> None:
     }
     properties = {str(meta.property(index).name()) for index in range(meta.propertyCount())}
     assert {"exportFormats", "batchState", "batchRefusal", "batchRows"} <= properties
+    assert "batchProcess(QString,QString)" not in methods
     assert {
         "batchStateChanged()",
+        "batchComplete(QVariantMap)",
+        "batchProcess(QString,QString,QVariant)",
         "batchScan(QString,QString,QVariant)",
         "defaultBatchOutput(QString)",
     } <= methods
+
+
+class _Stepping(_CountingSummarizer):
+    """A model that reports three steps for each file, the first one twice."""
+
+    @override
+    def summarize_structured(
+        self,
+        text: str,
+        summary_type: str,
+        /,
+        *,
+        should_cancel: Callable[[], bool] | None,
+        language: str,
+        seed: int = 0,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
+    ) -> StructuredSummary:
+        assert on_progress is not None
+        for step in (0, 0, 1, 2):
+            on_progress(SummaryProgress("reading", step, 3))
+        return super().summarize_structured(
+            text, summary_type, should_cancel=should_cancel, language=language, seed=seed
+        )
+
+
+def _ready(
+    model: _CountingSummarizer | None = None, *, synchronous: bool = True
+) -> tuple[ConsoleBridge, _CountingSummarizer]:
+    """A bridge with ``model`` loaded, and that model."""
+    bridge = ConsoleBridge(synchronous=synchronous)
+    loaded = model or _CountingSummarizer()
+    bridge._set_summarizer(loaded)
+    return bridge, loaded
+
+
+def _said(spy: QSignalSpy) -> list[object]:
+    """The first argument of each emission."""
+    return [cast("list[object]", spy.at(index))[0] for index in range(spy.count())]
+
+
+def _run_on(surface: str, src: Path, out: Path, **options: bool) -> int:
+    """Run ``src`` into ``out`` from Batch or the CLI; the number of files it summarized."""
+    if surface == "batch":
+        bridge, model = _ready()
+        bridge.batchProcess(str(src), str(out), options)
+        assert "FAILED" not in _column(bridge, "status")
+        return model.calls
+    flags = {"recursive": "-r", "overwrite": "--overwrite"}
+    argv = [str(src), "-o", str(out), *(flags[name] for name, on in options.items() if on)]
+    result, factory = _summarize(argv)
+    assert result.code == 0, result.stderr
+    return len(factory.requests)
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize("surface", ["batch", "cli"])
+def test_folder_run_never_replaces_unchecked_file_both_surfaces(
+    surface: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file that is there stays as it is; Replace writes the planned ones anew, no other.
+
+    Mutation caught: a run that replaces what it did not say it would replace,
+    or an option that is lost on its way.
+    """
+    _model_ready(tmp_path, monkeypatch)
+    src = _make(tmp_path / "in", "a.txt", "sub/b.txt")
+    out = _make(tmp_path / "out", "a.txt.detailed.txt", "a_summary.txt")
+    there = [out / "a.txt.detailed.txt", out / "a_summary.txt"]
+    before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in there]
+
+    first = _run_on(surface, src, out, recursive=True)
+    kept = [(path.read_bytes(), path.stat().st_mtime_ns) for path in there]
+    again = _run_on(surface, src, out, recursive=True)
+    nested = out / "sub" / "b.txt.detailed.txt"
+    written = nested.is_file()
+    replaced = _run_on(surface, src, out, recursive=True, overwrite=True)
+
+    _LOG.info("%s: summarized %d, %d, then %d with Replace", surface, first, again, replaced)
+    assert (first, again, replaced, written) == (1, 0, 2, True)
+    assert kept == before
+    assert there[0].read_bytes() != before[0][0]
+    assert (there[1].read_bytes(), there[1].stat().st_mtime_ns) == before[1]
+    assert len([path for path in out.rglob("*") if path.is_file()]) == 3
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize("surface", ["batch", "cli"])
+def test_every_input_maps_to_its_own_output_both_surfaces(
+    surface: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Like names give a file each, a subfolder's in its own; no summary is read as an input.
+
+    Mutation caught: outputs named by the stem alone, or all put into one folder.
+    """
+    _model_ready(tmp_path, monkeypatch)
+    src = _make(tmp_path / "in", "a.txt", "a.md", "sub/a.txt")
+    out = src / "summaries"
+
+    runs = [_run_on(surface, src, out, recursive=True, overwrite=on) for on in (False, True)]
+
+    files = sorted(path.relative_to(out).as_posix() for path in out.rglob("*") if path.is_file())
+    assert runs == [3, 3]
+    assert files == ["a.md.detailed.txt", "a.txt.detailed.txt", "sub/a.txt.detailed.txt"]
+
+
+def test_batch_takes_type_and_format_from_its_options(tmp_path: Path) -> None:
+    src, out = _make(tmp_path / "in", "a.txt"), tmp_path / "out"
+    bridge, _ = _ready()
+    bridge.batchProcess(str(src), str(out), {"summaryType": "brief", "format": "md"})
+    assert [path.name for path in out.iterdir()] == ["a.txt.brief.md"]
+    assert (out / "a.txt.brief.md").read_text(encoding="utf-8").startswith("# a")
+    assert bridge.property("summaryType") == "detailed"
+
+
+@pytest.mark.usefixtures("roomy_pool")
+def test_batch_rows_change_on_gui_thread(tmp_path: Path) -> None:
+    """The worker only says what changed; the rows and the progress change where QML reads them.
+
+    A row's step is told once. Mutation caught: a worker that writes the rows itself.
+    """
+    src = _make(tmp_path / "in", "a.txt", "b.txt", "c.txt")
+    out = _make(tmp_path / "out", "b.txt.detailed.txt")
+    bridge, _ = _ready(_Stepping(), synchronous=False)
+    threads: set[int] = set()
+    seen: list[tuple[object, object]] = []
+
+    def changed() -> None:
+        threads.add(threading.get_ident())
+        seen.append((_rows(bridge)[0]["status"], _rows(bridge)[0]["step"]))
+
+    # Direct: called on whichever thread emits.
+    _ = bridge.batchRowsChanged.connect(changed, Qt.ConnectionType.DirectConnection)
+    progress = QSignalSpy(bridge.batchProgress)
+    bridge.batchProcess(str(src), str(out), {})
+    wait_until(lambda: not bridge.property("busy"), "the batch ended")
+
+    _LOG.info("row changes: %d on %d threads", len(seen), len(threads))
+    assert threads == {threading.get_ident()}
+    assert seen[:6] == [
+        ("QUEUED", ""),
+        ("PROCESSING", ""),
+        ("PROCESSING", "1/3"),
+        ("PROCESSING", "2/3"),
+        ("PROCESSING", "3/3"),
+        ("DONE", ""),
+    ]
+    assert _column(bridge, "status") == ["DONE", "SKIPPED", "DONE"]
+    told = [cast("list[object]", progress.at(index)) for index in range(progress.count())]
+    assert told == [[0, 2, "a.txt"], [1, 2, "c.txt"]]
+
+
+def _no_link(*_args: object, **_kwargs: object) -> NoReturn:
+    raise PermissionError(errno.EPERM, "no links here")
+
+
+def test_batch_refusals_are_inline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run that cannot start says why beside the rows; nothing is claimed, asked or written.
+
+    Mutation caught: a refusal as a toast, or one found only after the slot is taken.
+    """
+    src = _make(tmp_path / "in", "a.txt")
+    under_a_file = _make(tmp_path / "x", "file.txt") / "file.txt" / "out"
+    bridge, model = _ready()
+    busy, toasts = QSignalSpy(bridge.busyChanged), QSignalSpy(bridge.toast)
+    refusals: list[str] = []
+
+    def refuse(folder: Path, out: Path) -> None:
+        bridge.batchProcess(str(folder), str(out), {})
+        refusals.append(cast("str", bridge.property("batchRefusal")))
+        assert bridge.property("batchState") == "idle"
+
+    refuse(tmp_path / "gone", tmp_path / "out")
+    refuse(src, src)
+    assert _rows(bridge) == []
+    refuse(src, under_a_file)
+    if sys.platform != "win32":  # there a rename does the link's work
+        monkeypatch.setattr(os, "link", _no_link)
+        refuse(src, tmp_path / "linkless")
+        assert list((tmp_path / "linkless").iterdir()) == []
+
+    _LOG.info("refusals: %s", refusals)
+    assert all(refusals)
+    assert len(set(refusals)) == len(refusals)
+    # The folder may be there again in a moment, so the plan stays to be run.
+    assert _column(bridge, "status") == ["QUEUED"]
+    assert (busy.count(), toasts.count(), model.calls) == (0, 0, 0)
+
+
+def test_a_batch_with_nothing_to_run_never_starts(tmp_path: Path) -> None:
+    src = _make(tmp_path / "in", "a.txt")
+    out = _make(tmp_path / "out", "a.txt.detailed.txt")
+    bridge, model = _ready()
+    spies = [QSignalSpy(signal) for signal in (bridge.busyChanged, bridge.toast)]
+    spies.append(QSignalSpy(bridge.batchComplete))
+    bridge.batchProcess(str(src), str(out), {})
+    assert _column(bridge, "status") == ["SKIPPED"]
+    assert ([spy.count() for spy in spies], model.calls) == ([0, 0, 0], 0)
+
+
+@pytest.mark.parametrize("blocked", ["no model", "slot", "between two legs"])
+def test_a_batch_that_may_not_start_changes_nothing(
+    blocked: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Mutation caught: a second batch started while the first waits for its reload."""
+    bridge, model = _ready()
+    match blocked:
+        case "no model":
+            bridge._set_summarizer(None)
+        case "slot":
+            bridge._claim_slot("summary")
+        case _:
+            bridge._batch = bridge_mod._BatchRun(
+                bridge_mod._batch_request("in", "out", {}, "brief"), [], [], "auto"
+            )
+    caplog.set_level(logging.INFO)
+    bridge.batchProcess(str(_make(tmp_path / "in", "a.txt")), str(tmp_path / "out"), {})
+    assert "Batch not started" in caplog.text
+    assert (_rows(bridge), model.calls, (tmp_path / "out").exists()) == ([], 0, False)
+
+
+def test_batch_complete_reports_counts_and_toasts_info(tmp_path: Path) -> None:
+    """One map and one line say how it ended; what waits gets the model only after that."""
+    src = _make(tmp_path / "in", "a.txt", "b.txt", "c.txt")
+    out = _make(tmp_path / "out", "b.txt.detailed.txt")
+    bridge, _ = _ready()
+    complete, toasts = QSignalSpy(bridge.batchComplete), QSignalSpy(bridge.toast)
+    issues = QSignalSpy(bridge.issueChanged)
+    at_the_end: list[tuple[object, object]] = []
+
+    def ended(_result: dict[str, object]) -> None:
+        at_the_end.append((_state(bridge), bridge.property("busy")))
+
+    _ = bridge.batchComplete.connect(ended)
+    states: list[object] = []
+    _ = bridge.batchStateChanged.connect(lambda: states.append(_state(bridge)))
+
+    bridge.batchProcess(str(src), str(out), {})
+
+    assert _said(complete) == [
+        {
+            "written": 2,
+            "skipped": 1,
+            "failed": 0,
+            "stopped": 0,
+            "notRun": 0,
+            "total": 3,
+            "outFolder": str(out),
+            "outUrl": QUrl.fromLocalFile(str(out)).toString(),
+        }
+    ]
+    assert _said(toasts) == ["Batch finished: 2 written · 1 skipped · 0 failed"]
+    assert (issues.count(), states, at_the_end) == (0, ["running", "idle"], [("idle", True)])
+    assert bridge.property("busy") is False
+
+
+def test_batch_worker_error_names_not_run_in_toast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The file that ran gets the blame, and the ones left are counted.
+
+    Mutation caught: an end whose toast hides the files it never ran, a row left
+    PROCESSING for good.
+    """
+
+    def broken(*_args: object, **_kwargs: object) -> NoReturn:
+        raise ValueError(_QUOTED)
+
+    monkeypatch.setattr(bridge_mod, "summarize_item", broken)
+    src = _make(tmp_path / "in", "a.txt", "b.txt", "c.txt")
+    bridge, _ = _ready()
+    complete, toasts = QSignalSpy(bridge.batchComplete), QSignalSpy(bridge.toast)
+
+    bridge.batchProcess(str(src), str(tmp_path / "out"), {})
+
+    (result,) = cast("list[dict[str, object]]", _said(complete))
+    assert _column(bridge, "status") == ["FAILED", "QUEUED", "QUEUED"]
+    assert _rows(bridge)[0]["reason"] == failure_text("ValueError")
+    assert (result["failed"], result["notRun"]) == (1, 2)
+    assert _said(toasts) == ["Batch stopped: 0 written · 2 not run — an error ended the run"]
+    assert cast("dict[str, object]", bridge.property("issue"))["kind"] == "uncaught"
+    assert (bridge.property("busy"), bridge.property("batchState")) == (False, "idle")
+
+
+_QUOTED = "an exception that quotes the document"
+
+
+def test_batch_end_toast_names_what_did_not_run() -> None:
+    """A run whose last file was stopped has none left, and is not finished all the same."""
+    counts = {"written": 2, "skipped": 0, "failed": 0, "stopped": 0, "notRun": 0}
+    assert (
+        bridge_mod._batch_end_toast(counts, None)
+        == "Batch finished: 2 written · 0 skipped · 0 failed"
+    )
+    lost = bridge_mod._batch_end_toast({**counts, "notRun": 4}, "reload")
+    assert lost == "Batch stopped: 2 written · 4 not run — the model could not be loaded again"
+    last = bridge_mod._batch_end_toast({**counts, "stopped": 1}, None)
+    assert last == "Batch stopped: 2 written · 1 stopped · 0 not run"
+
+
+@pytest.mark.usefixtures("roomy_pool")
+def test_a_scan_that_ends_after_the_batch_leaves_its_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mutation caught: the finished rows shown as QUEUED again by a scan begun before them."""
+    src, out = _make(tmp_path / "in", "a.txt"), str(tmp_path / "out")
+    scanning, let_go = threading.Event(), threading.Event()
+    gui = threading.get_ident()
+
+    def plan(folder: Path, out_dir: Path, **_options: object) -> list[PlannedOutput]:
+        planned = plan_folder_run(
+            folder, out_dir, summary_type="detailed", fmt="txt", recursive=False
+        )
+        if threading.get_ident() != gui:
+            scanning.set()
+            assert let_go.wait(WAIT_S)
+        return planned
+
+    monkeypatch.setattr(bridge_mod, "plan_folder_run", plan)
+    bridge, _ = _ready(synchronous=False)
+    try:
+        bridge.batchScan(str(src), out, {})
+        assert scanning.wait(WAIT_S)
+        bridge.batchProcess(str(src), out, {})
+        wait_until(lambda: not bridge.property("busy"), "the batch ended")
+    finally:
+        let_go.set()
+    wait_until(lambda: not bridge._active_workers, "the scan ended")
+    assert _column(bridge, "status") == ["DONE"]
+
+
+def test_the_batch_screen_runs_what_it_shows(qapp: QGuiApplication, tmp_path: Path) -> None:
+    """The options reach the run from QML; a long path is cut in the middle, never the buttons.
+
+    Mutation caught: a map from QML that reads as one without options.
+    """
+    src = _make(tmp_path / ("a-long-folder-name-" * 4), "a.txt", "sub/b.txt")
+    out = tmp_path / "out"
+    bridge, _ = _ready()
+    engine, _ = create_engine(qapp, bridge=bridge)
+    try:
+        window = engine.rootObjects()[0]
+        assert isinstance(window, QQuickWindow)
+        _ = window.setProperty("activeScreen", "batch")
+        (screen,) = [i for i in _items(window) if "BatchScreen" in i.metaObject().className()]
+        assert screen.setProperty("folder", str(src))
+        assert screen.setProperty("outDir", str(out))
+        assert QMetaObject.invokeMethod(_button(screen, "Process All"), "click")
+        shown = [screen.property(name) for name in ("doneCount", "totalCount")]
+        files = [path.name for path in out.iterdir()]
+        options = "{summaryType: 'detailed', format: 'txt', recursive: true, overwrite: true}"
+        _ = _evaluate(screen, f"bridge.batchScan(folder, outDir, {options})")
+        title = screen.findChild(QQuickItem, "batchFolder")
+        assert title is not None
+        _ = window.grabWindow()  # the layout sets the title's width, so what of it is cut
+        spoken = cast("str", _evaluate(title, "Accessible.name"))
+        cut = cast("bool", title.property("truncated"))
+    finally:
+        shiboken6.delete(engine)
+    assert (shown, files) == ([1, 1], ["a.txt.detailed.txt"])
+    assert [(row["name"], row["reason"]) for row in _rows(bridge)] == [
+        ("a.txt", "will replace the existing summary"),
+        ("sub/b.txt", ""),
+    ]
+    assert (spoken, cut) == (str(src), True)

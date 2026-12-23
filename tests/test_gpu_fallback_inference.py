@@ -409,19 +409,20 @@ def test_batch_gpu_fatal_reloads_on_cpu(
     if variant == "gpu-again":
         _ignore_session_fallback(monkeypatch)
     bridge, issues = _loaded(monkeypatch, factory)
-    completions: list[tuple[int, int, list[object], str]] = []
+    completions: list[tuple[object, object, object]] = []
 
-    def complete(done: int, total: int, failures: list[object], out: str) -> None:
-        completions.append((done, total, failures, out))
+    def complete(result: dict[str, object]) -> None:
+        completions.append((result["written"], result["total"], result["outFolder"]))
 
     _ = bridge.batchComplete.connect(complete)
     out = tmp_path / "out"
 
-    bridge.batchProcess(str(_folder(tmp_path)), str(out))
+    bridge.batchProcess(str(_folder(tmp_path)), str(out), {})
     _idle(bridge)
 
     rows = cast("list[dict[str, object]]", bridge.property("batchRows"))
     states = [row["status"] for row in rows]
+    failures = [(row["name"], row["reason"]) for row in rows if row["status"] == "FAILED"]
     _LOG.info("%s: rows %s, completions %s", variant, states, completions)
     assert issues[0] == ("gpu-fallback", {"reason": "fallback_inference"})
     failed = ["model-load-failed"] if variant == "reload-fails" else []
@@ -433,7 +434,7 @@ def test_batch_gpu_fatal_reloads_on_cpu(
             ["Bravo", "Charlie"],
         ]
         assert states == ["DONE", "FAILED", "DONE"]
-        assert completions == [(2, 3, [{"name": "b.txt", "error": _FATAL}], str(out))]
+        assert (completions, failures) == ([(2, 3, str(out))], [("b.txt", _FATAL)])
         return
     assert [(plan.device, plan.reason) for plan in factory.plans[1:]] == [
         (None, "fallback_inference")
@@ -442,16 +443,16 @@ def test_batch_gpu_fatal_reloads_on_cpu(
     if variant == "reload-fails":
         assert states == ["DONE", "QUEUED", "QUEUED"]
         assert factory.cpu == []
-        assert completions == [(1, 3, [], str(out))]
+        assert (completions, failures) == ([(1, 3, str(out))], [])
         return
     assert [engine.calls for engine in factory.cpu] == [["Bravo", "Charlie"]]
     assert factory.cpu[0].busy_in_call == [True, True]
     if variant == "continues":
         assert states == ["DONE", "DONE", "DONE"]
-        assert completions == [(3, 3, [], str(out))]
+        assert (completions, failures) == ([(3, 3, str(out))], [])
     else:
         assert states == ["DONE", "FAILED", "DONE"]
-        assert completions == [(2, 3, [{"name": "b.txt", "error": "the retry failed"}], str(out))]
+        assert (completions, failures) == ([(2, 3, str(out))], [("b.txt", "the retry failed")])
 
 
 @pytest.mark.usefixtures("qapp")
@@ -486,14 +487,14 @@ def test_batch_goes_on_when_its_reload_is_called_off(
 
     engine.busy = hold
     monkeypatch.setattr(bridge_mod, "remove_model", remove)
-    completions: list[tuple[int, int]] = []
+    completions: list[tuple[object, object]] = []
 
-    def complete(done: int, total: int, _failures: list[object], _out: str) -> None:
-        completions.append((done, total))
+    def complete(result: dict[str, object]) -> None:
+        completions.append((result["written"], result["total"]))
 
     _ = bridge.batchComplete.connect(complete)
 
-    bridge.batchProcess(str(_folder(tmp_path)), str(tmp_path / "out"))
+    bridge.batchProcess(str(_folder(tmp_path)), str(tmp_path / "out"), {})
     assert in_call.wait(WAIT_S)
     bridge.removeModel(str(models_root.path / "broken.gguf"))
     call_ends.set()
@@ -534,16 +535,16 @@ def test_a_failed_reload_ends_the_batch_and_keeps_the_waiting_summary(
         return call_ends.wait(WAIT_S)
 
     engine.busy = hold
-    completions: list[tuple[int, int]] = []
+    completions: list[tuple[object, object]] = []
 
-    def complete(done: int, total: int, _failures: list[object], _out: str) -> None:
-        completions.append((done, total))
+    def complete(result: dict[str, object]) -> None:
+        completions.append((result["written"], result["total"]))
 
     _ = bridge.batchComplete.connect(complete)
     document = tmp_path / "doc.txt"
     _ = document.write_text("Delta is a document about a river mill.", encoding="utf-8")
 
-    bridge.batchProcess(str(_folder(tmp_path)), str(tmp_path / "out"))
+    bridge.batchProcess(str(_folder(tmp_path)), str(tmp_path / "out"), {})
     assert in_call.wait(WAIT_S)
     bridge.loadDocument(str(document))
     wait_until(lambda: cast("object", bridge.property("docState")) == "ready", "read")

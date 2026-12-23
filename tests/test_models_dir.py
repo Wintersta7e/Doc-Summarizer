@@ -691,7 +691,7 @@ def test_a_batch_waiting_for_its_reload_ends(
     monkeypatch.setattr(bridge_mod, "remove_model", remove)
     completions = QSignalSpy(bridge.batchComplete)
 
-    bridge.batchProcess(str(_folder(tmp_path)), str(tmp_path / "out"))
+    bridge.batchProcess(str(_folder(tmp_path)), str(tmp_path / "out"), {})
     assert in_call.wait(WAIT_S)
     if case == "dropped":
         bridge.removeModel(str(models_root.path / "broken.gguf"))
@@ -710,7 +710,8 @@ def test_a_batch_waiting_for_its_reload_ends(
     rows = cast("list[dict[str, object]]", bridge.property("batchRows"))
     assert [row["status"] for row in rows] == ["DONE" if there else "QUEUED"] * 3
     assert completions.count() == 1
-    assert completions.at(0)[:2] == [3 if there else 0, 3]
+    result = cast("dict[str, object]", completions.at(0)[0])
+    assert (result["written"], result["total"]) == (3 if there else 0, 3)
     assert (len(factory.gpu), len(factory.cpu)) == (1, int(there))
     assert bridge._resume_after_reload is None
 

@@ -94,6 +94,8 @@ from docsummarizer.io_helpers import (
     export_summary,
     format_for_path,
     plan_folder_run,
+    prepare_output_dir,
+    publish_planned,
     step_label,
     summarize_item,
 )
@@ -318,6 +320,20 @@ _NO_SUCH_FOLDER = "That folder does not exist"
 _EXPORT_FORMAT_LABELS = {"txt": "Text", "md": "Markdown", "docx": "Word document"}
 # What a Batch row says of a summary that is there already and will be written anew.
 _REPLACES = "will replace the existing summary"
+# What the end of a batch counts, and the row status each count is of.
+_BATCH_COUNTS = {
+    "written": "DONE",
+    "skipped": "SKIPPED",
+    "failed": "FAILED",
+    "stopped": "STOPPED",
+    "notRun": "QUEUED",
+}
+BatchEndCause = Literal["error", "reload"]
+# Why a batch ended before its last file.
+_BATCH_END_CAUSES: dict[BatchEndCause, str] = {
+    "error": "an error ended the run",
+    "reload": "the model could not be loaded again",
+}
 # With no model to rebuild, a graphics-mode change is only saved.
 _SAVE_ONLY_STATES: frozenset[ModelState] = frozenset({"missing", "downloading", "failed"})
 
@@ -452,22 +468,28 @@ class _Retained:
 
 @dataclass
 class _BatchRun:
-    """One Batch run's inputs and tallies; they outlive a reload on the processor.
+    """One Batch run: what it was asked for and how far it is; it outlives a reload."""
 
-    A leg's worker writes the tallies, the GUI thread reads them after it.
-    """
-
+    request: _BatchRequest
+    # Every file listed, and which of them the run works on, in order.
     planned: list[PlannedOutput]
-    out: Path
-    summary_type: str
+    to_run: list[int]
     language: str
-    done_count: int = 0
-    failures: list[dict[str, str]] = field(default_factory=list)
     # Inputs that already stopped a leg on the graphics card; each gets one retry.
     retried: set[int] = field(default_factory=set)
     on_gpu: bool = False
     # The input that runs stops, and no other starts.
     cancel: threading.Event = field(default_factory=threading.Event)
+    # What ended it before its last file, if anything did.
+    cause: BatchEndCause | None = None
+
+
+@dataclass(frozen=True)
+class _RowChange:
+    """What a batch's worker says of one file: the values that change in its row."""
+
+    index: int
+    values: dict[str, object]
 
 
 def _gpu_fatal(exc: BaseException, *, on_gpu: bool) -> bool:
@@ -999,11 +1021,41 @@ def _report_map(request: _SummaryRequest, report: SummaryProgress) -> dict[str, 
     return {"stage": report.stage, "step": report.step, "steps": report.steps, "etaSec": eta}
 
 
-def _publish_txt(item: PlannedOutput, result: StructuredSummary) -> bool:
-    """Write a Batch result to its planned ``.txt``; never replaces a file."""
-    return export_summary(
-        item.target, result, source_name=item.source.name, fmt="txt", replace=False
-    )
+def _ended_row(outcome: ItemOutcome) -> dict[str, object]:
+    """What changes in the row of an input that came to its end."""
+    if outcome.status == "written" and outcome.result is not None:
+        tokens = max(len(outcome.result.text) // 4, 1)
+        return {"status": "DONE", "reason": "; ".join(outcome.notes), "step": "", "tokens": tokens}
+    # Skipped: another writer created the file after the plan.
+    status = "SKIPPED" if outcome.status == "skipped" else "FAILED"
+    return {"status": status, "reason": outcome.reason, "step": ""}
+
+
+def _step_poster(
+    index: int, post: Callable[[_RowChange], None]
+) -> Callable[[SummaryProgress], None]:
+    """What tells row ``index`` its step, each time that one is another."""
+    shown = ""
+
+    def on_progress(progress: SummaryProgress) -> None:
+        nonlocal shown
+        label = step_label(progress)
+        if label != shown:
+            shown = label
+            post(_RowChange(index, {"step": label}))
+
+    return on_progress
+
+
+def _batch_end_toast(counts: Mapping[str, int], cause: BatchEndCause | None) -> str:
+    """The line a batch ends with; files it never ran, or not to their end, are named."""
+    written, not_run = counts["written"], counts["notRun"]
+    if not (counts["stopped"] or not_run):
+        skipped, failed = counts["skipped"], counts["failed"]
+        return f"Batch finished: {written} written · {skipped} skipped · {failed} failed"
+    stopped = f" · {counts['stopped']} stopped" if counts["stopped"] else ""
+    why = "" if cause is None else f" — {_BATCH_END_CAUSES[cause]}"
+    return f"Batch stopped: {written} written{stopped} · {not_run} not run{why}"
 
 
 _GIB = 2**30
@@ -1035,7 +1087,9 @@ class ConsoleBridge(QObject):
     toast: Signal = Signal(str)
     savedFlash: Signal = Signal()
     batchProgress: Signal = Signal(int, int, str)
-    batchComplete: Signal = Signal(int, int, list, str)
+    # A map: how many files were written, skipped, failed, stopped and notRun, their total,
+    # and the output folder as outFolder and outUrl.
+    batchComplete: Signal = Signal(dict)
     # The rows, or why there are none.
     batchRowsChanged: Signal = Signal()
     batchStateChanged: Signal = Signal()
@@ -4070,160 +4124,153 @@ class ConsoleBridge(QObject):
         self._batch = run
         self.batchStateChanged.emit()
 
-    @Slot(str, str)
-    def batchProcess(self, folder_path: str, out_dir: str) -> None:
-        """Summarize every supported document in a folder, writing .txt outputs.
+    @Slot(str, str, "QVariant")
+    def batchProcess(self, folder_path: str, out_dir: str, options: object) -> None:
+        """Summarize a folder's supported documents, each into a file of its own.
 
-        Each output is named ``<name>.<type>.txt``; one that already exists is
-        left alone and its input skipped without inference. Maintains
-        ``batchRows`` (a list of {name, status, tokens, reason, step}) so the UI
-        can show per-file QUEUED → PROCESSING → DONE/FAILED/SKIPPED status as
-        work proceeds. ``reason`` says why a row was skipped or failed, or
-        carries a DONE summary's notes; ``step`` is ``"k/m"`` while a
-        many-step summary runs, else ``""``.
+        ``options`` is as ``batchScan`` takes it, and the folder is planned anew:
+        an output is ``<name>.<type>.<format>``, and one that exists is left
+        alone, its input skipped without inference, unless ``overwrite`` is set.
+        ``batchRows`` shows each file as it goes from QUEUED over PROCESSING to
+        DONE, FAILED or SKIPPED: ``reason`` says why it was skipped or failed, or
+        carries a DONE summary's notes; ``step`` is ``"k/m"`` while a many-step
+        summary runs, else ``""``. A run that cannot start says why in
+        ``batchRefusal``; one that ends sends ``batchComplete`` once.
         """
+        if self._batch is not None or self._slot_holder is not None:
+            log_info(f"Batch not started: the slot is with {self._slot_holder or 'batch'}")
+            return
         summarizer = self._get_summarizer()
-        if summarizer is None or self._slot_holder is not None:
+        if summarizer is None or self._get_model_state() != "ready":
+            log_info(f"Batch not started: the model is {self._get_model_state()}")
             return
-        folder = Path(_url_to_path(folder_path))
-        out = Path(_url_to_path(out_dir))
-        # A refusal is a toast, never an unhandled slot exception that would
-        # silently abort the whole operation.
-        if not folder.is_dir():
-            self.toast.emit(_NO_SUCH_FOLDER)
+        self._scan_generation += 1  # a scan still under way must not replace the run's rows
+        request = _batch_request(folder_path, out_dir, options, self._summary_type)
+        plan = _plan_batch(request)
+        self._show_batch_plan(request, plan)
+        to_run = [i for i, row in enumerate(self._batch_rows) if row["status"] == "QUEUED"]
+        if isinstance(plan, str) or not to_run:
             return
-        summary_type = self._summary_type
-        try:
-            planned = plan_folder_run(
-                folder, out, summary_type=summary_type, fmt="txt", recursive=False
-            )
-        except FolderRunRefusedError as refused:
-            self.toast.emit(refused.reason)
+        refusal = prepare_output_dir(request.out, overwrite=request.overwrite)
+        if refusal is not None:
+            self._batch_refusal = refusal
+            self.batchRowsChanged.emit()
             return
-        try:
-            out.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            self.toast.emit("Could not create the output folder")
-            return
-        run = _BatchRun(planned, out, summary_type, self._settings.output_language)
-        self._batch_rows = [_planned_row(item, overwrite=False) for item in planned]
-        self.batchRowsChanged.emit()
+        run = _BatchRun(request, plan, to_run, self._settings.output_language)
         self._set_batch(run)
         self._claim_slot("batch")
         self._start_batch_leg(run, 0, summarizer)
 
     def _start_batch_leg(self, run: _BatchRun, start: int, summarizer: SummaryEngine) -> None:
-        """Run the batch from input ``start`` on ``summarizer``; the caller holds the slot."""
+        """Run the batch from its ``start``-th file on; the caller holds the slot."""
         run.on_gpu = self._on_gpu()
-        self._run(
+        self._run_posting(
             "Batch",
-            lambda: self._run_batch(run, start, summarizer),
+            lambda post: self._run_batch(run, start, summarizer, post),
             functools.partial(self._on_batch_leg_done, run),
-            on_failed=self._on_batch_broken,
-            waits_on_quit=True,
+            functools.partial(self._on_batch_row, run),
+            on_failed=functools.partial(self._on_batch_broken, run),
         )
 
-    def _on_batch_broken(self, error_class: str, message: str) -> None:
-        """End the batch on an error no input explains."""
-        self._set_batch(None)
+    def _on_batch_broken(self, run: _BatchRun, error_class: str, message: str) -> None:
+        """End the batch on an error no input explains; the file that ran gets the blame."""
+        for index, row in enumerate(self._batch_rows):
+            if row["status"] == "PROCESSING":
+                reason = failure_text(error_class)
+                failed = _RowChange(index, {"status": "FAILED", "reason": reason, "step": ""})
+                self._on_batch_row(run, failed)
+        run.cause = "error"
+        self._end_batch(run)
         self._fail_holder("Batch", error_class, message)
 
     def _end_batch(self, run: _BatchRun) -> None:
         """Nothing of ``run`` runs any more: say what became of it."""
         self._set_batch(None)
-        self.batchComplete.emit(run.done_count, len(run.planned), run.failures, str(run.out))
+        ended = [row["status"] for row in self._batch_rows]
+        counts = {name: ended.count(status) for name, status in _BATCH_COUNTS.items()}
+        out = str(run.request.out)
+        url = QUrl.fromLocalFile(out).toString()
+        self.batchComplete.emit({**counts, "total": len(ended), "outFolder": out, "outUrl": url})
+        if not self._quitting:
+            self.toast.emit(_batch_end_toast(counts, run.cause))
 
     def _on_batch_leg_done(self, run: _BatchRun, stop: tuple[int, _GpuFatal] | None) -> None:
         """Finish the batch, or hand the slot to a processor reload that resumes it."""
-        if stop is not None:
-            index, fatal = stop
+        if stop is None:
+            self._end_batch(run)
+        else:
+            start, fatal = stop
             self._on_gpu_fatal(
-                "batch", fatal, lambda loaded: self._resume_batch(run, index, loaded=loaded)
+                "batch", fatal, lambda loaded: self._resume_batch(run, start, loaded=loaded)
             )
-            self._release_slot()  # the waiting reload takes it
-            return
-        self._release_slot()
-        self._end_batch(run)
+        self._release_slot()  # what waits takes it: the reload, or a summary
 
     def _resume_batch(self, run: _BatchRun, start: int, *, loaded: bool) -> None:
-        """Go on from input ``start`` on the reloaded model; without one, end the batch there.
+        """Go on from the ``start``-th file on the reloaded model; without one, end there.
 
-        The inputs from ``start`` on stay queued when nothing loaded: they never ran.
+        The files from ``start`` on stay queued when nothing loaded: they never ran.
         """
         summarizer = self._get_summarizer() if loaded else None
         if summarizer is None:
+            run.cause = "reload"
             self._end_batch(run)
             return
         self._claim_slot("batch")
         self._start_batch_leg(run, start, summarizer)
 
-    def _set_batch_row(self, index: int, status: str, tokens: int = 0, reason: str = "") -> None:
-        changes: dict[str, object] = {"status": status, "reason": reason, "step": ""}
-        if tokens:
-            changes["tokens"] = tokens
-        self._update_batch_row(index, **changes)
-
-    def _set_batch_step(self, index: int, progress: SummaryProgress) -> None:
-        label = step_label(progress)
-        if label != self._batch_rows[index]["step"]:
-            self._update_batch_row(index, step=label)
-
-    def _update_batch_row(self, index: int, **changes: object) -> None:
-        rows = [dict(r) for r in self._batch_rows]
-        rows[index].update(changes)
+    def _on_batch_row(self, run: _BatchRun, posted: object) -> None:
+        """Show what became of one row. The rows change here alone, on the GUI thread."""
+        change = cast("_RowChange", posted)
+        rows = [*self._batch_rows]
+        rows[change.index] = {**rows[change.index], **change.values}
         self._batch_rows = rows
         self.batchRowsChanged.emit()
+        if change.values.get("status") == "PROCESSING":
+            done, name = run.to_run.index(change.index), run.planned[change.index].name
+            self.batchProgress.emit(done, len(run.to_run), name)
 
     def _run_batch(
-        self, run: _BatchRun, start: int, summarizer: SummaryEngine
+        self,
+        run: _BatchRun,
+        start: int,
+        summarizer: SummaryEngine,
+        post: Callable[[_RowChange], None],
     ) -> tuple[int, _GpuFatal] | None:
-        """Summarize each planned input from ``start`` on, tallying into ``run``.
+        """Summarize the files of ``run`` from its ``start``-th on; ``post`` gets each row's change.
 
         Returns where a fatal graphics-card error stopped the leg: that input
         goes back to the queue, for one retry after the reload. A cancelled run
         ends where it is and leaves the rows as they are.
         """
-        total = len(run.planned)
-        for index in range(start, total):
+        request = run.request
+        for place in range(start, len(run.to_run)):
             if run.cancel.is_set():
                 break
+            index = run.to_run[place]
             item = run.planned[index]
-            if self._batch_rows[index]["status"] == "SKIPPED":  # planned skip
-                continue
-            self._set_batch_row(index, "PROCESSING")
-            self.batchProgress.emit(index, total, item.name)
+            post(_RowChange(index, {"status": "PROCESSING", "reason": ""}))
             retry = index in run.retried
             try:
                 outcome = summarize_item(
                     summarizer,
                     item.source,
-                    summary_type=run.summary_type,
+                    summary_type=request.summary_type,
                     language=run.language,
-                    publish=functools.partial(_publish_txt, item),
+                    publish=functools.partial(
+                        publish_planned, item, fmt=request.fmt, replace=request.overwrite
+                    ),
                     should_cancel=run.cancel.is_set,
-                    on_progress=functools.partial(self._set_batch_step, index),
+                    on_progress=_step_poster(index, post),
                     fatal=None if retry else functools.partial(_gpu_fatal, on_gpu=run.on_gpu),
                 )
             except RuntimeError as exc:  # summarize_item raises only what `fatal` accepted
                 run.retried.add(index)
-                self._set_batch_row(index, "QUEUED")
-                return index, _GpuFatal(type(exc).__name__)
+                post(_RowChange(index, _planned_row(item, overwrite=request.overwrite)))
+                return place, _GpuFatal(type(exc).__name__)
             if outcome.status == "stopped":
                 break
-            self._tally(run, index, outcome)
+            post(_RowChange(index, _ended_row(outcome)))
         return None
-
-    def _tally(self, run: _BatchRun, index: int, outcome: ItemOutcome) -> None:
-        """Show one input's outcome on its row and count it."""
-        if outcome.status == "written" and outcome.result is not None:
-            tokens = max(len(outcome.result.text) // 4, 1)
-            self._set_batch_row(index, "DONE", tokens, "; ".join(outcome.notes))
-            run.done_count += 1
-        elif outcome.status == "skipped":  # another writer created it after the check
-            self._set_batch_row(index, "SKIPPED", reason=outcome.reason)
-        else:
-            self._set_batch_row(index, "FAILED", reason=outcome.reason)
-            run.failures.append({"name": run.planned[index].name, "error": outcome.reason})
 
     def begin_quit(self) -> None:
         """The window closes: tell what runs to end and drop what waits; ``shutdown`` waits.

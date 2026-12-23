@@ -280,15 +280,16 @@ def test_url_to_path_slot_exposed_to_qml() -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_batch_bad_folder_toasts_instead_of_crashing(
+def test_batch_bad_folder_is_refused_instead_of_crashing(
     tmp_path: Path, models_root: ModelsRoot
 ) -> None:
     _ = models_root.install_verified()
     bridge = _bridge()
     bridge.checkModel()
     spy = QSignalSpy(bridge.toast)
-    bridge.batchProcess(str(tmp_path / "does-not-exist"), str(tmp_path / "out"))
-    assert spy.count() == 1
+    bridge.batchProcess(str(tmp_path / "does-not-exist"), str(tmp_path / "out"), {})
+    assert spy.count() == 0
+    assert "does-not-exist" in str(_qt(bridge, "batchRefusal"))
     assert _qt(bridge, "busy") is False
 
 
@@ -301,7 +302,7 @@ def test_batch_creates_missing_output_dir(tmp_path: Path, models_root: ModelsRoo
     src.mkdir()
     _ = (src / "a.txt").write_text("Hello world. More text here.", encoding="utf-8")
     out = tmp_path / "out_missing"
-    bridge.batchProcess(str(src), str(out))
+    bridge.batchProcess(str(src), str(out), {})
     assert out.is_dir()
     assert (out / "a.txt.detailed.txt").exists()
 
@@ -352,7 +353,7 @@ def test_batch_same_stem_inputs_do_not_overwrite(tmp_path: Path, models_root: Mo
     _ = (src / "report.txt").write_text("Hello world one.", encoding="utf-8")
     _ = (src / "report.md").write_text("Hello world two.", encoding="utf-8")
     out = tmp_path / "out"
-    bridge.batchProcess(str(src), str(out))
+    bridge.batchProcess(str(src), str(out), {})
     produced = sorted(p.name for p in out.glob("*.detailed.txt"))
     # both saved, neither overwritten
     assert produced == ["report.md.detailed.txt", "report.txt.detailed.txt"], produced
@@ -442,7 +443,7 @@ def test_output_language_reaches_batch(tmp_path: Path, models_root: ModelsRoot) 
     out = tmp_path / "out"
     out.mkdir()
 
-    bridge.batchProcess(str(tmp_path), str(out))
+    bridge.batchProcess(str(tmp_path), str(out), {})
 
     assert fake.language == "French"
 
@@ -473,27 +474,28 @@ def test_batch_process_summarizes_folder(tmp_path: Path, models_root: ModelsRoot
     out.mkdir()
 
     spy = QSignalSpy(bridge.batchComplete)
-    bridge.batchProcess(str(tmp_path), str(out))
+    bridge.batchProcess(str(tmp_path), str(out), {})
 
     assert spy.count() == 1
-    done_count, total, failures, _out_dir = _signal_args(spy)
-    assert done_count == 2
-    assert total == 2  # the .png is not a supported document
-    assert failures == []
+    result = cast("dict[str, object]", _signal_args(spy)[0])
+    assert result["written"] == 2
+    assert result["total"] == 2  # the .png is not a supported document
+    assert result["failed"] == 0
     assert (out / "a.txt.detailed.txt").exists()
     assert (out / "b.md.detailed.txt").exists()
 
 
 @pytest.mark.usefixtures("qapp")
-def test_batch_process_no_documents_emits_toast(tmp_path: Path, models_root: ModelsRoot) -> None:
+def test_batch_process_no_documents_is_refused(tmp_path: Path, models_root: ModelsRoot) -> None:
     _ = models_root.install_verified()
     bridge = _bridge()
     bridge.checkModel()
     out = tmp_path / "out"
     out.mkdir()
     spy = QSignalSpy(bridge.toast)
-    bridge.batchProcess(str(tmp_path), str(out))  # empty folder
-    assert spy.count() == 1
+    bridge.batchProcess(str(tmp_path), str(out), {})  # empty folder
+    assert spy.count() == 0
+    assert str(_qt(bridge, "batchRefusal")).startswith("No supported documents found")
 
 
 # --------------------------------------------------------------------------- #
@@ -568,7 +570,7 @@ def test_batch_never_replaces_unchecked_files(tmp_path: Path, models_root: Model
     _ = user_file.write_bytes(_SENTINEL)
     mtimes = {p: p.stat().st_mtime_ns for p in (planned, user_file)}
 
-    bridge.batchProcess(str(src), str(out))
+    bridge.batchProcess(str(src), str(out), {})
 
     rows = _rows_by_name(bridge)
     identical = sum(
@@ -591,9 +593,9 @@ def test_batch_outputs_are_distinct_and_unscanned(tmp_path: Path, models_root: M
     src = _batch_inputs(tmp_path / "in", "a.txt", "a.md")
     out = src / "summaries"
 
-    bridge.batchProcess(str(src), str(out))
+    bridge.batchProcess(str(src), str(out), {})
     first = _rows_by_name(bridge)
-    bridge.batchProcess(str(src), str(out))
+    bridge.batchProcess(str(src), str(out), {})
     second = _rows_by_name(bridge)
 
     _LOG.info("rows per run: %s, %s", len(first), len(second))
@@ -615,9 +617,9 @@ def test_batch_output_equal_to_input_is_refused(tmp_path: Path, models_root: Mod
 
     for out in (src, src / "sub" / ".."):
         spy = QSignalSpy(bridge.toast)
-        bridge.batchProcess(str(src), str(out))
-        assert spy.count() == 1
-        assert str(_signal_args(spy)[0]).startswith("Choose a different output folder")
+        bridge.batchProcess(str(src), str(out), {})
+        assert spy.count() == 0
+        assert str(_qt(bridge, "batchRefusal")).startswith("Choose a different output folder")
         assert _qt(bridge, "busy") is False
         assert _qt(bridge, "batchRows") == []
 
@@ -626,7 +628,7 @@ def test_batch_output_equal_to_input_is_refused(tmp_path: Path, models_root: Mod
 
 
 @pytest.mark.usefixtures("qapp")
-def test_batch_refusals_toast_the_planner_reason(tmp_path: Path, models_root: ModelsRoot) -> None:
+def test_batch_refusals_show_the_planner_reason(tmp_path: Path, models_root: ModelsRoot) -> None:
     """Catches Batch dropping a planner refusal, or creating the output folder first."""
     fake = _CountingSummarizer()
     bridge = _batch_bridge(fake, models_root)
@@ -641,11 +643,11 @@ def test_batch_refusals_toast_the_planner_reason(tmp_path: Path, models_root: Mo
 
     for folder, out, reason in cases:
         spy = QSignalSpy(bridge.toast)
-        bridge.batchProcess(str(folder), str(out))
-        toast = str(_signal_args(spy)[0]) if spy.count() else ""
-        _LOG.info("toast: %r", toast)
-        assert spy.count() == 1
-        assert toast.startswith(reason)
+        bridge.batchProcess(str(folder), str(out), {})
+        refusal = str(_qt(bridge, "batchRefusal"))
+        _LOG.info("refusal: %r", refusal)
+        assert spy.count() == 0
+        assert refusal.startswith(reason)
         assert _qt(bridge, "batchRows") == []
 
     assert not (tmp_path / "out").exists()
@@ -667,7 +669,7 @@ def test_batch_two_writers_appeared_during_run(tmp_path: Path, models_root: Mode
     bridge = _batch_bridge(_CountingSummarizer(other_writer), models_root)
     src = _batch_inputs(tmp_path / "in", "a.txt", "b.md")
 
-    bridge.batchProcess(str(src), str(out))
+    bridge.batchProcess(str(src), str(out), {})
 
     row = _rows_by_name(bridge)["b.md"]
     assert target.read_bytes() == _SENTINEL

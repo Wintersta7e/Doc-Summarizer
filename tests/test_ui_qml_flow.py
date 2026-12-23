@@ -2291,6 +2291,10 @@ def test_every_screen_fits_minimum_size(qapp: QGuiApplication) -> None:
             _ = window.setProperty("activeScreen", screen)
             if prepare is not None:
                 prepare(bridge)
+            for item in _items(window):
+                if "BatchScreen" in item.metaObject().className():
+                    assert item.setProperty("folder", f"/{_LONG_NAME}")
+                    assert item.setProperty("outDir", f"/{_LONG_NAME}")
             wait_until(lambda w=window: w.contentItem().height() == 520, f"{name} laid out")
             _ = window.grabWindow()
             (panel,) = [i for i in _items(window) if i.objectName() == "firstRunOverlay"]

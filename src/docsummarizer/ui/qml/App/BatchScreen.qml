@@ -25,9 +25,9 @@ Item {
             screen.doneCount = done;  // files completed before the in-flight one
             screen.progress = total > 0 ? done / total : 0;
         }
-        function onBatchComplete(done, total, failures, outFolder) {
-            screen.doneCount = done;
-            screen.totalCount = total;
+        function onBatchComplete(result) {
+            screen.doneCount = result.written;
+            screen.totalCount = result.total;
             screen.progress = 1;
         }
     }
@@ -51,19 +51,31 @@ Item {
         RowLayout {
             Layout.fillWidth: true
             spacing: 16
+            // A path of any length gives way to the buttons beside it.
             ColumnLayout {
+                Layout.fillWidth: true
                 spacing: 5
                 SectionLabel {
                     text: "BATCH QUEUE"
                 }
                 Text {
+                    objectName: "batchFolder"
+                    Layout.fillWidth: true
                     text: screen.folder !== "" ? screen.folder : "Choose a folder…"
+                    textFormat: Text.PlainText
+                    elide: Text.ElideMiddle
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
                     color: Theme.ink
                     font.family: Theme.serif
                     font.pixelSize: 30
                     font.weight: Font.DemiBold
                 }
                 Text {
+                    Layout.fillWidth: true
+                    elide: Text.ElideMiddle
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
                     text: screen.bridge.batchRows.length + " DOCUMENTS · OUTPUT → " + (screen.outDir !== "" ? screen.outDir : "—") + " · " + screen.bridge.summaryType.toUpperCase()
                     textFormat: Text.PlainText
                     color: Theme.faint
@@ -71,9 +83,6 @@ Item {
                     font.pixelSize: 9
                     font.letterSpacing: 1
                 }
-            }
-            Item {
-                Layout.fillWidth: true
             }
             Text {
                 text: screen.doneCount + " / " + (screen.totalCount > 0 ? screen.totalCount : screen.bridge.batchRows.length)
@@ -95,7 +104,12 @@ Item {
                 text: screen.bridge.busy ? "Processing…" : "Process All"
                 primary: true
                 enabled: screen.folder !== "" && screen.outDir !== "" && screen.bridge.modelState === "ready" && !screen.bridge.busy
-                onClicked: screen.bridge.batchProcess(screen.folder, screen.outDir)
+                onClicked: screen.bridge.batchProcess(screen.folder, screen.outDir, {
+                    summaryType: screen.bridge.summaryType,
+                    format: "txt",
+                    recursive: false,
+                    overwrite: false
+                })
             }
         }
 
