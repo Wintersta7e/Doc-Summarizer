@@ -137,5 +137,5 @@ def test_main_reports_every_problem_and_exits_one(
 
     out = capsys.readouterr().out
     assert status == 1
-    assert "under the 150 MB floor" in out
+    assert "under the 70 MB floor" in out
     assert "the binary did not start" in out

@@ -24,16 +24,17 @@ import tempfile
 from pathlib import Path
 
 _MB = 1_000_000
-# Below this the build is missing its Qt bundle.
-MIN_BYTES = 150 * _MB
+# Below this the build is missing its Qt bundle: 38d1651's files hold 42 MB (Linux) and
+# 26 MB (Windows) of it, so without it they would be 66 and 55 MB.
+MIN_BYTES = 70 * _MB
 # A build may grow this far past its measured size before the budget fails.
 _GROWTH = 1.15
-# Measured sizes, per platform. linux: the v2.0.1 release build, from 9ed1b48.
-# win32: a PyInstaller build of 61dafea (Python 3.12), 1.3 % over v2.0.1's.
+# Measured sizes, per platform: release-shaped builds of 38d1651, the first with only the
+# parts of Qt the app uses; Windows without the SSE4.2 library set, which adds little.
 # Raise one only in its own commit, saying why the binary grew.
 MEASURED_BYTES = {
-    "linux": 243_432_120,
-    "win32": 201_204_797,
+    "linux": 107_556_024,
+    "win32": 80_461_181,
 }
 _DEFAULT_TIMEOUT_S = 120
 _TAIL_LINES = 20

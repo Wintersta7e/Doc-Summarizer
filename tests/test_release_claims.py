@@ -299,8 +299,8 @@ def test_linux_clause_matches_manifest() -> None:
 
 
 # What the one-file executable unpacks into the temporary folder at each start, measured
-# on running release-shaped builds: Linux 607,654,452 bytes, Windows 539,697,659.
-ONEFILE_EXTRACTION_BYTES = 607_654_452
+# on a running release-shaped Linux build; the Windows archive holds 210,197,283 bytes.
+ONEFILE_EXTRACTION_BYTES = 273_837_510
 _STORAGE_CELL = re.compile(r"\| (\d+) GB free ")
 
 
