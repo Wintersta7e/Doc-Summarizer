@@ -25,13 +25,17 @@ env:
 
 jobs:
   mutation:
-    name: Mutation testing of every module
+    name: Mutation testing of every module (${{ matrix.shard }})
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    # mutation.py runs on half the cores: a full run took 25 minutes on 12
-    # workers, and a 4-core runner gets 2.
+    # One job was cut at this limit with a quarter of the mutants to go. The
+    # package needs some 20 hours of a 4-core runner: about two for each job.
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/12", "2/12", "3/12", "4/12", "5/12", "6/12", "7/12", "8/12", "9/12", "10/12", "11/12", "12/12"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,8 +58,39 @@ jobs:
       - name: Install the locked dev and gui environment
         run: uv sync --locked --extra dev --extra gui
 
-      - name: Mutation score of every module
-        run: python scripts/mutation.py --all
+      - name: The shard's mutants
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: python scripts/mutation.py --shard "$SHARD" --max-children "$(nproc)"
+
+      - name: Upload the shard's counts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-counts-${{ strategy.job-index }}
+          path: mutants/shard-counts.json
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+
+  mutation-score:
+    name: Mutation score of the package
+    needs: mutation
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutation-counts-*
+          path: counts
+
+      - name: The package against the threshold
+        run: python3 scripts/mutation.py --judge counts
 
   fuzz:
     name: Fuzz profile on ${{ matrix.os }}

@@ -551,7 +551,8 @@ def test_ci_mutation_tests_each_changed_module_in_its_own_job() -> None:
     Checked: ``mutation-modules`` lists the changed modules on a push or pull
     request, from the whole history; ``mutation`` is a matrix over that list,
     skipped when it is empty, each job one ``--module`` on ``nproc`` children;
-    both read-only, keeping no credentials; ``ci-ok`` needs both.
+    both read-only, keeping no credentials; ``ci-ok`` needs both. No job may
+    take longer than 45 minutes, and none waits for another's end.
     Mutation: restoring the one job running ``--changed "$BASE"`` fails it.
     """
     jobs = _workflow(_CI_WORKFLOW)
@@ -563,7 +564,8 @@ def test_ci_mutation_tests_each_changed_module_in_its_own_job() -> None:
         "lister lists": any('mutation.py --modules "$BASE"' in text for text in _texts(lister)),
         "runner needs": runner.get("needs"),
         "runner if": _text(runner.get("if")),
-        "matrix": _obj(_obj(runner.get("strategy")).get("matrix")).get("module"),
+        "strategy": _obj(runner.get("strategy")),
+        "limit": runner.get("timeout-minutes"),
         "runs": [text for text in _texts(runner) if "mutation.py" in text],
         "credentials": [_checkout_options(job).get("persist-credentials") for job in pair],
         "permissions": [_obj(job.get("permissions")) for job in pair],
@@ -578,11 +580,62 @@ def test_ci_mutation_tests_each_changed_module_in_its_own_job() -> None:
         "lister lists": True,
         "runner needs": "mutation-modules",
         "runner if": "needs.mutation-modules.outputs.modules != '[]'",
-        "matrix": "${{ fromJSON(needs.mutation-modules.outputs.modules) }}",
+        "strategy": {
+            "fail-fast": False,
+            "matrix": {"module": "${{ fromJSON(needs.mutation-modules.outputs.modules) }}"},
+        },
+        "limit": 45,
         "runs": ['python scripts/mutation.py --module "$MODULE" --max-children "$(nproc)"'],
         "credentials": [False, False],
         "permissions": [{"contents": "read"}, {"contents": "read"}],
         "ci-ok needs both": True,
+        "step problems": [],
+    }
+
+
+def test_the_weekly_run_shards_every_mutant_exactly_once() -> None:
+    """The weekly matrix lists each of its N shards once, and one job judges their counts.
+
+    Checked: each shard runs on every core and uploads the counts it left, or
+    fails; ``mutation-score`` waits for all of them, downloads what they
+    uploaded and judges it; both read-only, keeping no credentials.
+    Mutation: dropping a shard from the matrix fails it.
+    """
+    jobs = _workflow(_CI_WORKFLOW.with_name("weekly.yml"))
+    runner, judge = jobs["mutation"], jobs["mutation-score"]
+    pair = (runner, judge)
+    shards = _seq(_obj(_obj(runner.get("strategy")).get("matrix")).get("shard"))
+    artifacts = [
+        _obj(step.get("with"))
+        for step in _steps(runner) + _steps(judge)
+        if "-artifact@" in _text(step.get("uses"))
+    ]
+    found = {
+        "runs": [text.strip() for job in pair for text in _texts(job) if "mutation.py" in text],
+        "artifacts": [(a.get("name", a.get("pattern")), a.get("path")) for a in artifacts],
+        "no counts": artifacts[0].get("if-no-files-found"),
+        "judge needs": judge.get("needs"),
+        "judge if": judge.get("if"),
+        "credentials": [_checkout_options(job).get("persist-credentials") for job in pair],
+        "permissions": [_obj(job.get("permissions")) for job in pair],
+        "step problems": _step_problems({"mutation": runner, "mutation-score": judge}),
+    }
+    _LOG.info("weekly mutation jobs: %s", found)
+    assert shards == [f"{index}/{len(shards)}" for index in range(1, len(shards) + 1)]
+    assert found == {
+        "runs": [
+            'python scripts/mutation.py --shard "$SHARD" --max-children "$(nproc)"',
+            "python3 scripts/mutation.py --judge counts",
+        ],
+        "artifacts": [
+            ("mutation-counts-${{ strategy.job-index }}", "mutants/shard-counts.json"),
+            ("mutation-counts-*", "counts"),
+        ],
+        "no counts": "error",
+        "judge needs": "mutation",
+        "judge if": None,
+        "credentials": [False, False],
+        "permissions": [{"contents": "read"}, {"contents": "read"}],
         "step problems": [],
     }
 

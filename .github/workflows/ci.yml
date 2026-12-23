@@ -200,10 +200,10 @@ jobs:
           modules=$(python3 scripts/mutation.py --modules "$BASE")
           echo "modules=$modules" >> "$GITHUB_OUTPUT"
 
-  # One job per changed module, so a push touching several modules costs no
-  # job more than its largest module, and each gets the whole limit. Every
-  # core runs a mutant: mutmut's timeouts count CPU seconds (and wall seconds
-  # at 15 times the tests' own), which waiting for a core does not spend.
+  # One job per changed module; the longest takes about 35 minutes, and the job
+  # above names the bigger ones, left to weekly.yml. Every core runs a mutant:
+  # mutmut's timeouts count CPU seconds (and wall seconds at 15 times the
+  # tests' own), which waiting for a core does not spend.
   mutation:
     name: Mutation testing of ${{ matrix.module }}
     needs: mutation-modules
@@ -211,7 +211,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       # One module's low score does not cancel the others' runs.
       fail-fast: false
