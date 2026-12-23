@@ -93,18 +93,23 @@ def _catalog_rows(models_dir: Path, catalog: Sequence[ModelConfig]) -> list[Mode
 
 
 def _local_rows(models_dir: Path, catalog: Sequence[ModelConfig]) -> list[ModelRecord]:
-    """One row per other top-level ``.gguf`` file, by name; the path is never resolved."""
+    """One row per other top-level ``.gguf`` file, by name; the path is never resolved.
+
+    A folder that ignores case finds a catalog file under any capitals: the file
+    itself, never its spelling alone, says that it has its catalog row already.
+    """
     if not models_dir.is_dir():
         return []
-    catalog_names = {os.path.normcase(entry.filename) for entry in catalog}
+    catalog_files = {entry.filename.casefold(): models_dir / entry.filename for entry in catalog}
     rows: list[ModelRecord] = []
     with os.scandir(models_dir) as entries:
         for entry in entries:
             name = entry.name
+            listed = catalog_files.get(name.casefold())
             if (
                 name.startswith(".")
                 or not name.casefold().endswith(_SUFFIX)
-                or os.path.normcase(name) in catalog_names
+                or (listed is not None and same_file(models_dir / name, listed))
             ):
                 continue
             try:

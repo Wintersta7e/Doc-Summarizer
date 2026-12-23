@@ -97,6 +97,7 @@ from docsummarizer.io_helpers import (
     prepare_output_dir,
     publish_planned,
     resolve_save_target,
+    same_file,
     step_label,
     summarize_item,
     summary_filename,
@@ -2593,8 +2594,7 @@ class ConsoleBridge(QObject):
         job_path = None if self._acq is None else self._subject().path
         if job_path is not None:
             paths.append(job_path)
-        target = record.path.resolve()
-        return all(path.resolve() != target for path in paths)
+        return not any(same_file(path, record.path) for path in paths)
 
     def _on_removed(self, record: ModelRecord, error: OSError | None) -> None:
         """List the folder again, and report a delete that failed."""
@@ -2694,11 +2694,8 @@ class ConsoleBridge(QObject):
         ``should_run`` is asked here when the slot frees: ``False`` drops the
         operation, and nothing unloads, runs or reports.
         """
-        target = path.resolve()
         loading = (self._pending, self._inflight.request if self._inflight else None)
-        if any(
-            request is not None and request.record.path.resolve() == target for request in loading
-        ):
+        if any(request is not None and same_file(request.record.path, path) for request in loading):
             log_debug("model file operation refused: the file is being loaded")
             return False
         unload = self._is_loaded(path)
@@ -2726,7 +2723,7 @@ class ConsoleBridge(QObject):
     def _is_loaded(self, path: Path) -> bool:
         """Whether the loaded model runs from ``path``."""
         loaded = self._loaded
-        return loaded is not None and loaded.request.record.path.resolve() == path.resolve()
+        return loaded is not None and same_file(loaded.request.record.path, path)
 
     def _guard_suspended(self) -> bool:
         """Whether a crash inside a GPU call turned the GPU off for this version."""

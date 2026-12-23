@@ -1350,6 +1350,44 @@ def test_remove_model_refuses_one_in_use(
 
 
 @pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("use", ["loaded", "building"])
+def test_a_second_name_of_the_file_in_use_is_in_use(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, use: str
+) -> None:
+    """A row whose name differs but whose file is the model's in use is refused like its own row.
+
+    Mutation caught: the files compared by their paths' text, in Remove or in the
+    load entry point, which then moves or deletes a file under a model.
+    """
+    entries = _three(models_root)
+    key = _A if use == "loaded" else _B
+    twin = models_root.path / "notes-model.gguf"
+    twin.hardlink_to(models_root.file(entries[key]))
+    factory = GatedFactory()
+    bridge = _started(factory)
+    release = threading.Event()
+    if use == "building":
+        factory.gates[_B] = release
+        bridge.selectModel(_B)
+        wait_until(lambda: factory.builds == [_A, _B], "building")
+    posts, before = post_spy(bridge, monkeypatch), snapshot(models_root.path)
+
+    bridge.removeModel(str(twin))
+    known = (
+        bridge._is_loaded(twin)
+        if use == "loaded"
+        else not bridge.run_model_file_op(twin, lambda: None)
+    )
+    release.set()
+    _settle(bridge)
+
+    assert str(twin) in _column(bridge, "key")
+    assert posts == [("model-remove-failed", {"file": twin.name, "reason": "in-use"})]
+    assert known
+    assert snapshot(models_root.path) == before
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
 def test_remove_model_gives_way_to_a_later_choice(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
 ) -> None:

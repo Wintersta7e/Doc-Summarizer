@@ -160,6 +160,37 @@ def test_listing_retired_present(tmp_path: Path) -> None:
     ]
 
 
+def _in_capitals(path: Path) -> Path:
+    """``path``'s file found under its name in capitals, as a folder that ignores case finds it.
+
+    Where the folder tells the two names apart, both name the one file.
+    """
+    twin = path.with_name(path.name.upper())
+    if twin.exists():
+        _ = path.rename(twin)
+    else:
+        twin.hardlink_to(path)
+    return twin
+
+
+def test_listing_shows_a_catalog_file_once_under_any_capitals(tmp_path: Path) -> None:
+    """The file of a catalog row is no second row; another file of such a name is still listed.
+
+    Mutation caught: names compared as the system writes them, so the twin row
+    offered to delete the catalog model's only file; names compared without the file.
+    """
+    folder = tmp_path / "models"
+    _ = _in_capitals(_model(folder / "test-model-a.gguf"))
+    other = _model(folder / "TEST-MODEL-B.GGUF")
+    ignores_case = (folder / "test-model-b.gguf").exists()
+
+    rows = list_models(folder, _TEST_CATALOG, chat_format=None)
+
+    present = [row.key for row in rows if row.present]
+    _LOG.info("the folder ignores case: %s; present %s", ignores_case, present)
+    assert present == ["test-model-a", "test-model-b" if ignores_case else str(other)]
+
+
 def test_listing_missing_folder(tmp_path: Path) -> None:
     folder = tmp_path / "set-but-absent"
     rows = list_models(folder, _TEST_CATALOG, chat_format=render_fakes)
