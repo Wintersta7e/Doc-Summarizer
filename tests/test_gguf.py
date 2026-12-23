@@ -133,6 +133,25 @@ def _qwen35_hybrid(path: Path) -> Path:
     )
 
 
+def _mistral3(path: Path) -> Path:
+    """The keys a real file of this architecture carries, its long-context scaling included."""
+    return write_gguf(
+        path,
+        kv={
+            **_dense_kv("mistral3"),
+            "mistral3.context_length": 262144,
+            "mistral3.attention.head_count_kv": 1,
+            # Not embedding_length // head_count, as in the real files.
+            "mistral3.attention.key_length": 6,
+            "mistral3.attention.value_length": 6,
+            "mistral3.rope.scaling.type": "yarn",
+            "mistral3.rope.scaling.factor": 16.0,
+            "mistral3.rope.scaling.original_context_length": 16384,
+        },
+        tensors=_TIED_OUTPUT,
+    )
+
+
 def _no_output_tensor(path: Path) -> Path:
     return write_gguf(path, kv=_dense_kv(), tensors=[("blk.0.attn_q.weight", [8, 8], _F32, 256)])
 
@@ -196,6 +215,18 @@ _FIXTURES: dict[str, tuple[Callable[[Path], Path], dict[str, object] | str]] = {
             "eos_token_id": None,
             "chat_template": None,
             "name": None,
+        },
+    ),
+    "dense-tied-mistral3": (
+        _mistral3,
+        {
+            "architecture": "mistral3",
+            "n_layer": 2,
+            # The trained length, not the length before scaling.
+            "trained_ctx": 262144,
+            "attention_layers": 2,
+            "kv_bytes_per_token_per_layer": 24,
+            "recurrent_state_bytes_per_layer": 0,
         },
     ),
     "hybrid-qwen35": (
@@ -313,7 +344,7 @@ def test_token_array_walked_not_kept(tmp_path: Path) -> None:
 
 def test_dense_set_is_the_constant(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Fails when the reader tests a literal instead of the constant later work extends."""
-    assert frozenset({"qwen3", "llama"}) == DENSE_ARCHITECTURES
+    assert frozenset({"qwen3", "llama", "mistral3"}) == DENSE_ARCHITECTURES
     monkeypatch.setattr(reader, "DENSE_ARCHITECTURES", DENSE_ARCHITECTURES | {"gemma3"})
     reader._inspect.cache_clear()
     facts = inspect_gguf(write_model_gguf(tmp_path / "model.gguf", architecture="gemma3"))

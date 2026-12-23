@@ -24,7 +24,7 @@ N_CTX_FLOOR = 4096
 # A token list longer than this is refused before anything is read from it.
 MAX_VOCAB = 2**20
 # Dense architectures, every layer full attention, measured on real files.
-DENSE_ARCHITECTURES: frozenset[str] = frozenset({"qwen3", "llama"})
+DENSE_ARCHITECTURES: frozenset[str] = frozenset({"qwen3", "llama", "mistral3"})
 _HYBRID_ARCHITECTURE = "qwen35"
 
 # ggml type id -> (elements per block, bytes per block). Id 9 (Q8_1) is left
