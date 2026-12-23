@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 import threading
 from typing import TYPE_CHECKING, cast, get_args
@@ -16,6 +17,7 @@ from PySide6.QtTest import QTest
 from docsummarizer import native
 from docsummarizer.acquisition import (
     AcquisitionCancelledError,
+    AcquisitionError,
     FileStatus,
     TransferProgress,
     idle_download_info,
@@ -940,3 +942,44 @@ def test_the_remove_dialog_is_read_out_with_the_size_and_the_path(
     detail = f"0.0 MB at {models_root.path / 'broken.gguf'} is deleted from this computer."
     assert (QAccessible.Role.Button, "Delete broken", detail) in found
     assert (QAccessible.Role.StaticText, detail, "") in found
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_failed_repair_leaves_repair_on_the_card(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The active model's file is still damaged, so its one Repair stays, banner or no banner.
+
+    Mutation caught: a failed job that takes the card's action away.
+    """
+    entries = _three(models_root)
+    calls: list[None] = []
+    error = AcquisitionError("network")
+
+    def unreachable() -> Path:
+        calls.append(None)
+        raise error
+
+    def failed(times: int) -> bool:
+        return len(calls) == times and bridge._acq is None
+
+    _on_download(monkeypatch, unreachable)
+    bridge = _started(GatedFactory())
+    _settle(bridge)
+    _ = models_root.write_damaged(entries[_A], smaller=False)
+    bridge.verifyModel()
+    wait_until(lambda: bridge._acq is None, "checked")
+    _settle(bridge)
+    offered: list[tuple[str, bool]] = []
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        for tries in (1, 2):
+            action = _named(_screen(view), "configModelAction")
+            offered.append((cast("str", action.property("text")), action.isVisible()))
+            _click(action)
+            wait_until(functools.partial(failed, tries), "failed")
+            _settle(bridge)
+            bridge.dismissIssue()
+        said = cast("str", _named(_screen(view), "configModelStatus").property("text"))
+
+    assert offered == [("Repair", True)] * 2
+    assert said.startswith("Could not reach the download server")

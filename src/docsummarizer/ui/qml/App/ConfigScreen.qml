@@ -28,6 +28,7 @@ Item {
     readonly property bool modelUnusable: screen.modelInfo.state === "imported" && screen.rows.some(model => model.active && model.reason !== "")
     // The one control the model file's status allows: Verify, Repair, Resume or none.
     // A Verify or copy that found no verdict ("source") offers Verify again.
+    // A Repair that failed left the damaged file, so Repair stays on offer.
     // A damaged model no download may fetch (a retired one) can only be verified,
     // and without an engine nothing resumes a download.
     readonly property string modelAction: {
@@ -39,6 +40,8 @@ Item {
         case "partial":
             return screen.bridge.engineMissing ? "" : "Resume";
         case "failed":
+            if (screen.bridge.modelDownloadable && screen.rows.some(model => model.key === screen.modelInfo.modelId && model.status === "damaged"))
+                return "Repair";
             return screen.modelInfo.errorKind === "source" && screen.modelInfo.sha256 !== "" ? "Verify" : "";
         default:
             return "";
