@@ -495,7 +495,7 @@ def test_batch_goes_on_when_its_reload_is_called_off(
     _ = bridge.batchComplete.connect(complete)
 
     bridge.batchProcess(str(_folder(tmp_path)), str(tmp_path / "out"), {})
-    assert in_call.wait(WAIT_S)
+    wait_until(in_call.is_set, "in the call")
     bridge.removeModel(str(models_root.path / "broken.gguf"))
     call_ends.set()
     wait_until(removing.is_set, "removing")
@@ -545,7 +545,7 @@ def test_a_failed_reload_ends_the_batch_and_keeps_the_waiting_summary(
     _ = document.write_text("Delta is a document about a river mill.", encoding="utf-8")
 
     bridge.batchProcess(str(_folder(tmp_path)), str(tmp_path / "out"), {})
-    assert in_call.wait(WAIT_S)
+    wait_until(in_call.is_set, "in the call")
     bridge.loadDocument(str(document))
     wait_until(lambda: cast("object", bridge.property("docState")) == "ready", "read")
     call_ends.set()

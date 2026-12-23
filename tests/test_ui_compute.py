@@ -24,7 +24,7 @@ from eval import run
 from tests.acquisition_support import install_verified
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
 from tests.gguf_writer import write_model_gguf
-from tests.models_support import WAIT_S, stop_asked, wait_until
+from tests.models_support import stop_asked, wait_until
 from tests.test_hardware import indexed_card
 from tests.test_load_entry import (
     _GIB,
@@ -298,7 +298,7 @@ def test_graphics_change_during_a_batch_waits_for_it(tmp_path: Path) -> None:
     calls: list[int] = []
     try:
         bridge.batchProcess(str(folder), str(tmp_path / "out"), {})
-        assert entered.wait(WAIT_S)
+        wait_until(entered.is_set, "in the call")
         bridge.setGpuMode("off")
         _read_document(bridge, tmp_path)
         assert (_compute(bridge)["pendingSwitch"], factory.builds) == (True, 1)

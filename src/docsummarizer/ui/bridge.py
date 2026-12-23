@@ -952,6 +952,10 @@ class _BatchRequest:
     recursive: bool
     overwrite: bool
 
+    def skips(self, item: PlannedOutput) -> bool:
+        """Whether the run leaves ``item`` alone, as its output is there already."""
+        return item.exists and not self.overwrite
+
 
 def _batch_request(
     folder_path: str, out_dir: str, options: object, default_type: str
@@ -989,14 +993,26 @@ def _plan_batch(request: _BatchRequest) -> list[PlannedOutput] | str:
         return f"Can't read {request.folder}: {error.strerror}"
 
 
-def _planned_row(planned: PlannedOutput, *, overwrite: bool) -> dict[str, object]:
+def _prepare_batch(
+    request: _BatchRequest, cancelled: Callable[[], bool]
+) -> tuple[list[PlannedOutput] | str, str]:
+    """The plan of a run about to start, and why its output folder cannot take it.
+
+    The output folder is made here, unless nothing would be written into it.
+    """
+    plan = _plan_batch(request)
+    if isinstance(plan, str) or cancelled() or all(request.skips(item) for item in plan):
+        return plan, ""
+    return plan, prepare_output_dir(request.out, overwrite=request.overwrite) or ""
+
+
+def _planned_row(request: _BatchRequest, planned: PlannedOutput) -> dict[str, object]:
     """The batch row of an input that has not run.
 
     An output that already exists was found by the planner, before any
-    inference: without ``overwrite`` its row starts ``SKIPPED`` and the run
-    leaves the file alone.
+    inference: one that ``request`` skips starts ``SKIPPED`` and is left alone.
     """
-    skipped = planned.exists and not overwrite
+    skipped = request.skips(planned)
     replaces = _REPLACES if planned.exists else ""
     return {
         "name": planned.name,
@@ -4134,13 +4150,13 @@ class ConsoleBridge(QObject):
         if generation == self._scan_generation and self._batch is None:
             self._show_batch_plan(request, plan)
 
-    def _show_batch_plan(self, request: _BatchRequest, plan: list[PlannedOutput] | str) -> None:
-        """Show the files ``request`` runs, or why it cannot run."""
+    def _show_batch_plan(
+        self, request: _BatchRequest, plan: list[PlannedOutput] | str, refusal: str = ""
+    ) -> None:
+        """Show the files ``request`` runs, or why it cannot run; ``refusal`` keeps its files."""
         refused = isinstance(plan, str)
-        self._batch_refusal = plan if refused else ""
-        self._batch_rows = (
-            [] if refused else [_planned_row(item, overwrite=request.overwrite) for item in plan]
-        )
+        self._batch_refusal = plan if refused else refusal
+        self._batch_rows = [] if refused else [_planned_row(request, item) for item in plan]
         self.batchRowsChanged.emit()
 
     def _set_batch(self, run: _BatchRun | None) -> None:
@@ -4151,9 +4167,10 @@ class ConsoleBridge(QObject):
     def batchProcess(self, folder_path: str, out_dir: str, options: object) -> None:
         """Summarize a folder's supported documents, each into a file of its own.
 
-        ``options`` is as ``batchScan`` takes it, and the folder is planned anew:
-        an output is ``<name>.<type>.<format>``, and one that exists is left
-        alone, its input skipped without inference, unless ``overwrite`` is set.
+        ``options`` is as ``batchScan`` takes it, and the folder is planned anew,
+        off the GUI thread, while the batch already holds the slot. An output is
+        ``<name>.<type>.<format>``, and one that exists is left alone, its input
+        skipped without inference, unless ``overwrite`` is set.
         ``batchRows`` shows each file as it goes from QUEUED over PROCESSING to
         DONE, FAILED or SKIPPED: ``reason`` says why it was skipped or failed, or
         carries a DONE summary's notes; ``detail`` is a failure's own message,
@@ -4171,20 +4188,42 @@ class ConsoleBridge(QObject):
             return
         self._scan_generation += 1  # a scan still under way must not replace the run's rows
         request = _batch_request(folder_path, out_dir, options, self._summary_type)
-        plan = _plan_batch(request)
-        self._show_batch_plan(request, plan)
-        to_run = [i for i, row in enumerate(self._batch_rows) if row["status"] == "QUEUED"]
-        if isinstance(plan, str) or not to_run:
-            return
-        refusal = prepare_output_dir(request.out, overwrite=request.overwrite)
-        if refusal is not None:
-            self._batch_refusal = refusal
-            self.batchRowsChanged.emit()
-            return
-        run = _BatchRun(request, plan, to_run, self._settings.output_language)
+        run = _BatchRun(request, [], [], self._settings.output_language)
         self._set_batch(run)
         self._claim_slot("batch")
-        self._start_batch_leg(run, 0, summarizer)
+        self._run(
+            "Batch plan",
+            functools.partial(_prepare_batch, request, run.cancel.is_set),
+            functools.partial(self._on_batch_planned, run, summarizer),
+            on_failed=self._on_batch_plan_broken,
+            waits_on_quit=True,
+        )
+
+    def _on_batch_planned(
+        self,
+        run: _BatchRun,
+        summarizer: SummaryEngine,
+        prepared: tuple[list[PlannedOutput] | str, str],
+    ) -> None:
+        """Start on the files found; a run that is refused or has none to do never started."""
+        plan, refusal = prepared
+        self._show_batch_plan(run.request, plan, refusal)
+        if not isinstance(plan, str) and not refusal:
+            run.planned = plan
+            run.to_run = [i for i, item in enumerate(plan) if not run.request.skips(item)]
+        if run.to_run and not run.cancel.is_set():
+            self._start_batch_leg(run, 0, summarizer)
+            return
+        if run.to_run:
+            self._end_batch(run)
+        else:
+            self._set_batch(None)
+        self._release_slot()
+
+    def _on_batch_plan_broken(self, error_class: str, message: str) -> None:
+        """An error the plan did not foresee: the run never started."""
+        self._set_batch(None)
+        self._fail_holder("Batch", error_class, message)
 
     def _start_batch_leg(self, run: _BatchRun, start: int, summarizer: SummaryEngine) -> None:
         """Run the batch from its ``start``-th file on; the caller holds the slot."""
@@ -4291,7 +4330,7 @@ class ConsoleBridge(QObject):
                 )
             except RuntimeError as exc:  # summarize_item raises only what `fatal` accepted
                 run.retried.add(index)
-                post(_RowChange(index, _planned_row(item, overwrite=request.overwrite)))
+                post(_RowChange(index, _planned_row(request, item)))
                 return place, _GpuFatal(type(exc).__name__)
             if outcome.status == "stopped":
                 break

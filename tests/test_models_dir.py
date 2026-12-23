@@ -692,7 +692,7 @@ def test_a_batch_waiting_for_its_reload_ends(
     completions = QSignalSpy(bridge.batchComplete)
 
     bridge.batchProcess(str(_folder(tmp_path)), str(tmp_path / "out"), {})
-    assert in_call.wait(WAIT_S)
+    wait_until(in_call.is_set, "in the call")
     if case == "dropped":
         bridge.removeModel(str(models_root.path / "broken.gguf"))
         call_ends.set()

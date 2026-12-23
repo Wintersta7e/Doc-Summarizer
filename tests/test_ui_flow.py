@@ -1425,7 +1425,7 @@ def test_an_extraction_never_frees_the_slot(
     bridge.loadDocument(str(document))
     assert reading.wait(WAIT_S)
     bridge.batchProcess(str(folder), str(tmp_path / "out"), {})
-    assert model.started.wait(WAIT_S)
+    wait_until(model.started.is_set, "in the call")
     bridge.request_load(bridge._models.rows[1], "graphics")
     let_go.set()
     wait_until(lambda: _read(bridge, "docState") == "ready", "the document read")
@@ -1939,7 +1939,7 @@ def _hold_slot(
     model = factory.models[0]
     model.let_go.clear()
     bridge.batchProcess(str(folder), str(tmp_path / "out"), {})
-    assert model.started.wait(WAIT_S)
+    wait_until(model.started.is_set, "in the call")
     return model.let_go.set
 
 
@@ -3761,7 +3761,7 @@ def _hold_work(
         case "batch":
             model.let_go = awaited
             bridge.batchProcess(*_batch_folder(folder), {})
-            assert model.started.wait(WAIT_S)
+            wait_until(model.started.is_set, "in the call")
         case "save":
             hold_document(bridge)
             bridge.summarize()
@@ -3878,7 +3878,7 @@ def test_a_batch_leaves_its_loop_at_the_quit(
     model.let_go, model.ending = awaited, ending
     folder, out = _batch_folder(tmp_path)
     bridge.batchProcess(folder, out, {})
-    assert model.started.wait(WAIT_S)
+    wait_until(model.started.is_set, "in the call")
 
     try:
         _shut_down(bridge, awaited)

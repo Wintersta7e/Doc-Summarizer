@@ -452,20 +452,20 @@ def _no_link(*_args: object, **_kwargs: object) -> NoReturn:
 
 
 def test_batch_refusals_are_inline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A run that cannot start says why beside the rows; nothing is claimed, asked or written.
+    """A run that cannot start says why beside the rows; nothing is kept, asked or written.
 
-    Mutation caught: a refusal as a toast, or one found only after the slot is taken.
+    Mutation caught: a refusal as a toast, or one that keeps the slot.
     """
     src = _make(tmp_path / "in", "a.txt")
     under_a_file = _make(tmp_path / "x", "file.txt") / "file.txt" / "out"
     bridge, model = _ready()
-    busy, toasts = QSignalSpy(bridge.busyChanged), QSignalSpy(bridge.toast)
+    toasts, complete = QSignalSpy(bridge.toast), QSignalSpy(bridge.batchComplete)
     refusals: list[str] = []
 
     def refuse(folder: Path, out: Path) -> None:
         bridge.batchProcess(str(folder), str(out), {})
         refusals.append(cast("str", bridge.property("batchRefusal")))
-        assert bridge.property("batchState") == "idle"
+        assert (_state(bridge), bridge.property("busy")) == ("idle", False)
 
     refuse(tmp_path / "gone", tmp_path / "out")
     refuse(src, src)
@@ -481,18 +481,90 @@ def test_batch_refusals_are_inline(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert len(set(refusals)) == len(refusals)
     # The folder may be there again in a moment, so the plan stays to be run.
     assert _column(bridge, "status") == ["QUEUED"]
-    assert (busy.count(), toasts.count(), model.calls) == (0, 0, 0)
+    assert (complete.count(), toasts.count(), model.calls) == (0, 0, 0)
 
 
 def test_a_batch_with_nothing_to_run_never_starts(tmp_path: Path) -> None:
     src = _make(tmp_path / "in", "a.txt")
     out = _make(tmp_path / "out", "a.txt.detailed.txt")
     bridge, model = _ready()
-    spies = [QSignalSpy(signal) for signal in (bridge.busyChanged, bridge.toast)]
-    spies.append(QSignalSpy(bridge.batchComplete))
+    spies = [QSignalSpy(signal) for signal in (bridge.batchComplete, bridge.toast)]
     bridge.batchProcess(str(src), str(out), {})
     assert _column(bridge, "status") == ["SKIPPED"]
-    assert ([spy.count() for spy in spies], model.calls) == ([0, 0, 0], 0)
+    assert (_state(bridge), bridge.property("busy")) == ("idle", False)
+    assert ([spy.count() for spy in spies], model.calls) == ([0, 0], 0)
+
+
+def _plan_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[threading.Event, threading.Event, list[int]]:
+    """Hold every plan of a folder: it began, let it go on, and the threads they ran on."""
+    planning, let_go = threading.Event(), threading.Event()
+    threads: list[int] = []
+
+    def plan(
+        folder: Path, out: Path, *, summary_type: str, fmt: str, recursive: bool
+    ) -> list[PlannedOutput]:
+        threads.append(threading.get_ident())
+        planning.set()
+        assert let_go.wait(WAIT_S)
+        return plan_folder_run(folder, out, summary_type=summary_type, fmt=fmt, recursive=recursive)
+
+    monkeypatch.setattr(bridge_mod, "plan_folder_run", plan)
+    return planning, let_go, threads
+
+
+@pytest.mark.usefixtures("roomy_pool")
+@pytest.mark.parametrize("then", ["runs", "refused", "quit"])
+def test_a_big_folder_is_planned_beside_the_window(
+    then: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Listing takes seconds for many files, so a worker does it while the batch has the model.
+
+    Mutation caught: a plan on the window's thread, one that lets a second batch
+    start beside it, or a refusal that keeps the model for good.
+    """
+    src = _make(tmp_path / "in", "a.txt", "b.txt")
+    out = tmp_path / "out" if then != "refused" else src
+    planning, let_go, threads = _plan_held(monkeypatch)
+    bridge, model = _ready(synchronous=False)
+    complete = QSignalSpy(bridge.batchComplete)
+    try:
+        bridge.batchProcess(str(src), str(out), {})
+        assert planning.wait(WAIT_S)
+        bridge.batchProcess(str(src), str(out), {})  # no second one starts
+        assert (_state(bridge), bridge.property("busy")) == ("running", True)
+        if then == "quit":
+            bridge.begin_quit()
+    finally:
+        let_go.set()
+    wait_until(lambda: not bridge._active_workers, "the batch ended")
+
+    assert len(threads) == 1
+    assert threads != [threading.get_ident()]
+    assert (_state(bridge), bridge.property("busy")) == ("idle", False)
+    ran = then == "runs"
+    rows = {"runs": ["DONE", "DONE"], "refused": [], "quit": ["QUEUED", "QUEUED"]}
+    assert _column(bridge, "status") == rows[then]
+    assert (model.calls, bridge.property("batchRefusal") != "") == (2 * ran, then == "refused")
+    # A run that never started has no end to tell of.
+    assert (complete.count(), (tmp_path / "out").exists()) == (then != "refused", ran)
+
+
+def test_a_plan_that_breaks_frees_the_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mutation caught: an error in the listing that leaves the app busy until it is closed."""
+
+    def broken(*_args: object, **_kwargs: object) -> NoReturn:
+        raise ValueError(_QUOTED)
+
+    monkeypatch.setattr(bridge_mod, "plan_folder_run", broken)
+    bridge, _ = _ready()
+    complete = QSignalSpy(bridge.batchComplete)
+    bridge.batchProcess(str(_make(tmp_path / "in", "a.txt")), str(tmp_path / "out"), {})
+    assert (_state(bridge), bridge.property("busy"), complete.count()) == ("idle", False, 0)
+    assert cast("dict[str, object]", bridge.property("issue"))["kind"] == "uncaught"
 
 
 @pytest.mark.parametrize("blocked", ["no model", "slot", "between two legs"])
@@ -605,13 +677,12 @@ def test_a_scan_that_ends_after_the_batch_leaves_its_rows(
     """Mutation caught: the finished rows shown as QUEUED again by a scan begun before them."""
     src, out = _make(tmp_path / "in", "a.txt"), str(tmp_path / "out")
     scanning, let_go = threading.Event(), threading.Event()
-    gui = threading.get_ident()
 
     def plan(folder: Path, out_dir: Path, **_options: object) -> list[PlannedOutput]:
         planned = plan_folder_run(
             folder, out_dir, summary_type="detailed", fmt="txt", recursive=False
         )
-        if threading.get_ident() != gui:
+        if not scanning.is_set():  # the scan plans first, the batch after it
             scanning.set()
             assert let_go.wait(WAIT_S)
         return planned
