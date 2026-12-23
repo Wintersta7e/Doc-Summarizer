@@ -953,7 +953,7 @@ def test_select_model_stops_a_running_summary(models_root: ModelsRoot) -> None:
 def test_a_failed_fallback_is_the_last_try(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Neither model loads: both rows say so, and nothing is built a fourth time."""
+    """Neither model loads: both rows and one problem say so, and nothing is built a fourth time."""
     _ = _three(models_root)
     factory = GatedFactory()
     bridge = make_bridge(factory)
@@ -969,7 +969,8 @@ def test_a_failed_fallback_is_the_last_try(
         _B: _LAST_ERROR_COPY["load-failed"],
         _C: "",
     }
-    assert (posts, settings_path().read_bytes()) == ([], saved)
+    assert [kind for kind, _ in posts] == ["model-out-of-memory"]
+    assert settings_path().read_bytes() == saved
 
 
 @pytest.mark.usefixtures("qapp")
@@ -1014,7 +1015,8 @@ def test_select_with_nothing_loaded(
 
     assert factory.builds == [_A]
     assert bridge.property("modelState") == ("failed" if fails else "ready")
-    assert (posts, settings_path().read_bytes()) == ([], saved)
+    assert [kind for kind, _ in posts] == (["model-load-failed"] if fails else [])
+    assert settings_path().read_bytes() == saved
 
 
 @pytest.mark.usefixtures("qapp", "roomy_pool")

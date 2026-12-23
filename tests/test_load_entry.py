@@ -271,16 +271,18 @@ def test_refused_record_never_reaches_the_factory(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("qapp")
-def test_startup_still_reports_load_complete() -> None:
+def test_startup_ends_with_the_model_ready() -> None:
     factory = _Factory()
     bridge = _bridge(factory)
-    spy = QSignalSpy(bridge.loadComplete)
+    states: list[object] = []
+    _ = bridge.modelReadyChanged.connect(
+        lambda: states.append(cast("object", bridge.property("modelState")))
+    )
     _ = install_verified()
 
     bridge.checkModel()
 
-    assert spy.count() == 1
-    assert list(spy.at(0)) == [True, ""]
+    assert (states[-1], factory.builds, bridge.property("issue")) == ("ready", 1, {})
 
 
 @pytest.mark.usefixtures("qapp")
@@ -716,6 +718,9 @@ def test_ram_warning_never_refuses(
         issues.append((kind, dict(detail)))
 
     monkeypatch.setattr(bridge, "_post_issue", post_issue)
+    # A warning needs a smaller model to point to, and the app's catalog has one model.
+    smaller = replace(default_twin(), id="smaller", size_bytes=1, min_ram_gb=1.0)
+    monkeypatch.setattr(bridge_mod, "CATALOG", (default_twin(), smaller))
     record = (
         make_record(write_model_gguf(tmp_path / "m.gguf"), make_facts()) if large else _record()
     )
@@ -726,7 +731,8 @@ def test_ram_warning_never_refuses(
 
     need = factory.calls[0][0].ram_need
     _LOG.info("issues=%s", issues)
-    assert issues == [("ram-low", {"need_bytes": need, "available_bytes": available})]
+    facts = {"name": record.name, "need_bytes": need, "available_bytes": available}
+    assert issues == [("ram-low", facts)]
     assert (min(need, available) > 2**31) is large
     assert factory.builds == 1
     assert bridge.load_error is None

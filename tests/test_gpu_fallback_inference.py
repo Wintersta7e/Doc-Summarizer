@@ -240,8 +240,9 @@ def test_single_document_gpu_fatal_requeues_on_cpu(
         "queued",
         *(["running", "done"] if reloads else []),
     ]
-    assert issues == [("gpu-fallback", {"reason": "fallback_inference"})]
-    assert factory.events[1:] == ["issue gpu-fallback", "build cpu"]
+    assert issues[0] == ("gpu-fallback", {"reason": "fallback_inference"})
+    failed = [] if reloads else ["issue model-load-failed"]
+    assert factory.events[1:] == ["issue gpu-fallback", "build cpu", *failed]
     assert [*resumes, bridge._resume_after_reload] == [None, None]
     assert factory.gpu[0].asked == [("brief", 0)]
     assert [engine.asked for engine in factory.cpu] == ([[("brief", 7)]] if reloads else [])
@@ -422,7 +423,9 @@ def test_batch_gpu_fatal_reloads_on_cpu(
     rows = cast("list[dict[str, object]]", bridge.property("batchRows"))
     states = [row["status"] for row in rows]
     _LOG.info("%s: rows %s, completions %s", variant, states, completions)
-    assert issues == [("gpu-fallback", {"reason": "fallback_inference"})]
+    assert issues[0] == ("gpu-fallback", {"reason": "fallback_inference"})
+    failed = ["model-load-failed"] if variant == "reload-fails" else []
+    assert [kind for kind, _ in issues[1:]] == failed
     if variant == "gpu-again":  # the retry fails the same way: one reload, no second
         assert [plan.device is not None for plan in factory.plans] == [True, True]
         assert [engine.calls for engine in factory.gpu] == [

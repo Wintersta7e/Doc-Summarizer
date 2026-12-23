@@ -18,6 +18,9 @@ _FACTS: dict[str, object] = {
     "failed": "Failed Model",
     "kept": "Kept Model",
     "file": "gone.gguf",
+    "name": "Named Model",
+    "folder": "models-elsewhere",
+    "status": "verified",
     "error": "PermissionError",
     "reason": "import-failed",
     "need_bytes": 6 * 2**30,
@@ -84,9 +87,14 @@ def test_failure_text_never_names_a_class() -> None:
         ("file-unreadable", ["gone.gguf", issues.failure_text("PermissionError")]),
         ("file-unsupported", [".gguf", *sorted(SUPPORTED_EXTENSION_SET)]),
         ("gpu-fallback", []),
+        ("model-file-missing", ["Named Model", "models-elsewhere", "Failed Model"]),
+        ("model-load-failed", ["Named Model", "Failed Model"]),
+        ("model-out-of-memory", ["Named Model", "Failed Model"]),
+        ("model-refused", ["Failed Model"]),
         ("model-remove-failed", ["gone.gguf", issues.failure_text("PermissionError")]),
         ("model-switch-failed", ["Failed Model", "Kept Model"]),
-        ("ram-low", ["6.0 GB", "4.0 GB"]),
+        ("models-folder-missing", ["models-elsewhere"]),
+        ("ram-low", ["Named Model", "6.0 GB", "4.0 GB"]),
         ("settings-save-failed", []),
         ("uncaught", []),
     ],
@@ -99,6 +107,34 @@ def test_issue_words_name_the_facts_not_the_codes(kind: str, said: list[str]) ->
     assert [fact for fact in said if fact not in detail] == []
     assert "PermissionError" not in title + detail
     assert "import-failed" not in title + detail
+
+
+@pytest.mark.parametrize("status", ["damaged", "unread", "verified", "imported"])
+def test_load_words_fit_the_files_status(status: str) -> None:
+    """Only a file known to be whole is called complete, and no status shows as the bare word.
+
+    Mutation caught: a file that passed its check called damaged; ``damaged`` itself shown.
+    """
+    _, detail = issues.issue_words("model-load-failed", {"name": "{m}", "status": status})
+    assert detail.startswith("{m} ")
+    assert status not in detail
+    assert ("complete" in detail) is (status == "verified")
+    assert ("does not match" in detail) is (status == "damaged")
+    assert ("could not be read" in detail) is (status == "unread")
+
+
+def test_an_action_is_offered_only_with_what_it_works_on() -> None:
+    """An action whose slot needs a model or a folder is left out when there is none.
+
+    Mutation caught: a button that calls its slot with nothing, which does nothing.
+    """
+    facts = {"download": "model-a", "previous_folder": ""}
+    assert issues.issue_actions("model-file-missing", {}) == [("choose-model", "")]
+    assert issues.issue_actions("model-file-missing", facts) == [
+        ("download-model", "model-a"),
+        ("choose-model", ""),
+        ("use-previous-folder", ""),
+    ]
 
 
 @pytest.mark.parametrize(

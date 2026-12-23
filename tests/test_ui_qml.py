@@ -33,7 +33,12 @@ _REMOVED_BRIDGE_MEMBERS = (
     "statusText",
     "statusColor",
 )
-_REMOVED_BRIDGE_SIGNALS = ("summaryReady(QVariant)", "summaryError(QString)", "statusChanged()")
+_REMOVED_BRIDGE_SIGNALS = (
+    "summaryReady(QVariant)",
+    "summaryError(QString)",
+    "statusChanged()",
+    "loadComplete(bool,QString)",
+)
 
 # Every QML file in the App module.
 _COMPONENTS = [

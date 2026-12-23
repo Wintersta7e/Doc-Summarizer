@@ -57,14 +57,15 @@ ISSUE_ACTION_LABELS: dict[str, str] = {
     "use-previous-folder": "Use the previous folder",
 }
 
-# The actions a kind may offer; whoever raises it leaves out what does not apply.
+# The actions a kind may offer, the first to try first; ``issue_actions`` leaves out
+# what does not apply.
 ISSUE_ACTIONS: dict[str, tuple[str, ...]] = {
     "file-not-found": ("choose-file",),
     "file-unsupported": ("choose-file",),
     "file-unreadable": ("choose-file",),
     "file-no-text": ("choose-file",),
     "model-file-missing": ("download-model", "choose-model", "use-previous-folder"),
-    "model-load-failed": ("use-model", "choose-model", "repair-model"),
+    "model-load-failed": ("repair-model", "use-model", "choose-model"),
     "model-out-of-memory": ("open-config",),
     "model-refused": ("choose-model",),
     "model-switch-failed": ("choose-model",),
@@ -79,6 +80,17 @@ ISSUE_ACTIONS: dict[str, tuple[str, ...]] = {
     "uncaught": ("open-log-folder",),
     "engine-unavailable": ("open-log-folder",),
     "models-folder-missing": ("choose-folder", "use-default-folder"),
+}
+
+# The fact an action's slot is called with: without it the action has nothing to work
+# on and is not offered. ``download`` and ``repair`` are catalog ids, ``use_instead`` a
+# model's key, the folders what ``setModelsDir`` takes.
+_ACTION_FACTS: dict[str, str] = {
+    "download-model": "download",
+    "repair-model": "repair",
+    "use-model": "use_instead",
+    "use-previous-folder": "previous_folder",
+    "use-default-folder": "default_folder",
 }
 
 # The events that end a kind. A failed switch outlives the old model's return:
@@ -108,6 +120,11 @@ ISSUE_CLEARED_BY: dict[str, tuple[str, ...]] = {
 
 # Notices about something that goes on anyway.
 INFORMATIONAL_KINDS: frozenset[str] = frozenset({"ram-low", "gpu-fallback", "settings-save-failed"})
+
+# What the model a failed switch returns to may meet itself.
+_AFTER_A_SWITCH: frozenset[str] = frozenset(
+    {"model-file-missing", "model-load-failed", "model-out-of-memory", "model-refused"}
+)
 
 _FAILURE_TEXT: dict[str, str] = {
     "FileNotFoundError": "A file could not be found",
@@ -148,22 +165,51 @@ _ISSUE_COPY: dict[str, tuple[str, str]] = {
             "the graphics setting changes."
         ),
     ),
+    "model-file-missing": (
+        "The model file is missing",
+        "{name} is not in the models folder, {folder}.",
+    ),
+    "model-load-failed": (
+        "The model could not be loaded",
+        "{name} did not start. The log file has the details.",
+    ),
+    "model-out-of-memory": (
+        "There was not enough memory for the model",
+        (
+            "{name} needs more memory than was free. Close other programs and select it again "
+            "in Config, or use a smaller model."
+        ),
+    ),
+    "model-refused": ("The model cannot be used", "{message}"),
     "model-remove-failed": ("The model file could not be deleted", "{file}: {cause}."),
     "model-switch-failed": (
         "The model could not be changed",
         "{failed} did not load, so {kept} is back in use.",
     ),
+    "models-folder-missing": (
+        "The models folder could not be used",
+        "{folder} is missing or cannot be read.",
+    ),
     "ram-low": (
         "Memory is short for this model",
         (
-            "It needs about {need} and {available} is free. It loads anyway, but may be slow; "
-            "closing other programs helps."
+            "{name} needs about {need} and {available} was free. It is in use anyway, but may be "
+            "slow; closing other programs or choosing a smaller model helps."
         ),
     ),
     "settings-save-failed": (
         "Your settings could not be saved",
         "The change applies until you close the app.",
     ),
+}
+# What a failed load's file says about it; ``unread`` = its check ended with no verdict.
+_LOAD_FAILED_BY_STATUS: dict[str, str] = {
+    "damaged": "{name} does not match the published model, so it was not used.",
+    "unread": (
+        "{name} could not be read, or it changed while it was checked. "
+        "Close any program using it, then start DocSummarizer again."
+    ),
+    "verified": "{name} did not start, though its file is complete. The log file has the details.",
 }
 _ENGINE_TOO_OLD = "This computer's processor is too old for it."
 
@@ -204,8 +250,22 @@ def _refused(name: str) -> str:
     return f"{name} ends in {extension}"
 
 
+def issue_actions(kind: str, facts: Mapping[str, object]) -> list[tuple[str, str]]:
+    """The actions a problem of ``kind`` offers with these ``facts``: each id and its argument."""
+    offered: list[tuple[str, str]] = []
+    for action in ISSUE_ACTIONS[kind]:
+        fact = _ACTION_FACTS.get(action)
+        if fact is None:
+            offered.append((action, ""))
+        elif fact in facts:
+            offered.append((action, str(facts[fact])))
+    return offered
+
+
 def issue_words(kind: str, facts: Mapping[str, object]) -> tuple[str, str]:
     """The title and detail a problem of ``kind`` shows, with ``facts`` filled in.
+
+    A model's problem that names a ``failed`` model as well followed a switch to it.
 
     Raises:
         KeyError: ``kind`` has no words here, or a fact they name is absent.
@@ -217,8 +277,8 @@ def issue_words(kind: str, facts: Mapping[str, object]) -> tuple[str, str]:
     match kind:
         case "engine-unavailable" if facts["reason"] == "cpu-lacks-sse42":
             detail = _ENGINE_TOO_OLD
-        case "file-no-text" | "file-not-found":
-            detail = detail.format(file=facts["file"])
+        case "model-load-failed":
+            detail = _LOAD_FAILED_BY_STATUS.get(str(facts["status"]), detail).format(**facts)
         case "file-unreadable":
             cause = failure_text(str(facts["error"]))
             message = facts["message"]
@@ -229,11 +289,13 @@ def issue_words(kind: str, facts: Mapping[str, object]) -> tuple[str, str]:
         case "model-remove-failed":
             cause = failure_text(str(facts["error"]))
             detail = detail.format(file=facts["file"], cause=cause)
-        case "model-switch-failed":
-            detail = detail.format(failed=facts["failed"], kept=facts["kept"])
         case "ram-low":
             need, available = facts["need_bytes"], facts["available_bytes"]
-            detail = detail.format(need=_gigabytes(need), available=_gigabytes(available))
+            detail = detail.format(
+                name=facts.get("name", "It"), need=_gigabytes(need), available=_gigabytes(available)
+            )
         case _:
-            pass
+            detail = detail.format(**facts)
+    if kind in _AFTER_A_SWITCH and "failed" in facts:
+        detail = f"{detail} {facts['failed']} did not load either."
     return title, detail

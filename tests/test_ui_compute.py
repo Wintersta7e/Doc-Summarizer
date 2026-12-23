@@ -184,6 +184,7 @@ _COMPUTE_KEYS = frozenset(
         "suspended",
         "pendingSwitch",
         "restartNeeded",
+        "ramShortfall",
     }
 )
 
@@ -352,6 +353,7 @@ def test_compute_comes_from_loaded_plan(monkeypatch: pytest.MonkeyPatch) -> None
     changes = QSignalSpy(bridge.computeChanged)
     before = _compute(bridge)
     assert (set(before), before["loaded"], before["onGpu"]) == (_COMPUTE_KEYS, False, False)
+    assert before["ramShortfall"] == {}
 
     bridge.request_load(_record(), "acquired")
     on_gpu = _compute(bridge)

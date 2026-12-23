@@ -7,6 +7,7 @@ back from the ``issue`` property the banner shows.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import logging
@@ -21,8 +22,10 @@ from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QSignalSpy
 from typing_extensions import override
 
-from docsummarizer import document_parser, model_manager
-from docsummarizer.acquisition import load_gate
+from docsummarizer import document_parser, hardware, model_manager, native
+from docsummarizer.acquisition import load_gate, sidecar_path
+from docsummarizer.gguf import IncompatibleModelError
+from docsummarizer.model_files import resolve_models_dir
 from docsummarizer.model_manager import (
     RunStats,
     StructuredSummary,
@@ -31,13 +34,13 @@ from docsummarizer.model_manager import (
     SummaryProgress,
 )
 from docsummarizer.paths import app_data_dir
-from docsummarizer.settings import settings_path
+from docsummarizer.settings import load_settings, save_settings, settings_path
 from docsummarizer.ui import app as app_mod
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.app import create_engine
 from docsummarizer.ui.bridge import ConsoleBridge
 from docsummarizer.ui.issues import ISSUE_ACTION_LABELS, ISSUE_ACTIONS, failure_text
-from tests.acquisition_support import make_bridge
+from tests.acquisition_support import ModelsRoot, fake_report, make_bridge
 from tests.models_support import (
     WAIT_S,
     FakeClock,
@@ -45,6 +48,7 @@ from tests.models_support import (
     GatedFactory,
     GatedModel,
     hold_document,
+    seed_models,
     stop_asked,
     wait_until,
 )
@@ -54,7 +58,10 @@ from tests.test_models_bridge import (
     _A,
     _B,
     _C,
+    _entry,
     _hold_summary,
+    _rows,
+    _save_active,
     _settle,
     _started,
     _state,
@@ -69,6 +76,7 @@ from tests.test_ui_qml_flow import (
     _shown_texts,
     _summary_screen,
 )
+from tests.test_ui_startup import _REAL_PROBE
 from tests.test_ui_startup import _REPORT as _GPU_MACHINE
 
 if TYPE_CHECKING:
@@ -78,8 +86,9 @@ if TYPE_CHECKING:
     from PySide6.QtCore import QUrl
 
     from docsummarizer.acquisition import DownloadState
+    from docsummarizer.hardware import ComputePlan
+    from docsummarizer.model_manager import ModelConfig, ModelRecord
     from docsummarizer.ui.bridge import SlotHolder
-    from tests.acquisition_support import ModelsRoot
 
 _LOG = logging.getLogger(__name__)
 # Stands for document text an exception's message quotes.
@@ -180,6 +189,111 @@ def _drive_summary_failed(
     bridge.summarize()
 
 
+# What a load is said to need, and what the machine has free: too little, or plenty.
+_NEED = 6 * 2**30
+_SHORT, _PLENTY = 4 * 2**30, 64 * 2**30
+
+
+def _fixed_need(*_args: object) -> int:
+    """Stand in for the estimate of what a load needs."""
+    return _NEED
+
+
+def _set_memory(monkeypatch: pytest.MonkeyPatch, free: int) -> None:
+    """Every load needs ``_NEED`` bytes of memory from now on, and ``free`` are free."""
+    monkeypatch.setattr(hardware, "ram_need", _fixed_need)
+    monkeypatch.setattr(hardware, "_ram_available", lambda: free)
+
+
+def _small(model_id: str = "test-model-small", *, min_ram_gb: float = 4.0) -> ModelConfig:
+    """A catalog model with a file smaller than any other here; the file is absent."""
+    return dataclasses.replace(_entry(model_id), size_bytes=1, min_ram_gb=min_ram_gb)
+
+
+def _install(
+    monkeypatch: pytest.MonkeyPatch, *, active: str | None, absent: Sequence[ModelConfig] = ()
+) -> ModelsRoot:
+    """Models A and B in the folder and the catalog, the ``absent`` in the catalog only."""
+    root = ModelsRoot(resolve_models_dir(None), monkeypatch)
+    present = [_entry(_A), _entry(_B, seed=1)]
+    root.use_catalog(*present, *absent)
+    _ = seed_models(root, verified=present)
+    if active is not None:
+        _save_active(active)
+    return root
+
+
+def _save_models_dir(folder: Path) -> None:
+    """Make ``folder`` the models folder before the bridge starts."""
+    settings = load_settings()
+    settings.models_dir = str(folder)
+    assert save_settings(settings, "models_dir")
+
+
+def _start(bridge: ConsoleBridge, factory: FakeFactory, ram: int = 16 * 2**30) -> None:
+    """Start ``bridge`` as the app does, on a machine with ``ram`` bytes and no card."""
+    bridge._factory = factory
+    bridge._probe = lambda: fake_report(ram)
+    bridge.start_up()
+
+
+def _failing(errors: Mapping[str, BaseException]) -> GatedFactory:
+    """A factory whose models in ``errors`` raise theirs."""
+    factory = GatedFactory()
+    factory.failing.update(errors)
+    return factory
+
+
+def _drive_load_failure(
+    error: BaseException, _monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge, _: Path
+) -> None:
+    """The saved model, B, cannot be built at start-up."""
+    _start(bridge, _failing({_B: error}))
+
+
+def _drive_model_switch_failed(
+    _monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge, _: Path
+) -> None:
+    _start(bridge, _failing({_A: IncompatibleModelError("context_too_short")}))
+    bridge.selectModel(_A)
+
+
+def _drive_start(_monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge, _: Path) -> None:
+    """The start-up itself meets the failure."""
+    _start(bridge, FakeFactory())
+
+
+def _drive_ram_low(monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge, _: Path) -> None:
+    _set_memory(monkeypatch, _SHORT)
+    factory = FakeFactory()
+    _start(bridge, factory)
+    assert factory.builds == [_B]
+
+
+def _drive_gpu_fallback(monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge, _: Path) -> None:
+    def build(record: ModelRecord, plan: ComputePlan, n_ctx: int) -> _FakeSummarizer:
+        if plan.device is not None:
+            raise RuntimeError(_QUOTED)
+        return FakeFactory()(record, plan, n_ctx)
+
+    _set_memory(monkeypatch, _PLENTY)
+    bridge._factory = build
+    bridge._probe = lambda: _GPU_MACHINE
+    bridge.start_up()
+
+
+def _no_engine(_set_root: Path | None = None) -> NoReturn:
+    raise native.NativeLoadError(native.ERROR_IMPORT_FAILED)
+
+
+def _drive_engine_unavailable(
+    monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge, _: Path
+) -> None:
+    monkeypatch.setattr(native, "select_native", _no_engine)
+    bridge._probe = _REAL_PROBE
+    bridge.start_up()
+
+
 _DRIVERS: dict[str, Callable[[pytest.MonkeyPatch, ConsoleBridge, Path], None]] = {
     "file-no-text": _drive_file_no_text,
     "file-not-found": _drive_file_not_found,
@@ -188,7 +302,30 @@ _DRIVERS: dict[str, Callable[[pytest.MonkeyPatch, ConsoleBridge, Path], None]] =
     "uncaught": _drive_uncaught,
     "settings-save-failed": _drive_settings_save_failed,
     "summary-failed": _drive_summary_failed,
+    "model-load-failed": functools.partial(_drive_load_failure, ValueError(_QUOTED)),
+    "model-out-of-memory": functools.partial(_drive_load_failure, MemoryError(_QUOTED)),
+    "model-refused": functools.partial(
+        _drive_load_failure, IncompatibleModelError("context_too_short")
+    ),
+    "model-switch-failed": _drive_model_switch_failed,
+    "model-file-missing": _drive_start,
+    "models-folder-missing": _drive_start,
+    "gpu-fallback": _drive_gpu_fallback,
+    "ram-low": _drive_ram_low,
+    "engine-unavailable": _drive_engine_unavailable,
 }
+
+# The actions of a model's problem, where they are not all its kind's, each with no argument.
+_OFFERED: dict[str, list[tuple[str, str]]] = {
+    "model-load-failed": [("use-model", _A), ("choose-model", "")],
+    "model-file-missing": [("download-model", "test-model-small"), ("choose-model", "")],
+}
+
+
+def _offered(bridge: ConsoleBridge) -> list[tuple[str, str]]:
+    """The ids and arguments of the shown problem's actions."""
+    actions = cast("list[dict[str, str]]", _issue(bridge).get("actions", []))
+    return [(action["id"], action["arg"]) for action in actions]
 
 
 @pytest.mark.usefixtures("qapp")
@@ -198,9 +335,16 @@ def test_every_failure_raises_an_issue(
 ) -> None:
     """A failure becomes one issue with words and something to do, and no toast.
 
-    Mutation caught: a failure routed to a toast, which is gone before it is read;
-    an error's class or message in the title.
+    The catalog is a fixture: the app's own has no smaller model to warn in
+    favour of. Mutation caught: a failure routed to a toast, which is gone before
+    it is read; an error's class or message in the title; a load failure told
+    apart by its message instead of its kind.
     """
+    if kind.startswith(("model", "gpu", "ram", "engine")):
+        saved = "test-model-small" if kind == "model-file-missing" else _B
+        _ = _install(monkeypatch, active=saved, absent=[_small()])
+    if kind == "models-folder-missing":
+        _save_models_dir(tmp_path / "gone")
     bridge = ConsoleBridge(synchronous=True)
     toasts, changes = QSignalSpy(bridge.toast), QSignalSpy(bridge.issueChanged)
     assert _issue(bridge) == {}
@@ -212,13 +356,532 @@ def test_every_failure_raises_an_issue(
     assert issue["kind"] == kind
     assert issue["title"]
     assert not any(word in str(issue["title"]) for word in ("Error", "boom", "llama_decode"))
+    assert _QUOTED not in f"{issue['title']} {issue['detail']}"
     assert issue["actions"] == [
-        {"id": action, "label": ISSUE_ACTION_LABELS[action], "arg": ""}
-        for action in ISSUE_ACTIONS[kind]
+        {"id": action, "label": ISSUE_ACTION_LABELS[action], "arg": arg}
+        for action, arg in _OFFERED.get(kind, [(action, "") for action in ISSUE_ACTIONS[kind]])
     ]
     assert (toasts.count(), changes.count()) == (0, 1)
     doc_state = "ready" if kind == "summary-failed" else "none"
     assert bridge.property("docState") == ("failed" if kind.startswith("file-") else doc_state)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Leg:
+    """A start-up whose saved model cannot be used, and what the banner offers then."""
+
+    kind: str
+    offered: list[tuple[str, str]]
+    # Words the detail holds, and words it does not.
+    says: tuple[str, ...]
+    never: tuple[str, ...] = ()
+
+
+_CHOOSE = ("choose-model", "")
+
+
+def _damage(root: ModelsRoot, *, retired: bool = False) -> None:
+    """Model B's file is not the published one."""
+    entry = _entry(_B, seed=1, retired=retired)
+    root.use_catalog(_entry(_A), entry)
+    _ = root.write_damaged(entry)
+
+
+def _unreadable(*_args: object, **_kwargs: object) -> NoReturn:
+    raise PermissionError(_QUOTED)
+
+
+def _vanish(_config: object, path: Path, *_args: object, **_kwargs: object) -> str:
+    """A gate that finds the file gone since it was listed."""
+    path.unlink()
+    return "missing"
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize(
+    ("case", "leg"),
+    [
+        (
+            "absent",
+            _Leg(
+                "model-file-missing",
+                [("download-model", "test-model-small"), _CHOOSE],
+                ("Name test-model-small", "models"),
+            ),
+        ),
+        ("outside", _Leg("model-file-missing", [_CHOOSE], ("outside.gguf", "models"))),
+        ("unknown", _Leg("model-file-missing", [_CHOOSE], ("no-such-model",))),
+        (
+            "raises",
+            _Leg("model-load-failed", [("use-model", _A), _CHOOSE], ("complete",), ("ValueError",)),
+        ),
+        (
+            "damaged",
+            _Leg(
+                "model-load-failed",
+                [("repair-model", _B), ("use-model", _A), _CHOOSE],
+                ("does not match",),
+                ("damaged", "complete"),
+            ),
+        ),
+        (
+            "damaged-retired",
+            _Leg("model-load-failed", [("use-model", _A), _CHOOSE], ("does not match",)),
+        ),
+        (
+            "unreadable",
+            _Leg(
+                "model-load-failed",
+                [("use-model", _A), _CHOOSE],
+                ("Close any program",),
+                (_QUOTED, "unchecked", "complete"),
+            ),
+        ),
+        (
+            "vanished",
+            _Leg("model-file-missing", [("download-model", _B), _CHOOSE], (f"Name {_B}",)),
+        ),
+        ("refused", _Leg("model-refused", [_CHOOSE], ("broken.gguf",), ("not_gguf",))),
+    ],
+)
+def test_model_issue_legs(
+    case: str, leg: _Leg, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A saved model that cannot be used is one problem, whose actions fit that very case.
+
+    Mutation caught: a problem raised with no action, or with one that has
+    nothing to work on; the file's bare status or the error's message shown; a
+    repair offered for a file that is fine, or that no download can replace.
+    """
+    root = _install(monkeypatch, active=_B, absent=[_small()])
+    broken = root.path / "broken.gguf"
+    match case:
+        case "absent":
+            _save_active("test-model-small")
+        case "outside":
+            _save_active(str(tmp_path / "outside.gguf"))
+        case "unknown":
+            _save_active("no-such-model")
+        case "damaged" | "damaged-retired":
+            _damage(root, retired=case != "damaged")
+        case "unreadable":
+            sidecar_path(root.file(_entry(_B, seed=1))).unlink()  # never checked
+            monkeypatch.setattr(bridge_mod, "load_gate", _unreadable)
+        case "vanished":
+            monkeypatch.setattr(bridge_mod, "load_gate", _vanish)
+        case "refused":
+            _ = broken.write_bytes(b"not a model file")
+            _save_active(str(broken))
+        case _:
+            pass
+
+    bridge = make_bridge(_failing({_B: ValueError(_QUOTED)}))
+
+    issue = _issue(bridge)
+    _LOG.info("%s: %s %s", case, issue.get("kind"), _offered(bridge))
+    assert (issue["kind"], _offered(bridge)) == (leg.kind, leg.offered)
+    assert [word for word in leg.says if word not in str(issue["detail"])] == []
+    assert [word for word in leg.never if word in str(issue["detail"])] == []
+    assert bridge._pending_issues == ()
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_missing_models_folder_is_the_only_problem_until_it_is_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A folder that is gone explains the missing model too, so the model is not named beside it.
+
+    Mutation caught: a second problem for the model; the notice still up when
+    the folder reads again; the default folder offered to someone who is in it.
+    """
+    root, folder = _install(monkeypatch, active=_A), tmp_path / "models-elsewhere"
+    _save_models_dir(folder)
+    bridge = make_bridge(FakeFactory())
+    issue = _issue(bridge)
+    assert (issue["kind"], bridge._pending_issues) == ("models-folder-missing", ())
+    assert _offered(bridge) == [("choose-folder", ""), ("use-default-folder", "")]
+    assert str(folder) in str(issue["detail"])
+
+    folder.mkdir()
+    bridge.refreshModels()
+    assert _issue(bridge) == {}
+
+    def denied(*_args: object, **_kwargs: object) -> NoReturn:
+        raise PermissionError
+
+    bridge.setModelsDir("")
+    assert (bridge.property("modelState"), _issue(bridge)) == ("ready", {})
+    assert root.path == resolve_models_dir(None)
+    monkeypatch.setattr(bridge_mod, "list_models", denied)
+    bridge.checkModel()
+    assert (_kind(bridge), _offered(bridge)) == ("models-folder-missing", [("choose-folder", "")])
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("first", ["default", "chosen"])
+def test_a_folder_without_the_model_offers_the_way_back(
+    first: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The folder just chosen stays until the user takes the offer to return.
+
+    Mutation caught: the change undone by itself; the old folder missing from
+    the action, or offered once it is gone.
+    """
+    root = _install(monkeypatch, active=_A)
+    before = ""
+    if first == "chosen":
+        chosen = tmp_path / "first"
+        _ = root.path.rename(chosen)
+        _save_models_dir(chosen)
+        before = str(chosen)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    bridge = make_bridge(FakeFactory())
+    assert (bridge.property("modelState"), _issue(bridge)) == ("ready", {})
+
+    bridge.setModelsDir(str(empty))
+
+    assert _kind(bridge) == "model-file-missing"
+    assert _offered(bridge) == [("download-model", _A), _CHOOSE, ("use-previous-folder", before)]
+    assert load_settings().models_dir == str(empty)
+
+    bridge.setModelsDir(_offered(bridge)[-1][1])
+
+    assert (bridge.property("modelState"), _issue(bridge)) == ("ready", {})
+    if first == "chosen":
+        _ = (tmp_path / "first").rename(tmp_path / "renamed")
+        bridge.setModelsDir(str(empty))
+        assert _offered(bridge) == [("download-model", _A), _CHOOSE]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_model_file_put_back_ends_its_notice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The banner never says a file is missing that the list beside it shows."""
+    root = _install(monkeypatch, active=_A)
+    path = root.file(_entry(_A))
+    aside = path.rename(path.with_suffix(".aside"))
+    bridge = make_bridge(FakeFactory())
+    assert _kind(bridge) == "model-file-missing"
+    bridge.refreshModels()
+    assert _kind(bridge) == "model-file-missing"
+
+    _ = aside.rename(path)
+    bridge.refreshModels()
+
+    assert _issue(bridge) == {}
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_problem_with_a_models_file_stays_in_its_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With no model saved, an empty folder raises nothing, so the old notice must go by itself."""
+    _ = _install(monkeypatch, active=None)
+    bridge = make_bridge(_failing({_A: ValueError(_QUOTED)}))
+    assert _kind(bridge) == "model-load-failed"
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    bridge.setModelsDir(str(empty))
+
+    assert (bridge.property("modelState"), _issue(bridge)) == ("missing", {})
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [
+        (MemoryError(_QUOTED), "model-out-of-memory"),
+        (RuntimeError(_QUOTED), "model-load-failed"),
+        (IncompatibleModelError("context_too_short"), "model-refused"),
+    ],
+)
+def test_a_rollback_that_fails_too_names_both_models(
+    error: BaseException, kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither model is in place: one problem says so, and offers neither of the two.
+
+    Mutation caught: silence, since the switch's own notice waits for the old
+    model to load; the model that just failed offered as the way out.
+    """
+    _ = _install(monkeypatch, active=_B)
+    factory = GatedFactory()
+    bridge = make_bridge(factory)
+    factory.failing = {_A: RuntimeError(_QUOTED), _B: error}
+
+    bridge.selectModel(_A)
+
+    issue = _issue(bridge)
+    _LOG.info("%s", issue)
+    assert (issue["kind"], bridge._pending_issues) == (kind, ())
+    assert f"Name {_A} did not load either" in str(issue["detail"])
+    assert f"{_B}" in str(issue["detail"])
+    assert ("use-model", _A) not in _offered(bridge)
+    assert bridge.property("modelState") == "failed"
+
+    factory.failing.clear()
+    bridge.selectModel(_B)
+    assert (bridge.property("modelState"), _issue(bridge)) == ("ready", {})
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_failed_choice_with_no_model_to_return_to_is_told(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model chosen while none is loaded fails as loudly as one at start-up."""
+    _ = _install(monkeypatch, active="test-model-small", absent=[_small()])
+    bridge = make_bridge(_failing({_B: ValueError(_QUOTED)}))
+    assert _kind(bridge) == "model-file-missing"
+
+    bridge.selectModel(_B)
+
+    assert _kind(bridge) == "model-load-failed"
+    assert f"Name {_B}" in str(_issue(bridge)["detail"])
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("file", ["verified", "unchecked", "absent"])
+def test_without_an_engine_the_model_is_failed_not_loading(
+    file: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No library loads: nothing is built, nothing reads as loading, and a document waits for it.
+
+    Mutation caught: the state left at "loading" for good; a model load tried
+    later that blames the model; the first-run panel offering a download that
+    cannot help.
+    """
+    root = ModelsRoot(resolve_models_dir(None), monkeypatch)
+    root.use_catalog(_entry(_A))
+    if file != "absent":
+        write = root.write_verified if file == "verified" else root.write_unchecked
+        _ = write(_entry(_A))
+    monkeypatch.setattr(native, "select_native", _no_engine)
+    factory = FakeFactory()
+    bridge = ConsoleBridge(summarizer_factory=factory, synchronous=True, hardware_probe=_REAL_PROBE)
+    bridge.start_up()
+    hold_document(bridge)
+    bridge.summarize()
+
+    _LOG.info("%s: %s %s", file, _state(bridge), _progress(bridge)["reason"])
+    assert _kind(bridge) == "engine-unavailable"
+    assert bridge.property("modelState") == "failed"
+    assert _progress(bridge)["reason"] == "model-failed"
+    assert cast("dict[str, object]", bridge.property("firstRun"))["visible"] is False
+    if file != "absent":
+        assert [row["key"] for row in _rows(bridge)] == [_A]
+        bridge.dismissIssue()
+        bridge.selectModel(_A)
+        assert _kind(bridge) == "engine-unavailable"
+        assert bridge.property("modelState") == "failed"
+    assert factory.builds == []
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_failed_hardware_read_still_checks_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The machine could not be read once: the load reads it again, and is not given up.
+
+    Mutation caught: the state left at "loading" for good.
+    """
+    _ = _install(monkeypatch, active=_A)
+    reads: list[str] = []
+
+    def probe() -> hardware.HardwareReport:
+        reads.append("read")
+        if len(reads) == 1:
+            raise OSError(_QUOTED)
+        return fake_report(16 * 2**30)
+
+    factory = FakeFactory()
+    bridge = ConsoleBridge(summarizer_factory=factory, synchronous=True, hardware_probe=probe)
+    bridge.start_up()
+    assert _kind(bridge) == "uncaught"
+    assert (bridge.property("modelState"), factory.builds) == ("ready", [_A])
+
+
+@pytest.mark.usefixtures("qapp")
+def test_failed_switch_keeps_its_banner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The notice of a failed switch outlives the old model's return and its memory warning.
+
+    Mutation caught: ``model-ready`` ends it, so the rollback wipes it at once;
+    the rollback's memory warning takes its place.
+    """
+    _ = _install(monkeypatch, active=_A, absent=[_small()])
+    _set_memory(monkeypatch, _SHORT)
+    factory = _failing({_B: MemoryError()})
+    bridge = make_bridge(factory)
+    shown = [_kind(bridge)]
+
+    bridge.selectModel(_B)
+    shown.append(_kind(bridge))
+    detail = str(_issue(bridge)["detail"])
+    errors = {row["key"]: row["lastError"] for row in _rows(bridge)}
+    assert bridge.property("modelState") == "ready"
+
+    bridge.setGpuMode("off")  # reloads A
+    shown.append(_kind(bridge))
+    bridge.dismissIssue()
+    shown.append(_kind(bridge))
+    bridge.dismissIssue()
+    shown.append(_kind(bridge))
+
+    bridge.selectModel(_B)
+    shown.append(_kind(bridge))
+    factory.failing.clear()
+    _set_memory(monkeypatch, _PLENTY)
+    bridge.selectModel(_B)
+    shown.append(_kind(bridge))
+
+    _LOG.info("shown after each step: %s", shown)
+    failed = "model-switch-failed"
+    assert shown == ["ram-low", failed, failed, "ram-low", None, failed, None]
+    assert f"Name {_B}" in detail
+    assert errors[_B]
+    assert factory.builds == [_A, _B, _A, _A, _B, _A, _B]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_memory_warning_is_raised_once_per_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One warning per model and session, and a build with room to spare ends it.
+
+    Mutation caught: the warning raised with every reload; one that outlives its cause.
+    """
+    _ = _install(monkeypatch, active=_A, absent=[_small()])
+    _set_memory(monkeypatch, _SHORT)
+    factory = GatedFactory()
+    bridge = make_bridge(factory)
+    first = _issue(bridge)
+    assert first["kind"] == "ram-low"
+    assert [word for word in ("6.0 GB", "4.0 GB", f"Name {_A}") if word not in str(first)] == []
+
+    bridge.dismissIssue()
+    bridge.setGpuMode("off")
+    assert (factory.builds, _issue(bridge)) == ([_A, _A], {})
+
+    bridge.selectModel(_B)
+    assert _kind(bridge) == "ram-low"
+    _set_memory(monkeypatch, _PLENTY)
+    bridge.setGpuMode("auto")
+    assert (factory.builds[-1], _issue(bridge)) == (_B, {})
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_load_that_fails_for_memory_leaves_its_warning_for_the_one_that_works(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The failure says it already; a warning that the model is in use would be false.
+
+    Mutation caught: the warning raised behind the failure, and used up by it.
+    """
+    _ = _install(monkeypatch, active=_A, absent=[_small()])
+    _set_memory(monkeypatch, _SHORT)
+    factory = _failing({_A: MemoryError()})
+    bridge = make_bridge(factory)
+    assert (_kind(bridge), bridge._pending_issues) == ("model-out-of-memory", ())
+
+    factory.failing.clear()
+    bridge.selectModel(_A)
+
+    assert (bridge.property("modelState"), _kind(bridge)) == ("ready", "ram-low")
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize(
+    ("smaller", "warns"),
+    [
+        ([], False),
+        ([_small()], True),
+        ([dataclasses.replace(_small(), retired=True)], False),
+        ([_small(min_ram_gb=8.0)], False),
+        ([dataclasses.replace(_small(), size_bytes=2**40)], False),
+    ],
+    ids=["none", "eligible", "retired", "needs-more", "larger"],
+)
+def test_ram_low_once_and_only_with_a_smaller_model(
+    smaller: list[ModelConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    qapp: QGuiApplication,
+    *,
+    warns: bool,
+) -> None:
+    """A warning needs a smaller model to point to; Config states the shortfall either way.
+
+    The catalog is a fixture, since the app's own holds one model. Mutation
+    caught: a banner whose one action leads to a list with nothing to choose.
+    """
+    root = ModelsRoot(resolve_models_dir(None), monkeypatch)
+    root.use_catalog(_entry(_A), *smaller)
+    _ = root.write_verified(_entry(_A))
+    _set_memory(monkeypatch, _SHORT)
+    factory = FakeFactory()
+    bridge = make_bridge(factory, report=fake_report(int(7.8 * 2**30)))
+    raised = _kind(bridge)
+    bridge.dismissIssue()
+    bridge.setGpuMode("off")
+
+    _LOG.info("builds=%d raised=%s then %s", len(factory.builds), raised, _kind(bridge))
+    assert factory.builds == [_A, _A]
+    assert (raised, _kind(bridge)) == ("ram-low" if warns else None, None)
+    compute = cast("dict[str, object]", bridge.property("compute"))
+    assert compute["ramShortfall"] == {"needGb": 6.0, "availableGb": 4.0}
+
+    engine, _ = create_engine(qapp, bridge=bridge)
+    window = engine.rootObjects()[0]
+    assert isinstance(window, QQuickWindow)
+    _ = window.setProperty("activeScreen", "config")
+    line = window.findChild(QQuickItem, "ramShortfallLine")
+    assert line is not None
+    assert line.isVisible()
+    text = str(cast("object", line.property("text")))
+    assert "6.0 GB" in text
+    assert "4.0 GB" in text
+
+    _set_memory(monkeypatch, _PLENTY)
+    bridge.setGpuMode("auto")
+    assert cast("dict[str, object]", bridge.property("compute"))["ramShortfall"] == {}
+    assert not line.isVisible()
+    shiboken6.delete(engine)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_fallback_build_with_room_takes_the_warning_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One load builds twice when the card fails; the build in use is the one that counts."""
+    _ = _install(monkeypatch, active=_A, absent=[_small()])
+    _set_memory(monkeypatch, _SHORT)
+
+    def build(record: ModelRecord, plan: ComputePlan, n_ctx: int) -> _FakeSummarizer:
+        if plan.device is not None:
+            _set_memory(monkeypatch, _PLENTY)
+            raise RuntimeError(_QUOTED)
+        return FakeFactory()(record, plan, n_ctx)
+
+    bridge = ConsoleBridge(
+        summarizer_factory=build, synchronous=True, hardware_probe=lambda: _GPU_MACHINE
+    )
+    bridge.start_up()
+
+    assert (_kind(bridge), bridge._pending_issues) == ("gpu-fallback", ())
+    assert cast("dict[str, object]", bridge.property("compute"))["ramShortfall"] == {}
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_model_problem_logs_no_message_and_no_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The problem's own log line has its kind and the file's name, nothing the error said."""
+    lines: list[str] = []
+    _ = _install(monkeypatch, active=_B)
+    monkeypatch.setattr(bridge_mod, "log_warning", lines.append)
+    bridge = make_bridge(_failing({_B: ValueError(_QUOTED)}))
+    bridge.setModelsDir(str(tmp_path))
+
+    raised = [line for line in lines if line.startswith("Issue")]
+    _LOG.info("%s", raised)
+    assert raised == [
+        f"Issue model-load-failed: file={_B}-Q4_K_M.gguf status=verified",
+        f"Issue model-file-missing: file={_B}-Q4_K_M.gguf",
+    ]
 
 
 @pytest.mark.usefixtures("qapp")
@@ -1642,7 +2305,7 @@ def test_implicit_stops(
     assert states == ["running", *after]
     assert _asked(factory) == [(_A, "text", "detailed", 0), *runs]
     assert _summary(bridge).get("current") is (True if runs else None)
-    assert _kind(bridge) is None
+    assert _kind(bridge) == ("model-file-missing" if trigger == "folder" else None)
     assert _progress(bridge)["reason"] == ("model-missing" if trigger == "folder" else "")
     assert not factory.models[0].closed_in_call
 

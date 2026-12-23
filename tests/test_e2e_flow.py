@@ -224,7 +224,7 @@ def app(
     window = engine.rootObjects()[0]
     assert isinstance(window, QQuickWindow)
     _wait_for(
-        bridge.loadComplete,
+        bridge.modelReadyChanged,
         lambda: cast("object", bridge.property("modelState")) == "ready",
         bridge.checkModel,
         bridge,

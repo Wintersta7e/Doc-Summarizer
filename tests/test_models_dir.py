@@ -129,7 +129,8 @@ def test_set_models_dir_without_the_model(
     assert bridge.property("modelsDir") == str(new.path)
     saved = load_settings()
     assert (saved.models_dir, saved.active_model) == (str(new.path), _A)
-    assert (bridge._previous_models_dir, flashes.count(), posts) == ("", 1, [])
+    assert (bridge._previous_models_dir, flashes.count()) == ("", 1)
+    assert [kind for kind, _ in posts] == ["model-file-missing"]
 
     bridge.setModelsDir("")
     _settle(bridge)
@@ -198,7 +199,8 @@ def test_set_models_dir_with_the_model(
 
     again = [] if fails else [f"done {_A}"]  # the stopped summary, on the copy that loaded
     assert factory.log == [f"build {_A}", f"stopped {_A}", f"close {_A}", f"build {_A}", *again]
-    assert (posts, factory.peak) == ([], 1)
+    assert [kind for kind, _ in posts] == (["model-load-failed"] if fails else [])
+    assert factory.peak == 1
     if fails:
         assert (bridge.property("modelState"), _loaded_path(bridge)) == ("failed", None)
         return
@@ -612,7 +614,7 @@ def test_a_waiting_removal_stays_behind(
     let_go.set()
     _settle(bridge)
 
-    assert (queued, posts) == (1, [])
+    assert (queued, [kind for kind, _ in posts]) == (1, ["model-file-missing"])
     assert (snapshot(models_root.path), snapshot(new.path)) == before
 
 
@@ -645,7 +647,8 @@ def test_a_pick_in_the_new_folder_never_falls_back_to_the_old(
 
     assert f"stopped {_A}" in factory.log
     assert "missing" not in states
-    assert (factory.builds, posts) == ([_A, _B], [])
+    assert factory.builds == [_A, _B]
+    assert [kind for kind, _ in posts] == (["model-load-failed"] if fails else [])
     assert bridge.property("modelState") == ("failed" if fails else "ready")
     assert load_settings().active_model == (_A if fails else _B)
     assert bridge.property("modelName") == ("" if fails else entries[_B].name)

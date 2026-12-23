@@ -597,6 +597,20 @@ Item {
                         font.pixelSize: 12
                         wrapMode: Text.WordWrap
                     }
+                    Text {
+                        objectName: "ramShortfallLine"
+                        readonly property var low: performance.compute.ramShortfall
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
+                        Layout.fillWidth: true
+                        visible: low.needGb !== undefined
+                        text: visible ? "The model needs about " + low.needGb.toFixed(1) + " GB of memory, and " + low.availableGb.toFixed(1) + " GB was free when it was loaded. Closing other programs helps." : ""
+                        textFormat: Text.PlainText
+                        color: Theme.brass
+                        font.family: Theme.body
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
                     ConsoleButton {
                         id: gpuRearm
                         objectName: "gpuRearm"
