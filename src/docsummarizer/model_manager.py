@@ -5,6 +5,7 @@ import ctypes
 import json
 import re
 import time
+from collections import Counter
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -775,8 +776,8 @@ class _FieldCaps(NamedTuple):
 # documents. A model looping inside one string otherwise writes it until the
 # step's output budget runs out, and the cut answer no longer parses. The caps
 # bound one string each: an answer with every string at its cap can still
-# outgrow that budget. A field ended at its cap stops mid-sentence; a capped
-# quote is a verbatim prefix, which still locates its sentence. Two caps sit
+# outgrow that budget. What a string that ended at its cap is worth is
+# ``_settled``'s to say, and for a quote ``_locate``'s. Two caps sit
 # lower: llama-cpp-python writes
 # maxLength n as n nested optional groups, and llama.cpp's grammar parser takes
 # at most GRAMMAR_MAX_STRING of them. Above it the parser refuses the grammar and
@@ -802,14 +803,24 @@ _FIELD_CAPS = {
 # Han, kana and Hangul (escaped, so Unicode normalization of this file cannot
 # fold a range endpoint).
 _CJK_LETTER = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]")
-# Output languages written in those scripts, casefolded.
-_CJK_LANGUAGES = frozenset({"chinese", "traditional chinese", "japanese", "korean"})
+# Words and codes naming an output language written in those scripts, casefolded:
+# ``-l`` takes any name, so "Simplified Chinese" and "zh-TW" count as Chinese does.
+_CJK_LANGUAGE_WORDS = frozenset(
+    {"chinese", "mandarin", "cantonese", "japanese", "korean"}
+    | {"zh", "zho", "cmn", "yue", "ja", "jpn", "ko", "kor"}
+)
 
 
 def _script(text: str) -> str:
     """``"cjk"`` when half or more of ``text``'s letters match ``_CJK_LETTER``, else ``"other"``."""
     letters = sum(c.isalpha() for c in text)
     return "cjk" if 2 * len(_CJK_LETTER.findall(text)) >= max(letters, 1) else "other"
+
+
+def _named_script(language: str) -> str:
+    """The script the output language ``language`` is written in, by its name."""
+    words = re.split(r"[\W_]+", language.casefold())
+    return "other" if _CJK_LANGUAGE_WORDS.isdisjoint(words) else "cjk"
 
 
 def _field_caps(language: str, text: str) -> _FieldCaps:
@@ -822,8 +833,10 @@ def _field_caps(language: str, text: str) -> _FieldCaps:
     document = _script(text)
     if language == LANGUAGE_AUTO:
         output = document
+    elif _script(language) == "cjk":
+        output = "cjk"
     else:
-        output = "cjk" if language.casefold() in _CJK_LANGUAGES else "other"
+        output = _named_script(language)
     copied = _FIELD_CAPS[document]
     return _FIELD_CAPS[output]._replace(quote=copied.quote, detailed_quote=copied.detailed_quote)
 
@@ -905,6 +918,66 @@ def _consolidation_schema(summary_type: str, points: int, caps: _FieldCaps) -> d
         "conclusions": conclusions,
     }
     return {"type": "object", "properties": properties, "required": ["sections", "conclusions"]}
+
+
+# A string is compared with itself in windows of this many characters. In a loop
+# most windows occur again; of a real model's strings at their caps, the normal
+# ones repeated at most 12% of theirs and the looping ones 52% or more.
+_LOOP_WINDOW = 20
+# A full stop after a digit may be a decimal's point, a list's number or a date.
+_NUMBER_STOP = re.compile(r"\d\.$")
+
+
+class _LoopedError(Exception):
+    """A string ran to its cap repeating itself."""
+
+
+def _loops(text: str) -> bool:
+    """Whether ``text`` mostly repeats itself."""
+    starts = range(len(text) - _LOOP_WINDOW + 1)
+    windows = Counter(text[i : i + _LOOP_WINDOW] for i in starts)
+    return 2 * sum(count for count in windows.values() if count > 1) > len(starts)
+
+
+def _whole_sentences(text: str) -> list[tuple[int, int]]:
+    """The spans of ``text``'s sentences, without one that its end cuts through."""
+    # A word put after the text joins an unended last sentence, and only that one.
+    return split_sentences(f"{text} x")[:-1]
+
+
+def _trimmed(text: str) -> str:
+    """``text`` up to its last whole sentence, or all of it when less than half would stay."""
+    for start, end in reversed(_whole_sentences(text)):
+        if 2 * end < len(text):
+            break
+        if not _NUMBER_STOP.search(text[start:end]):
+            return text[:end]
+    return text
+
+
+def _settled(value: object, schema: Mapping[str, object]) -> object:
+    """``value``, an answer to ``schema``, with no string left broken off at its cap.
+
+    A lead, text or conclusion that ended there loses its unfinished sentence.
+    A quote is copied, not written: ``_locate`` deals with one that was cut.
+
+    Raises:
+        _LoopedError: One of them ended there because it repeats itself.
+    """
+    if isinstance(value, dict):
+        fields = cast("dict[str, dict[str, object]]", schema.get("properties", {}))
+        return {
+            key: item if key == "quote" else _settled(item, fields.get(key, {}))
+            for key, item in cast("dict[str, object]", value).items()
+        }
+    if isinstance(value, list):
+        items = cast("dict[str, object]", schema.get("items", {}))
+        return [_settled(item, items) for item in cast("list[object]", value)]
+    if not isinstance(value, str) or len(value) != schema.get("maxLength"):
+        return value
+    if _loops(value):
+        raise _LoopedError
+    return _trimmed(value)
 
 
 def _json_instruction(summary_type: str) -> str:
@@ -1068,8 +1141,9 @@ class _RunStatsAccumulator:
         return self._final
 
 
-# Why a points summary fell back to prose: its one part's JSON did not parse,
-# parsed to nothing, or raised; or every part of a multi-part document failed.
+# Why a points summary fell back to prose: its one part's JSON did not parse
+# (or held a string that looped until its cap, which used to break it), parsed
+# to nothing, or raised; or every part of a multi-part document failed.
 DegradedReason = Literal["parse", "empty", "error", "all_parts"]
 
 
@@ -1244,11 +1318,53 @@ def read_raw_points(value: object) -> list[tuple[str, str]]:
     return points
 
 
+class _Asked(NamedTuple):
+    """What a step's answer is read against: its bounds, and the request's Stop check."""
+
+    points: int = MAP_POINT_COUNT  # the Detailed points kept
+    quote_cap: int | None = None
+    should_cancel: Callable[[], bool] | None = None
+
+
+# An answer read with no request behind it: no cap known, nobody to stop it.
+_ASKED_ALONE = _Asked()
+
+
+def _asked(req: "_Request", summary_type: str, points: int, caps: _FieldCaps) -> _Asked:
+    quote_cap = caps.detailed_quote if summary_type == SUMMARY_TYPE_DETAILED else caps.quote
+    return _Asked(points, quote_cap, req.should_cancel)
+
+
+def _locate(
+    quote: str, text: str, sentences: list[tuple[int, int]], asked: _Asked
+) -> SourceSpan | None:
+    """The source sentence of ``quote`` in ``text``, if it verifiably has one.
+
+    A quote over several sentences, cut at its cap, can lose the one that held
+    most of it: it is searched again by its longest whole sentence.
+
+    Raises:
+        SummarizationCancelledError: The user stopped the run. Text without
+            sentence ends takes long to search, so every search asks first.
+    """
+    _raise_if_cancelled(asked.should_cancel)
+    found = locate_quote(quote, text, sentences)
+    # One less: an answer's quote is stripped, and its cap may fall after a space.
+    if found is not None or asked.quote_cap is None or len(quote) < asked.quote_cap - 1:
+        return found
+    whole = max(_whole_sentences(quote), key=lambda span: span[1] - span[0], default=None)
+    if whole is None:
+        return None
+    _raise_if_cancelled(asked.should_cancel)
+    return locate_quote(quote[whole[0] : whole[1]], text, sentences)
+
+
 def _ground_points(
     raw_points: list[tuple[str, str]],
     text: str,
     base: int,
     sentences: list[tuple[int, int]],
+    asked: _Asked,
 ) -> list[SummaryPoint]:
     """Attach a source citation to each point by locating its quote in ``text``.
 
@@ -1257,7 +1373,7 @@ def _ground_points(
     """
     points: list[SummaryPoint] = []
     for point_text, quote in raw_points:
-        citation = locate_quote(quote, text, sentences) if quote else None
+        citation = _locate(quote, text, sentences, asked) if quote else None
         if citation is not None and base:
             citation = SourceSpan(
                 citation.start + base, citation.end + base, citation.quote, citation.score
@@ -1271,23 +1387,24 @@ def _build_structured(
     summary_type: str,
     text: str,
     base: int,
-    points: int = MAP_POINT_COUNT,
+    asked: _Asked = _ASKED_ALONE,
 ) -> StructuredSummary:
     """Build a ``StructuredSummary`` from one parsed JSON response over ``text``.
 
-    Whatever the model returned, at most ``points`` Detailed points,
+    Whatever the model returned, at most ``asked.points`` Detailed points,
     ``SECTION_POINT_MAX`` per section and ``CONCLUSIONS_MAX`` conclusions are
     kept, in returned order.
     """
     sentences = split_sentences(text)
     if summary_type == SUMMARY_TYPE_DETAILED:
         lead = str(parsed.get("lead", "")).strip() or None
-        grounded = _ground_points(read_raw_points(parsed.get("points")), text, base, sentences)
-        return _make_structured(SUMMARY_TYPE_DETAILED, lead, grounded[:points], None)
+        raw = read_raw_points(parsed.get("points"))
+        grounded = _ground_points(raw, text, base, sentences, asked)[: asked.points]
+        return _make_structured(SUMMARY_TYPE_DETAILED, lead, grounded, None)
     found = parsed.get("sections")
     raw_sections = cast("dict[str, object]", found) if isinstance(found, dict) else {}
     sections = {
-        name: _ground_points(read_raw_points(raw_sections.get(name)), text, base, sentences)[
+        name: _ground_points(read_raw_points(raw_sections.get(name)), text, base, sentences, asked)[
             : CONCLUSIONS_MAX if name == "CONCLUSIONS" else SECTION_POINT_MAX
         ]
         for name in _STRUCTURED_SECTIONS
@@ -1387,12 +1504,12 @@ class _Unusable(NamedTuple):
 
 
 def _usable(
-    answer: dict[str, object] | _Unusable, summary_type: str, text: str, base: int, points: int
+    answer: dict[str, object] | _Unusable, summary_type: str, text: str, base: int, asked: _Asked
 ) -> StructuredSummary | _Unusable:
     """A single pass's or a map part's answer built over ``text``, or why it is unusable."""
     if isinstance(answer, _Unusable):
         return answer
-    built = _build_structured(answer, summary_type, text, base, points)
+    built = _build_structured(answer, summary_type, text, base, asked)
     return _Unusable("empty", "empty") if _is_empty_structured(built) else built
 
 
@@ -2386,7 +2503,7 @@ class Summarizer:
         caps = _field_caps(req.language, text)
         schema = _json_schema(summary_type, n, CONCLUSIONS_MAX, caps)
         answer = self._chat_json(req, "J1", prompt, summary_type, schema)
-        built = _usable(answer, summary_type, text, req.offset, n)
+        built = _usable(answer, summary_type, text, req.offset, _asked(req, summary_type, n, caps))
         if isinstance(built, _Unusable):
             req.parts_failed = 1
         return built
@@ -2408,7 +2525,8 @@ class Summarizer:
             caps = _field_caps(req.language, text)
             schema = _json_schema(summary_type, MAP_POINT_COUNT, MAP_CONCLUSIONS, caps)
             answer = self._chat_json(req, "JM", prompt, summary_type, schema)
-            built = _usable(answer, summary_type, text, base + req.offset, MAP_POINT_COUNT)
+            asked = _asked(req, summary_type, MAP_POINT_COUNT, caps)
+            built = _usable(answer, summary_type, text, base + req.offset, asked)
             if isinstance(built, _Unusable):
                 log_warning(f"part {i}/{len(parts)}: structured output unusable ({built.cause})")
                 req.parts_failed += 1
@@ -2597,7 +2715,8 @@ class Summarizer:
         Its language directive names the free-text fields the step's answer
         carries, and carries the quote clause in both turns. Its output budget
         is the step's own for ``summary_type``. Any failure of the call except a
-        stop is the ``error`` class, which the step falls back from.
+        stop is the ``error`` class, which the step falls back from. A field that
+        looped until its cap is the ``parse`` class: uncapped it left no JSON.
         """
         directive = _json_language_directive(req.language, _json_fields(step, summary_type))
         try:
@@ -2619,7 +2738,12 @@ class Summarizer:
             # The class only: an exception's message can carry document text.
             return _Unusable("error", f"error: {type(exc).__name__}")
         parsed = parse_structured_json(raw)
-        return _Unusable("parse", "parse") if parsed is None else parsed
+        if parsed is None:
+            return _Unusable("parse", "parse")
+        try:
+            return cast("dict[str, object]", _settled(parsed, schema))
+        except _LoopedError:
+            return _Unusable("parse", "loop")
 
     def _prose_once(self, req: _Request, step: str, text: str, summary_type: str) -> _Completion:
         """Summarize text that fits within the context window in one call."""

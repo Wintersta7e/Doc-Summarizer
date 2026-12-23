@@ -3,13 +3,17 @@
 
 A model looping inside one field otherwise runs it to the step's output budget,
 and the cut answer no longer parses. The grammar ends a field at its
-``maxLength``; the fake model here does the same.
+``maxLength``; the fake model here does the same. A field that ended there is a
+loop, which is as unusable as before, or a text cut in its last sentence.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 from typing import TYPE_CHECKING, cast
+
+import pytest
 
 from docsummarizer import language as language_module
 from docsummarizer.model_manager import (
@@ -24,6 +28,7 @@ from tests.pipeline_fakes import (
     DETAILED_REPLY,
     LEVELS_DOCUMENT_SENTENCES,
     LEVELS_POINT_TOKENS,
+    QUOTE,
     STRUCTURED_CT_REPLY,
     STRUCTURED_REPLY,
     ScriptLLM,
@@ -39,8 +44,7 @@ from tests.pipeline_fakes import (
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    import pytest
-
+    from docsummarizer.model_manager import StructuredSummary
     from tests.pipeline_fakes import Call
 
 # (point text, quote, conclusion text) caps, in characters, by script.
@@ -192,6 +196,26 @@ def test_structured_schema_caps_every_string_by_script() -> None:
     assert _caps(_schema(_summarize(latin, "japanese").calls[0]))[0] == CJK[0]
 
 
+@pytest.mark.parametrize(
+    ("language", "caps"),
+    [
+        *((name, CJK) for name in ("Simplified Chinese", "Mandarin", "Cantonese", "中文")),
+        *((name, CJK) for name in ("日本語", "한국어", "zh", "zh-TW", "ja_JP", "Korean (formal)")),
+        *((name, LATIN) for name in ("English", "Swahili", "Kosovan", "English (英语)")),
+    ],
+)
+def test_a_typed_language_name_gets_its_script_caps(
+    language: str, caps: tuple[int, int, int]
+) -> None:
+    """``-l`` takes any name, so a CJK language typed another way is still one.
+
+    Mutation caught: only the picker's own four names known, or a code found
+    inside a longer word.
+    """
+    text_cap, _, conclusion_cap = _caps(_schema(_summarize(document(6), language).calls[0]))
+    assert (text_cap, conclusion_cap) == (caps[0], caps[2])
+
+
 def test_undetected_language_takes_the_document_script(monkeypatch: pytest.MonkeyPatch) -> None:
     """With no language named, the output follows the document: so do its text caps."""
     monkeypatch.setattr(language_module, "detect_language", _undetected)
@@ -238,25 +262,41 @@ _LONG_SENTENCE = (
 )
 
 
+def _numbered(length: int) -> str:
+    """``length`` characters of sentences that never repeat, cut wherever that falls."""
+    words = (f"sack{i}{' full.' if i % 9 == 8 else ''}" for i in range(length))
+    return " ".join(words)[:length]
+
+
+def _numbered_cjk(length: int) -> str:
+    """``length`` CJK characters that never repeat, in sentences of 20."""
+    return "".join(chr(0x4E00 + i) + ("。" if i % 20 == 19 else "") for i in range(length))[:length]
+
+
+def _whole(text: str, stop: str = ".") -> str:
+    """``text`` up to its last ``stop``."""
+    return text[: text.rindex(stop) + 1]
+
+
 def _honouring(
     index: int, messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]
 ) -> str:
-    """Runaway fields, each ended at its ``maxLength`` the way the grammar ends it."""
+    """Long fields, each ended at its ``maxLength`` the way the grammar ends it."""
     del index, messages
     if "response_format" not in kwargs:
         return "Prose summary."
     text_cap, quote_cap, conclusion_cap = (cast("int", cap) for cap in _caps(_schema_of(kwargs)))
-    point = {"text": ("The mill grinds. " * 100)[:text_cap], "quote": _LONG_SENTENCE[:quote_cap]}
+    point = {"text": _numbered(text_cap), "quote": _LONG_SENTENCE[:quote_cap]}
     sections = {name: [point] for name in ("PURPOSE", "METHOD", "RESULTS")}
-    conclusion = {"text": ("The mill is busy. " * 400)[:conclusion_cap]}
+    conclusion = {"text": _numbered(conclusion_cap)}
     return json.dumps({"sections": {**sections, "CONCLUSIONS": [conclusion]}})
 
 
 def test_a_capped_answer_parses_and_its_quote_prefix_still_links() -> None:
-    """A field ended at its cap mid-sentence still parses, and a capped quote still cites.
+    """A field ended at its cap keeps its whole sentences, and a capped quote still cites.
 
-    Mutation caught: a cap the fake grammar cannot honour, or citation needing
-    the whole sentence.
+    Mutation caught: a cap the fake grammar cannot honour, a text shown broken
+    off, or citation needing the whole sentence.
     """
     assert len(_LONG_SENTENCE) > LATIN[1]
     text = f"{document(4)} {_LONG_SENTENCE} {document(2)}"
@@ -265,10 +305,10 @@ def test_a_capped_answer_parses_and_its_quote_prefix_still_links() -> None:
     assert result.degraded_reason is None
     assert result.sections is not None
     purpose = result.sections["PURPOSE"][0]
-    assert len(purpose.text) <= LATIN[0]
+    assert purpose.text == _whole(_numbered(LATIN[0]))
     assert purpose.citation is not None
     assert purpose.citation.quote == _LONG_SENTENCE
-    assert len(result.sections["CONCLUSIONS"][0].text) <= LATIN[2]
+    assert result.sections["CONCLUSIONS"][0].text == _whole(_numbered(LATIN[2]))
     # The prefix alone, outside the pipeline.
     span = locate_quote(_LONG_SENTENCE[: LATIN[1]], text)
     assert span is not None
@@ -364,18 +404,18 @@ _LONG_CJK_SENTENCE = (
 
 
 def test_a_capped_detailed_answer_shows_its_text_and_its_quote_still_links() -> None:
-    """Detailed strings ended at their caps parse, show as written, and still cite.
+    """Detailed strings ended at their caps parse, show their whole sentences, and still cite.
 
-    Mutation caught: a capped text altered on its way to the result, or a quote
-    cut at its cap that no longer finds its sentence, in either script. A
-    sentence longer than a citation span is cited by the stretch quoted.
+    Mutation caught: a capped text shown broken off, or a quote cut at its cap
+    that no longer finds its sentence, in either script. A sentence longer than
+    a citation span is cited by the stretch quoted.
     """
-    for sentence, around, (lead_cap, text_cap, quote_cap), said in (
-        (_ENDLESS_SENTENCE, document(4), DETAILED_LATIN, "The mill grinds. "),
-        (_LONG_CJK_SENTENCE, _cjk_document(8), DETAILED_CJK, "磨坊磨了大麦。"),
+    for sentence, around, (lead_cap, text_cap, quote_cap), said, stop in (
+        (_ENDLESS_SENTENCE, document(4), DETAILED_LATIN, _numbered, "."),
+        (_LONG_CJK_SENTENCE, _cjk_document(8), DETAILED_CJK, _numbered_cjk, "。"),
     ):
         assert len(sentence) > quote_cap
-        written = {"lead": (said * 100)[:lead_cap].strip(), "text": (said * 100)[:text_cap].strip()}
+        written = {"lead": said(lead_cap), "text": said(text_cap)}
         point = {"text": written["text"], "quote": sentence[:quote_cap]}
         reply = json.dumps({"lead": written["lead"], "points": [point]})
         text = f"{around} {sentence} {around}"
@@ -383,10 +423,186 @@ def test_a_capped_detailed_answer_shows_its_text_and_its_quote_still_links() -> 
             text, SUMMARY_TYPE_DETAILED
         )
         assert result.degraded_reason is None
-        assert result.lead == written["lead"]
-        assert [shown.text for shown in result.points] == [written["text"]]
+        assert result.lead == _whole(written["lead"], stop)
+        assert [shown.text for shown in result.points] == [_whole(written["text"], stop)]
         citation = result.points[0].citation
         assert citation is not None
         assert citation.start == text.index(sentence)
         assert sentence.startswith(citation.quote)
         assert len(citation.quote) >= quote_cap - 1
+
+
+_LOOP = "The mill is the mill of the mill. " * 60
+_LOOP_CJK = "磨坊里的工人把大麦磨成面粉然后装袋。" * 60
+
+
+def _conclusion(text: str, summary_type: str = SUMMARY_TYPE_STRUCTURED) -> str:
+    """The single-pass answer whose conclusion, or Detailed lead, is ``text``."""
+    if summary_type == SUMMARY_TYPE_DETAILED:
+        return json.dumps({**json.loads(DETAILED_REPLY), "lead": text})
+    reply = cast("dict[str, dict[str, object]]", json.loads(STRUCTURED_REPLY))
+    reply["sections"]["CONCLUSIONS"] = [{"text": text}]
+    return json.dumps(reply)
+
+
+def _point_text(text: str, summary_type: str) -> str:
+    """The single-pass answer whose first point says ``text``."""
+    point = {"text": text, "quote": QUOTE}
+    if summary_type == SUMMARY_TYPE_DETAILED:
+        return json.dumps({"lead": "The mill grinds barley.", "points": [point]})
+    reply = cast("dict[str, dict[str, object]]", json.loads(STRUCTURED_REPLY))
+    reply["sections"]["PURPOSE"] = [point]
+    return json.dumps(reply)
+
+
+def _run(text: str, reply: str, summary_type: str) -> StructuredSummary:
+    return make_summarizer(ScriptLLM(answer(reply)), 16384).summarize_structured(text, summary_type)
+
+
+def test_a_field_looping_until_its_cap_falls_back_as_an_unparsed_answer_does(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The user gets the prose fallback and its note, never a sentence said thirty times.
+
+    Mutation caught: a loop accepted because the grammar closed its string, one
+    field or type left unchecked, or the looping text written to the log.
+    """
+    caplog.set_level(logging.DEBUG, logger="DocSummarizer")
+    detailed, structured = SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED
+    latin, cjk = document(6), _cjk_document(8)
+    for text, reply, summary_type in (
+        (latin, _conclusion(_LOOP[: LATIN[2]]), structured),
+        (latin, _point_text(_LOOP[: LATIN[0]], structured), structured),
+        (latin, _conclusion(_LOOP[: DETAILED_LATIN[0]], detailed), detailed),
+        (latin, _point_text(_LOOP[: DETAILED_LATIN[1]], detailed), detailed),
+        (cjk, _conclusion(_LOOP_CJK[: CJK[2]]), structured),
+        (cjk, _point_text(_LOOP_CJK[: CJK[0]], structured), structured),
+    ):
+        caplog.clear()
+        result = _run(text, reply, summary_type)
+        assert (result.degraded_reason, result.text) == ("parse", "Prose summary 1.")
+        said = "part 1/1: structured output unusable (loop); falling back to prose"
+        assert said in caplog.messages
+        assert _LOOP[:40] not in caplog.text
+        assert _LOOP_CJK[:18] not in caplog.text
+
+
+def test_a_loop_in_one_part_or_in_the_consolidation_costs_only_that_answer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A looping map part is one failed part; a looping consolidation is the plain pick.
+
+    Mutation caught: the check on the single pass alone.
+    """
+    caplog.set_level(logging.INFO, logger="DocSummarizer")
+    looping_map = _conclusion(_LOOP[: LATIN[2]])
+
+    def one_part(
+        index: int, messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]
+    ) -> str:
+        reply = looping_map if index == 0 else STRUCTURED_REPLY
+        return consolidate(reply, STRUCTURED_CT_REPLY)(index, messages, kwargs)
+
+    result = make_summarizer(ScriptLLM(one_part), 4096).summarize_structured(
+        long_document(), SUMMARY_TYPE_STRUCTURED
+    )
+    assert (result.parts_failed, result.degraded) == (1, False)
+
+    for summary_type, map_reply, ct_reply, shown in (
+        (
+            SUMMARY_TYPE_STRUCTURED,
+            STRUCTURED_REPLY,
+            {**json.loads(STRUCTURED_CT_REPLY), "conclusions": [_LOOP[: LATIN[2]]]},
+            "The mill is busy.",
+        ),
+        (
+            SUMMARY_TYPE_DETAILED,
+            DETAILED_REPLY,
+            {**json.loads(DETAILED_CT_REPLY), "lead": _LOOP[: DETAILED_LATIN[0]]},
+            "The mill grinds barley.",
+        ),
+    ):
+        caplog.clear()
+        llm = ScriptLLM(consolidate(map_reply, json.dumps(ct_reply)))
+        result = make_summarizer(llm, 4096).summarize_structured(long_document(), summary_type)
+        assert "consolidation unusable (loop); consolidation=deterministic" in caplog.messages
+        assert result.parts_failed == 0
+        assert shown in result.text
+        assert _LOOP[:40] not in result.text
+
+
+def _ending(tail: str, length: int) -> str:
+    """``length`` characters of distinct prose that end in a word and ``tail``."""
+    tail = f" sold{tail}"
+    return _numbered(length)[: length - len(tail)] + tail
+
+
+def _shown_conclusion(text: str, document_text: str) -> str:
+    result = _run(document_text, _conclusion(text), SUMMARY_TYPE_STRUCTURED)
+    assert result.sections is not None, result.degraded_reason
+    return result.sections["CONCLUSIONS"][0].text
+
+
+@pytest.mark.parametrize(
+    ("tail", "dropped"),
+    [
+        (". It then went on to say th", " It then went on to say th"),
+        (". The mill of Dr. No", " The mill of Dr. No"),
+        (". It was run by J. R. Mil", " It was run by J. R. Mil"),
+        (". The yield rose to 3.", " The yield rose to 3."),
+        (". The yield rose to 3.5 per ce", " The yield rose to 3.5 per ce"),
+        (". 2. The mill was", " 2. The mill was"),
+        (". The mill closed.", ""),
+        ('." The mill cl', " The mill cl"),
+    ],
+)
+def test_a_conclusion_cut_at_its_cap_ends_at_its_last_whole_sentence(
+    tail: str, dropped: str
+) -> None:
+    """Mutation caught: an abbreviation, a decimal or a list's number taken for a sentence end."""
+    text = _ending(tail, LATIN[2])
+    assert _shown_conclusion(text, document(6)) == text.removesuffix(dropped)
+
+
+@pytest.mark.parametrize("stop", ["。", "\uff01", "\uff1f", "。」", ". "])
+def test_cjk_sentence_ends_count(stop: str) -> None:
+    """Chinese and Japanese stops need no space after them; Korean uses a Latin one with a space.
+
+    Mutation caught: only Latin sentence ends known.
+    """
+    head = _numbered_cjk(420).replace("。", "、") + stop
+    text = (head + "".join(chr(0x6000 + i) for i in range(CJK[2])))[: CJK[2]]
+    assert _shown_conclusion(text, _cjk_document(8)) == head.strip()
+
+
+def test_a_cut_conclusion_keeps_more_than_half_or_stays_as_it_is() -> None:
+    """Mutation caught: a long last sentence costing most of a text, or an uncapped one trimmed."""
+    early = f"The mill closed. {_numbered(LATIN[2]).replace('.', ',')}"[: LATIN[2]]
+    assert _shown_conclusion(early, document(6)) == early
+    unended = _numbered(LATIN[2] - 1)
+    assert _shown_conclusion(unended, document(6)) == unended
+
+
+def test_a_quote_cut_at_its_cap_is_found_by_its_longest_whole_sentence() -> None:
+    """A cut over several sentences can take away the one that held most of the quote.
+
+    Mutation caught: the point losing its source, the cut last sentence
+    searched instead, or a quote that names no sentence of the text cited.
+    """
+    counts = (("barley", 22), ("river", 26), ("window", 72))
+    said = [" ".join(f"{word}{i}" for i in range(n)) + "." for word, n in counts]
+    text = " ".join(said)
+    quote = text[: LATIN[1]]
+    assert locate_quote(text, text) is not None
+    assert locate_quote(quote, text) is None
+
+    def cited(quoted: str) -> str | None:
+        reply = cast("dict[str, dict[str, object]]", json.loads(STRUCTURED_REPLY))
+        reply["sections"]["PURPOSE"] = [{"text": "It lists words.", "quote": quoted}]
+        result = _run(text, json.dumps(reply), SUMMARY_TYPE_STRUCTURED)
+        assert result.sections is not None
+        citation = result.sections["PURPOSE"][0].citation
+        return None if citation is None else citation.quote
+
+    assert cited(quote) == said[1]
+    assert cited(_numbered(LATIN[1])) is None

@@ -2072,3 +2072,24 @@ def test_one_matcher() -> None:
     _LOG.info("files scanned: %s; hits: %s", len(files), hits)
     assert files
     assert set(hits) == {"docsummarizer/provenance.py"}
+
+
+def test_stop_is_seen_between_the_quotes_of_an_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Stop during a slow search ends the run before the next quote, not after the last.
+
+    Mutation caught: Stop looked at only before a model call.
+    """
+    searched: list[str] = []
+
+    def search(quote: str, _text: str, _sentences: object) -> None:
+        searched.append(quote)
+
+    monkeypatch.setattr(model_manager, "locate_quote", search)
+    llm = ScriptLLM(answer(DETAILED_REPLY))
+    with pytest.raises(SummarizationCancelledError) as caught:
+        _ = make_summarizer(llm, 4096).summarize_structured(
+            long_document(), SUMMARY_TYPE_DETAILED, should_cancel=lambda: bool(searched)
+        )
+    assert len(searched) == 1
+    assert len(llm.calls) == 1
+    assert caught.value.result is not None
