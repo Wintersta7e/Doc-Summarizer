@@ -205,13 +205,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 499 hits: a test's name states the behaviour it checks; a docstring that
+    # 508 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 314 hits: an assert compares against the literal the behaviour must
+    # 326 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 699 hits: white-box tests of module-private helpers and bridge state;
+    # 735 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -226,7 +226,7 @@ extend-ignore-names = [
 "scripts/check_commits.py" = ["S603"]  # 1 hit: git log
 "scripts/mutation.py" = ["S603"]  # 2 hits: git and mutmut
 # S310: 1 hit, urlopen on the manifest's fixed release URLs (file: URLs in tests).
-# S603: 1 hit, pip wheel on the verified sdist.
+# S603: 2 hits, pip wheel on the verified sdist, dpkg-query for the notices.
 "scripts/stage_native.py" = ["S310", "S603"]
 "scripts/release_gate.py" = ["S603"]  # 5 hits: objdump, pip freeze, the built binary, taskkill, gh
 "tests/test_eval_runner.py" = ["S603"]  # 1 hit
@@ -244,7 +244,7 @@ extend-ignore-names = [
 "tests/cli_support.py" = ["S603"]  # 1 hit: start_driver starts this file's child modes with sys.executable
 "scripts/eval/run.py" = [
     "S603",  # 3 hits: fixed tool argv lists, never a shell
-    # 95 hits: bootstrap() must pin sys.path and app data before any first-party
+    # 97 hits: bootstrap() must pin sys.path and app data before any first-party
     # import (test_bootstrap_points_app_data_at_the_eval_dir).
     "PLC0415",
     # 17 hits: the budget check drives the Summarizer's private step builders
@@ -310,7 +310,7 @@ extend-ignore-names = [
     # it by keyword.
     "PLR0913",
 ]
-# 10 hits: sys.path must point at this checkout's src before the PySide6 and
+# 11 hits: sys.path must point at this checkout's src before the PySide6 and
 # first-party imports.
 "scripts/render_qml.py" = ["E402"]
 "tests/test_eval_metrics.py" = [
@@ -350,7 +350,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 946 hits: white-box tests of module-private helpers and bridge state; making
+# 983 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
