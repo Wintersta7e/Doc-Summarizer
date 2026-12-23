@@ -738,7 +738,7 @@ def test_set_models_dir_forgets_the_old_folders_failures(
     bridge.beginDownload(_A)
     bridge.selectModel(_C)
     assert bridge.load_error is not None
-    assert (bridge._job_failure is not None, bridge.fallback_candidate()) == (True, _A)
+    assert (bridge._job_failure is not None, bridge.fallback_candidate()) == (True, _B)
     assert _column(bridge, "lastError")[_C]
 
     bridge.setModelsDir(str(new.path))

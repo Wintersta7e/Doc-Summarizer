@@ -30,8 +30,10 @@ GridLayout {
     // The wait before attempt 2 may be an unreachable host's only retry, so
     // the total is named only from attempt 3, which only a dropped transfer reaches.
     readonly property string attemptTotal: root.info.attempt > 2 ? " of " + root.bridge.downloadAttempts : ""
-    // The items shown in this state, top to bottom.
-    readonly property var order: {
+    // The items shown in this state, top to bottom; none that fetches a model
+    // which nothing here could run.
+    readonly property var order: root.bridge.engineMissing ? root.stateOrder.filter(name => !["acqDownload", "acqResume", "acqRetry", "manualRoute"].includes(name)) : root.stateOrder
+    readonly property var stateOrder: {
         const dismiss = root.inPanel ? ["acqNotNow"] : [];
         const manual = root.info.url !== "" ? ["manualRoute"] : [];
         switch (root.phase) {

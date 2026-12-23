@@ -52,7 +52,7 @@ ApplicationWindow {
             win.bridge.selectModel(arg);
             return true;
         case "summarize-again":
-            win.bridge.summarize();
+            summaryScreen.summarizeAgain();
             return true;
         case "open-log-folder":
             win.bridge.openLogFolder();
@@ -200,6 +200,7 @@ ApplicationWindow {
                 SummaryScreen {
                     id: summaryScreen
                     bridge: win.bridge
+                    onIssueAction: (id, arg) => win.runIssueAction(id, arg)
                 }
                 ExtractScreen {
                     bridge: win.bridge

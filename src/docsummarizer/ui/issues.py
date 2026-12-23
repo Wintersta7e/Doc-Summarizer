@@ -87,6 +87,7 @@ ISSUE_ACTIONS: dict[str, tuple[str, ...]] = {
 # model's key, the folders what ``setModelsDir`` takes.
 _ACTION_FACTS: dict[str, str] = {
     "download-model": "download",
+    "retry-download": "download",
     "repair-model": "repair",
     "use-model": "use_instead",
     "use-previous-folder": "previous_folder",
@@ -108,10 +109,10 @@ ISSUE_CLEARED_BY: dict[str, tuple[str, ...]] = {
     "model-remove-failed": ("dismissed",),
     "gpu-fallback": ("dismissed",),
     "ram-low": ("dismissed", "unwarned-build"),
-    "download-failed": ("dismissed", "transfer-started", "transfer-succeeded"),
+    "download-failed": ("dismissed", "transfer-started"),
     "summary-failed": ("dismissed", "summary-done", "document-changed"),
     "parts-failed": ("dismissed", "summary-done", "document-changed"),
-    "save-failed": ("dismissed", "save-succeeded"),
+    "save-failed": ("dismissed", "save-succeeded", "document-changed"),
     "settings-save-failed": ("dismissed", "settings-saved"),
     "uncaught": ("dismissed",),
     "engine-unavailable": ("dismissed",),
@@ -136,11 +137,17 @@ _FAILURE_TEXT: dict[str, str] = {
     "UnicodeDecodeError": "The text uses an encoding that could not be read",
     "BadZipFile": "The document file is damaged",
     "TimeoutError": "Something took too long to answer",
+    "ThinkingOutputError": "This model wrote its reasoning instead of a summary",
+}
+# What to do about an error, for a class whose own message helps nobody.
+_FAILURE_ADVICE: dict[str, str] = {
+    "ThinkingOutputError": "Try again, or choose another model in Config.",
 }
 _UNKNOWN_FAILURE = "Something went wrong"
 
 # Each kind's title and detail; the facts a detail names are filled in.
 _ISSUE_COPY: dict[str, tuple[str, str]] = {
+    "download-failed": ("The model could not be downloaded", "{name}: {message}"),
     "engine-unavailable": (
         "The summary engine could not start",
         "This copy of the app cannot summarize. Installing it again usually helps.",
@@ -190,6 +197,13 @@ _ISSUE_COPY: dict[str, tuple[str, str]] = {
         "The models folder could not be used",
         "{folder} is missing or cannot be read.",
     ),
+    "parts-failed": (
+        "Part of the document could not be summarized",
+        (
+            "{parts_failed} of {parts_total} parts could not be summarized, so the summary may "
+            "miss what they say. The log file has the details."
+        ),
+    ),
     "ram-low": (
         "Memory is short for this model",
         (
@@ -197,6 +211,7 @@ _ISSUE_COPY: dict[str, tuple[str, str]] = {
             "slow; closing other programs or choosing a smaller model helps."
         ),
     ),
+    "save-failed": ("The summary could not be saved", "{file}: {cause}. {message}"),
     "settings-save-failed": (
         "Your settings could not be saved",
         "The change applies until you close the app.",
@@ -211,6 +226,20 @@ _LOAD_FAILED_BY_STATUS: dict[str, str] = {
     ),
     "verified": "{name} did not start, though its file is complete. The log file has the details.",
 }
+# The other jobs that end in ``download-failed``.
+_JOB_COPY: dict[str, tuple[str, str]] = {
+    "repair": ("The model file could not be repaired", "{name}: {message}"),
+    "import": ("The model file could not be added", "{message}"),
+}
+_REMOVE_IN_USE = (
+    "The app is using {file}, or the file it links to. It can be deleted once nothing uses it."
+)
+# A summary with no points: every part failed, so it is plain text.
+_PLAIN_SUMMARY_TITLE = "The summary has no separate points"
+_PLAIN_SUMMARY = (
+    "{what} be summarized into points, so this is a plain summary with no links to the text. "
+    "The log file has the details."
+)
 _ENGINE_TOO_OLD = "This computer's processor is too old for it."
 
 
@@ -262,6 +291,69 @@ def issue_actions(kind: str, facts: Mapping[str, object]) -> list[tuple[str, str
     return offered
 
 
+def model_facts(
+    file_state: str, *, catalog_id: str | None, fallback_key: str | None
+) -> dict[str, object]:
+    """What the actions of a model's problem work on.
+
+    ``file_state`` is its file's status or its download's state; ``catalog_id``
+    is ``None`` for a model that no download can fetch.
+    """
+    facts: dict[str, object] = {}
+    if catalog_id is not None and file_state == "damaged":
+        facts["repair"] = catalog_id
+    if catalog_id is not None and file_state in {"missing", "partial", "failed"}:
+        facts["download"] = catalog_id
+    if fallback_key is not None:
+        facts["use_instead"] = fallback_key
+    return facts
+
+
+def model_actions(
+    model_state: str,
+    load_error_kind: str | None,
+    download_state: str,
+    *,
+    catalog_id: str | None,
+    fallback_key: str | None,
+) -> list[tuple[str, str]]:
+    """What can be done about a model that is not ready; empty while it is on its way."""
+    if model_state not in {"missing", "failed"}:
+        return []
+    kind = load_error_kind or "load-failed"
+    no_file = kind == "load-failed" and download_state in {"missing", "partial"}
+    problem = "model-file-missing" if model_state == "missing" or no_file else f"model-{kind}"
+    facts = model_facts(download_state, catalog_id=catalog_id, fallback_key=fallback_key)
+    return issue_actions(problem, facts)
+
+
+def _parts_words(facts: Mapping[str, object]) -> tuple[str, str]:
+    """What a summary with failed parts lacks: what those parts say, or all its points."""
+    if not facts["degraded"]:
+        title, detail = _ISSUE_COPY["parts-failed"]
+        return title, detail.format(**facts)
+    total = facts["parts_total"]
+    what = "The document could not" if total == 1 else f"None of the {total} parts could"
+    return _PLAIN_SUMMARY_TITLE, _PLAIN_SUMMARY.format(what=what)
+
+
+def _copy(kind: str, facts: Mapping[str, object]) -> tuple[str, str]:
+    """The title and detail template of ``kind``, in the variant ``facts`` ask for."""
+    title, detail = _ISSUE_COPY[kind]
+    match kind:
+        case "download-failed":
+            return _JOB_COPY.get(str(facts["op"]), (title, detail))
+        case "engine-unavailable" if facts["reason"] == "cpu-lacks-sse42":
+            detail = _ENGINE_TOO_OLD
+        case "model-load-failed":
+            detail = _LOAD_FAILED_BY_STATUS.get(str(facts["status"]), detail)
+        case "model-remove-failed" if facts.get("reason") == "in-use":
+            detail = _REMOVE_IN_USE
+        case _:
+            pass
+    return title, detail
+
+
 def issue_words(kind: str, facts: Mapping[str, object]) -> tuple[str, str]:
     """The title and detail a problem of ``kind`` shows, with ``facts`` filled in.
 
@@ -271,22 +363,21 @@ def issue_words(kind: str, facts: Mapping[str, object]) -> tuple[str, str]:
         KeyError: ``kind`` has no words here, or a fact they name is absent.
     """
     if kind in {"uncaught", "summary-failed"}:
-        message = str(facts.get("message", ""))
-        return failure_text(str(facts["error"])), message or "The log file has the details."
-    title, detail = _ISSUE_COPY[kind]
+        error = str(facts["error"])
+        message = _FAILURE_ADVICE.get(error) or str(facts.get("message", ""))
+        return failure_text(error), message or "The log file has the details."
+    if kind == "parts-failed":
+        return _parts_words(facts)
+    title, detail = _copy(kind, facts)
     match kind:
-        case "engine-unavailable" if facts["reason"] == "cpu-lacks-sse42":
-            detail = _ENGINE_TOO_OLD
-        case "model-load-failed":
-            detail = _LOAD_FAILED_BY_STATUS.get(str(facts["status"]), detail).format(**facts)
-        case "file-unreadable":
+        case "file-unreadable" | "save-failed":
             cause = failure_text(str(facts["error"]))
             message = facts["message"]
             detail = detail.format(file=facts["file"], cause=cause, message=message).rstrip()
         case "file-unsupported":
             supported = ", ".join(sorted(SUPPORTED_EXTENSION_SET))
             detail = detail.format(refused=_refused(str(facts["file"])), supported=supported)
-        case "model-remove-failed":
+        case "model-remove-failed" if "error" in facts:
             cause = failure_text(str(facts["error"]))
             detail = detail.format(file=facts["file"], cause=cause)
         case "ram-low":

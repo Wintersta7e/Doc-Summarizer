@@ -7,6 +7,7 @@ back from the ``issue`` property the banner shows.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import json
@@ -23,7 +24,7 @@ from PySide6.QtTest import QSignalSpy
 from typing_extensions import override
 
 from docsummarizer import document_parser, hardware, model_manager, native
-from docsummarizer.acquisition import load_gate, sidecar_path
+from docsummarizer.acquisition import AcquisitionError, load_gate, sidecar_path
 from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.model_files import resolve_models_dir
 from docsummarizer.model_manager import (
@@ -33,13 +34,19 @@ from docsummarizer.model_manager import (
     SummaryPoint,
     SummaryProgress,
 )
+from docsummarizer.non_thinking import ThinkingOutputError
 from docsummarizer.paths import app_data_dir
 from docsummarizer.settings import load_settings, save_settings, settings_path
 from docsummarizer.ui import app as app_mod
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.app import create_engine
 from docsummarizer.ui.bridge import ConsoleBridge
-from docsummarizer.ui.issues import ISSUE_ACTION_LABELS, ISSUE_ACTIONS, failure_text
+from docsummarizer.ui.issues import (
+    ISSUE_ACTION_LABELS,
+    ISSUE_ACTIONS,
+    ISSUE_KINDS,
+    failure_text,
+)
 from tests.acquisition_support import ModelsRoot, fake_report, make_bridge
 from tests.models_support import (
     WAIT_S,
@@ -53,6 +60,7 @@ from tests.models_support import (
     wait_until,
 )
 from tests.pipeline_fakes import PATHS, PipelinePath, ScriptLLM, make_summarizer
+from tests.test_bridge_acquisition import _fail, _file_url, _source, _stub_download
 from tests.test_document_parser import _write_pdf
 from tests.test_models_bridge import (
     _A,
@@ -70,6 +78,7 @@ from tests.test_models_bridge import (
 from tests.test_pipeline import _failures_before, _path_steps
 from tests.test_ui_bridge import _FakeSummarizer
 from tests.test_ui_qml_flow import (
+    _banner,
     _button,
     _evaluate,
     _items_under,
@@ -80,12 +89,12 @@ from tests.test_ui_startup import _REAL_PROBE
 from tests.test_ui_startup import _REPORT as _GPU_MACHINE
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from PySide6.QtCore import QUrl
 
-    from docsummarizer.acquisition import DownloadState
+    from docsummarizer.acquisition import DownloadState, ErrorKind, TransferProgress
     from docsummarizer.hardware import ComputePlan
     from docsummarizer.model_manager import ModelConfig, ModelRecord
     from docsummarizer.ui.bridge import SlotHolder
@@ -294,6 +303,39 @@ def _drive_engine_unavailable(
     bridge.start_up()
 
 
+def _drive_download_failed(
+    monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge, _tmp_path: Path
+) -> None:
+    _start(bridge, FakeFactory())
+    _ = _stub_download(monkeypatch, _fail(AcquisitionError("network")))
+    bridge.beginDownload("test-model-small")
+
+
+def _drive_model_remove_failed(
+    monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge, _: Path
+) -> None:
+    _start(bridge, FakeFactory())
+    monkeypatch.setattr(bridge_mod, "remove_model", _unreadable)
+    bridge.removeModel(_A)
+
+
+def _drive_parts_failed(_monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge, _: Path) -> None:
+    bridge._summarizer = model = _Scripted()
+    model.parts = (1, 3)
+    hold_document(bridge)
+    bridge.summarize()
+
+
+def _drive_save_failed(
+    _monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge, tmp_path: Path
+) -> None:
+    """The folder chosen for the summary is gone when it is written."""
+    bridge._summarizer = _Scripted()
+    hold_document(bridge)
+    bridge.summarize()
+    bridge.saveSummary(str(tmp_path / "gone" / "summary.txt"))
+
+
 _DRIVERS: dict[str, Callable[[pytest.MonkeyPatch, ConsoleBridge, Path], None]] = {
     "file-no-text": _drive_file_no_text,
     "file-not-found": _drive_file_not_found,
@@ -313,12 +355,17 @@ _DRIVERS: dict[str, Callable[[pytest.MonkeyPatch, ConsoleBridge, Path], None]] =
     "gpu-fallback": _drive_gpu_fallback,
     "ram-low": _drive_ram_low,
     "engine-unavailable": _drive_engine_unavailable,
+    "download-failed": _drive_download_failed,
+    "model-remove-failed": _drive_model_remove_failed,
+    "parts-failed": _drive_parts_failed,
+    "save-failed": _drive_save_failed,
 }
 
 # The actions of a model's problem, where they are not all its kind's, each with no argument.
 _OFFERED: dict[str, list[tuple[str, str]]] = {
     "model-load-failed": [("use-model", _A), ("choose-model", "")],
     "model-file-missing": [("download-model", "test-model-small"), ("choose-model", "")],
+    "download-failed": [("retry-download", "test-model-small"), ("open-config", "")],
 }
 
 
@@ -340,7 +387,8 @@ def test_every_failure_raises_an_issue(
     it is read; an error's class or message in the title; a load failure told
     apart by its message instead of its kind.
     """
-    if kind.startswith(("model", "gpu", "ram", "engine")):
+    assert set(_DRIVERS) == set(ISSUE_KINDS)
+    if kind.startswith(("model", "gpu", "ram", "engine", "download")):
         saved = "test-model-small" if kind == "model-file-missing" else _B
         _ = _install(monkeypatch, active=saved, absent=[_small()])
     if kind == "models-folder-missing":
@@ -362,7 +410,7 @@ def test_every_failure_raises_an_issue(
         for action, arg in _OFFERED.get(kind, [(action, "") for action in ISSUE_ACTIONS[kind]])
     ]
     assert (toasts.count(), changes.count()) == (0, 1)
-    doc_state = "ready" if kind == "summary-failed" else "none"
+    doc_state = "ready" if kind in {"summary-failed", "parts-failed", "save-failed"} else "none"
     assert bridge.property("docState") == ("failed" if kind.startswith("file-") else doc_state)
 
 
@@ -1074,7 +1122,7 @@ def test_a_failed_save_never_frees_the_slot(
     let_go.set()
     _settle(bridge)
 
-    assert during == (True, [_A], "uncaught")
+    assert during == (True, [_A], "save-failed")
     assert not factory.models[0].closed_in_call
     assert factory.builds == [_A, _B]
 
@@ -1399,6 +1447,8 @@ class _Scripted(_FakeSummarizer):
         self.during: Callable[[], None] = lambda: None
         # Makes a progress report from inside the call.
         self.tell: Callable[[SummaryProgress], None] = lambda _progress: None
+        # The parts that gave no points, and all of them.
+        self.parts: tuple[int, int] = (0, 1)
         # Whether a stopped call ends there; unset, it finishes in spite of the Stop.
         self.stops: bool = True
 
@@ -1420,16 +1470,17 @@ class _Scripted(_FakeSummarizer):
         self.during()
         if self.stops and should_cancel is not None and should_cancel():
             raise SummarizationCancelledError
+        failed, total = self.parts
         return StructuredSummary(
             summary_type,
             f"LEAD of {text}",
-            [SummaryPoint("a point")],
+            [] if failed == total else [SummaryPoint("a point")],
             None,
             f"TEXT of {text}",
-            parts_total=1,
-            parts_failed=0,
+            parts_total=total,
+            parts_failed=failed,
             cut_short=False,
-            degraded_reason=None,
+            degraded_reason="all_parts" if failed == total else None,
             run_stats=_stats(12.5),
         )
 
@@ -1471,7 +1522,7 @@ def _buttons(root: QQuickItem) -> dict[object, tuple[bool, bool]]:
     return {
         cast("object", item.property("text")): (item.isVisible(), item.isEnabled())
         for item in _items_under(root)
-        if item.metaObject().className().startswith("ConsoleButton")
+        if item.inherits("QQuickButton")
     }
 
 
@@ -1558,6 +1609,7 @@ def test_stop_matrix_no_call_after_cancel(caplog: pytest.LogCaptureFixture) -> N
     for path in PATHS:
         bridge, llm, stops = _piped(path)
         bridge.summarize()
+        bridge.dismissIssue()  # the parts this one lacks
         kept, calls = _summary(bridge), list(llm.calls)
         parts = bridge._retained[path.summary_type].result.parts_total
         covered |= set(_path_steps(path, llm, parts))
@@ -2878,6 +2930,7 @@ def test_progress_eta_needs_a_finished_step() -> None:
         "startedAtMs": 0.0,
         "etaSec": -1.0,
         "reason": "",
+        "actions": [],
     }
 
 
@@ -2984,3 +3037,548 @@ def test_a_new_reason_is_told_while_the_summary_still_waits(
     _settle(bridge)
     assert reasons == ["model-loading", "model-failed"]
     assert set(states) <= {"queued"}
+
+
+@contextlib.contextmanager
+def _window(app: QGuiApplication, bridge: ConsoleBridge) -> Generator[QQuickWindow, None, None]:
+    """The production window on ``bridge``."""
+    engine, _ = create_engine(app, bridge=bridge)
+    window = engine.rootObjects()[0]
+    assert isinstance(window, QQuickWindow)
+    try:
+        yield window
+    finally:
+        # The engine and its window go while the bridge their bindings read is alive.
+        shiboken6.delete(engine)
+
+
+def _pane_buttons(window: QQuickWindow) -> dict[str, QQuickItem]:
+    """The waiting pane's own buttons that take a click, by their action."""
+    return {
+        item.objectName().removeprefix("queuedAction_"): item
+        for item in _items_under(_summary_screen(window))
+        if item.objectName().startswith("queuedAction_") and item.isVisible() and item.isEnabled()
+    }
+
+
+def _pane_offers(bridge: ConsoleBridge) -> list[tuple[str, str]]:
+    """The ids and arguments of the waiting pane's actions."""
+    actions = cast("list[dict[str, str]]", _progress(bridge)["actions"])
+    return [(action["id"], action["arg"]) for action in actions]
+
+
+def _strip_buttons(window: QQuickWindow) -> set[str]:
+    """The model strip's buttons on show, by object name."""
+    return {
+        item.objectName()
+        for item in _items_under(_summary_screen(window))
+        if item.objectName().startswith(("acq", "manualRoute")) and item.isVisible()
+    }
+
+
+@pytest.mark.parametrize(
+    ("case", "offers", "strip"),
+    [
+        ("raises", [("use-model", _A), _CHOOSE], set[str]()),
+        ("damaged", [("repair-model", _B), ("use-model", _A), _CHOOSE], set[str]()),
+        ("memory", [("open-config", "")], set[str]()),
+        ("refused", [_CHOOSE], set[str]()),
+        ("absent", [_CHOOSE], {"acqDownload", "acqUseFile"}),
+    ],
+)
+def test_failed_load_pane_offers_actions(
+    case: str,
+    offers: list[tuple[str, str]],
+    strip: set[str],
+    qapp: QGuiApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pane of a waiting summary leads on by itself, and repeats nothing of the strip above it.
+
+    Mutation caught: the actions read from the problem on show, which a dismiss
+    empties; a second Download beside the strip's; a button that reaches no slot.
+    """
+    root = _install(monkeypatch, active=_B, absent=[_small()])
+    errors: dict[str, BaseException] = {
+        "memory": MemoryError(),
+        "refused": IncompatibleModelError("context_too_short"),
+    }
+    if case == "damaged":
+        _damage(root)
+    if case == "absent":
+        _save_active("test-model-small")
+    bridge = make_bridge(_failing({_B: errors.get(case, ValueError(_QUOTED))}))
+    hold_document(bridge)
+    bridge.summarize()
+    bridge.dismissIssue()
+    assert _issue(bridge) == {}
+    calls = _stub_download(monkeypatch, _fail(AcquisitionError("network")))
+
+    assert _pane_offers(bridge) == offers
+    with _window(qapp, bridge) as window:
+        _ = window.grabWindow()
+        buttons = _pane_buttons(window)
+        texts = _shown_texts(_summary_screen(window))
+        _LOG.info("%s: pane %s, strip %s", case, list(buttons), _strip_buttons(window))
+        assert list(buttons) == [action for action, _ in offers]
+        assert _strip_buttons(window) == strip
+        assert any("starts by itself" in text for text in texts) is (case == "absent")
+        action = offers[0][0]
+        _ = _evaluate(buttons[action], "clicked()")
+        config = cast("object", window.property("activeScreen")) == "config"
+
+    assert config is (action in {"choose-model", "open-config"})
+    if action == "use-model":
+        assert (_state(bridge)[1], _pane_offers(bridge)) == ("ready", [])
+        assert _summary(bridge) != {}
+    assert calls == ([_B] if action == "repair-model" else [])
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize(
+    ("case", "op", "title"),
+    [
+        ("download", "network", "The model could not be downloaded"),
+        ("offline", "offline", "The model could not be downloaded"),
+        ("repair", "in_use", "The model file could not be repaired"),
+        ("import", "source", "The model file could not be added"),
+        ("import-swap", "in_use", "The model file could not be added"),
+        ("no-model", "incompatible", "The model file could not be added"),
+    ],
+)
+def test_a_failed_job_says_what_failed_and_how_to_go_on(
+    case: str, op: ErrorKind, title: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The words fit the job and carry its reason; only what can be fetched again is offered.
+
+    Mutation caught: a retry for an import, whose slot would find nothing to
+    download, or with downloads turned off; one title for all three jobs.
+    """
+    root = _install(monkeypatch, active=_A, absent=[_small()])
+    entry = _entry(_B, seed=1)
+    reason = "not_gguf" if op == "incompatible" else ""
+    fail = _fail(AcquisitionError(op, reason=reason))
+
+    def raising(*_args: object, **_kwargs: object) -> NoReturn:
+        _ = fail(_ignore_progress)
+        raise AssertionError
+
+    def copied(*_args: object, **_kwargs: object) -> tuple[Path, ModelConfig]:
+        return tmp_path / "copy", entry
+
+    bridge = make_bridge(FakeFactory())
+    offered = [("open-config", "")]
+    if case in {"download", "offline"}:
+        _ = _stub_download(monkeypatch, fail)
+        bridge.beginDownload("test-model-small")
+        if case == "download":
+            offered.insert(0, ("retry-download", "test-model-small"))
+    elif case == "repair":
+        _ = root.write_damaged(entry)
+        part = _stub_download(monkeypatch, lambda _post: root.write_partial(entry, 1))
+        monkeypatch.setattr(bridge_mod, "swap_in", raising)
+        bridge.beginDownload(_B)
+        offered.insert(0, ("retry-download", _B))
+        assert part == [_B]
+    else:
+        if case == "import-swap":
+            monkeypatch.setattr(bridge_mod, "import_file", copied)
+            monkeypatch.setattr(bridge_mod, "swap_in", raising)
+        else:
+            monkeypatch.setattr(bridge_mod, "import_file", raising)
+        bridge.importModelFile(_file_url(_source(tmp_path, b"x")))
+
+    issue, detail = _issue(bridge), str(_issue(bridge).get("detail"))
+    _LOG.info("%s: %s", case, issue)
+    assert (issue["kind"], issue["title"], _offered(bridge)) == ("download-failed", title, offered)
+    assert detail
+    if case != "no-model":
+        words = bridge_mod._error_text(op) if op != "network" else "Could not reach"
+        assert words in detail
+    if case == "download":
+        info = cast("dict[str, object]", bridge.property("downloadInfo"))
+        assert "Name test-model-small" in detail
+        assert info["state"] in {"failed", "verified"}
+
+
+def _ignore_progress(_progress: TransferProgress) -> None:
+    """Take a transfer's report and do nothing."""
+
+
+def test_a_failed_download_is_tried_again_from_its_notice(
+    qapp: QGuiApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The button starts the same transfer over, and the notice goes as it starts.
+
+    Mutation caught: a button that carries no model; a notice that outlives the retry.
+    """
+    root = _install(monkeypatch, active="test-model-small", absent=[_small()])
+    bridge = make_bridge(FakeFactory())
+    during: list[object] = []
+
+    def arrive(_on_progress: Callable[[TransferProgress], None]) -> Path:
+        during.append(_kind(bridge))
+        return root.write_verified(_small())
+
+    calls = _stub_download(monkeypatch, _fail(AcquisitionError("network")))
+    bridge.beginDownload("test-model-small")
+    assert _kind(bridge) == "download-failed"
+    again = _stub_download(monkeypatch, arrive)
+    with _window(qapp, bridge) as window:
+        (button,) = [
+            item
+            for item in _items_under(_banner(window))
+            if item.objectName() == "issueAction_retry-download"
+        ]
+        _ = _evaluate(button, "clicked()")
+
+    assert (calls, again) == (["test-model-small"], ["test-model-small"])
+    assert (during, _kind(bridge)) == ([None], None)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_failed_download_is_of_the_folder_it_was_for(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A retry would fetch into another folder than the one the notice is about.
+
+    Mutation caught: the notice kept, though the download's failure is forgotten.
+    """
+    _ = _install(monkeypatch, active=_A, absent=[_small()])
+    bridge = make_bridge(FakeFactory())
+    _ = _stub_download(monkeypatch, _fail(AcquisitionError("disk")))
+    bridge.beginDownload("test-model-small")
+    assert _kind(bridge) == "download-failed"
+    new = tmp_path / "new"
+    new.mkdir()
+    _ = ModelsRoot(new, monkeypatch).write_verified(_entry(_A))
+    bridge.setModelsDir(str(new))
+    assert (bridge.property("modelState"), _issue(bridge)) == ("ready", {})
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_remove_that_waits_says_so(models_root: ModelsRoot) -> None:
+    """Nothing is wrong yet, so a passing message tells it; the file goes once the summary ends."""
+    entries = _three(models_root)
+    factory = GatedFactory()
+    bridge = _started(factory)
+    toasts = QSignalSpy(bridge.toast)
+    let_go = _hold_summary(bridge, factory)
+
+    bridge.removeModel(_B)
+    waiting = (models_root.file(entries[_B]).exists(), toasts.count())
+    let_go.set()
+    _settle(bridge)
+
+    assert waiting == (True, 1)
+    assert entries[_B].filename in str(cast("list[object]", toasts.at(0))[0])
+    assert not models_root.file(entries[_B]).exists()
+    bridge.removeModel(_C)
+    _settle(bridge)
+    assert (toasts.count(), _issue(bridge)) == (1, {})
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="making a link needs a privilege there")
+@pytest.mark.usefixtures("qapp")
+def test_a_refused_remove_says_why(models_root: ModelsRoot) -> None:
+    """A link to the loaded model's file looks free in the list, so the refusal needs words."""
+    entries = _three(models_root)
+    link = models_root.path / "linked.gguf"
+    link.symlink_to(models_root.file(entries[_A]))
+    bridge = make_bridge(GatedFactory())
+
+    bridge.removeModel(str(link))
+
+    issue = _issue(bridge)
+    assert (issue["kind"], link.is_symlink()) == ("model-remove-failed", True)
+    assert "linked.gguf" in str(issue["detail"])
+    assert "using" in str(issue["detail"])
+
+
+@pytest.mark.parametrize(
+    ("parts", "said"),
+    [
+        ((1, 3), "1 of 3 parts could not be summarized"),
+        ((3, 3), "None of the 3 parts"),
+        ((1, 1), "The document could not be summarized into points"),
+        ((0, 3), ""),
+    ],
+)
+def test_missing_parts_are_told_on_the_summary_screen(
+    parts: tuple[int, int], said: str, screen: tuple[ConsoleBridge, _Scripted, QQuickItem]
+) -> None:
+    """The window that shows a summary with gaps says so in words, beside that summary.
+
+    Mutation caught: the count dropped on its way to the screen; a plain
+    summary, whose every part failed, said to miss only some.
+    """
+    bridge, model, item = screen
+    model.parts = parts
+    hold_document(bridge)
+    bridge.summarize()
+    _settle(bridge)
+
+    window = item.window()
+    assert isinstance(window, QQuickWindow)
+    _ = window.grabWindow()
+    told = [text for text in _shown_texts(_banner(window)) if said and said in text]
+    _LOG.info("%s: %s", parts, told)
+    assert "LEAD of text" in _shown_texts(item)
+    assert (len(told), _kind(bridge)) == ((1, "parts-failed") if said else (0, None))
+
+
+@pytest.mark.usefixtures("qapp")
+def test_the_missing_parts_told_are_those_of_the_summary_on_show(tmp_path: Path) -> None:
+    """Another type's summary has its own gaps; the next result and another document end the notice.
+
+    Mutation caught: going back to a summary with gaps without a word about them.
+    """
+    first, second = _documents(tmp_path)
+    bridge, model = _scripted()
+    model.parts = (1, 3)
+    bridge.loadDocument(str(first))
+    kinds = [_kind(bridge)]
+    model.parts = (0, 3)
+    for summary_type in ("structured", "detailed", "structured", "detailed"):
+        bridge.setSummaryType(summary_type)
+        kinds.append(_kind(bridge))
+    bridge.loadDocument(str(second))
+    kinds.append(_kind(bridge))
+    gaps = "parts-failed"
+    assert (model.calls, kinds) == (3, [gaps, None, gaps, None, gaps, None])
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("ends", ["save", "document"])
+def test_a_failed_save_is_told_until_one_works(
+    ends: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The notice names the file and its log line quotes nothing; a save that works ends it.
+
+    So does another document, since the summary to save went with the old one.
+    Mutation caught: the unforeseen-error notice, with no way to save elsewhere.
+    """
+    first, second = _documents(tmp_path)
+    bridge, _ = _scripted(synchronous=False)
+    caplog.set_level(logging.DEBUG)
+    bridge.loadDocument(str(first))
+    _settle(bridge)
+    bridge.saveSummary(str(tmp_path / "gone" / "summary.txt"))
+    _settle(bridge)
+    issue = _issue(bridge)
+
+    assert (issue["kind"], _offered(bridge)) == ("save-failed", [("save-elsewhere", "")])
+    assert str(issue["detail"]).startswith("summary.txt: ")
+    assert failure_text("FileNotFoundError") in str(issue["detail"])
+    assert str(tmp_path / "gone") not in _logged(caplog)
+    if ends == "save":
+        bridge.saveSummary(str(tmp_path / "summary.txt"))
+    else:
+        bridge.loadDocument(str(second))
+    _settle(bridge)
+    assert _issue(bridge) == {}
+
+
+@pytest.mark.usefixtures("qapp")
+def test_an_answer_of_only_reasoning_has_its_own_words(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The user reads what the model did and what to do; the log keeps the class."""
+    caplog.set_level(logging.DEBUG)
+
+    def fail(*_args: object, **_kwargs: object) -> NoReturn:
+        raise ThinkingOutputError(_QUOTED)
+
+    monkeypatch.setattr(_Scripted, "summarize_structured", fail)
+    bridge, _ = _scripted()
+    hold_document(bridge)
+    bridge.summarize()
+
+    issue = _issue(bridge)
+    assert issue["kind"] == "summary-failed"
+    assert issue["title"] == "This model wrote its reasoning instead of a summary"
+    assert issue["detail"] == "Try again, or choose another model in Config."
+    assert "ThinkingOutputError" in _logged(caplog)
+    assert _QUOTED not in _logged(caplog)
+
+
+def test_summarize_again_does_what_the_footer_button_does(
+    screen: tuple[ConsoleBridge, _Scripted, QQuickItem],
+) -> None:
+    """After a failed Regenerate it asks for a new wording again; with no summary, for a plain one.
+
+    Mutation caught: a plain summary asked for each time, which would only
+    write the text already on show once more.
+    """
+    bridge, model, item = screen
+    window = item.window()
+    hold_document(bridge)
+
+    def press() -> None:
+        assert _kind(bridge) == "summary-failed"
+        assert _evaluate(window, 'runIssueAction("summarize-again", "")') is True
+        _settle(bridge)
+
+    model.during = _broken
+    bridge.summarize()
+    _settle(bridge)
+    model.during = lambda: None
+    press()
+    model.during = _broken
+    bridge.regenerate()
+    _settle(bridge)
+    model.during = lambda: None
+    press()
+    assert model.seeds == [0, 0, 1, 2]
+
+
+@pytest.mark.parametrize("file", ["absent", "partial", "damaged", "failed"])
+def test_without_an_engine_nothing_offers_a_download(
+    file: str, qapp: QGuiApplication, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """No summary can ever run here, so no button asks for gigabytes, and a click fetches none.
+
+    Mutation caught: the strip's Download, Resume, Retry or address kept; a
+    repair or download among the actions of a notice or of the waiting pane.
+    """
+    root = ModelsRoot(resolve_models_dir(None), monkeypatch)
+    entry = _entry(_A)
+    root.use_catalog(entry)
+    _save_active(_A)
+    if file == "partial":
+        _ = root.write_partial(entry, 1)
+    if file == "damaged":
+        _ = root.write_damaged(entry)
+    monkeypatch.setattr(native, "select_native", _no_engine)
+    bridge = ConsoleBridge(
+        summarizer_factory=FakeFactory(), synchronous=True, hardware_probe=_REAL_PROBE
+    )
+    bridge.start_up()
+    if file == "failed":
+        monkeypatch.setattr(bridge_mod, "import_file", _import_broken)
+        bridge.importModelFile(_file_url(_source(tmp_path, b"x")))
+    calls = _stub_download(monkeypatch, _fail(AcquisitionError("network")))
+    hold_document(bridge)
+    bridge.summarize()
+    bridge.dismissIssue()
+
+    with _window(qapp, bridge) as window:
+        _ = window.grabWindow()
+        strip, texts = _strip_buttons(window), _shown_texts(_summary_screen(window))
+    info = cast("dict[str, object]", bridge.property("downloadInfo"))
+    _LOG.info("%s: strip %s, pane %s", file, strip, _pane_offers(bridge))
+    assert strip.isdisjoint({"acqDownload", "acqResume", "acqRetry", "manualRoute"})
+    assert strip.isdisjoint({"acqUrl", "acqSize", "acqSha256"})
+    assert (info["allowed"], bridge.property("modelDownloadable")) == (False, False)
+    assert _pane_offers(bridge) == [("open-log-folder", "")]
+    assert any("engine could not start" in text for text in texts)
+
+    bridge.dismissIssue()
+    bridge.beginDownload(_A)
+    assert (calls, _kind(bridge)) == ([], "engine-unavailable")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    bridge.setModelsDir(str(empty))
+    assert {"download-model", "retry-download", "repair-model"}.isdisjoint(
+        action for action, _ in _offered(bridge)
+    )
+
+
+def _import_broken(*_args: object, **_kwargs: object) -> NoReturn:
+    kind = "source"
+    raise AcquisitionError(kind)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_refused_folder_change_says_why(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The notice's folder buttons answer a click even when the folder has to stay.
+
+    Mutation caught: a refusal only the log knows of; a second click on a
+    download that is running answered by nothing.
+    """
+    _ = _install(monkeypatch, active=_A, absent=[_small()])
+    toasts: list[str] = []
+    said: dict[str, list[str]] = {}
+
+    def build(record: ModelRecord, plan: ComputePlan, n_ctx: int) -> _FakeSummarizer:
+        if record.key == _B:
+            refuse("load")
+        return FakeFactory()(record, plan, n_ctx)
+
+    bridge = make_bridge(build)
+    _ = bridge.toast.connect(toasts.append)
+
+    def refuse(case: str, url: str = "") -> None:
+        toasts.clear()
+        bridge.setModelsDir(url or str(tmp_path))
+        said[case] = list(toasts)
+
+    def transfer(_on_progress: Callable[[TransferProgress], None]) -> Path:
+        refuse("job")
+        toasts.clear()
+        bridge.beginDownload("test-model-small")
+        said["download"] = list(toasts)
+        raise AcquisitionError(network)
+
+    network: ErrorKind = "network"
+    calls = _stub_download(monkeypatch, transfer)
+    bridge.beginDownload("test-model-small")
+    bridge.selectModel(_B)
+    refuse("no folder", str(tmp_path / "gone"))
+
+    _LOG.info("%s", said)
+    assert [len(words) for words in said.values()] == [1, 1, 1, 1]
+    assert said["job"] == said["load"] != said["no folder"]
+    assert calls == ["test-model-small"]
+    assert bridge.property("modelsDir") != str(tmp_path)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_choosing_the_missing_folder_again_once_it_is_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The folder in use is chosen anew after it came back: it is read, and its model loads."""
+    root = _install(monkeypatch, active=_A)
+    gone = tmp_path / "gone"
+    _save_models_dir(gone)
+    factory = FakeFactory()
+    bridge = make_bridge(factory)
+    assert _kind(bridge) == "models-folder-missing"
+    _ = root.path.rename(gone)
+
+    bridge.setModelsDir(str(gone))
+
+    assert (_issue(bridge), factory.builds) == ({}, [_A])
+
+
+@pytest.mark.usefixtures("qapp")
+def test_the_panes_offer_follows_the_model_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A model deleted while a summary waits is not offered to it any more.
+
+    Mutation caught: the actions told only when the failed model's state moves.
+    """
+    _ = _install(monkeypatch, active=_B)
+    bridge = make_bridge(_failing({_B: ValueError(_QUOTED)}))
+    hold_document(bridge)
+    bridge.summarize()
+    told = [_pane_offers(bridge)]
+    _ = bridge.summaryProgressChanged.connect(lambda: told.append(_pane_offers(bridge)))
+    bridge.removeModel(_A)
+    assert told == [[("use-model", _A), _CHOOSE], [_CHOOSE]]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_model_that_failed_is_not_offered_again(models_root: ModelsRoot) -> None:
+    """Each failed model drops out of the way back, however it was asked for.
+
+    Mutation caught: two models that both fail, each offered in place of the other.
+    """
+    _ = _three(models_root)
+    factory = _failing({key: ValueError(_QUOTED) for key in (_A, _B, _C)})
+    bridge = make_bridge(factory)
+    offered = [dict(_offered(bridge)).get("use-model")]
+    for key in (_B, _C):
+        bridge.selectModel(key)
+        offered.append(dict(_offered(bridge)).get("use-model"))
+    assert offered == [_B, _C, None]
+    assert all(row["lastError"] for row in _rows(bridge))

@@ -1297,7 +1297,7 @@ def test_remove_model_ignores_what_has_no_file(
 def test_remove_model_refuses_one_in_use(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, use: str
 ) -> None:
-    """The model in use keeps its file, and nothing is stopped, unloaded or reported.
+    """The model in use keeps its file, nothing is stopped or unloaded, and the refusal is told.
 
     Mutation caught: any one of the uses left out; a link to the loaded file
     judged by its own path.
@@ -1344,7 +1344,9 @@ def test_remove_model_refuses_one_in_use(
     _settle(bridge)
 
     assert refused == ([f"Remove ignored, no model file or one in use: {key}"], [], log)
-    assert (posts, snapshot(models_root.path)) == ([], before)
+    told = {"file": entries[key].filename, "reason": "in-use"}
+    assert posts == [("model-remove-failed", told)]
+    assert snapshot(models_root.path) == before
 
 
 @pytest.mark.usefixtures("qapp", "roomy_pool")
@@ -1456,7 +1458,7 @@ def test_remove_model_deletes_only_the_link(
 def test_remove_model_refused_at_the_entry_point(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The load entry point has the last word: nothing runs, lists or reports, and the log says so.
+    """The load entry point has the last word: nothing runs or lists, and the refusal is told.
 
     Mutation caught: the refusal ignored.
     """
@@ -1475,8 +1477,9 @@ def test_remove_model_refused_at_the_entry_point(
     bridge.removeModel(next(key for key in paths if key != _A))
 
     assert lines == ["Remove refused, the model file is about to load: broken.gguf"]
-    assert (posts, snapshot(models_root.path)) == ([], before)
-    assert bridge._models.started == listings
+    told = {"file": "broken.gguf", "reason": "in-use"}
+    assert posts == [("model-remove-failed", told)]
+    assert (snapshot(models_root.path), bridge._models.started) == (before, listings)
 
 
 @pytest.mark.usefixtures("qapp")

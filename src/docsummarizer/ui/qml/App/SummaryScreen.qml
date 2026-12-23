@@ -26,6 +26,11 @@ Item {
     property int hlStart: -1
     property int hlEnd: -1
 
+    // A new wording only of a summary that still answers today's request.
+    readonly property bool rewords: screen.summary.current === true
+    // A button of the waiting pane was pressed; the shell knows where each action leads.
+    signal issueAction(string id, string arg)
+
     function cssRgba(c, a) {
         return "rgba(" + Math.round(c.r * 255) + "," + Math.round(c.g * 255) + "," + Math.round(c.b * 255) + "," + a + ")";
     }
@@ -56,6 +61,13 @@ Item {
     }
     function saveElsewhere() {
         saveDialog.open();
+    }
+    // What the footer's button and the banner's Summarize again both do.
+    function summarizeAgain() {
+        if (screen.rewords)
+            screen.bridge.regenerate();
+        else
+            screen.bridge.summarize();
     }
     function trace(point) {
         if (point && point.hasCitation) {
@@ -109,17 +121,17 @@ Item {
     }
 
     // What a waiting summary waits for. A model that did not load is not on its
-    // way, so that text promises no start.
+    // way, so that text promises no start; the buttons under it are the way on.
     function queuedText(): string {
         switch (screen.bridge.summaryProgress.reason) {
         case "model-missing":
-            return "Waiting for a model. The summary starts by itself once one is ready.";
+            return "Waiting for a model. Get one above or choose another; the summary starts by itself once it is ready.";
         case "model-downloading":
             return "Waiting for the model to download. The summary starts by itself after that.";
         case "model-loading":
             return "Waiting for the model to load. The summary starts by itself after that.";
         case "model-failed":
-            return "The model could not be loaded.";
+            return screen.bridge.engineMissing ? "The summary engine could not start, so this copy of the app cannot summarize." : "The model could not be loaded, so the summary waits. What you can do:";
         case "batch-running":
             return "Waiting for the batch to finish. The summary starts by itself after that.";
         case "finishing":
@@ -707,6 +719,22 @@ Item {
                         font.family: Theme.body
                         font.pixelSize: 15
                     }
+                    Flow {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 6
+                        spacing: 10
+                        visible: waitingActions.count > 0
+                        Repeater {
+                            id: waitingActions
+                            model: screen.bridge.summaryProgress.actions
+                            delegate: ConsoleButton {
+                                required property var modelData
+                                objectName: "queuedAction_" + modelData.id
+                                text: modelData.label
+                                onClicked: screen.issueAction(modelData.id, modelData.arg)
+                            }
+                        }
+                    }
                     Text {
                         objectName: "progressText"
                         Accessible.role: Accessible.StaticText
@@ -791,11 +819,9 @@ Item {
                 }
             }
             ConsoleButton {
-                // A new wording only of a summary that still answers today's request.
-                readonly property bool rewords: screen.summary.current === true
-                text: rewords ? "Regenerate" : "Summarize"
+                text: screen.rewords ? "Regenerate" : "Summarize"
                 enabled: screen.bridge.canSummarize
-                onClicked: rewords ? screen.bridge.regenerate() : screen.bridge.summarize()
+                onClicked: screen.summarizeAgain()
             }
             ConsoleButton {
                 text: "Save Summary"

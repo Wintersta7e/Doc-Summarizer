@@ -26,6 +26,10 @@ _FACTS: dict[str, object] = {
     "need_bytes": 6 * 2**30,
     "available_bytes": 4 * 2**30,
     "message": "",
+    "op": "download",
+    "parts_failed": 2,
+    "parts_total": 5,
+    "degraded": False,
 }
 
 
@@ -81,6 +85,7 @@ def test_failure_text_never_names_a_class() -> None:
 @pytest.mark.parametrize(
     ("kind", "said"),
     [
+        ("download-failed", ["Named Model"]),
         ("engine-unavailable", []),
         ("file-no-text", ["gone.gguf"]),
         ("file-not-found", ["gone.gguf"]),
@@ -94,7 +99,9 @@ def test_failure_text_never_names_a_class() -> None:
         ("model-remove-failed", ["gone.gguf", issues.failure_text("PermissionError")]),
         ("model-switch-failed", ["Failed Model", "Kept Model"]),
         ("models-folder-missing", ["models-elsewhere"]),
+        ("parts-failed", ["2 of 5 parts"]),
         ("ram-low", ["Named Model", "6.0 GB", "4.0 GB"]),
+        ("save-failed", ["gone.gguf", issues.failure_text("PermissionError")]),
         ("settings-save-failed", []),
         ("uncaught", []),
     ],
@@ -177,3 +184,39 @@ def test_an_error_message_shows_only_in_the_detail() -> None:
 )
 def test_a_notice_never_replaces_a_failure(shown: str | None, new: str, *, expected: bool) -> None:
     assert issues.replaces(shown, new) is expected
+
+
+@pytest.mark.parametrize(
+    ("model_state", "error", "download_state", "expected"),
+    [
+        ("missing", None, "missing", ["download-model", "choose-model"]),
+        ("missing", None, "partial", ["download-model", "choose-model"]),
+        ("missing", None, "failed", ["download-model", "choose-model"]),
+        ("failed", "load-failed", "missing", ["download-model", "choose-model"]),
+        ("failed", "load-failed", "verified", ["use-model", "choose-model"]),
+        ("failed", "load-failed", "damaged", ["repair-model", "use-model", "choose-model"]),
+        ("failed", None, "damaged", ["repair-model", "use-model", "choose-model"]),
+        ("failed", "out-of-memory", "verified", ["open-config"]),
+        ("failed", "refused", "imported", ["choose-model"]),
+        ("ready", None, "verified", []),
+        ("loading", None, "verified", []),
+        ("downloading", None, "downloading", []),
+    ],
+)
+def test_model_actions_fit_the_state(
+    model_state: str, error: str | None, download_state: str, expected: list[str]
+) -> None:
+    """A model that is not on its way has a next step, and one that is has none.
+
+    Mutation caught: a repair for a file that is whole; an action without the
+    model it works on.
+    """
+    full = issues.model_actions(
+        model_state, error, download_state, catalog_id="this", fallback_key="other"
+    )
+    bare = issues.model_actions(
+        model_state, error, download_state, catalog_id=None, fallback_key=None
+    )
+    args = {"download-model": "this", "repair-model": "this", "use-model": "other"}
+    assert full == [(action, args.get(action, "")) for action in expected]
+    assert bare == [(action, "") for action in expected if action not in args]

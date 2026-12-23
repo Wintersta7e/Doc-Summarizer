@@ -1950,6 +1950,7 @@ def test_import_swap_refused_for_pending_target(
     assert target is not None
     source = _source(tmp_path, model_bytes())
     seen: list[tuple[dict[str, object], dict[str, object], object]] = []
+    issues: list[dict[str, object]] = []
 
     # Another model's build holds the slot while the damaged file is asked for.
     def hold() -> None:
@@ -1957,6 +1958,7 @@ def test_import_swap_refused_for_pending_target(
         before = _info(bridge)
         bridge.importModelFile(_file_url(source))
         seen.append((before, _info(bridge), bridge._acq))
+        issues.append(cast("dict[str, object]", bridge.property("issue")))
 
     factory.during_build = hold
     bridge.request_load(next(row for row in bridge._models.rows if row.key == other.id), "switch")
@@ -1969,6 +1971,9 @@ def test_import_swap_refused_for_pending_target(
     [(before, after, job)] = seen
     assert job is None
     _check_busy_refusal(before, after, "import")
+    assert [(told["kind"], told["detail"]) for told in issues] == [
+        ("download-failed", after["error"])
+    ]
     assert after["error"] != bridge_mod._error_text("busy")
     assert ops.answers[0] is False
     assert refused == (True, entry.size_bytes)

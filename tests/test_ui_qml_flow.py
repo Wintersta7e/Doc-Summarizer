@@ -699,12 +699,17 @@ def _summary_screen(window: QQuickWindow) -> QQuickItem:
     return screen
 
 
+# Asked for by class name: after walks that read each item's ``metaObject()``, an item of
+# a later window has come back as a ``QMetaObject``.
+_TEXT_ITEMS = ("QQuickText", "QQuickTextEdit", "QQuickTextInput")
+
+
 def _shown_texts(root: QQuickItem) -> list[str]:
     """Every text under ``root`` that is on show."""
     return [
         _property(item, "text")
         for item in _items_under(root)
-        if item.metaObject().className().startswith("QQuickText")
+        if any(item.inherits(name) for name in _TEXT_ITEMS)
         and item.isVisible()
         and _property(item, "text")
     ]
@@ -809,8 +814,7 @@ def _button(root: QQuickItem, *labels: str) -> QQuickItem:
     (button,) = [
         item
         for item in _items_under(root)
-        if item.metaObject().className().startswith("ConsoleButton")
-        and _property(item, "text") in labels
+        if item.inherits("QQuickButton") and _property(item, "text") in labels
     ]
     return button
 

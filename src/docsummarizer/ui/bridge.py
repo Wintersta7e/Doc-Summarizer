@@ -128,6 +128,8 @@ from docsummarizer.ui.issues import (
     is_displaced,
     issue_actions,
     issue_words,
+    model_actions,
+    model_facts,
     replaces,
 )
 from docsummarizer.ui.workers import DaemonWorker, Worker, WorkError, attempt
@@ -286,12 +288,18 @@ _LAST_ERROR_COPY: dict[LoadErrorKind, str] = {
 _STOPPING_TRIGGERS: frozenset[LoadTrigger] = frozenset({"acquired", "switch"})
 # The problems that are about the models folder's files: another folder ends them.
 _FOLDER_ISSUES: tuple[str, ...] = (
+    "download-failed",
     "models-folder-missing",
     "model-file-missing",
     "model-load-failed",
     "model-out-of-memory",
     "model-refused",
 )
+# What the model strip above a waiting summary offers already.
+_STRIP_ACTIONS: frozenset[str] = frozenset({"download-model", "retry-download"})
+_FOLDER_LOCKED = "The models folder cannot change while a model is loading, copied or checked"
+_JOB_RUNNING = "Another model file is being downloaded, copied or checked. Try again after that."
+_NO_SUCH_FOLDER = "That folder does not exist"
 # With no model to rebuild, a graphics-mode change is only saved.
 _SAVE_ONLY_STATES: frozenset[ModelState] = frozenset({"missing", "downloading", "failed"})
 
@@ -524,6 +532,8 @@ _LOGGED_FACTS = frozenset(
         "kind",
         "need_bytes",
         "op",
+        "parts_failed",
+        "parts_total",
         "reason",
         "status",
     }
@@ -1322,6 +1332,12 @@ class ConsoleBridge(QObject):
     # is not retired. A damaged retired file can be verified, never repaired.
     modelDownloadable: Property = Property(bool, _get_model_downloadable, notify=downloadChanged)
 
+    def _get_engine_missing(self) -> bool:
+        return self._engine_error is not None
+
+    # Whether no model can run in this process, so that none is worth a download.
+    engineMissing: Property = Property(bool, _get_engine_missing, notify=modelReadyChanged)
+
     def _compute_placement(self, *, guard: bool) -> tuple[str, int, int, str]:
         """Device, layers on it, layers in all and why: from what loaded, else a preview."""
         plan = self._loaded_plan
@@ -1486,6 +1502,26 @@ class ConsoleBridge(QObject):
         waiting = "batch-running" if self._slot_holder == "batch" else "finishing"
         return _QUEUED_FOR_MODEL.get(self._get_model_state(), waiting)
 
+    def _waiting_actions(self) -> list[dict[str, str]]:
+        """What a summary waiting for a model that is not on its way offers.
+
+        Read from the model itself, so dismissing the problem on show changes
+        nothing; what the model strip on the same screen offers is left out.
+        """
+        if self._summary_state != "queued":
+            return []
+        if self._engine_error is not None:
+            offered = issue_actions("engine-unavailable", {})
+        else:
+            offered = model_actions(
+                self._get_model_state(),
+                None if self.load_error is None else self.load_error[0],
+                self._download_info["state"],
+                catalog_id=self._fetchable(self._subject().config),
+                fallback_key=self.fallback_candidate(),
+            )
+        return [self._action(name, arg) for name, arg in offered if name not in _STRIP_ACTIONS]
+
     def _get_summary_progress(self) -> dict[str, object]:
         progress: dict[str, object] = {
             "stage": "",
@@ -1494,6 +1530,7 @@ class ConsoleBridge(QObject):
             "startedAtMs": 0.0,
             "etaSec": -1.0,
             "reason": self._queued_reason(),
+            "actions": self._waiting_actions(),
         }
         if self._request is not None and self._summary_state == "running":
             progress |= {**self._request.shown, "startedAtMs": self._request.started_ms}
@@ -1502,7 +1539,8 @@ class ConsoleBridge(QObject):
     # How far the running summary is: ``SummaryProgress``'s three fields, blank until its
     # first report; when it started, on the wall clock; and the seconds it may still take,
     # -1 without an estimate. ``reason`` is what a queued one waits for: ``model-…``,
-    # ``batch-running``, or ``finishing`` for anything else holding the slot.
+    # ``batch-running``, or ``finishing`` for anything else holding the slot; ``actions`` is
+    # what the user can do about a model that is not coming by itself.
     summaryProgress: Property = Property(dict, _get_summary_progress, notify=summaryProgressChanged)
 
     def _get_summary(self) -> dict[str, object]:
@@ -1709,6 +1747,7 @@ class ConsoleBridge(QObject):
         if rows != self._models.published:
             self._models.published = rows
             self.modelsChanged.emit()
+            self._publish_progress()  # a waiting summary may offer one of them
 
     def _get_summarizer(self) -> SummaryEngine | None:
         self._mutex.lock()
@@ -2015,8 +2054,14 @@ class ConsoleBridge(QObject):
         failure = failure or (self._gate_failure if failed else None)
         info["errorKind"], info["error"] = failure or ("", "")
         if self._acq is None:  # a job's own subject is never the one a click would fetch
-            self._downloadable = entry is not None and not entry.retired
+            self._downloadable = self._fetchable(entry) is not None
         return info
+
+    def _fetchable(self, entry: ModelConfig | None) -> str | None:
+        """``entry``'s id, if a download may fetch it: never without an engine to run it."""
+        if entry is None or entry.retired or self._engine_error is not None:
+            return None
+        return entry.id
 
     def _at_rest_state(self, subject: _Subject, models_dir: Path) -> DownloadState:
         """The subject's state with no job running: its last failure, else its file's status.
@@ -2043,8 +2088,7 @@ class ConsoleBridge(QObject):
     def _post_file_missing(self, facts: dict[str, object], config: ModelConfig | None) -> None:
         """The saved model has no file here: name both, and offer the ways to get one."""
         facts["folder"] = str(self._models_dir())
-        if config is not None and not config.retired:
-            facts["download"] = config.id
+        facts |= model_facts("missing", catalog_id=self._fetchable(config), fallback_key=None)
         previous = self._previous_models_dir
         if previous is not None and _is_folder(resolve_models_dir(previous or None)):
             facts["previous_folder"] = previous
@@ -2070,11 +2114,11 @@ class ConsoleBridge(QObject):
                 self._post_file_missing(facts, record.config)
                 return
             facts["status"] = status if self._gate_failure is None else "unread"
-            if status == "damaged" and record.config is not None and not record.config.retired:
-                facts["repair"] = record.key
-            instead = self.fallback_candidate()
-            if instead is not None and (failed is None or instead != failed.key):
-                facts["use_instead"] = instead
+            facts |= model_facts(
+                status,
+                catalog_id=self._fetchable(record.config),
+                fallback_key=self.fallback_candidate(),
+            )
         elif kind == "refused":
             # The refusal found in the listing is a bare code.
             code = record.refusal
@@ -2082,13 +2126,12 @@ class ConsoleBridge(QObject):
         self._post_issue(f"model-{kind}", facts)
 
     def fallback_candidate(self) -> str | None:
-        """After a failed load: the model the unset rule picks, when it is another, present one."""
+        """After a failed load: the model the unset rule picks among those that did not fail."""
         if self._failed_key is None:
             return None
-        resolution = resolve_active_model(None, self._models.rows)
-        if isinstance(resolution, Resolved) and resolution.record.key != self._failed_key:
-            return resolution.record.key
-        return None
+        rows = [row for row in self._models.rows if row.key not in self._models.last_errors]
+        resolution = resolve_active_model(None, rows)
+        return resolution.record.key if isinstance(resolution, Resolved) else None
 
     def _persist_active_model(self, record: ModelRecord, *, replace: bool = False) -> None:
         """Save ``record`` as the model to start with.
@@ -2136,11 +2179,6 @@ class ConsoleBridge(QObject):
         self._follow(target)
         self._persist_active_model(target, replace=True)
 
-    def _keep_last_error(self, record: ModelRecord, error: LoadError) -> None:
-        """Say on ``record``'s row that its last load failed, until one succeeds."""
-        self._models.last_errors[record.key] = _LAST_ERROR_COPY[error[0]]
-        self._publish_models()
-
     def _on_switch_failed(
         self, target: ModelRecord, previous: ModelRecord | None, error: LoadError
     ) -> None:
@@ -2148,7 +2186,6 @@ class ConsoleBridge(QObject):
 
         One in a models folder left behind never comes back.
         """
-        self._keep_last_error(target, error)
         waiting = self._pending
         if waiting is not None and waiting.record.key != target.key:
             # Should that one fail too, it falls back past the model that just did.
@@ -2181,20 +2218,22 @@ class ConsoleBridge(QObject):
     def _on_rollback_failed(
         self, previous: ModelRecord, target: ModelRecord, error: LoadError
     ) -> None:
-        """Neither model loads: say so, on this row too, and stop; nothing else is tried."""
-        self._keep_last_error(previous, error)
+        """Neither model loads: say so and stop; nothing else is tried."""
         self._post_load_failure(previous, error, failed=target)
 
     @Slot(str)
     def removeModel(self, key: str) -> None:
         """Delete model ``key``'s file; one in use is refused, and nothing is stopped for it.
 
-        A running summary ends first, and the question is asked again then. A
-        link loses only itself. A delete that fails is reported.
+        A running summary ends first, and the question is asked again then: a
+        message says that it waits. A link loses only itself. A delete that
+        fails or is refused is reported.
         """
         record = next((row for row in self._models.rows if row.key == key), None)
         if record is None or not self._may_remove(record):
             log_warning(f"Remove ignored, no model file or one in use: {Path(key).name}")
+            if record is not None and os.path.lexists(record.path):
+                self._refuse_remove(record)
             return
         sidecar = None if record.config is None else sidecar_path(record.path)
 
@@ -2205,6 +2244,7 @@ class ConsoleBridge(QObject):
                 return exc
             return None
 
+        waits = self._slot_holder is not None
         if not self.run_model_file_op(
             record.path,
             remove,
@@ -2212,6 +2252,14 @@ class ConsoleBridge(QObject):
             should_run=functools.partial(self._may_remove, record),
         ):
             log_warning(f"Remove refused, the model file is about to load: {record.path.name}")
+            self._refuse_remove(record)
+        elif waits:
+            self.toast.emit(f"{record.path.name} will be deleted when the current work ends")
+
+    def _refuse_remove(self, record: ModelRecord) -> None:
+        """Say that something here still uses ``record``'s file."""
+        facts = {"file": record.path.name, "reason": "in-use"}
+        self._post_issue("model-remove-failed", facts)
 
     def _may_remove(self, record: ModelRecord) -> bool:
         """Whether ``record``'s file is still in the models folder and nothing here uses it.
@@ -2585,6 +2633,8 @@ class ConsoleBridge(QObject):
             self._publish_active()
             self._persist_active_model(request.record)
         self._failed_key = None if error is None else request.record.key
+        if error is not None:  # its row says so until it loads
+            self._models.last_errors[request.record.key] = _LAST_ERROR_COPY[error[0]]
         self._set_load_error(error)
         self._gate_failure = ("source", _error_text("source", "gate")) if done.unhashed else None
         self._refresh_download_info()  # the gate may have hashed the file
@@ -2675,8 +2725,12 @@ class ConsoleBridge(QObject):
         entry = downloadable_entry(model_id or self._subject().model_id, CATALOG)
         if entry is None:
             return
+        if self._engine_error is not None:  # gigabytes that nothing here could run
+            self._post_issue("engine-unavailable", {"reason": self._engine_error})
+            return
         if self._acq is not None:
             log_info(f"download {entry.id}: ignored, a {self._acq.kind} job is running")
+            self.toast.emit(_JOB_RUNNING)
             return
         models_dir = self._models_dir()
         status = file_status(models_dir, entry, models_dir / entry.filename)
@@ -2776,6 +2830,7 @@ class ConsoleBridge(QObject):
         info["errorKind"] = "busy"
         info["error"] = text
         self._set_download_info(info)
+        self._post_job_failure(job.kind, job.entry, "busy", text)
 
     def _on_adopted(
         self, job: _AcquisitionJob, before: DownloadInfo, error: AcquisitionError | None
@@ -2986,9 +3041,10 @@ class ConsoleBridge(QObject):
             text = self._error_words(error, job.subject.size_bytes + DISK_HEADROOM_BYTES, free)
         log_warning(f"import: failed ({error.kind})")
         self._job_failure = (self._subject().model_id, (error.kind, text))
-        self.toast.emit("Import failed")
         self._refresh_download_info()
         self._relist()
+        facts = {"op": "import", "reason": error.kind, "message": text}
+        self._post_issue("download-failed", facts)
 
     @Slot()
     def cancelDownload(self) -> None:
@@ -3049,6 +3105,8 @@ class ConsoleBridge(QObject):
         info["state"] = state
         info["errorKind"] = info["error"] = ""
         self._set_download_info(info)
+        if state != "verifying":
+            self._issue_event("transfer-started")
 
     def _start_acquisition(
         self,
@@ -3120,9 +3178,26 @@ class ConsoleBridge(QObject):
         text = self._job_error_text(entry, error)
         log_warning(f"{what} {entry.id}: failed ({error.kind})")
         self._job_failure = (entry.id, (error.kind, text))
-        self.toast.emit(f"{what.capitalize()} failed")
         self._set_download_info(self._rest_info(self._entry_subject(entry)))
         self._relist()
+        self._post_job_failure(what, entry, error.kind, text)
+
+    def _post_job_failure(self, what: str, entry: ModelConfig, reason: str, text: str) -> None:
+        """Report that ``what`` failed for ``entry``, with a retry where one can help.
+
+        An import has nothing to fetch again, and downloads that are turned off
+        stay off while the app runs.
+        """
+        facts: dict[str, object] = {
+            "op": what,
+            "reason": reason,
+            "name": entry.name,
+            "message": text,
+        }
+        catalog_id = self._fetchable(entry)
+        if catalog_id is not None and what != "import" and reason != "offline":
+            facts["download"] = catalog_id
+        self._post_issue("download-failed", facts)
 
     def _relist_after(
         self,
@@ -3307,6 +3382,18 @@ class ConsoleBridge(QObject):
             self._set_summary_state("done")
         else:
             self._stop_running(self._request, then="done")
+        self._tell_missing_parts()
+
+    def _tell_missing_parts(self) -> None:
+        """Say so when parts of the document gave the summary on show no points."""
+        shown = self._shown()
+        if shown is not None and shown.result.parts_failed:
+            facts = {
+                "parts_failed": shown.result.parts_failed,
+                "parts_total": shown.result.parts_total,
+                "degraded": shown.result.degraded,
+            }
+            self._post_issue("parts-failed", facts)
 
     @Slot()
     def summarize(self) -> None:
@@ -3443,6 +3530,7 @@ class ConsoleBridge(QObject):
                 self._retained[request.summary_type] = _Retained(request, result)
                 self._issue_event("summary-done")
                 self._set_summary_state("done")
+                self._tell_missing_parts()
             else:
                 self._set_summary_state(request.then)
         self._end_request()
@@ -3527,9 +3615,14 @@ class ConsoleBridge(QObject):
             _ = export_summary(path, shown.result, source_name=source, fmt=fmt, replace=True)
 
         def done(_result: None) -> None:
+            self._issue_event("save-succeeded")
             self.toast.emit(f"Saved: {path.name}")
 
-        self._run("Saving the summary", work, done)
+        def failed(error_class: str, message: str) -> None:
+            facts = {"file": path.name, "error": error_class, "message": message}
+            self._post_issue("save-failed", facts)
+
+        self._run("Saving the summary", work, done, on_failed=failed)
 
     # -- settings ----------------------------------------------------------- #
     def _save_setting(self, field_name: str) -> bool:
@@ -3588,18 +3681,23 @@ class ConsoleBridge(QObject):
 
         Nothing is moved, copied or deleted. The saved model loads from the new
         folder; when it is not there the loaded one is released, and none takes
-        its place. Anything but an existing folder is refused with a log line,
+        its place. Anything but an existing folder is refused with a message,
         and so is a change while a job or a load runs: both write into the
-        folder they started in.
+        folder they started in. The folder in use is only read again, and only
+        after it could not be.
         """
         if self._acq is not None or self._inflight is not None:
             log_warning("Models folder not changed: a model job or a load is running")
+            self.toast.emit(_FOLDER_LOCKED)
             return
         chosen = str(Path(_url_to_path(url))) if url else None
         if chosen is not None and not _is_folder(Path(chosen)):
             log_warning("Models folder not changed: the choice is not an existing folder")
+            self.toast.emit(_NO_SUCH_FOLDER)
             return
         if resolve_models_dir(chosen).resolve() == self._models_dir().resolve():
+            if self._failure is not None and self._current_request() is None:
+                self.checkModel()
             return
         self._previous_models_dir = self._settings.models_dir or ""
         self._settings.models_dir = chosen
@@ -3718,7 +3816,7 @@ class ConsoleBridge(QObject):
         # A refusal is a toast, never an unhandled slot exception that would
         # silently abort the whole operation.
         if not folder.is_dir():
-            self.toast.emit("That folder does not exist")
+            self.toast.emit(_NO_SUCH_FOLDER)
             return
         summary_type = self._summary_type
         try:
