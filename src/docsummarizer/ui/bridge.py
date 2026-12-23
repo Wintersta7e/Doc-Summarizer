@@ -694,15 +694,15 @@ class _AcquisitionJob:
     A Repair is one job through all its steps: ``kind`` is ``download`` while
     it transfers and ``repair`` while it moves the file. An import's copy that
     must replace an unverified file is ``import`` while it is swapped in.
-    ``restore`` is the map from before a Repair's click while its first move
-    still waits for the slot: Cancel drops the job and shows that map again.
+    ``droppable`` holds while a Repair's first move still waits for the slot:
+    nothing has happened yet, and Cancel drops the job.
     """
 
     kind: Literal["download", "verify", "repair", "import"]
     entry: ModelConfig
     cancel: threading.Event = field(default_factory=threading.Event)
     worker: DaemonWorker | None = None
-    restore: DownloadInfo | None = None
+    droppable: bool = False
 
 
 @dataclass
@@ -1558,8 +1558,14 @@ class ConsoleBridge(QObject):
             "minVramGb": -1.0 if min_vram is None else min_vram,
             "ramTotalGb": ram,
             "vramTotalGb": vram,
-            "lastError": self._models.last_errors.get(record.key, ""),
+            "lastError": self._last_error(record.key),
         }
+
+    def _last_error(self, key: str) -> str:
+        """Why the last job for model ``key`` failed, else its last load; empty if neither did."""
+        if self._job_failure is not None and self._job_failure[0] == key:
+            return self._job_failure[1][1]
+        return self._models.last_errors.get(key, "")
 
     models: Property = Property(list, _get_models, notify=modelsChanged)
 
@@ -2332,13 +2338,26 @@ class ConsoleBridge(QObject):
         if self._acq is None:
             self._set_download_info(self._rest_info())
 
+    def _publish_job_end(self, entry: ModelConfig) -> None:
+        """Publish the download map once a job for ``entry`` ended.
+
+        It is the active model's again: the other one's row tells how its job
+        went. With no active model it stays at ``entry``, whose job the next
+        click may take up again.
+        """
+        if self._active is not None:
+            self._refresh_download_info()
+        else:
+            self._set_download_info(self._rest_info(self._entry_subject(entry)))
+
     def _rest_info(self, subject: _Subject | None = None) -> DownloadInfo:
         """The download map for ``subject`` (by default the current one), read from its files."""
         subject = subject or self._subject()
         models_dir = self._models_dir()
         entry = subject.config
         info = self._download_info.copy()
-        info["state"] = self._at_rest_state(subject, models_dir)
+        info["state"], failure = self._at_rest(subject, models_dir)
+        info["errorKind"], info["error"] = failure
         info["modelId"] = subject.model_id
         info["name"] = subject.name
         info["bytesTotal"] = float(subject.size_bytes)
@@ -2359,10 +2378,6 @@ class ConsoleBridge(QObject):
         info["bytesDone"] = float(done)
         info["diskNeeded"] = float(needed)
         info["diskFree"] = float(free)
-        failed = info["state"] == "failed"
-        failure = self._failure or self._job_failure_of(subject)
-        failure = failure or (self._gate_failure if failed else None)
-        info["errorKind"], info["error"] = failure or ("", "")
         if self._acq is None:  # a job's own subject is never the one a click would fetch
             self._downloadable = self._fetchable(entry) is not None
         return info
@@ -2373,21 +2388,30 @@ class ConsoleBridge(QObject):
             return None
         return entry.id
 
-    def _at_rest_state(self, subject: _Subject, models_dir: Path) -> DownloadState:
-        """The subject's state with no job running: its last failure, else its file's status.
+    def _at_rest(
+        self, subject: _Subject, models_dir: Path
+    ) -> tuple[DownloadState, tuple[str, str]]:
+        """The subject's state with no job running, and its error's kind and words.
 
-        An unchecked file reads as ``verifying``: its load hashes it before
-        anything calls it good or bad, so ``unchecked`` never reaches the
+        The last failure decides, else the file's status. A damaged file whose
+        Repair failed stays ``damaged`` while a model is in use: its next step is
+        that Repair. An unchecked file reads as ``verifying``: its load hashes it
+        before anything calls it good or bad, so ``unchecked`` never reaches the
         screens. One the gate's hash could not finish reads as ``failed``.
         """
-        if self._failure is not None or self._job_failure_of(subject) is not None:
-            return "failed"
-        if subject.path is None:
-            return "missing"
-        status = file_status(models_dir, subject.config, subject.path)
-        if status == "unchecked":
-            return "verifying" if self._gate_failure is None else "failed"
-        return status
+        if self._failure is not None:
+            return "failed", self._failure
+        failure = self._job_failure_of(subject)
+        path = subject.path
+        status = "missing" if path is None else file_status(models_dir, subject.config, path)
+        if failure is not None:
+            repairable = status == "damaged" and self._loaded is not None
+            return ("damaged" if repairable else "failed"), failure
+        if status != "unchecked":
+            return status, ("", "")
+        if self._gate_failure is not None:
+            return "failed", self._gate_failure
+        return "verifying", ("", "")
 
     def _unread_model(self) -> ModelRecord | None:
         """The active model whose load could not hash its file, if a new load may read it now."""
@@ -3124,35 +3148,32 @@ class ConsoleBridge(QObject):
         passed the size check when it loaded, so there is no interrupted
         download to move back.
         """
-        before = self._download_info.copy()
         models_dir = self._models_dir()
         path = models_dir / entry.filename
         job = _AcquisitionJob("repair", entry)
         self._job_failure = None
         self._show_job(job, "downloading")
         if self._is_loaded(path):
-            self._start_transfer(job, functools.partial(self._on_repair_transfer_done, job, before))
+            self._start_transfer(job, functools.partial(self._on_repair_transfer_done, job))
             return
-        job.restore = before
+        job.droppable = True
         self._repair_file_op(
             job,
-            before,
             path,
             functools.partial(_adopt, entry, models_dir, path),
-            functools.partial(self._on_adopted, job, before),
+            functools.partial(self._on_adopted, job),
         )
 
     def _first_move_starts(self, job: _AcquisitionJob) -> bool:
         """Whether Repair's first move may run now; Cancel dropped it while it waited if not."""
         if self._acq is not job:
             return False
-        job.restore = None  # from here the moves run to the end
+        job.droppable = False  # from here the moves run to the end
         return True
 
     def _repair_file_op(
         self,
         job: _AcquisitionJob,
-        before: DownloadInfo,
         path: Path,
         op: Callable[[], _T],
         on_done: Callable[[_T], None],
@@ -3160,39 +3181,33 @@ class ConsoleBridge(QObject):
         """Run a Repair's or an import's move through the load entry point, or say why not now.
 
         A refusal means the file is about to load: nothing ran and nothing will
-        report, so the map ``before`` the click comes back, marked ``busy`` in
-        the job kind's words, and the next click starts over.
+        report, so the job ends as ``busy`` in its kind's words, and the next
+        click starts over.
         """
         self._acq = job
         # A job that Cancel may still drop asks, when the slot frees, whether it was.
-        waits = None if job.restore is None else functools.partial(self._first_move_starts, job)
+        waits = functools.partial(self._first_move_starts, job) if job.droppable else None
         if self.run_model_file_op(path, op, on_done=on_done, should_run=waits):
             return
         self._acq = None
         text = _error_text("busy", "import" if job.kind == "import" else "")
         log_warning(f"{job.kind} {job.entry.id}: refused, the file is about to load")
         self._job_failure = (job.entry.id, ("busy", text))
-        info = before.copy()
-        info["state"] = "failed"
-        info["errorKind"] = "busy"
-        info["error"] = text
-        self._set_download_info(info)
+        self._publish_job_end(job.entry)
+        self._publish_models()
         self._post_job_failure(job.kind, job.entry, "busy", text)
 
-    def _on_adopted(
-        self, job: _AcquisitionJob, before: DownloadInfo, error: AcquisitionError | None
-    ) -> None:
+    def _on_adopted(self, job: _AcquisitionJob, error: AcquisitionError | None) -> None:
         """Repair's first move ended: fetch the fresh copy, or say why the file could not move."""
         if error is not None:
             self._acq = None
             self._fail_job(job.entry, error, "repair")
             return
-        self._start_transfer(job, functools.partial(self._on_repair_transfer_done, job, before))
+        self._start_transfer(job, functools.partial(self._on_repair_transfer_done, job))
 
     def _on_repair_transfer_done(
         self,
         job: _AcquisitionJob,
-        before: DownloadInfo,
         result: Path | AcquisitionError | AcquisitionCancelledError,
     ) -> None:
         """Swap in the verified part; a copy placed where no old file was needs no swap."""
@@ -3209,7 +3224,6 @@ class ConsoleBridge(QObject):
         job.kind = "repair"
         self._repair_file_op(
             job,
-            before,
             dest,
             lambda: _caught(lambda: swap_in(entry, models_dir, source="download")),
             functools.partial(self._on_swapped, entry),
@@ -3284,7 +3298,7 @@ class ConsoleBridge(QObject):
             # Unreadable, or changed while it was hashed: nothing was recorded.
             text = _error_text("source", "gate")
             self._job_failure = (entry.id, ("source", text))
-        self._set_download_info(self._rest_info(self._entry_subject(entry)))
+        self._publish_job_end(entry)
         self._relist()
 
     @Slot(str)
@@ -3307,7 +3321,6 @@ class ConsoleBridge(QObject):
             size = source.stat().st_size
         except OSError:
             size = 0  # the copy says why it cannot read the file
-        before = self._download_info.copy()
         models_dir = self._models_dir()
         job = _ImportJob(_Subject(source.name, source.name, None, None, size))
 
@@ -3331,14 +3344,12 @@ class ConsoleBridge(QObject):
         self._start_acquisition(
             job,
             work,
-            functools.partial(self._on_import_copied, job, before),
+            functools.partial(self._on_import_copied, job),
             self._on_transfer_post,
             state="importing",
         )
 
-    def _on_import_copied(
-        self, job: _ImportJob, before: DownloadInfo, result: _ImportResult
-    ) -> None:
+    def _on_import_copied(self, job: _ImportJob, result: _ImportResult) -> None:
         """Place what the copy became: list it, swap it in over an unverified file, or say why not.
 
         A cancelled copy is gone and changed nothing: the map from before it comes back.
@@ -3364,7 +3375,6 @@ class ConsoleBridge(QObject):
         # The verified copy waits as the part; the next import or Repair finds it complete.
         self._repair_file_op(
             _AcquisitionJob("import", entry),
-            before,
             dest,
             lambda: _caught(lambda: swap_in(entry, models_dir, source="import")),
             functools.partial(self._on_import_swapped, entry),
@@ -3379,7 +3389,7 @@ class ConsoleBridge(QObject):
         self._relist_after(entry.id, "import", self._on_acquired)
 
     def _fail_import(self, job: _ImportJob, error: AcquisitionError) -> None:
-        """Show why the copy failed on the map it replaced, until the next job starts."""
+        """Say why the copy failed; with no model in use the map shows it until the next job."""
         if error.kind == "incompatible":
             text = refusal_message(error.reason, job.subject.name)
         else:
@@ -3387,7 +3397,8 @@ class ConsoleBridge(QObject):
             free = shutil.disk_usage(models_dir).free if models_dir.is_dir() else 0
             text = self._error_words(error, job.subject.size_bytes + DISK_HEADROOM_BYTES, free)
         log_warning(f"import: failed ({error.kind})")
-        self._job_failure = (self._subject().model_id, (error.kind, text))
+        if self._current_request() is None:  # one in use has nothing to do with the chosen file
+            self._job_failure = (self._subject().model_id, (error.kind, text))
         self._refresh_download_info()
         self._relist()
         facts = {"op": "import", "reason": error.kind, "message": text}
@@ -3403,7 +3414,7 @@ class ConsoleBridge(QObject):
         or a Repair while it moves the file, is not a download and goes on;
         Repair's transfer stops like any download, keeping the old file. A
         Repair still waiting for its first move has done nothing yet: it is
-        dropped, and the map from before its click comes back. An import's
+        dropped, and the map shows the file as it is. An import's
         copy stops like a download and is deleted; its swap, a move, goes on.
         """
         job = self._acq
@@ -3413,10 +3424,10 @@ class ConsoleBridge(QObject):
             log_info("import: cancel asked")
             job.cancel.set()
             return
-        if job.restore is not None:
+        if job.droppable:
             log_info(f"repair {job.entry.id}: cancelled before its first move")
             self._acq = None
-            self._set_download_info(job.restore)
+            self._publish_job_end(job.entry)
             return
         if job.kind != "download":
             log_info(f"{job.kind} {job.entry.id}: not a download; cancel ignored")
@@ -3426,11 +3437,12 @@ class ConsoleBridge(QObject):
 
     @Slot()
     def discardPartialDownload(self) -> None:
-        """Delete the subject's resumable part, unless a job runs or another window holds it."""
+        """Delete the resumable part the map shows, unless a job runs or another window holds it."""
         if self._acq is not None:
             log_info(f"discard partial: ignored, a {self._acq.kind} job is running")
             return
-        entry = self._subject().config
+        shown = self._download_info["modelId"]
+        entry = next((entry for entry in CATALOG if entry.id == shown), None)
         if entry is None:
             return
         try:
@@ -3442,7 +3454,7 @@ class ConsoleBridge(QObject):
         else:
             log_info(f"discard partial {entry.id}: deleted")
             self._job_failure = None
-        self._refresh_download_info()
+        self._publish_job_end(entry)
         self._refresh_status(entry.id)
 
     def _show_job(self, job: _AcquisitionJob | _ImportJob, state: DownloadState) -> None:
@@ -3515,7 +3527,7 @@ class ConsoleBridge(QObject):
         self._set_network_active(active=False)
         if isinstance(result, AcquisitionCancelledError):
             log_info(f"download {entry.id}: cancelled")
-            self._set_download_info(self._rest_info(self._entry_subject(entry)))
+            self._publish_job_end(entry)
             self._relist()
         elif isinstance(result, AcquisitionError):
             self._fail_job(entry, result, "download")
@@ -3527,7 +3539,7 @@ class ConsoleBridge(QObject):
         text = self._job_error_text(entry, error)
         log_warning(f"{what} {entry.id}: failed ({error.kind})")
         self._job_failure = (entry.id, (error.kind, text))
-        self._set_download_info(self._rest_info(self._entry_subject(entry)))
+        self._publish_job_end(entry)
         self._relist()
         self._post_job_failure(what, entry, error.kind, text)
 
@@ -3558,6 +3570,8 @@ class ConsoleBridge(QObject):
         log_info(f"{what} {Path(key).name}: done")
         self._acquisition_succeeded = True
         self._publish_first_run()
+        if self._active is not None and self._active.key != key:
+            self._refresh_download_info()  # the active model has nothing to wait for
         self._list_models(functools.partial(then, key))
 
     def _on_job_listing_failed(self, error: OSError) -> None:

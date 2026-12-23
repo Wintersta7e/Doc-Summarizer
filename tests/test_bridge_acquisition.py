@@ -1070,8 +1070,9 @@ def _hub_for(entry: ModelConfig) -> FakeHub:
     return FakeHub({f"{entry.repo_id}/{entry.filename}": model_bytes()})
 
 
-# What a refused file op may change in the map; every other key stays as before the click.
-_REFUSAL_KEYS = ("state", "errorKind", "error")
+# What a refused file op may change in the map; every other key stays as before the click,
+# but for the space on disk, which the copy already fetched has moved.
+_REFUSAL_KEYS = ("state", "errorKind", "error", "bytesDone", "diskNeeded", "diskFree")
 
 
 def _check_busy_refusal(

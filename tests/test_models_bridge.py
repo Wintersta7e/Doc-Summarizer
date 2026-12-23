@@ -1521,33 +1521,122 @@ def test_remove_model_refused_at_the_entry_point(
 
 
 @pytest.mark.usefixtures("qapp")
-@pytest.mark.parametrize(("removed", "shown"), [(_B, _A), (_C, _B)])
-def test_remove_model_leaves_another_models_strip(
-    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, removed: str, shown: str
+@pytest.mark.parametrize("end", ["repair-cancelled", "repair-failed", "import-failed"])
+def test_another_models_job_leaves_the_card_to_the_active_model(
+    end: str, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The strip lets go of the model removed, and keeps another one's failed download.
+    """While a job runs the map is its model's; ended, the active one's, and the row tells.
 
-    Mutation caught: the strip never read again, or read again for every removal.
+    Mutation caught: a map left at the job's model, whose damage then reads as
+    the active model's; a failure that shows nowhere once its notice is gone.
     """
     entries = _three(models_root)
-    _ = models_root.write_damaged(entries[_B])
-
-    error = AcquisitionError("network")
-
-    def transfer() -> Path:
-        raise error
-
-    _on_download(monkeypatch, transfer)
+    path = models_root.write_damaged(entries[_B], smaller=False)
     bridge = make_bridge(GatedFactory())
+    before, during = _info(bridge), list[tuple[object, object, object]]()
+
+    def stopped(*_args: object, **_kwargs: object) -> Path:
+        info = _info(bridge)
+        during.append((info["modelId"], info["name"], info["state"]))
+        raise AcquisitionCancelledError if end == "repair-cancelled" else AcquisitionError("source")
+
+    monkeypatch.setattr(bridge_mod, "import_file", stopped)
+    _on_download(monkeypatch, stopped)
+    if end == "import-failed":
+        bridge.importModelFile(str(path))
+    else:
+        bridge.beginDownload(_B)
+    after, errors = _info(bridge), _column(bridge, "lastError")
+    bridge.removeModel(_C)
+
+    words = bridge_mod._error_text("source") if end == "repair-failed" else ""
+    assert (before["modelId"], before["state"]) == (_A, "verified")
+    if end == "import-failed":
+        assert during == [(path.name, path.name, "importing")]
+    else:
+        assert during == [(_B, entries[_B].name, "downloading")]
+    # Free space is the disk's own, which other programs move.
+    assert {**after, "diskFree": 0.0} == {**before, "diskFree": 0.0}
+    assert errors == {_A: "", _B: words, _C: ""}
+    assert (_info(bridge)["modelId"], _state(bridge)) == (_A, (entries[_A].name, "ready"))
+    assert _column(bridge, "lastError") == {_A: "", _B: words, _C: ""}
+
+
+@pytest.mark.usefixtures("qapp")
+def test_the_card_is_the_active_models_before_the_folder_is_listed(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another model's finished download no longer reads as running while the folder is read."""
+    entries = _three(models_root)
+    models_root.file(entries[_B]).unlink()
+    bridge = make_bridge(GatedFactory())
+    shown: list[tuple[object, object]] = []
+
+    def listing(models_dir: Path) -> _Listing | OSError:
+        shown.append((_info(bridge)["modelId"], _info(bridge)["state"]))
+        return _list_folder(models_dir)
+
+    _on_download(monkeypatch, lambda: models_root.write_verified(entries[_B]))
+    monkeypatch.setattr(bridge_mod, "_list_folder", listing)
+
     bridge.beginDownload(_B)
-    before = _info(bridge)
-    _ = models_root.write_damaged(entries[_B])  # the repair moved it into the part
 
-    bridge.removeModel(removed)
+    assert shown == [(_A, "verified")]
+    assert _column(bridge, "status")[_B] == "verified"
 
-    assert (before["modelId"], before["state"]) == (_B, "failed")
-    assert _info(bridge)["modelId"] == shown
-    assert (_info(bridge) == before) is (shown == _B)
+
+@pytest.mark.usefixtures("qapp")
+def test_the_part_on_show_is_the_one_deleted(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no model at all the strip keeps the stopped download, and its button deletes that part.
+
+    Mutation caught: a button that looks for the recommended model's part instead.
+    """
+    first, other = _entry(_A), _entry(_B, seed=1)
+    models_root.use_catalog(first, other)
+    bridge = make_bridge(GatedFactory())
+
+    def stopped() -> Path:
+        _ = models_root.write_partial(other, 40)
+        raise AcquisitionCancelledError
+
+    _on_download(monkeypatch, stopped)
+    bridge.beginDownload(_B)
+    shown = _info(bridge)
+
+    bridge.discardPartialDownload()
+
+    assert (shown["modelId"], shown["state"]) == (_B, "partial")
+    assert (_info(bridge)["modelId"], _info(bridge)["state"]) == (_B, "missing")
+    assert _column(bridge, "status") == {_A: "missing", _B: "missing"}
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_failed_repair_of_the_loaded_model_can_be_repeated(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The card goes on saying that the file is damaged, which is what offers Repair.
+
+    Mutation caught: ``failed``, for which the card has no button.
+    """
+    entries = _three(models_root)
+    bridge = make_bridge(GatedFactory())
+    _ = models_root.write_damaged(entries[_A], smaller=False)
+    bridge.verifyModel()
+
+    def refused() -> Path:
+        reason = "source"
+        raise AcquisitionError(reason)
+
+    _on_download(monkeypatch, refused)
+
+    bridge.beginDownload(_A)
+
+    info = _info(bridge)
+    assert (info["modelId"], info["state"], info["errorKind"]) == (_A, "damaged", "source")
+    assert _column(bridge, "lastError")[_A] == bridge_mod._error_text("source")
+    assert _state(bridge)[1] == "ready"
 
 
 def test_last_error_copy_total() -> None:
