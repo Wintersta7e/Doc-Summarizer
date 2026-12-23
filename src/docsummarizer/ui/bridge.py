@@ -258,7 +258,7 @@ _ERROR_COPY_BY_REASON: dict[tuple[str, str], str] = {
     ("tls", "clock"): "This computer's date or time looks wrong. Correct it, then Retry.",
     ("source", "gate"): (
         "The model file could not be read, or it changed while it was checked. "
-        "Close any program using it, then start DocSummarizer again."
+        "Close any program using it, then try again."
     ),
     ("busy", "import"): (
         "The model is about to reload. Import the file again once the current "
@@ -1706,9 +1706,10 @@ class ConsoleBridge(QObject):
         ``allowed`` is derived here: a download click would start now. The
         subject is a catalog model a download may fetch, no acquisition job or
         hash runs, downloads are not turned off, and the folder exists with the
-        space. A summary or a load holding the slot does not block it.
+        space. A summary or a load holding the slot does not block it. Reading
+        a file on disk again needs none of that.
         """
-        info["allowed"] = (
+        info["allowed"] = self._unread_model() is not None or (
             self._downloadable
             and self._acq is None
             and info["state"] != "verifying"
@@ -2078,6 +2079,15 @@ class ConsoleBridge(QObject):
         if status == "unchecked":
             return "verifying" if self._gate_failure is None else "failed"
         return status
+
+    def _unread_model(self) -> ModelRecord | None:
+        """The active model whose load could not hash its file, if a new load may read it now."""
+        record = self._active
+        if record is None or self._gate_failure is None or self._engine_error is not None:
+            return None
+        if self._acq is not None:
+            return None
+        return record if _row_status(record, self._models_dir()) == "unchecked" else None
 
     def _job_failure_of(self, subject: _Subject) -> tuple[str, str] | None:
         """How the last acquisition job for ``subject`` failed, if it did."""
@@ -2718,10 +2728,17 @@ class ConsoleBridge(QObject):
 
         An id outside the catalog, or retired, is refused before any check and
         changes nothing. One acquisition job runs at a time: a click while one
-        runs is ignored. A damaged file is repaired; a good file, or one its
-        load will check, is left alone. A downloaded file loads only when no
-        model is loaded, loading or waiting.
+        runs is ignored. A damaged file is repaired; one the last load could not
+        read to its end is loaded again, which reads it again; a good file, or
+        one its load will check, is left alone. A downloaded file loads only
+        when no model is loaded, loading or waiting.
         """
+        unread = self._unread_model()
+        if unread is not None and unread.key == (model_id or self._subject().model_id):
+            log_info(f"retry {unread.key}: reading the file again")
+            self._job_failure = None
+            self.request_load(unread, "startup")
+            return
         entry = downloadable_entry(model_id or self._subject().model_id, CATALOG)
         if entry is None:
             return

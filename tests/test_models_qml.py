@@ -13,10 +13,12 @@ from PySide6.QtCore import QObject, QPointF, QRectF, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 
+from docsummarizer import native
 from docsummarizer.acquisition import FileStatus, read_sidecar, sidecar_path, verify
 from docsummarizer.model_manager import build_model_record
 from docsummarizer.paths import redirected_app_data
 from docsummarizer.settings import load_settings
+from docsummarizer.ui.bridge import ConsoleBridge
 from tests.acquisition_support import (
     ModelsRoot,
     fake_report,
@@ -41,13 +43,13 @@ from tests.test_models_bridge import (
     _warnings,
 )
 from tests.test_models_dir import _other, _save_folder
+from tests.test_ui_flow import _no_engine
+from tests.test_ui_startup import _REAL_PROBE
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from PySide6.QtQuick import QQuickItem, QQuickView
-
-    from docsummarizer.ui.bridge import ConsoleBridge
 
 _LOG = logging.getLogger(__name__)
 _OLD = "test-model-old"
@@ -401,6 +403,43 @@ def test_row_actions_follow_the_file(
         assert _text(row, "modelRowStatus") == status
         assert _offers(row) == offers
         assert _text(row, "modelRowActive") == ("NOT LOADED" if "active" in case else None)
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("file", ["absent", "partial", "damaged"])
+@pytest.mark.parametrize("active", [True, False])
+def test_config_without_an_engine_offers_no_download(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, file: str, *, active: bool
+) -> None:
+    """No model could run, so neither a row nor the card above offers to fetch one.
+
+    Mutation caught: a row's Download, Resume or Repair, or the card's greyed
+    Resume, left where the click is refused.
+    """
+    first, entry = model_entry(_A), model_entry(_B, seed=1)
+    models_root.use_catalog(first, entry)
+    _ = seed_models(models_root, verified=[first])
+    if file == "partial":
+        _ = models_root.write_partial(entry, 100)
+    if file == "damaged":
+        _ = models_root.write_damaged(entry)
+    _save_active(_B if active else _A)
+    monkeypatch.setattr(native, "select_native", _no_engine)
+    bridge = ConsoleBridge(
+        summarizer_factory=FakeFactory(), synchronous=True, hardware_probe=_REAL_PROBE
+    )
+    bridge.start_up()
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        row = _rows(view)[_B]
+        offers, note = _offers(row), _text(row, "modelRowDownloadNote")
+        card = _named(_screen(view), "configModelAction")
+        action = cast("str", card.property("text")) if card.isVisible() else ""
+        about = cast("str", _named(_screen(view), "configModelNote").property("text"))
+    _LOG.info("%s, active %s: row %s, card %r %r", file, active, offers, action, about)
+    assert "Download" not in offers
+    assert note is None
+    assert action in {"", "Verify"}
+    assert about == ""
 
 
 @pytest.mark.usefixtures("qapp")

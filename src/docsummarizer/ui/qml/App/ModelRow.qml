@@ -191,8 +191,9 @@ RowLayout {
     ConsoleButton {
         id: downloadAction
         objectName: "modelRowDownload"
-        // The active model's damage is repaired from the card above.
-        visible: !row.local && !row.modelData.retired && (!row.modelData.present || (row.damaged && !row.modelData.active))
+        // The active model's damage is repaired from the card above. Without an
+        // engine nothing could run what a click fetches.
+        visible: !row.bridge.engineMissing && !row.local && !row.modelData.retired && (!row.modelData.present || (row.damaged && !row.modelData.active))
         enabled: !row.jobRunning
         text: row.damaged ? "Repair" : row.modelData.status === "partial" ? "Resume" : "Download"
         Accessible.name: text + " " + row.modelData.name

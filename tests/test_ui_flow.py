@@ -23,7 +23,7 @@ from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QSignalSpy
 from typing_extensions import override
 
-from docsummarizer import document_parser, hardware, model_manager, native
+from docsummarizer import acquisition, document_parser, hardware, model_manager, native
 from docsummarizer.acquisition import AcquisitionError, load_gate, sidecar_path
 from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.model_files import resolve_models_dir
@@ -47,7 +47,7 @@ from docsummarizer.ui.issues import (
     ISSUE_KINDS,
     failure_text,
 )
-from tests.acquisition_support import ModelsRoot, fake_report, make_bridge
+from tests.acquisition_support import ModelsRoot, fake_report, make_bridge, model_entry
 from tests.models_support import (
     WAIT_S,
     FakeClock,
@@ -3482,6 +3482,81 @@ def test_without_an_engine_nothing_offers_a_download(
     assert {"download-model", "retry-download", "repair-model"}.isdisjoint(
         action for action, _ in _offered(bridge)
     )
+
+
+@pytest.mark.parametrize("case", ["read", "offline", "retired", "verify too", "still held"])
+def test_retry_of_an_unread_model_file_reads_it_again(
+    case: str, qapp: QGuiApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model file its check could not read is on disk: the strip's Retry reads it, fetching none.
+
+    Mutation caught: a Retry that looks for a download and finds none; one that
+    needs a server, or a model still on offer, to read a local file; the
+    failure of a Verify in between left on show beside a loaded model.
+    """
+    root = ModelsRoot(resolve_models_dir(None), monkeypatch)
+    entry = model_entry(_A, retired=case == "retired")
+    root.use_catalog(entry, _small())
+    _ = root.write_unchecked(entry)
+    _save_active(_A)
+    whole = acquisition._hash_file
+    monkeypatch.setattr(acquisition, "_hash_file", _unreadable)
+    monkeypatch.setattr(bridge_mod, "is_offline", lambda: case == "offline")
+    calls = _stub_download(monkeypatch, _fail(AcquisitionError("network")))
+    factory = FakeFactory()
+    bridge = make_bridge(factory)
+    if case == "verify too":
+        bridge.verifyModel()
+    hold_document(bridge)
+    bridge.summarize()
+
+    with _window(qapp, bridge) as window:
+        _ = window.grabWindow()
+        retry = _button(_summary_screen(window), "Retry")
+        before = (_state(bridge)[1], retry.isVisible(), retry.isEnabled(), len(factory.builds))
+        if case != "still held":
+            monkeypatch.setattr(acquisition, "_hash_file", whole)
+        _ = _evaluate(retry, "clicked()")
+        _settle(bridge)
+        again = retry.isVisible() and retry.isEnabled()
+    info = cast("dict[str, object]", bridge.property("downloadInfo"))
+    after = (_state(bridge)[1], info["state"], _summary(bridge) != {}, factory.builds, again)
+    _LOG.info("%s: %s -> %s, transfers %s", case, before, after, calls)
+    assert before == ("failed", True, True, 0)
+    if case == "still held":
+        assert after == ("failed", "failed", False, [], True)
+        assert _kind(bridge) == "model-load-failed"
+    else:
+        assert after == ("ready", "verified", True, [_A], False)
+    assert calls == []
+
+
+@pytest.mark.parametrize("file", ["never here", "gone since"])
+def test_retry_of_a_failed_transfer_transfers(
+    file: str, qapp: QGuiApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no file on disk there is nothing to read: Retry fetches, as it says.
+
+    Mutation caught: a file its check could not read, deleted since, read again
+    in place of fetched.
+    """
+    entry = _entry("test-model-new", seed=2)
+    root = _install(monkeypatch, active=entry.id, absent=[entry])
+    if file == "gone since":
+        _ = root.write_unchecked(entry)
+        monkeypatch.setattr(acquisition, "_hash_file", _unreadable)
+    calls = _stub_download(monkeypatch, _fail(AcquisitionError("network")))
+    bridge = make_bridge(FakeFactory())
+    root.file(entry).unlink(missing_ok=True)
+    bridge.beginDownload(entry.id)
+    _settle(bridge)
+    hold_document(bridge)
+    bridge.summarize()
+    with _window(qapp, bridge) as window:
+        _ = window.grabWindow()
+        _ = _evaluate(_button(_summary_screen(window), "Retry"), "clicked()")
+        _settle(bridge)
+    assert calls == [entry.id] * 2
 
 
 def _import_broken(*_args: object, **_kwargs: object) -> NoReturn:
