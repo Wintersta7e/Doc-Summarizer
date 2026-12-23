@@ -619,7 +619,8 @@ def _paragraph_chunks(text: str, max_chars: int) -> list[tuple[str, int]]:
 # Reasoning/grounding is more reliable with a strict JSON contract, so the JSON
 # steps use their own system prompt. Each path has one sampling constant below,
 # and every completion of a request carries the request's seed: seed 0 resets
-# the model's cache once before the first completion, a seed n >= 1 does not.
+# the model's cache once before the first completion; a seed n >= 1 does not,
+# and samples at the Regenerate temperature.
 _STRUCTURED_SYSTEM_PROMPT = (
     "You are a precise document-summarization assistant. Output ONLY valid JSON "
     "matching the requested shape, with no preamble or commentary. Ground every "
@@ -643,6 +644,10 @@ _JSON_SAMPLING: dict[str, float] = {
     "min_p": 0.05,
     "repeat_penalty": 1.0,
 }
+# Regenerate (seed >= 1) replaces either path's temperature and keeps the other
+# four values. At the path's own temperature a new seed often picks the same
+# words again, so the "new" summary opened like the last one or nearly copied it.
+_REGENERATE_TEMPERATURE = 1.0
 # The steps that answer in JSON: single pass, map, and consolidation.
 _JSON_STEPS = frozenset({"J1", "JM", "CG", "CT"})
 # The progress stage each step's call reports when it starts: reading the
@@ -1744,17 +1749,17 @@ def _completion_options(
     step: str, max_tokens: int, seed: int, schema: dict[str, object] | None
 ) -> dict[str, object]:
     """The keyword arguments of one step's completion: sampling, seed, budget, JSON format."""
-    if step not in _JSON_STEPS:
-        return {**_PROSE_SAMPLING, "seed": seed, "max_tokens": max_tokens}
-    response_format: dict[str, object] = {"type": "json_object"}
-    if schema is not None:
-        response_format["schema"] = schema
-    return {
-        **_JSON_SAMPLING,
-        "seed": seed,
-        "max_tokens": max_tokens,
-        "response_format": response_format,
-    }
+    is_json = step in _JSON_STEPS
+    options: dict[str, object] = {**(_JSON_SAMPLING if is_json else _PROSE_SAMPLING)}
+    if seed >= 1:
+        options["temperature"] = _REGENERATE_TEMPERATURE
+    options.update(seed=seed, max_tokens=max_tokens)
+    if is_json:
+        response_format: dict[str, object] = {"type": "json_object"}
+        if schema is not None:
+            response_format["schema"] = schema
+        options["response_format"] = response_format
+    return options
 
 
 @dataclass
@@ -2226,7 +2231,8 @@ class Summarizer:
                 language.
             seed: Every completion's sampling seed. 0 also resets the model's
                 cache once before the first completion, so a request repeats its
-                summary; n >= 1 keeps the warm cache.
+                summary; n >= 1 (Regenerate) keeps the warm cache and samples
+                hotter, so the summary is worded anew.
             on_progress: Called before every model call, and at a streamed
                 call's first token, with the calls finished and planned.
 

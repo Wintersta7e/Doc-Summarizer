@@ -80,35 +80,41 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 
-# The spec's sampling per path, typed here so the test never reads the code's copy.
+# The sampling per path, typed here so the test never reads the code's copy.
 _PROSE = {"temperature": 0.3, "top_p": 0.9, "top_k": 40, "min_p": 0.05, "repeat_penalty": 1.0}
 _JSON = {"temperature": 0.1, "top_p": 0.9, "top_k": 40, "min_p": 0.05, "repeat_penalty": 1.0}
+# A Regenerate (seed 1 and up) changes the temperature, on both paths, and nothing else.
+_REGENERATE = {"temperature": 1.0}
+_EVERY_STEP = JSON_STEPS | {"B1", "BM", "BR", "PP", "F1", "FR", "FS"}
 
 
-def test_every_completion_passes_its_path_sampling_and_seed() -> None:
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_every_completion_passes_its_path_sampling_and_seed(seed: int) -> None:
     """Every call states its path's five sampling values, its seed and its budget.
 
     Mutation caught: a completion relying on llama-cpp-python's default for any
-    of the five values, or omitting ``seed``.
+    of the five values, or omitting ``seed``; a Regenerate as cold as the first
+    summary on any step, or a first summary as hot as a Regenerate.
     """
-    per_path = {"prose": 0, "json": 0}
+    checked = dict.fromkeys(sorted(_EVERY_STEP), 0)
+    change = _REGENERATE if seed else {}
     for path in PATHS:
         llm = ScriptLLM(path.respond)
-        result = make_summarizer(llm, 4096).summarize_structured(path.document(), path.summary_type)
+        result = make_summarizer(llm, 4096).summarize_structured(
+            path.document(), path.summary_type, seed=seed
+        )
         if path.label.endswith("-k"):
             assert result.parts_total > 1, path.label
-        for call in llm.calls:
-            step = classify(call, result.summary_type, result.parts_total)
-            kind = "json" if step in JSON_STEPS else "prose"
-            expected = _JSON if kind == "json" else _PROSE
+        found = steps(llm.calls, result.summary_type, result.parts_total)
+        for call, step in zip(llm.calls, found, strict=True):
+            expected = {**(_JSON if step in JSON_STEPS else _PROSE), **change}
             sent = {key: call.kwargs.get(key) for key in expected}
             assert sent == expected, (path.label, step)
-            assert isinstance(call.kwargs.get("seed"), int), (path.label, step)
+            assert call.kwargs.get("seed") == seed, (path.label, step)
             assert isinstance(call.kwargs.get("max_tokens"), int), (path.label, step)
-            per_path[kind] += 1
-    _LOG.info("completions checked per path: %s", per_path)
-    assert per_path["prose"] > 0
-    assert per_path["json"] > 0
+            checked[step] += 1
+    _LOG.info("completions checked per step at seed %s: %s", seed, checked)
+    assert min(checked.values()) > 0
 
 
 def _reply(text: str) -> ScriptLLM:
