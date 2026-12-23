@@ -310,7 +310,8 @@ def test_summarize_handles_empty_content() -> None:
             return _completion(None)
 
     s = _shell(_NoneLLM())
-    assert s.summarize("hello", SUMMARY_TYPE_BRIEF) == ""
+    with pytest.raises(RuntimeError, match="returned no text"):
+        _ = s.summarize("hello", SUMMARY_TYPE_BRIEF)
 
 
 def test_summarizer_close_is_idempotent_without_llama_cpp() -> None:

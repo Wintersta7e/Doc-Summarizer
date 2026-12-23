@@ -402,6 +402,7 @@ def local_n_ctx(trained_ctx: int | None) -> int:
 
 _CLOSED_MESSAGE = "Summarizer has been closed; create a new instance."
 _BUSY_MESSAGE = "A summary request is already running on this summarizer."
+_NO_ANSWER_MESSAGE = "The model returned no text. Try again, or choose another model."
 
 # The warm-up's fixed, content-free prompts, as token counts. A GPU compiles a
 # kernel the first time a batch of a new size class runs, and a real prompt runs
@@ -1158,7 +1159,7 @@ class StructuredSummary:
     ``text`` is the plain-text rendering, kept so the CLI and the Save path can
     write a structured summary the same way they write a prose one.
     ``parts_total`` is how many parts the document was cut into (at least 1);
-    ``parts_failed`` how many of them gave no usable points (0 for Brief).
+    ``parts_failed`` how many of them gave no usable points, or for Brief no text.
     ``cut_short`` says the prose result hit its token limit. ``degraded_reason``
     is set exactly when a points summary fell back to prose: every part failed.
     ``run_stats`` is what the request cost, set by ``Summarizer.summarize_structured``.
@@ -1851,6 +1852,17 @@ class _Completion(NamedTuple):
     finish_reason: str | None
 
 
+def _spoken(prose: _Completion) -> _Completion:
+    """``prose``, all there is of a request or of a group of its parts, unless it is empty.
+
+    Raises:
+        RuntimeError: It is: what it stands for would be gone without a word.
+    """
+    if not prose.text:
+        raise RuntimeError(_NO_ANSWER_MESSAGE)
+    return prose
+
+
 @dataclass
 class _Answer:
     """What one completion has returned so far; the stats read it even when it fails."""
@@ -2330,8 +2342,8 @@ class Summarizer:
         ``SourceSpan`` citation when its model-emitted quote can be re-located in
         the source (offsets into the caller's exact text), otherwise ``None``:
         citations are never fabricated. Brief is one plain paragraph. When every
-        part's JSON is unusable the result degrades to a prose summary, so the
-        model's output never makes this hard-fail.
+        part's JSON is unusable the result degrades to a prose summary. A part
+        whose Brief answer is empty is left out and counted in ``parts_failed``.
 
         Args:
             text: The document's text.
@@ -2354,7 +2366,8 @@ class Summarizer:
                 call's first token, with the calls finished and planned.
 
         Raises:
-            RuntimeError: The summarizer is closed, or a request is already running on it.
+            RuntimeError: The summarizer is closed, a request is already running on it, or
+                the model answered with no text at all.
         """
         req = _Request(language, seed, should_cancel, on_progress=on_progress)
         return self._run_request(text, summary_type, req)
@@ -2455,7 +2468,7 @@ class Summarizer:
         """The type's steps over the request's parts."""
         if summary_type == SUMMARY_TYPE_BRIEF:
             log_info(f"Starting summarization: type={summary_type}, input_chars={len(text)}")
-            prose = self._prose(req, [chunk for chunk, _ in parts], summary_type)
+            prose = _spoken(self._prose(req, [chunk for chunk, _ in parts], summary_type))
             return StructuredSummary(
                 SUMMARY_TYPE_BRIEF,
                 prose.text or None,
@@ -2463,7 +2476,7 @@ class Summarizer:
                 None,
                 prose.text,
                 parts_total=req.parts_total,
-                parts_failed=0,
+                parts_failed=req.parts_failed,
                 cut_short=prose.finish_reason == "length",
                 degraded_reason=None,
             )
@@ -2474,7 +2487,7 @@ class Summarizer:
                 f"part 1/1: structured output unusable ({result.cause}); falling back to prose"
             )
             req.steps += 1
-            prose = self._prose_once(req, "F1", text, summary_type)
+            prose = _spoken(self._prose_once(req, "F1", text, summary_type))
             return _degraded(summary_type, prose, req.parts_total, result.reason)
         return result
 
@@ -2493,7 +2506,7 @@ class Summarizer:
             if req.parts_failed == req.parts_total:
                 log_warning("structured output unusable (all_parts); falling back to prose")
                 partials = [answer for answer in mapped if isinstance(answer, str) and answer]
-                prose = self._reduce(req, partials, summary_type, ("FR", "FS"))
+                prose = _spoken(self._reduce(req, partials, summary_type, ("FR", "FS")))
                 return _degraded(summary_type, prose, req.parts_total, "all_parts")
             result = self._consolidate(req, summary_type, mapped)
             return replace(result, parts_total=req.parts_total, parts_failed=req.parts_failed)
@@ -2648,7 +2661,8 @@ class Summarizer:
         """Brief's prose: B1 on a one-part document; BM on each part, then BR levels.
 
         Every call keeps the request's language: the partials are not the
-        document and are never detected again.
+        document and are never detected again. A part whose answer is empty is
+        logged and counted, and left out of the reduce.
         """
         if len(chunks) == 1:
             return self._prose_once(req, "B1", chunks[0], summary_type)
@@ -2656,7 +2670,12 @@ class Summarizer:
         partials: list[str] = []
         for i, chunk in enumerate(chunks, 1):
             log_info(f"Summarizing chunk {i}/{len(chunks)} ({len(chunk)} chars)")
-            partials.append(self._prose_once(req, "BM", chunk, summary_type).text)
+            partial = self._prose_once(req, "BM", chunk, summary_type).text
+            if partial:
+                partials.append(partial)
+            else:
+                log_warning(f"part {i}/{len(chunks)}: the answer was empty")
+                req.parts_failed += 1
         return self._reduce(req, partials, summary_type, ("BR", "BR"))
 
     def _reduce(
@@ -2668,7 +2687,13 @@ class Summarizer:
         FR and FS for a long document whose every part failed. A level packs
         consecutive partials greedily into groups that fit the level step, at
         least two to a group, so every level shrinks the count and the levels end.
+
+        Raises:
+            RuntimeError: There are no partials, because no part's answer held any
+                text, or a group's answer held none.
         """
+        if not partials:
+            raise RuntimeError(_NO_ANSWER_MESSAGE)
         level_step, last_step = steps
         last_budget = self._input_budget(last_step, summary_type, req.point_count)
         group_budget = self._input_budget(level_step, summary_type, req.point_count)
@@ -2680,7 +2705,7 @@ class Summarizer:
             log_info(f"reduce level {level}: {len(partials)} partials in {len(groups)} groups")
             req.steps += len(groups)
             partials = [
-                self._synthesize(req, level_step, _joined(group), summary_type).text
+                _spoken(self._synthesize(req, level_step, _joined(group), summary_type)).text
                 for group in groups
             ]
         return self._synthesize(req, last_step, _joined(partials), summary_type)

@@ -73,7 +73,7 @@ from tests.pipeline_fakes import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from docsummarizer.model_manager import LanguageSource
     from tests.pipeline_fakes import Call, Respond
@@ -2072,6 +2072,69 @@ def test_one_matcher() -> None:
     _LOG.info("files scanned: %s; hits: %s", len(files), hits)
     assert files
     assert set(hits) == {"docsummarizer/provenance.py"}
+
+
+def _silent(*steps_silent: str, first: int = 0) -> Respond:
+    """A model with no text for ``steps_silent``, or, for BM, for its ``first`` parts."""
+
+    def respond(index: int, messages: Sequence[Mapping[str, str]], kw: Mapping[str, object]) -> str:
+        user = messages[-1]["content"]
+        if "response_format" in kw:
+            step = "JSON"
+        else:
+            step = "reduce" if "Section summaries:" in user else "read"
+        if step in steps_silent or (step == "read" and index < first):
+            return " \n"
+        return answer(JUNK_REPLY)(index, messages, kw)
+
+    return respond
+
+
+def test_a_brief_part_with_no_text_is_counted_and_left_out(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The result says how many parts are missing, and the last call never sees an empty one.
+
+    Mutation caught: a Brief that always reports 0 failed parts, or an empty
+    partial handed to the reduce.
+    """
+    caplog.set_level(logging.INFO, logger="DocSummarizer")
+    llm = ScriptLLM(_silent(first=2))
+    result = make_summarizer(llm, 4096).summarize_structured(long_document(), SUMMARY_TYPE_BRIEF)
+    k = result.parts_total
+    assert k > 3
+    assert (result.parts_failed, result.degraded, result.cut_short) == (2, False, False)
+    partials = llm.calls[-1].user.split("Section summaries:\n", 1)[1]
+    assert partials.startswith("Prose summary 2.\n\nProse summary 3.")
+    named = [message for message in caplog.messages if "the answer was empty" in message]
+    assert named == [f"part {i}/{k}: the answer was empty" for i in (1, 2)]
+    assert _pipeline_line(caplog.records)["parts_failed"] == "2"
+
+
+@pytest.mark.parametrize(
+    ("summary_type", "text", "silent", "last"),
+    [
+        (SUMMARY_TYPE_BRIEF, short_document, ("read",), "B1"),
+        (SUMMARY_TYPE_BRIEF, long_document, ("read",), "BM"),
+        (SUMMARY_TYPE_BRIEF, long_document, ("reduce",), "BR"),
+        (SUMMARY_TYPE_DETAILED, short_document, ("JSON", "read"), "F1"),
+        (SUMMARY_TYPE_DETAILED, long_document, ("JSON", "read"), "PP"),
+        (SUMMARY_TYPE_STRUCTURED, long_document, ("JSON", "reduce"), "FS"),
+    ],
+)
+def test_a_model_that_says_nothing_fails_the_request(
+    summary_type: str, text: Callable[[], str], silent: tuple[str, ...], last: str
+) -> None:
+    """Nothing back is an error with a reason, not an empty summary.
+
+    Mutation caught: an empty text returned as a finished summary, or a last
+    call that is asked to summarize no partials and can only invent.
+    """
+    llm = ScriptLLM(_silent(*silent))
+    with pytest.raises(RuntimeError, match=r"^The model returned no text\. Try again"):
+        _ = make_summarizer(llm, 4096).summarize_structured(text(), summary_type)
+    k = 1 if text is short_document else 2
+    assert classify(llm.calls[-1], summary_type, k) == last
 
 
 def test_stop_is_seen_between_the_quotes_of_an_answer(monkeypatch: pytest.MonkeyPatch) -> None:
