@@ -465,7 +465,10 @@ def test_unchecked_catalog_file_is_backfilled_once(
     )
     assert len(setup.data) > 2 * _SMALL_BLOCK
     assert first.code == cli.EXIT_OK, first.stderr
-    assert len(checking) == 1
+    # The file may come from another computer, so no guess at where it came from.
+    assert checking == [
+        f"Checking {setup.entry.name} once: this installation has not checked the file yet"
+    ]
     assert sidecar is not None
     assert sidecar.source == "existing"
     assert first_hashes == 1

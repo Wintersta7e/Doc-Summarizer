@@ -1012,9 +1012,9 @@ def _run_target(model_id: str | None, active: str | None, folder: Path) -> Model
 def _choose_model(args: CliArgs, settings: Settings, stop: _Stop) -> ModelRecord:
     """The model this run loads, on disk: `-m`'s, else the saved one, else the default.
 
-    A catalog file from an earlier version is hashed once first. One that is
-    missing or damaged is downloaded only after a yes on the console; else the
-    run exits 3.
+    A catalog file this installation has not checked yet is hashed once first.
+    One that is missing or damaged is downloaded only after a yes on the
+    console; else the run exits 3.
     """
     if args.model is not None and _is_model_path(args.model):
         return stop.uninterrupted(partial(_model_file, args.model))
@@ -1025,8 +1025,7 @@ def _choose_model(args: CliArgs, settings: Settings, stop: _Stop) -> ModelRecord
         record.path,
         folder,
         on_verifying=lambda: _status(
-            f"Checking {record.name} once: a file from an earlier version is verified "
-            "before its first use"
+            f"Checking {record.name} once: this installation has not checked the file yet"
         ),
     )
     if status in acquisition.LOADABLE_STATUSES:
