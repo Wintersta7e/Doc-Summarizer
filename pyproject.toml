@@ -208,10 +208,10 @@ extend-ignore-names = [
     # 508 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 326 hits: an assert compares against the literal the behaviour must
+    # 332 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 735 hits: white-box tests of module-private helpers and bridge state;
+    # 743 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -306,8 +306,8 @@ extend-ignore-names = [
 # document text.
 "src/docsummarizer/ui/workers.py" = ["BLE001"]
 "src/docsummarizer/io_helpers.py" = [
-    # 1 hit: summarize_item — the spec's contract signature; later plans call
-    # it by keyword.
+    # 2 hits: plan_folder_run, summarize_item — the spec's contract signatures;
+    # their callers name each option.
     "PLR0913",
 ]
 # 11 hits: sys.path must point at this checkout's src before the PySide6 and
@@ -350,7 +350,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 983 hits: white-box tests of module-private helpers and bridge state; making
+# 994 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
