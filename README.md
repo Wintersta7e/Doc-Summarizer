@@ -60,7 +60,7 @@ has more parts to summarize, so it takes longer.
 
 | | Minimum | Recommended |
 |---|---------|-------------|
-| OS | Windows 10 · Linux | Latest |
+| OS | Windows 11 (10 not tested) · Linux | Latest |
 | RAM | 8 GB (may be slow) | 16 GB+ |
 | Storage | 4 GB free | 8 GB free |
 | CPU | 4 cores, x86-64 with SSE4.2 (AVX2 for a source install) | 8+ performance cores |
@@ -144,6 +144,10 @@ python -m venv .venv && . .venv/bin/activate      # Windows: .venv\Scripts\activ
 pip install -e ".[gui,runtime]" --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu --only-binary=llama-cpp-python
 docsummarizer                                     # launch the GUI
 ```
+
+On Windows, `--gpu` needs the Vulkan build of llama.cpp, which this PowerShell command installs over
+the processor-only one:
+`python -m pip install --no-deps --force-reinstall "$(python scripts/stage_native.py --print-wheel vulkan)"`.
 
 ## Usage
 

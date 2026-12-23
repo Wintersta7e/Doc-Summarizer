@@ -10,11 +10,16 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import shutil
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
+
+import check_binary
+from docsummarizer.acquisition import DISK_HEADROOM_BYTES
+from docsummarizer.model_manager import CATALOG
 
 _LOG = logging.getLogger(__name__)
 
@@ -288,6 +293,48 @@ def test_linux_clause_matches_manifest() -> None:
     hits = _hits(_read("README.md"), _LINUX_CPU_ONLY_CLAIMS)
     _LOG.info("linux_vulkan=%s claims: %s", ships_vulkan, hits)
     assert hits == ([] if ships_vulkan else list(_LINUX_CPU_ONLY_CLAIMS))
+
+
+# What the one-file executable unpacks into the temporary folder at each start, measured
+# on running release-shaped builds: Linux 607,654,452 bytes, Windows 539,697,659.
+ONEFILE_EXTRACTION_BYTES = 607_654_452
+_STORAGE_CELL = re.compile(r"\| (\d+) GB free ")
+
+
+def test_storage_row_covers_largest_model_and_asset() -> None:
+    """The Storage row's minimum is what a first run needs, rounded up to whole GB.
+
+    The need is the largest catalog model, the space its download must leave free,
+    the largest executable in budget and what that unpacks. A catalog entry grown
+    past the stated storage or a changed minimum cell fails this test, and so does
+    deleting the row.
+    """
+    rows = [line for line in _read("README.md").splitlines() if line.startswith("| Storage |")]
+    assert len(rows) == 1, f"expected one Storage row, found {rows}"
+    cells = [int(cell) for cell in cast("list[str]", _STORAGE_CELL.findall(rows[0]))]
+    sizes = [entry.size_bytes for entry in CATALOG if not entry.retired]
+    assert sizes, "the catalog offers no model"
+    executable = max(check_binary.max_bytes(platform) for platform in check_binary.MEASURED_BYTES)
+    need = max(sizes) + DISK_HEADROOM_BYTES + executable + ONEFILE_EXTRACTION_BYTES
+    _LOG.info("model=%s executable=%s need=%s cells=%s", max(sizes), executable, need, cells)
+    minimum, recommended = cells
+    assert minimum == math.ceil(need / 10**9), f"README says {minimum} GB, a run needs {need} bytes"
+    assert recommended >= minimum
+
+
+_VULKAN_INSTALL = (
+    "python -m pip install --no-deps --force-reinstall "
+    '"$(python scripts/stage_native.py --print-wheel vulkan)"'
+)
+
+
+def test_readme_says_what_gpu_needs_in_a_source_install() -> None:
+    """README names the command that makes ``--gpu`` work in a source install.
+
+    The documented install brings the processor-only library, on which ``--gpu``
+    always refuses; dropping the command fails this test.
+    """
+    assert _hits(_read("README.md"), (_VULKAN_INSTALL,)) == [_VULKAN_INSTALL]
 
 
 _CI_PIN = re.compile(r'^name = "([^"]+)"\nversion = "([^"]+)"$', re.MULTILINE)
