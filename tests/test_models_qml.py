@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, cast, get_args
 
 import pytest
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QAccessible, QGuiApplication
 from PySide6.QtTest import QTest
 
 from docsummarizer import native
@@ -47,9 +47,10 @@ from tests.test_ui_flow import _no_engine
 from tests.test_ui_startup import _REAL_PROBE
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
-    from PySide6.QtGui import QColor
+    from PySide6.QtGui import QAccessibleInterface, QColor
     from PySide6.QtQuick import QQuickItem, QQuickView
 
 _LOG = logging.getLogger(__name__)
@@ -752,3 +753,86 @@ def test_no_model_leaves_no_gap(models_root: ModelsRoot) -> None:
     separators = [texts.count("   |   ") for texts in (empty, named)]
     assert separators == [1, 2]
     assert 0 < width <= 260
+
+
+@pytest.fixture
+def screen_reader() -> Iterator[None]:
+    """Accessibility on: a control publishes what it is only while something listens."""
+    QAccessible.setActive(True)
+    yield
+    QAccessible.setActive(False)
+
+
+def _heard(
+    accessible: QAccessibleInterface,
+) -> Iterator[tuple[QAccessible.Role, str, str]]:
+    """The role, name and description of all a screen reader finds on show from here down."""
+    if accessible.state().invisible:
+        return
+    text = QAccessible.Text
+    yield accessible.role(), accessible.text(text.Name), accessible.text(text.Description)
+    for index in range(accessible.childCount()):
+        yield from _heard(accessible.child(index))
+
+
+def _heard_names(view: QQuickView) -> list[str]:
+    return [name for _, name, _ in _heard(QAccessible.queryAccessibleInterface(view))]
+
+
+@pytest.mark.usefixtures("qapp", "screen_reader")
+def test_a_screen_reader_gets_all_of_config(models_root: ModelsRoot) -> None:
+    """Every text on the screen is read out, the reasons and notes among them.
+
+    Mutation caught: a text with no accessible role, which no screen reader
+    finds; appearance's three choices with no word of what they choose.
+    """
+    bridge = _five(models_root)
+    (models_root.path / f"{_B}.gguf").unlink()
+    bridge.refreshModels()
+    bridge._models.last_errors[_OLD] = "It did not load."
+    bridge._publish_models()
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        _click(_named(_screen(view), "performanceAdvanced"))
+        _ = view.grabWindow()
+        # A button's own words are its name's business, checked elsewhere.
+        in_buttons = {
+            text
+            for item in items_of(view)
+            if item.inherits("QQuickAbstractButton") and item.isVisible()
+            for text in shown_texts(view, item)
+        }
+        shown = {
+            cast("str", item.property("text"))
+            for item in items_of(view)
+            if item.inherits("QQuickText") and item.isVisible()
+        }
+        heard = _heard_names(view)
+        path = cast("str", bridge.property("modelsDir"))
+
+    _LOG.info("%d texts shown, %d names heard", len(shown), len(heard))
+    wanted = shown - in_buttons
+    assert {path, "It did not load.", "CANNOT BE USED"} <= wanted
+    assert [text for text in wanted if text.startswith("Downloads ")]
+    # The badge is there all the time, but drawn only just after a save.
+    assert wanted - set(heard) == {"SAVED TO DISK"}
+    assert "Appearance" in heard
+
+
+@pytest.mark.usefixtures("qapp", "screen_reader")
+def test_the_remove_dialog_is_read_out_with_the_size_and_the_path(
+    models_root: ModelsRoot,
+) -> None:
+    """What the delete takes is read out as a line of its own and with the Delete button.
+
+    Mutation caught: a dialog whose buttons are all a screen reader hears of it.
+    """
+    bridge = _five(models_root)
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        view.requestActivate()
+        _click(_named(_rows(view)["broken.gguf"], "modelRowRemove"))
+        wait_until(lambda: _asking(view, "opened"), "open")
+        found = list(_heard(QAccessible.queryAccessibleInterface(view)))
+
+    detail = f"0.0 MB at {models_root.path / 'broken.gguf'} is deleted from this computer."
+    assert (QAccessible.Role.Button, "Delete broken", detail) in found
+    assert (QAccessible.Role.StaticText, detail, "") in found

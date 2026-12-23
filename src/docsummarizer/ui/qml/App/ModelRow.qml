@@ -85,12 +85,18 @@ RowLayout {
         return ram + " · " + row.amount(model.minVramGb, true) + " graphics memory · this PC: " + row.amount(model.vramTotalGb, model.vramTotalGb >= 0);
     }
 
+    // A text a screen reader reads out as it stands, cut short on screen or not.
+    component Readout: Text {
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
+
     spacing: 16
 
     ColumnLayout {
         Layout.fillWidth: true
         spacing: 4
-        Text {
+        Readout {
             objectName: "modelRowName"
             Layout.fillWidth: true
             text: row.modelData.name
@@ -103,7 +109,7 @@ RowLayout {
         RowLayout {
             Layout.fillWidth: true
             spacing: 14
-            Text {
+            Readout {
                 objectName: "modelRowStatus"
                 text: row.statusText()
                 color: row.statusColor()
@@ -111,7 +117,7 @@ RowLayout {
                 font.pixelSize: 10
                 font.letterSpacing: 1
             }
-            Text {
+            Readout {
                 objectName: "modelRowActive"
                 visible: row.modelData.active || row.modelData.inUse
                 text: !row.modelData.inUse ? "NOT LOADED" : row.modelData.active ? "IN USE" : "LOADING…"
@@ -120,7 +126,7 @@ RowLayout {
                 font.pixelSize: 10
                 font.letterSpacing: 1
             }
-            Text {
+            Readout {
                 objectName: "modelRowRecommended"
                 visible: row.modelData.recommended
                 text: "RECOMMENDED"
@@ -133,7 +139,7 @@ RowLayout {
                 Layout.fillWidth: true
             }
         }
-        Text {
+        Readout {
             objectName: "modelRowFacts"
             Layout.fillWidth: true
             text: [row.modelData.quant, row.size(row.modelData.sizeBytes), row.modelData.license].filter(fact => fact !== "").join(" · ").replace(/\s+/g, " ")
@@ -144,7 +150,7 @@ RowLayout {
             font.letterSpacing: 0.6
             elide: Text.ElideRight
         }
-        Text {
+        Readout {
             objectName: "modelRowRequirement"
             Layout.fillWidth: true
             visible: text !== ""
@@ -154,7 +160,7 @@ RowLayout {
             font.pixelSize: 12
             wrapMode: Text.WordWrap
         }
-        Text {
+        Readout {
             objectName: "modelRowReason"
             Layout.fillWidth: true
             visible: text !== ""
@@ -165,7 +171,7 @@ RowLayout {
             font.pixelSize: 12
             wrapMode: Text.WrapAtWordBoundaryOrAnywhere
         }
-        Text {
+        Readout {
             objectName: "modelRowLastError"
             Layout.fillWidth: true
             visible: text !== ""
@@ -176,7 +182,7 @@ RowLayout {
             font.pixelSize: 12
             wrapMode: Text.WrapAtWordBoundaryOrAnywhere
         }
-        Text {
+        Readout {
             objectName: "modelRowDownloadNote"
             Layout.fillWidth: true
             visible: downloadAction.visible

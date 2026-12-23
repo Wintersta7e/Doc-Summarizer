@@ -158,6 +158,12 @@ Item {
         }
     }
 
+    // A text a screen reader reads out as it stands.
+    component Readout: Text {
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
+
     Timer {
         id: savedTimer
         interval: 1700
@@ -210,14 +216,14 @@ Item {
                 spacing: 16
                 ColumnLayout {
                     spacing: 4
-                    Text {
+                    Readout {
                         text: "CONFIGURATION"
                         color: Theme.label
                         font.family: Theme.ui
                         font.pixelSize: 10
                         font.letterSpacing: 2.4
                     }
-                    Text {
+                    Readout {
                         text: "System & Compute"
                         color: Theme.ink
                         font.family: Theme.serif
@@ -270,14 +276,14 @@ Item {
                     y: 18
                     width: parent.width - 36
                     spacing: 8
-                    Text {
+                    Readout {
                         text: "MODEL CORE"
                         color: Theme.label
                         font.family: Theme.ui
                         font.pixelSize: 10
                         font.letterSpacing: 2.2
                     }
-                    Text {
+                    Readout {
                         Layout.fillWidth: true
                         text: screen.bridge.modelName !== "" ? screen.bridge.modelName : "No model selected"
                         textFormat: Text.PlainText
@@ -286,7 +292,7 @@ Item {
                         font.pixelSize: 22
                         wrapMode: Text.WordWrap
                     }
-                    Text {
+                    Readout {
                         Layout.fillWidth: true
                         visible: text !== ""
                         text: screen.factsLine([screen.bridge.modelQuant, screen.bridge.modelSizeGb.toFixed(1) !== "0.0" ? screen.bridge.modelSizeGb.toFixed(1) + " GB" : "", screen.contextFact()])
@@ -297,7 +303,7 @@ Item {
                         font.letterSpacing: 0.6
                         wrapMode: Text.WordWrap
                     }
-                    Text {
+                    Readout {
                         objectName: "configModelStatus"
                         Layout.fillWidth: true
                         text: screen.modelStatus()
@@ -329,7 +335,7 @@ Item {
                             Layout.fillWidth: true
                         }
                     }
-                    Text {
+                    Readout {
                         objectName: "configModelNote"
                         Layout.fillWidth: true
                         visible: text !== ""
@@ -355,7 +361,7 @@ Item {
                         onAccepted: screen.bridge.importModelFile(selectedFile.toString())
                     }
 
-                    Text {
+                    Readout {
                         Layout.topMargin: 10
                         visible: screen.rows.length > 0
                         text: "MODELS"
@@ -378,7 +384,7 @@ Item {
                         }
                     }
 
-                    Text {
+                    Readout {
                         Layout.topMargin: 10
                         text: "MODELS FOLDER"
                         color: Theme.label
@@ -386,7 +392,7 @@ Item {
                         font.pixelSize: 10
                         font.letterSpacing: 2.2
                     }
-                    Text {
+                    Readout {
                         objectName: "modelsFolderPath"
                         Layout.fillWidth: true
                         text: screen.bridge.modelsDir
@@ -420,7 +426,7 @@ Item {
                             Layout.fillWidth: true
                         }
                     }
-                    Text {
+                    Readout {
                         objectName: "modelsFolderNote"
                         Layout.fillWidth: true
                         text: screen.folderLocked ? "The folder can be changed once the model has finished loading, downloading, copying or being checked." : "Changing the folder moves and deletes nothing."
@@ -452,7 +458,7 @@ Item {
                     y: 18
                     width: parent.width - 36
                     spacing: 10
-                    Text {
+                    Readout {
                         text: "SUMMARY LANGUAGE"
                         color: Theme.label
                         font.family: Theme.ui
@@ -479,7 +485,7 @@ Item {
                             return name === "Chinese" ? "Chinese (Simplified)" : name;
                         }
                     }
-                    Text {
+                    Readout {
                         objectName: "languageHint"
                         Layout.fillWidth: true
                         text: screen.bridge.outputLanguage === "auto" ? "Summaries follow the document's own language. Applies to the next summary." : "Summaries are written in " + languageBox.labelFor(screen.bridge.outputLanguage) + " whatever the document's language. Applies to the next summary."
@@ -577,14 +583,14 @@ Item {
                     y: 18
                     width: parent.width - 36
                     spacing: 10
-                    Text {
+                    Readout {
                         text: "PERFORMANCE"
                         color: Theme.label
                         font.family: Theme.ui
                         font.pixelSize: 10
                         font.letterSpacing: 2.2
                     }
-                    Text {
+                    Readout {
                         Layout.fillWidth: true
                         text: performance.runningOn(performance.compute)
                         color: Theme.ink
@@ -592,7 +598,7 @@ Item {
                         font.pixelSize: 14
                         wrapMode: Text.WordWrap
                     }
-                    Text {
+                    Readout {
                         Layout.fillWidth: true
                         visible: text !== ""
                         text: performance.reasonHint(performance.compute.reason, performance.compute.libReason)
@@ -601,11 +607,9 @@ Item {
                         font.pixelSize: 12
                         wrapMode: Text.WordWrap
                     }
-                    Text {
+                    Readout {
                         objectName: "ramShortfallLine"
                         readonly property var low: performance.compute.ramShortfall
-                        Accessible.role: Accessible.StaticText
-                        Accessible.name: text
                         Layout.fillWidth: true
                         visible: low.needGb !== undefined
                         text: visible ? "The model needs about " + low.needGb.toFixed(1) + " GB of memory, and " + low.availableGb.toFixed(1) + " GB was free when it was loaded. Closing other programs helps." : ""
@@ -623,7 +627,7 @@ Item {
                         Accessible.name: "Use graphics card again"
                         onClicked: screen.bridge.resumeGpu()
                     }
-                    Text {
+                    Readout {
                         Layout.fillWidth: true
                         visible: performance.compute.restartNeeded === true
                         text: "The graphics card will be used again from the next start."
@@ -632,7 +636,7 @@ Item {
                         font.pixelSize: 12
                         wrapMode: Text.WordWrap
                     }
-                    Text {
+                    Readout {
                         objectName: "gpuPending"
                         Layout.fillWidth: true
                         visible: performance.compute.pendingSwitch === true
@@ -642,7 +646,7 @@ Item {
                         font.pixelSize: 12
                         wrapMode: Text.WordWrap
                     }
-                    Text {
+                    Readout {
                         Layout.fillWidth: true
                         visible: performance.preparingLong
                         text: "Preparing the graphics card — the first time can take up to about a minute."
@@ -663,7 +667,7 @@ Item {
                         Layout.fillWidth: true
                         visible: performanceAdvanced.expanded
                         spacing: 10
-                        Text {
+                        Readout {
                             text: "GRAPHICS CARD"
                             color: Theme.inkSoft
                             font.family: Theme.ui
@@ -677,7 +681,7 @@ Item {
                             current: screen.bridge.gpuMode === "off" ? "off" : "automatic"
                             onSelected: value => screen.bridge.setGpuMode(value === "automatic" ? "auto" : "off")
                         }
-                        Text {
+                        Readout {
                             Layout.fillWidth: true
                             text: "Automatic uses a supported graphics card when the model fits. Changing it reloads the model after any running job finishes."
                             color: Theme.faint
@@ -685,7 +689,7 @@ Item {
                             font.pixelSize: 12
                             wrapMode: Text.WordWrap
                         }
-                        Text {
+                        Readout {
                             text: "PROCESSOR THREADS"
                             color: Theme.inkSoft
                             font.family: Theme.ui
@@ -726,7 +730,7 @@ Item {
                                     visible: threadSlider.visualFocus
                                 }
                             }
-                            Text {
+                            Readout {
                                 text: Math.round(threadSlider.value) + " of " + screen.bridge.cpuCount
                                 color: Theme.accent
                                 font.family: Theme.mono
@@ -734,7 +738,7 @@ Item {
                                 font.letterSpacing: 0.6
                             }
                         }
-                        Text {
+                        Readout {
                             Layout.fillWidth: true
                             text: "Automatic uses the performance cores. More is not always faster. Applies to the next summary."
                             color: Theme.faint
@@ -742,7 +746,7 @@ Item {
                             font.pixelSize: 12
                             wrapMode: Text.WordWrap
                         }
-                        Text {
+                        Readout {
                             Layout.fillWidth: true
                             text: screen.factsLine([screen.bridge.modelQuant, screen.contextFact(), "GPU LAYERS " + performance.compute.layersOnGpu + "/" + performance.compute.layersTotal, performance.compute.threads + " THREADS"])
                             textFormat: Text.PlainText
@@ -771,7 +775,7 @@ Item {
                     y: 18
                     width: parent.width - 36
                     spacing: 10
-                    Text {
+                    Readout {
                         text: "APPEARANCE"
                         color: Theme.label
                         font.family: Theme.ui
@@ -779,6 +783,7 @@ Item {
                         font.letterSpacing: 2.2
                     }
                     SegmentedControl {
+                        Accessible.name: "Appearance"
                         options: ["System", "Light", "Dark"]
                         current: screen.bridge.appearance
                         onSelected: value => {
@@ -800,6 +805,7 @@ Item {
         property string path: ""
         property string size: ""
         property int reason: Qt.OtherFocusReason
+        readonly property string consequence: removeDialog.size + " at " + removeDialog.path + " is deleted from this computer."
 
         function ask(model: var) {
             const row = screen.rowOf(model.key);
@@ -835,7 +841,7 @@ Item {
         ColumnLayout {
             anchors.fill: parent
             spacing: 12
-            Text {
+            Readout {
                 Layout.fillWidth: true
                 text: "Delete " + removeDialog.name + "?"
                 textFormat: Text.PlainText
@@ -844,9 +850,9 @@ Item {
                 font.pixelSize: 22
                 wrapMode: Text.WrapAtWordBoundaryOrAnywhere
             }
-            Text {
+            Readout {
                 Layout.fillWidth: true
-                text: removeDialog.size + " at " + removeDialog.path + " is deleted from this computer."
+                text: removeDialog.consequence
                 textFormat: Text.PlainText
                 color: Theme.text
                 font.family: Theme.body
@@ -869,6 +875,7 @@ Item {
                     objectName: "removeModelConfirm"
                     text: "Delete"
                     Accessible.name: "Delete " + removeDialog.name
+                    Accessible.description: removeDialog.consequence
                     onClicked: {
                         screen.bridge.removeModel(removeDialog.key);
                         removeDialog.close();
