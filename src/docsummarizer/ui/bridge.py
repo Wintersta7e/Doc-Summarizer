@@ -959,7 +959,20 @@ class ConsoleBridge(QObject):
             ram = report.ram_total / _GIB
             cards = [gpu.vram_total for gpu in report.gpus if gpu.kind == hardware.KIND_DISCRETE]
             vram = max(cards) / _GIB if cards else vram
-        return [self._model_row(record, ram, vram) for record in self._models.rows]
+        in_use = self._in_use_keys()
+        return [
+            {**self._model_row(record, ram, vram), "inUse": record.key in in_use}
+            for record in self._models.rows
+        ]
+
+    def _in_use_keys(self) -> set[str]:
+        """The models loaded, loading and waiting to load."""
+        return {request.record.key for request in self._load_requests()}
+
+    def _load_requests(self) -> list[_LoadRequest]:
+        """The requests waiting, building and loaded; each may be another model's."""
+        requests = [self._pending, *(job and job.request for job in (self._inflight, self._loaded))]
+        return [request for request in requests if request is not None]
 
     def _model_row(self, record: ModelRecord, ram: float, vram: float) -> dict[str, object]:
         """``record`` as the screens read it, on a machine with ``ram`` and ``vram`` GiB."""
@@ -995,6 +1008,13 @@ class ConsoleBridge(QObject):
 
     # The folder in use; it need not exist.
     modelsDir: Property = Property(str, _get_models_dir, notify=settingsChanged)
+
+    def _get_models_dir_is_default(self) -> bool:
+        return self._settings.models_dir is None
+
+    modelsDirIsDefault: Property = Property(
+        bool, _get_models_dir_is_default, notify=settingsChanged
+    )
 
     def _get_download_attempts(self) -> int:
         return MAX_ATTEMPTS
@@ -1700,8 +1720,7 @@ class ConsoleBridge(QObject):
         """
         if not self._in_folder(record) or not os.path.lexists(record.path):
             return False
-        requests = [self._pending, *(job and job.request for job in (self._inflight, self._loaded))]
-        paths = [request.record.path for request in requests if request is not None]
+        paths = [request.record.path for request in self._load_requests()]
         if self._active is not None:
             paths.append(self._active.path)
         job_path = None if self._acq is None else self._subject().path
@@ -1771,6 +1790,7 @@ class ConsoleBridge(QObject):
             return
         stop = trigger in _STOPPING_TRIGGERS or (waiting is not None and waiting.stop)
         self._pending = _LoadRequest(target, trigger, on_loaded, on_failed, stop=stop)
+        self._publish_models()  # its row offers no Select from here on
         if not self._busy:
             self._drain()
         elif stop:
@@ -1892,6 +1912,7 @@ class ConsoleBridge(QObject):
         if self._loaded is not None and self._loaded.key == key:
             log_debug(f"load ({request.trigger}): already loaded")
             self._follow(request.record)  # a listing may have named the model given up for it
+            self._publish_models()  # the model given up for it is not waiting any more
             self._queue_resume(loaded=True)  # a batch waiting for this reload goes on
             return
         self._set_busy(busy=True)

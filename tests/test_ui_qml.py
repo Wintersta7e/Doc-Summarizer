@@ -48,7 +48,32 @@ _COMPONENTS = [
     "FirstRunOverlay",
     "AcquisitionActions",
     "ModelStrip",
+    "ModelRow",
 ]
+# A row of the model list, as the bridge describes one.
+_ROW = {
+    "key": "test-model-a",
+    "name": "Test model",
+    "source": "catalog",
+    "path": "test-model-a.gguf",
+    "present": False,
+    "sizeBytes": 1.0,
+    "quant": "",
+    "license": "",
+    "status": "missing",
+    "active": False,
+    "inUse": False,
+    "recommended": False,
+    "retired": False,
+    "compatible": False,
+    "reason": "",
+    "reasonText": "",
+    "minRamGb": 14.0,
+    "minVramGb": -1.0,
+    "ramTotalGb": -1.0,
+    "vramTotalGb": -1.0,
+    "lastError": "",
+}
 # The components that declare `required property var bridge`.
 _TAKES_BRIDGE = frozenset(
     {
@@ -61,6 +86,7 @@ _TAKES_BRIDGE = frozenset(
         "FirstRunOverlay",
         "AcquisitionActions",
         "ModelStrip",
+        "ModelRow",
     }
 )
 
@@ -87,7 +113,9 @@ def test_component_compiles_and_instantiates(engine: QQmlApplicationEngine, name
     assert component.status() == QQmlComponent.Status.Ready, component.errorString()
     # The engine owns the bridge, so it outlives every binding that reads it.
     bridge = ConsoleBridge(parent=engine)
-    initial = {"bridge": bridge} if name in _TAKES_BRIDGE else {}
+    initial: dict[str, object] = {"bridge": bridge} if name in _TAKES_BRIDGE else {}
+    if name == "ModelRow":
+        initial |= {"modelData": _ROW, "jobRunning": False}
     obj = component.createWithInitialProperties(initial, engine.rootContext())
     assert obj is not None, f"{name}.qml failed to instantiate: {component.errorString()}"
 

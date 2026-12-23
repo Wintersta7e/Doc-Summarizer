@@ -21,3 +21,4 @@ ConfigScreen 1.0 ConfigScreen.qml
 FirstRunOverlay 1.0 FirstRunOverlay.qml
 AcquisitionActions 1.0 AcquisitionActions.qml
 ModelStrip 1.0 ModelStrip.qml
+ModelRow 1.0 ModelRow.qml

@@ -107,6 +107,11 @@ Rectangle {
             spacing: 0
             Layout.alignment: Qt.AlignVCenter
             Text {
+                objectName: "topBarModel"
+                visible: text !== ""
+                // A local file names itself; a long name never pushes the bar apart.
+                width: Math.min(implicitWidth, 260)
+                elide: Text.ElideRight
                 text: bar.bridge.modelName.toUpperCase()
                 textFormat: Text.PlainText
                 color: Theme.faint
@@ -115,6 +120,7 @@ Rectangle {
                 font.letterSpacing: 1
             }
             Text {
+                visible: bar.bridge.modelName !== ""
                 text: "   |   "
                 color: Theme.dim
                 font.family: Theme.mono

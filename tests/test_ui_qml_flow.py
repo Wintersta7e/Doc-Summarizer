@@ -40,6 +40,7 @@ from docsummarizer.model_manager import (
 )
 from docsummarizer.ui.app import LocalOnlyNetworkAccessManagerFactory, create_engine
 from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
+from tests.models_support import wait_until
 
 _LOG = logging.getLogger(__name__)
 
@@ -65,13 +66,21 @@ _EXPECTED_FORMAT = {
     "MODELMARK": _PLAIN,
     "QUANTMARK": _PLAIN,
     "ERRORMARK": _PLAIN,
+    "LICENCEMARK": _PLAIN,
+    "REASONMARK": _PLAIN,
+    "LASTMARK": _PLAIN,
+    "FOLDERMARK": _PLAIN,
 }
 
 # How many texts show each fact about the active model.
 _MODEL_TEXTS = {
-    "MODELMARK": 4,  # top bar, Config, model strip, first-run panel
-    "QUANTMARK": 2,  # Config: the model line and the Advanced line
+    "MODELMARK": 5,  # top bar, Config and its list, model strip, first-run panel
+    "QUANTMARK": 3,  # Config: the model line, the list and the Advanced line
     "ERRORMARK": 3,  # Config, model strip, first-run panel
+    "LICENCEMARK": 1,  # Config's list, as the three below
+    "REASONMARK": 1,
+    "LASTMARK": 1,
+    "FOLDERMARK": 1,
 }
 
 
@@ -201,19 +210,33 @@ def _render_everything(
     _ = window.setProperty("activeScreen", "batch")
     bridge.toast.emit(_payload(port, "TOASTMARK"))
     settle()
+    # Config lists the folder as it opens; what is shown from here on stays.
+    _ = window.setProperty("activeScreen", "config")
+    wait_until(lambda: not bridge._active_workers, "listed")
     # A label comes from a file name, so its image tag can hold no slash.
     bridge._active = dataclasses.replace(
         build_model_record(Path("local.gguf"), None),
         name=_payload(port, "MODELMARK"),
         path=Path("local-Q4 QUANTMARK <img src=x>.gguf"),
+        license=f"{_payload(port, 'LICENCEMARK')}\nsecond line",
+        refusal="not_gguf",
     )
+    # A row shows its reason only when refused, whose words name the file.
+    refused = dataclasses.replace(
+        bridge._active, key="refused", name="refused", license=None, path=Path("REASONMARK <b>")
+    )
+    bridge._active = dataclasses.replace(bridge._active, refusal=None)
+    bridge._settings.models_dir = _payload(port, "FOLDERMARK")
+    bridge.settingsChanged.emit()
+    bridge._models.rows = [bridge._active, refused]
+    bridge._models.statuses = dict.fromkeys((bridge._active.key, refused.key), "imported")
+    bridge._models.last_errors = {bridge._active.key: _payload(port, "LASTMARK")}
     bridge._publish_active()
     info = idle_download_info(
         state="failed", model_id="", name=_payload(port, "MODELMARK"), bytes_total=1.0
     )
     info["error"] = _payload(port, "ERRORMARK")
     bridge._set_download_info(info)
-    _ = window.setProperty("activeScreen", "config")
     settle()
 
 

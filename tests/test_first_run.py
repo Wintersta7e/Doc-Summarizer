@@ -899,8 +899,9 @@ def test_config_model_control_per_state(
     _LOG.info("%s: status %r, control %r, note %r; texts %s", case, status, shown, note, texts)
     assert shown == _CONFIG_CONTROL[case]
     assert _CONFIG_STATUS[case] in status
-    assert [text for text in texts if "VERIFIED" in text] == (
-        [status] if case == "verified" else []
+    # The model's own line, and its row in the list below.
+    assert sorted(text for text in texts if "VERIFIED" in text) == (
+        ["VERIFIED", status] if case == "verified" else []
     )
     assert "every load" not in status
     assert importable

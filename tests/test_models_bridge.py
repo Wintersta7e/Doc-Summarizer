@@ -59,6 +59,7 @@ _ROW_KEYS = {
     "license",
     "status",
     "active",
+    "inUse",
     "recommended",
     "retired",
     "compatible",
@@ -246,7 +247,8 @@ def test_metadata_follows_the_active_model(models_root: ModelsRoot) -> None:
 
     _LOG.info("told %s, rows changed %d", told, rows.count())
     assert told[2:] == [(entry.name, 0)]
-    assert rows.count() == 1
+    assert rows.count() == 2  # the row says it is no longer in use
+    assert [row["inUse"] for row in _rows(bridge)] == [False]
 
 
 @pytest.mark.usefixtures("qapp")
@@ -343,6 +345,7 @@ def test_models_rows(models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch) -
     assert list(_column(bridge, "present").values()) == [True, False, True, True, True]
     assert list(_column(bridge, "compatible").values()) == [True, False, True, False, True]
     assert [row["key"] for row in rows if row["active"]] == [verified.id]
+    assert [row["key"] for row in rows if row["inUse"]] == [verified.id]
     assert [row["key"] for row in rows if row["recommended"]] == [absent.id]
     assert [row["key"] for row in rows if row["retired"]] == [old.id]
     assert [(row["minRamGb"], row["minVramGb"]) for row in rows] == [

@@ -1,0 +1,552 @@
+# SPDX-License-Identifier: MIT
+"""Config's model list and models-folder controls, on the production ``ConfigScreen.qml``."""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+import threading
+from typing import TYPE_CHECKING, cast
+
+import pytest
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtTest import QTest
+
+from docsummarizer.acquisition import verify
+from docsummarizer.model_manager import build_model_record
+from docsummarizer.settings import load_settings
+from tests.acquisition_support import (
+    ModelsRoot,
+    fake_report,
+    items_of,
+    make_bridge,
+    model_entry,
+    screen_view,
+    shown_texts,
+)
+from tests.models_support import WAIT_S, FakeFactory, GatedFactory, seed_models, wait_until
+from tests.qml_fit import fit_report
+from tests.test_models_bridge import (
+    _A,
+    _B,
+    _C,
+    _hold_summary,
+    _on_download,
+    _save_active,
+    _settle,
+    _started,
+    _three,
+    _warnings,
+)
+from tests.test_models_dir import _other, _save_folder
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from PySide6.QtQuick import QQuickItem, QQuickView
+
+    from docsummarizer.ui.bridge import ConsoleBridge
+
+_LOG = logging.getLogger(__name__)
+_OLD = "test-model-old"
+_ACTIONS = ("modelRowSelect", "modelRowDownload", "modelRowRemove")
+_FOLDER = ("modelsFolderChoose", "modelsFolderDefault")
+
+
+@pytest.fixture(scope="session")
+def qapp() -> QGuiApplication:
+    app = QGuiApplication.instance() or QGuiApplication([])
+    assert isinstance(app, QGuiApplication)
+    return app
+
+
+def _five(models_root: ModelsRoot, *, factory: FakeFactory | None = None) -> ConsoleBridge:
+    """A bridge on ``a`` (loaded), ``b``, a retired unchecked model, a local and a refused file."""
+    entries = [
+        model_entry(_A),
+        model_entry(_B, seed=1),
+        model_entry(_OLD, retired=True, seed=2),
+    ]
+    models_root.use_catalog(*entries)
+    _ = seed_models(
+        models_root,
+        verified=entries[:2],
+        unchecked=entries[2:],
+        local=["notes-model.gguf"],
+        refused=["broken.gguf"],
+    )
+    _save_active(_A)
+    _save_folder(models_root.path)
+    return make_bridge(factory or FakeFactory())
+
+
+def _named(root: QQuickItem, name: str) -> QQuickItem:
+    (item,) = [item for item in items_of(root.window(), root) if item.objectName() == name]
+    return item
+
+
+def _screen(view: QQuickView) -> QQuickItem:
+    return view.rootObject()
+
+
+def _rows(view: QQuickView) -> dict[str, QQuickItem]:
+    """Each model row on show, top to bottom, by the last part of its key."""
+    _ = view.grabWindow()  # a list just rebuilt has all its rows at one height until laid out
+    rows = [item for item in items_of(view) if item.objectName() == "modelRow" and item.isVisible()]
+    _LOG.info("rows: %d", len(rows))
+    assert rows
+    rows.sort(key=lambda row: row.mapToScene(QPointF(0, 0)).y())
+    return {
+        cast("str", row.property("rowKey")).replace("\\", "/").split("/")[-1]: row for row in rows
+    }
+
+
+def _offers(row: QQuickItem) -> dict[str, str]:
+    """The actions ``row`` shows: each one's name and its words."""
+    actions = {name: _named(row, name) for name in _ACTIONS}
+    return {
+        name.removeprefix("modelRow"): cast("str", item.property("text"))
+        for name, item in actions.items()
+        if item.isVisible()
+    }
+
+
+def _text(row: QQuickItem, name: str) -> str | None:
+    """What ``row``'s text ``name`` says; ``None`` when it is hidden."""
+    item = _named(row, name)
+    return cast("str", item.property("text")) if item.isVisible() else None
+
+
+def _asking(view: QQuickView, prop: str = "visible") -> bool:
+    """Whether the Remove dialog shows (``opened``: its fade has ended).
+
+    Looked up each time: its Python wrapper does not outlive a wait.
+    """
+    dialog = view.rootObject().findChild(QObject, "removeModelDialog")
+    assert dialog is not None
+    return cast("bool", dialog.property(prop))
+
+
+def _in_window(item: QQuickItem) -> bool:
+    scene = item.mapRectToScene(QRectF(0, 0, item.width(), item.height()))
+    window = item.window()
+    return QRectF(0, 0, window.width(), window.height()).contains(scene)
+
+
+def _click(item: QQuickItem) -> None:
+    """Click ``item`` with the mouse, scrolled into the window first."""
+    _ = item.window().grabWindow()  # a frame settles the layout, so the click lands on it
+    item.forceActiveFocus()
+    wait_until(lambda: _in_window(item), "scrolled into the window")
+    centre = item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
+    QTest.mouseClick(
+        item.window(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre
+    )
+
+
+def _focused(view: QQuickView) -> QQuickItem:
+    item = cast("QQuickItem | None", view.activeFocusItem())
+    assert item is not None
+    return item
+
+
+def _tab_until(view: QQuickView, name: str, limit: int = 60) -> QQuickItem:
+    """Press Tab until ``name`` has the keyboard."""
+    for _ in range(limit):
+        QTest.keyClick(view, Qt.Key.Key_Tab)
+        if _focused(view).objectName() == name:
+            return _focused(view)
+    pytest.fail(f"Tab never reached {name}")
+
+
+@pytest.mark.usefixtures("qapp")
+def test_config_picker_labels(models_root: ModelsRoot) -> None:
+    """Each row says what its file is and offers what it allows; Remove asks first.
+
+    Mutation caught: a local row that shows its status word; the "not tested"
+    label dropped; Select hidden after a failed load; a dialog without the path.
+    """
+    bridge = _five(models_root)
+    b_path = models_root.path / f"{_B}.gguf"
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        rows = _rows(view)
+        assert list(rows) == [_A, _B, _OLD, "broken.gguf", "notes-model.gguf"]
+        status = {key: _text(row, "modelRowStatus") for key, row in rows.items()}
+        assert status == {
+            _A: "VERIFIED",
+            _B: "VERIFIED",
+            _OLD: "NOT YET CHECKED",
+            "broken.gguf": "IMPORTED · not tested by DocSummarizer",
+            "notes-model.gguf": "IMPORTED · not tested by DocSummarizer",
+        }
+        for key in ("broken.gguf", "notes-model.gguf"):
+            assert not [text for text in shown_texts(view, rows[key]) if "VERIFIED" in text]
+        assert {key: _offers(row) for key, row in rows.items()} == {
+            _A: {},
+            _B: {"Select": "Select", "Remove": "Remove"},
+            _OLD: {"Select": "Select", "Remove": "Remove"},
+            "broken.gguf": {"Remove": "Remove"},
+            "notes-model.gguf": {"Select": "Select", "Remove": "Remove"},
+        }
+        assert {key: _text(row, "modelRowActive") for key, row in rows.items() if key != _A} == (
+            dict.fromkeys([_B, _OLD, "broken.gguf", "notes-model.gguf"])
+        )
+        assert _text(rows[_A], "modelRowActive") == "IN USE"
+        reasons = [key for key, row in rows.items() if _text(row, "modelRowReason") is not None]
+        assert reasons == ["broken.gguf"]
+        assert "broken.gguf" in (_text(rows["broken.gguf"], "modelRowReason") or "")
+
+        bridge._models.last_errors[_B] = "x"
+        bridge.modelsChanged.emit()
+        row = _rows(view)[_B]
+        assert _text(row, "modelRowLastError") == "x"
+        assert "Select" in _offers(row)
+
+        _click(_named(row, "modelRowRemove"))
+        assert _asking(view)
+        asked = " ".join(shown_texts(view))
+        assert str(b_path) in asked
+        assert f"Delete {_text(row, 'modelRowName')}?" in asked
+        assert b_path.exists()
+
+        wait_until(lambda: _asking(view, "opened"), "open")
+        _click(_named(view.contentItem(), "removeModelConfirm"))
+        wait_until(lambda: not _asking(view), "closed")
+        assert not b_path.exists()
+        # A catalog model stays on offer once its file is gone.
+        assert _offers(_rows(view)[_B]) == {"Download": "Download"}
+
+        _click(_named(_rows(view)["broken.gguf"], "modelRowRemove"))
+        wait_until(lambda: _asking(view, "opened"), "open")
+        _click(_named(view.contentItem(), "removeModelConfirm"))
+        wait_until(lambda: not _asking(view), "closed")
+        assert list(_rows(view)) == [_A, _B, _OLD, "notes-model.gguf"]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_config_picker_controls_accessible(models_root: ModelsRoot) -> None:
+    """Every action is a real button the keyboard reaches, seen inside the window.
+
+    Mutation caught: an action built as a ``MouseArea`` on a ``Rectangle``;
+    ``focusPolicy: Qt.NoFocus`` on an action; no scrolling to the focused one.
+    """
+    bridge = _five(models_root)
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        view.requestActivate()
+        controls = [item for item in items_of(view) if item.objectName() in _ACTIONS + _FOLDER]
+        _LOG.info("controls checked: %d", len(controls))
+        assert len(controls) == 5 * len(_ACTIONS) + len(_FOLDER)
+        for item in controls:
+            assert item.inherits("QQuickAbstractButton"), item.objectName()
+            policy = Qt.FocusPolicy(cast("int", item.property("focusPolicy")))
+            assert policy & Qt.FocusPolicy.TabFocus, item.objectName()
+        mice = [
+            item
+            for row in _rows(view).values()
+            for item in items_of(view, row)
+            if item.inherits("QQuickMouseArea")
+        ]
+        assert mice == []
+
+        wanted = [item for item in controls if item.isVisible()]
+        reached: list[QQuickItem] = []
+        for _ in range(4 * len(wanted)):
+            QTest.keyClick(view, Qt.Key.Key_Tab)
+            item = _focused(view)
+            reached.append(item)
+            assert _in_window(item), item.objectName()
+        _LOG.info("Tab: %s", [item.objectName() for item in reached])
+        assert [item.objectName() for item in wanted if item not in reached] == []
+
+        _ = _tab_until(view, "modelRowRemove")
+        QTest.keyClick(view, Qt.Key.Key_Space)
+        assert _asking(view)
+        seen = {_focused(view).objectName()}
+        for _ in range(4):
+            QTest.keyClick(view, Qt.Key.Key_Tab)
+            seen.add(_focused(view).objectName())
+        _LOG.info("dialog buttons reached: %d", len(seen))
+        assert seen == {"removeModelConfirm", "removeModelCancel"}
+        _ = _tab_until(view, "removeModelCancel")
+        QTest.keyClick(view, Qt.Key.Key_Space)
+        wait_until(lambda: not _asking(view), "closed")
+        assert (models_root.path / f"{_B}.gguf").exists()
+
+
+@pytest.mark.usefixtures("qapp")
+def test_config_picker_fits(models_root: ModelsRoot) -> None:
+    """Five rows and a name of 120 characters fit the smallest window, or scroll in it."""
+    bridge = _five(models_root)
+    rows = bridge._models.rows
+    bridge._models.rows = [dataclasses.replace(row, name="unbroken" * 15) for row in rows]
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        assert len(_rows(view)) == 5
+        report = fit_report(view, _screen(view))
+        assert report.controls > 0
+        assert report.offenders == ()
+        wide = [
+            item.objectName()
+            for item in items_of(view, _screen(view))
+            if item.isVisible()
+            and item.mapRectToScene(QRectF(0, 0, item.width(), item.height())).right()
+            > view.width()
+        ]
+        assert wide == []
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize(
+    ("case", "status", "offers"),
+    [
+        ("missing", "NOT DOWNLOADED", {"Download": "Download"}),
+        ("partial", "PARTIAL", {"Download": "Resume"}),
+        ("damaged", "DAMAGED", {"Download": "Repair", "Remove": "Remove"}),
+        ("damaged retired", "DAMAGED", {"Remove": "Remove"}),
+        ("damaged active", "DAMAGED", {}),
+        ("active not loaded", "VERIFIED", {"Select": "Select"}),
+    ],
+)
+def test_row_actions_follow_the_file(
+    models_root: ModelsRoot, case: str, status: str, offers: dict[str, str]
+) -> None:
+    """A row offers what its file's state allows, and never loads a file known to be damaged.
+
+    Mutation caught: Select on a damaged row; Repair on a retired one; Select
+    missing from the chosen model when nothing is loaded.
+    """
+    first, entry = model_entry(_A), model_entry(_B, retired="retired" in case, seed=1)
+    models_root.use_catalog(first, entry)
+    _ = seed_models(models_root, verified=[first])
+    factory = FakeFactory()
+    if case == "partial":
+        _ = models_root.write_partial(entry, 100)
+    elif "damaged" in case:
+        # Only the last byte is wrong, so the header still reads as a usable model.
+        path = models_root.write_unchecked(entry)
+        data = path.read_bytes()
+        _ = path.write_bytes(data[:-1] + bytes([data[-1] ^ 0xFF]))
+        assert verify(entry, path, models_root.path) == "damaged"
+    elif "active" in case:
+        _ = models_root.write_verified(entry)
+        factory.error = RuntimeError("no")
+    _save_active(_B if "active" in case else _A)
+    bridge = make_bridge(factory)
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        row = _rows(view)[_B]
+        assert _text(row, "modelRowStatus") == status
+        assert _offers(row) == offers
+        assert _text(row, "modelRowActive") == ("NOT LOADED" if "active" in case else None)
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("vram", [None, 6.0])
+def test_requirement_names_the_machine(models_root: ModelsRoot, vram: float | None) -> None:
+    """A catalog row compares its need with this machine; what was not read says so.
+
+    Mutation caught: ``-1`` shown as a size; the graphics half left out.
+    """
+    entry = dataclasses.replace(model_entry(_A), min_ram_gb=12.0, min_vram_gb=vram)
+    models_root.use_catalog(entry, model_entry(_B, seed=1))
+    _ = seed_models(models_root, verified=[entry], local=["notes-model.gguf"])
+    bridge = make_bridge(FakeFactory(), report=fake_report(16 * 2**30))
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        rows = _rows(view)
+        read = _text(rows[_A], "modelRowRequirement")
+        assert (
+            _text(rows["notes-model.gguf"], "modelRowRequirement") == "Memory requirement not rated"
+        )
+        bridge._report = None
+        bridge._publish_models()
+        unread = _text(_rows(view)[_A], "modelRowRequirement")
+
+    graphics = " · 6 GB graphics memory · this PC: not detected" if vram else ""
+    assert read == "Needs 12 GB RAM · this PC: 16 GB" + graphics
+    assert unread == "Needs 12 GB RAM · this PC: not detected" + graphics
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_select_is_not_offered_for_a_model_in_use(models_root: ModelsRoot) -> None:
+    """The model loaded, the one waiting and the one building offer no Select; others do.
+
+    Mutation caught: a row that looks only at the active model; a waiting load
+    that tells no screen.
+    """
+    _ = _three(models_root)
+    factory = GatedFactory()
+    bridge = _started(factory)
+
+    def shown(view: QQuickView) -> dict[str, tuple[bool, str | None]]:
+        rows = _rows(view)
+        return {
+            key: ("Select" in _offers(row), _text(row, "modelRowActive"))
+            for key, row in rows.items()
+        }
+
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        let_go = _hold_summary(bridge, factory)
+        gate = factory.gates[_B] = threading.Event()
+        bridge.selectModel(_B)
+        waiting = shown(view)
+        let_go.set()
+        wait_until(lambda: factory.builds == [_A, _B], "building")
+        building = shown(view)
+        gate.set()
+        _settle(bridge)
+        loaded = shown(view)
+
+    assert waiting == {_A: (False, "IN USE"), _B: (False, "LOADING…"), _C: (True, None)}
+    assert building == {_A: (True, "NOT LOADED"), _B: (False, "LOADING…"), _C: (True, None)}
+    assert loaded == {_A: (True, None), _B: (False, "IN USE"), _C: (True, None)}
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("use", ["download", "verify", "load"])
+def test_folder_buttons_wait_for_a_job_or_a_load(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use: str
+) -> None:
+    """While a change of folder would be refused its buttons are off, and the screen says why.
+
+    A row's Download is off while a job runs, and the job's model keeps its
+    file. Mutation caught: a button left on during any of the three.
+    """
+    entries = _three(models_root)
+    new = _other(models_root, tmp_path)
+    _save_folder(models_root.path)
+    models_root.file(entries[_C]).unlink()
+    factory = GatedFactory()
+    bridge = _started(factory)
+    release = threading.Event()
+    lines = _warnings(monkeypatch)
+
+    def state(view: QQuickView) -> tuple[list[bool], bool]:
+        note = cast("str", _named(_screen(view), "modelsFolderNote").property("text"))
+        buttons = [_named(_screen(view), name).isEnabled() for name in _FOLDER]
+        return buttons, "once the model has finished" in note
+
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        before = state(view)
+        if use == "load":
+            factory.gates[_B] = release
+            bridge.selectModel(_B)
+            wait_until(lambda: factory.builds == [_A, _B], "building")
+        elif use == "verify":
+
+            def held(*_args: object, **_kwargs: object) -> str:
+                assert release.wait(WAIT_S)
+                return "verified"
+
+            monkeypatch.setattr("docsummarizer.ui.bridge.verify", held)
+            bridge.verifyModel()
+        else:
+
+            def transfer() -> Path:
+                assert release.wait(WAIT_S)
+                return models_root.write_verified(entries[_C])
+
+            _on_download(monkeypatch, transfer)
+            bridge.beginDownload(_C)
+        during = state(view)
+        download = _named(_rows(view)[_C], "modelRowDownload").isEnabled()
+        bridge.setModelsDir(str(new.path))
+        release.set()
+        wait_until(lambda: bridge._acq is None, "the job ended")
+        _settle(bridge)
+        after = state(view)
+
+    assert before == after == ([True, True], False)
+    assert during == ([False, False], True)
+    assert download is (use == "load")
+    assert lines == ["Models folder not changed: a model job or a load is running"]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_default_folder_button_only_leaves_a_chosen_folder(
+    models_root: ModelsRoot, tmp_path: Path
+) -> None:
+    """Going back to the default folder is offered only from another one, and gets there."""
+    entry = model_entry(_A)
+    models_root.use_catalog(entry)
+    _ = seed_models(models_root, verified=[entry])
+    new = _other(models_root, tmp_path, [entry])
+    _save_folder(new.path)
+    bridge = make_bridge(FakeFactory())
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        path = _named(_screen(view), "modelsFolderPath")
+        button = _named(_screen(view), "modelsFolderDefault")
+        chosen = (path.property("text"), button.isVisible())
+        _click(button)
+        default = (path.property("text"), button.isVisible())
+
+    assert chosen == (str(new.path), True)
+    assert default == (str(models_root.path), False)
+    assert load_settings().models_dir is None
+
+
+@pytest.mark.usefixtures("qapp")
+def test_focus_survives_a_new_list(models_root: ModelsRoot) -> None:
+    """A rebuilt list gives the keyboard back to the same model, else to a control that stays.
+
+    Mutation caught: focus left on a button that is gone, which drops the
+    keyboard user back at the top of the window.
+    """
+    bridge = _five(models_root)
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        view.requestActivate()
+        held = _named(_rows(view)["notes-model.gguf"], "modelRowRemove")
+        held.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+
+        bridge._models.last_errors[_B] = "x"
+        bridge._publish_models()
+        same = _focused(view)
+        inside = same in list(items_of(view, _rows(view)["notes-model.gguf"]))
+        kept = (same.objectName(), inside, same.property("visualFocus"))
+        bridge._models.rows = bridge._models.rows[:2]
+        bridge._publish_models()
+        gone = _focused(view).objectName()
+
+    assert kept == ("modelRowSelect", True, True)
+    assert gone == "modelsFolderChoose"
+
+
+@pytest.mark.usefixtures("qapp")
+def test_the_screen_lists_the_folder_as_it_opens(models_root: ModelsRoot) -> None:
+    """A file added while another screen was open is listed when Config opens."""
+    bridge = _five(models_root)
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        _screen(view).setVisible(False)
+        _ = seed_models(models_root, local=["late.gguf"])
+        _screen(view).setVisible(True)
+        assert "late.gguf" in _rows(view)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_no_model_leaves_no_gap(models_root: ModelsRoot) -> None:
+    """With no model the facts lines say only what is known, and the top bar starts at the device.
+
+    Mutation caught: `` · 0.0 GB · CTX 0`` under "No model selected"; the top
+    bar's separator with nothing before it.
+    """
+    entry = model_entry(_A)
+    models_root.use_catalog(entry)
+    bridge = make_bridge(FakeFactory())
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        _click(_named(_screen(view), "performanceAdvanced"))
+        config = shown_texts(view)
+    with screen_view(bridge, "TopBar.qml") as view:
+        empty = shown_texts(view)
+        local = build_model_record(models_root.path / "notes-model.gguf", None)
+        bridge._active = dataclasses.replace(local, name="long name " * 12)
+        bridge._publish_active()
+        name = _named(view.contentItem(), "topBarModel")
+        named = shown_texts(view)
+        width = name.width()
+
+    assert "No model selected" in config
+    assert not [
+        text for text in config if text.startswith(" ·") or "CTX" in text or "0.0 GB" in text
+    ]
+    assert [text for text in config if text.startswith("GPU LAYERS")]
+    separators = [texts.count("   |   ") for texts in (empty, named)]
+    assert separators == [1, 2]
+    assert 0 < width <= 260

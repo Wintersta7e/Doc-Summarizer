@@ -189,7 +189,7 @@ extend-ignore-names = [
     "downloadAttempts", "downloadChanged", "downloadPercent",
     "extractedText", "gpuMode", "hasDoc", "importModelFile", "loadComplete", "loadDocument",
     "downloadInfo", "modelDownloadable", "modelDownloaded", "modelName", "modelQuant", "modelReady", "modelReadyChanged",
-    "modelSizeGb", "modelState", "modelsChanged", "modelsDir", "outgoingData", "outputLanguage", "outputLanguages",
+    "modelSizeGb", "modelState", "modelsChanged", "modelsDir", "modelsDirIsDefault", "outgoingData", "outputLanguage", "outputLanguages",
     "refreshModels", "removeModel", "resumeGpu",
     "saveSummary", "savedFlash", "selectModel", "setAppearance", "setGpuMode", "setModelsDir", "setOutputLanguage", "setSummaryType", "setThreads",
     "settingsChanged", "statusChanged", "statusColor", "statusText", "summaryError", "summaryReady",
@@ -204,13 +204,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 461 hits: a test's name states the behaviour it checks; a docstring that
+    # 462 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 252 hits: an assert compares against the literal the behaviour must
+    # 255 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 448 hits: white-box tests of module-private helpers and bridge state;
+    # 472 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -333,7 +333,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 574 hits: white-box tests of module-private helpers and bridge state; making
+# 610 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false

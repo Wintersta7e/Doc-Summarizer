@@ -14,10 +14,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, final
+
+from typing_extensions import override
 
 _ = os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 _ = os.environ.setdefault("QT_QUICK_BACKEND", "software")
@@ -62,6 +65,8 @@ SETTLE_MS = 600
 _PREVIEW_DISK_FREE = 40e9
 # When the config still's model file was last hashed, whatever disk renders it.
 _PREVIEW_HASHED_AT = "2026-01-15T09:30:00Z"
+# The folder the config still lists, whatever disk renders it; nothing reads it.
+_PREVIEW_MODELS_DIR = Path("/srv/models")
 # The machine every still shows, whatever renders it: 8 CPUs (so 4 threads), no GPU.
 _PREVIEW_MACHINE = HardwareReport(
     cpu_logical=8,
@@ -190,6 +195,36 @@ class _PreviewBridge(ConsoleBridge):
         self._download_info = info
         self.downloadChanged.emit()
 
+    def seed_models(self) -> None:
+        """List the loaded model, a file added by hand and one that is no model."""
+        folder = _PREVIEW_MODELS_DIR
+        default = build_model_record(folder / DEFAULT_MODEL.filename, DEFAULT_MODEL)
+        local = build_model_record(folder / "notes-model-Q5_K_M.gguf", None)
+        broken = build_model_record(folder / "broken.gguf", None)
+        rows = [
+            dataclasses.replace(default, present=True, refusal=None),
+            dataclasses.replace(
+                local,
+                present=True,
+                refusal=None,
+                name="Notes Model 3B",
+                size_bytes=2_100_000_000,
+                license="apache-2.0",
+            ),
+            dataclasses.replace(broken, present=True, refusal="not_gguf", size_bytes=48_000_000),
+        ]
+        self._settings.models_dir = str(folder)
+        self._models.rows = rows
+        self._models.statuses = {
+            row.key: "imported" if row.config is None else "verified" for row in rows
+        }
+        self.settingsChanged.emit()
+        self._publish_models()
+
+    @override
+    def _in_use_keys(self) -> set[str]:
+        return set() if self._active is None else {self._active.key}
+
 
 class _Args(argparse.Namespace):
     """The parsed command line."""
@@ -231,6 +266,7 @@ def load_preview(screen: str, theme: str) -> QQuickView:
         bridge.seed_first_run()
     if screen == "config":
         bridge.seed_model_file()
+        bridge.seed_models()
     view.engine().addImportPath(str(_QML_DIR))
     view.setInitialProperties({"bridge": bridge})
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)

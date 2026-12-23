@@ -17,6 +17,11 @@ Item {
     // The ConsoleBridge, passed down from Main.qml.
     required property var bridge
     readonly property var modelInfo: screen.bridge.downloadInfo
+    // The models listed; replaced only in refillRows, so the keyboard keeps its place.
+    property var rows: []
+    readonly property bool jobRunning: ["downloading", "importing", "verifying"].includes(screen.modelInfo.state)
+    // A job or a load writes into the folder it started in, so the folder stays until it ends.
+    readonly property bool folderLocked: screen.jobRunning || ["loading", "preparing"].includes(screen.bridge.modelState)
     // The one control the model file's status allows: Verify, Repair, Resume or none.
     // A Verify or copy that found no verdict ("source") offers Verify again.
     // A damaged model no download may fetch (a retired one) can only be verified.
@@ -78,6 +83,41 @@ Item {
         }
     }
 
+    // The facts known now; an unknown one leaves no gap.
+    function factsLine(facts: list<string>): string {
+        return facts.filter(fact => fact !== "").join(" · ");
+    }
+
+    function contextFact(): string {
+        return screen.bridge.contextSize > 0 ? "CTX " + screen.bridge.contextSize : "";
+    }
+
+    // The list row of model `key`, or null once it is gone.
+    function rowOf(key: string): ModelRow {
+        for (let index = 0; index < picker.count; ++index) {
+            const row = picker.itemAt(index) as ModelRow;
+            if (row !== null && row.rowKey === key)
+                return row;
+        }
+        return null;
+    }
+
+    // Give the keyboard to model `key`'s first action, else to a control that stays.
+    function focusRow(key: string, reason: int) {
+        const action = screen.rowOf(key)?.firstAction() ?? (folderChoose.enabled ? folderChoose : importAction);
+        action.forceActiveFocus(reason);
+    }
+
+    // Every change of the list rebuilds its rows; the one with the keyboard gets it back.
+    function refillRows() {
+        const held = screen.rows.map(model => screen.rowOf(model.key)).find(row => row !== null && row.focusedAction !== null);
+        const key = held?.rowKey ?? "";
+        const reason = (held?.focusedAction as ConsoleButton)?.focusReason ?? Qt.OtherFocusReason;
+        screen.rows = screen.bridge.models;
+        if (key !== "")
+            screen.focusRow(key, reason);
+    }
+
     function flashSaved() {
         savedBadge.opacity = 1;
         savedTimer.restart();
@@ -85,14 +125,20 @@ Item {
 
     // Advanced opens fresh on every visit; it is never saved.
     onVisibleChanged: {
-        if (!screen.visible)
+        if (screen.visible)
+            screen.bridge.refreshModels();
+        else
             performanceAdvanced.expanded = false;
     }
+    Component.onCompleted: screen.refillRows()
 
     Connections {
         target: screen.bridge
         function onSavedFlash() {
             screen.flashSaved();
+        }
+        function onModelsChanged() {
+            screen.refillRows();
         }
     }
 
@@ -104,6 +150,26 @@ Item {
     }
 
     Flickable {
+        id: scroller
+        // A control the keyboard reaches is scrolled into the window.
+        readonly property Item focusedItem: screen.Window.activeFocusItem
+
+        function reveal(item: Item) {
+            let above = item;
+            while (above !== null && above !== column)
+                above = above.parent;
+            if (above === null)
+                return;
+            const margin = 12;
+            const top = item.mapToItem(scroller.contentItem, 0, 0).y - margin;
+            const bottom = top + item.height + 2 * margin;
+            if (top < scroller.contentY)
+                scroller.contentY = Math.max(0, top);
+            else if (bottom > scroller.contentY + scroller.height)
+                scroller.contentY = Math.min(scroller.contentHeight, bottom) - scroller.height;
+        }
+
+        onFocusedItemChanged: scroller.reveal(scroller.focusedItem)
         anchors.fill: parent
         contentWidth: width
         contentHeight: column.implicitHeight + 48
@@ -200,7 +266,8 @@ Item {
                     }
                     Text {
                         Layout.fillWidth: true
-                        text: screen.bridge.modelQuant + " · " + screen.bridge.modelSizeGb.toFixed(1) + " GB · CTX " + screen.bridge.contextSize
+                        visible: text !== ""
+                        text: screen.factsLine([screen.bridge.modelQuant, screen.bridge.modelSizeGb.toFixed(1) !== "0.0" ? screen.bridge.modelSizeGb.toFixed(1) + " GB" : "", screen.contextFact()])
                         textFormat: Text.PlainText
                         color: Theme.text
                         font.family: Theme.mono
@@ -231,6 +298,7 @@ Item {
                             onClicked: screen.modelAction === "Verify" ? screen.bridge.verifyModel() : screen.bridge.beginDownload(screen.modelInfo.modelId)
                         }
                         ConsoleButton {
+                            id: importAction
                             objectName: "configImport"
                             text: "Use a model file I already have…"
                             onClicked: importDialog.open()
@@ -263,6 +331,86 @@ Item {
                         title: "Choose a model file"
                         nameFilters: ["GGUF model (*.gguf)"]
                         onAccepted: screen.bridge.importModelFile(selectedFile.toString())
+                    }
+
+                    Text {
+                        Layout.topMargin: 10
+                        visible: screen.rows.length > 0
+                        text: "MODELS"
+                        color: Theme.label
+                        font.family: Theme.ui
+                        font.pixelSize: 10
+                        font.letterSpacing: 2.2
+                    }
+                    Repeater {
+                        id: picker
+                        objectName: "modelPicker"
+                        model: screen.rows
+                        delegate: ModelRow {
+                            id: modelRow
+                            Layout.fillWidth: true
+                            Layout.topMargin: 6
+                            bridge: screen.bridge
+                            jobRunning: screen.jobRunning
+                            onRemoveAsked: removeDialog.ask(modelRow.modelData)
+                        }
+                    }
+
+                    Text {
+                        Layout.topMargin: 10
+                        text: "MODELS FOLDER"
+                        color: Theme.label
+                        font.family: Theme.ui
+                        font.pixelSize: 10
+                        font.letterSpacing: 2.2
+                    }
+                    Text {
+                        objectName: "modelsFolderPath"
+                        Layout.fillWidth: true
+                        text: screen.bridge.modelsDir
+                        textFormat: Text.PlainText
+                        color: Theme.text
+                        font.family: Theme.mono
+                        font.pixelSize: 11
+                        font.letterSpacing: 0.6
+                        wrapMode: Text.WrapAnywhere
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        ConsoleButton {
+                            id: folderChoose
+                            objectName: "modelsFolderChoose"
+                            enabled: !screen.folderLocked
+                            text: "Choose folder…"
+                            Accessible.name: "Choose the models folder"
+                            onClicked: folderDialog.open()
+                        }
+                        ConsoleButton {
+                            objectName: "modelsFolderDefault"
+                            visible: !screen.bridge.modelsDirIsDefault
+                            enabled: !screen.folderLocked
+                            text: "Use default folder"
+                            Accessible.name: "Use the default models folder"
+                            onClicked: screen.bridge.setModelsDir("")
+                        }
+                        Item {
+                            Layout.fillWidth: true
+                        }
+                    }
+                    Text {
+                        objectName: "modelsFolderNote"
+                        Layout.fillWidth: true
+                        text: screen.folderLocked ? "The folder can be changed once the model has finished loading, downloading, copying or being checked." : "Changing the folder moves and deletes nothing."
+                        color: Theme.faint
+                        font.family: Theme.body
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                    FolderDialog {
+                        id: folderDialog
+                        title: "Choose the models folder"
+                        onAccepted: screen.bridge.setModelsDir(selectedFolder.toString())
                     }
                 }
             }
@@ -560,7 +708,7 @@ Item {
                         }
                         Text {
                             Layout.fillWidth: true
-                            text: screen.bridge.modelQuant + " · CTX " + screen.bridge.contextSize + " · GPU LAYERS " + performance.compute.layersOnGpu + "/" + performance.compute.layersTotal + " · " + performance.compute.threads + " THREADS"
+                            text: screen.factsLine([screen.bridge.modelQuant, screen.contextFact(), "GPU LAYERS " + performance.compute.layersOnGpu + "/" + performance.compute.layersTotal, performance.compute.threads + " THREADS"])
                             textFormat: Text.PlainText
                             color: Theme.text
                             font.family: Theme.mono
@@ -601,6 +749,93 @@ Item {
                             screen.bridge.setAppearance(value);
                             Theme.applyMode(value);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // One dialog for every row: a change of the list rebuilds the rows, never this.
+    Dialog {
+        id: removeDialog
+        objectName: "removeModelDialog"
+        property string key: ""
+        property string name: ""
+        property string path: ""
+        property string size: ""
+        property int reason: Qt.OtherFocusReason
+
+        function ask(model: var) {
+            const row = screen.rowOf(model.key);
+            removeDialog.key = model.key;
+            removeDialog.name = model.name;
+            removeDialog.path = model.path;
+            removeDialog.size = row.size(model.sizeBytes);
+            removeDialog.reason = (row.focusedAction as ConsoleButton)?.focusReason ?? Qt.OtherFocusReason;
+            removeDialog.open();
+        }
+
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(560, screen.width - 48)
+        modal: true
+        focus: true
+        padding: 20
+        title: "Delete this model file?"
+        onOpened: removeCancel.forceActiveFocus(removeDialog.reason)
+        onClosed: screen.focusRow(removeDialog.key, removeDialog.reason)
+
+        Overlay.modal: Rectangle {
+            color: Theme.overlay
+        }
+        background: Rectangle {
+            radius: 4
+            color: Theme.block
+            border.width: 1
+            border.color: Theme.line2
+        }
+        header: null
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 12
+            Text {
+                Layout.fillWidth: true
+                text: "Delete " + removeDialog.name + "?"
+                textFormat: Text.PlainText
+                color: Theme.ink
+                font.family: Theme.serif
+                font.pixelSize: 22
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+            }
+            Text {
+                Layout.fillWidth: true
+                text: removeDialog.size + " at " + removeDialog.path + " is deleted from this computer."
+                textFormat: Text.PlainText
+                color: Theme.text
+                font.family: Theme.body
+                font.pixelSize: 13
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+                Item {
+                    Layout.fillWidth: true
+                }
+                ConsoleButton {
+                    id: removeCancel
+                    objectName: "removeModelCancel"
+                    text: "Cancel"
+                    onClicked: removeDialog.close()
+                }
+                ConsoleButton {
+                    objectName: "removeModelConfirm"
+                    text: "Delete"
+                    Accessible.name: "Delete " + removeDialog.name
+                    onClicked: {
+                        screen.bridge.removeModel(removeDialog.key);
+                        removeDialog.close();
                     }
                 }
             }
