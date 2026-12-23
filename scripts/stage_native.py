@@ -774,6 +774,10 @@ def _qt_sections(dists: Sequence[str]) -> list[str]:
             "follow."
         ),
         (
+            "Qt holds code of others under licences of their own. Qt lists it, by module, at\n"
+            "https://doc.qt.io/qt-6/licenses-used-in-qt.html."
+        ),
+        (
             f"Source of Qt for Python {version}: "
             f"https://code.qt.io/cgit/pyside/pyside-setup.git/tag/?h=v{version}\n"
             f"Source of Qt {qt_version}: https://code.qt.io/cgit/qt/qt5.git/tag/?h=v{qt_version}"

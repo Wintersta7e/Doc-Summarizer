@@ -633,6 +633,7 @@ def test_qt_distributions_share_one_licence_section(
     assert "any of those" not in qt  # no module of the bundle is under the GPL alone
     assert "pyside-setup.git/tag/?h=v6.12.0.1\n" in qt
     assert "qt5.git/tag/?h=v6.12.0\n" in qt
+    assert "https://doc.qt.io/qt-6/licenses-used-in-qt.html" in qt
     assert "builds with another Qt" in qt
     assert sections["== Qt licence LGPL-3.0 (full text) =="] == "lesser terms"
     assert sections["== Qt licence GPL-3.0 (full text) =="] == "general terms"
