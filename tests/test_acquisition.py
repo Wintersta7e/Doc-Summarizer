@@ -330,15 +330,14 @@ def test_a_refused_record_leaves_no_temp_file(
     assert sorted(p.name for p in models.iterdir()) == [path.name, sidecar_path(path).name]
     assert read_sidecar(path) == written
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", written.hashed_at)
-    prior = sidecar_path(path).read_bytes()
 
     def _fail(*_args: object) -> NoReturn:
         raise OSError(28, "no space left")
 
     monkeypatch.setattr(os, "replace", _fail)
     newer = acquisition._write_sidecar(path, sha256=_OTHER_SHA, source="existing")
-    assert sidecar_path(path).read_bytes() == prior
-    assert read_sidecar(path) == newer  # the older record on disk does not come back
+    assert not sidecar_path(path).exists()  # it named another hash for the same file
+    assert read_sidecar(path) == newer
     assert not list(models.glob(".sidecar-*"))
 
 

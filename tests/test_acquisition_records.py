@@ -354,7 +354,11 @@ def _finish_step(step: str, models: Path, tmp_path: Path) -> None:
     if step == "download":  # a whole part needs no connection
         _ = download(_ENTRY, models, on_progress=lambda _p: None, should_cancel=lambda: False)
     else:
-        assert verify(_ENTRY, _good(models, data=_DATA[::-1]), models) == "damaged"
+        damaged = _good(models, data=_DATA[::-1])
+        # Two writes within one tick of the clock leave both files the same time.
+        st = damaged.stat()
+        os.utime(part, ns=(st.st_atime_ns, st.st_mtime_ns))
+        assert verify(_ENTRY, damaged, models) == "damaged"
         _ = swap_in(_ENTRY, models)
 
 
@@ -388,6 +392,57 @@ def test_a_record_that_cannot_be_written_fails_nothing(
     assert sidecar_path(path).exists()
     monkeypatch.setattr(acquisition, "_session_records", {})
     assert file_status(models, _ENTRY, path) == "verified"
+
+
+def test_new_bytes_inherit_no_record_when_none_can_be_signed(
+    models: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The key fails for one session only: the next one reads the old records again.
+
+    Mutation caught: the damaged file's record left beside the good file.
+    """
+    path = models / _ENTRY.filename
+    real_replace = Path.replace
+
+    def no_key(**_kwargs: object) -> None:
+        return None
+
+    def replace(source: Path, target: Path) -> Path:
+        placed = real_replace(source, target)
+        if target == path:
+            patched.setattr(acquisition, "_signing_key", no_key)
+        return placed
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "replace", replace)
+        _finish_step("swap", models, tmp_path)
+        assert file_status(models, _ENTRY, path) == "verified"
+    monkeypatch.setattr(acquisition, "_session_records", {})
+
+    assert path.read_bytes() == _DATA
+    assert file_status(models, _ENTRY, path) == "unchecked"
+
+
+def test_a_check_that_cannot_be_recorded_takes_back_the_older_verdict(
+    models: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bytes that changed under an unchanged size and time are not verified for the next session."""
+    path = _good(models)
+    assert verify(_ENTRY, path, models) == "verified"
+    st = path.stat()
+    _ = path.write_bytes(_DATA[::-1])
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert file_status(models, _ENTRY, path) == "verified"
+
+    def full(_path: Path, _text: str) -> None:
+        raise OSError(errno.ENOSPC, "no space left")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(acquisition, "_replace_text", full)
+        assert verify(_ENTRY, path, models) == "damaged"
+    assert file_status(models, _ENTRY, path) == "damaged"
+    monkeypatch.setattr(acquisition, "_session_records", {})
+    assert file_status(models, _ENTRY, path) == "unchecked"
 
 
 def test_the_key_is_never_shown(models: Path, caplog: pytest.LogCaptureFixture) -> None:

@@ -402,7 +402,9 @@ def _write_sidecar(
     removed on any failure. A link's sidecar sits beside the link and is keyed
     on the target's ``stat``. With no key to sign it, nothing is written; that,
     or a refused write, is no failure: this process alone remembers the record,
-    and the next one finds the file unchecked.
+    and the next one finds the file unchecked. The older record a refused write
+    could not replace is deleted, or it would speak for bytes it never saw; one
+    that cannot be deleted either still counts for a file of its size and time.
     """
     if st is None:
         st = path.stat()
@@ -430,6 +432,7 @@ def _write_sidecar(
             exc.errno,
         )
         _session_records[path] = sidecar
+        _discard(sidecar_path(path))
     else:
         _ = _session_records.pop(path, None)
     return sidecar
@@ -1170,6 +1173,12 @@ def _preflight(entry: CatalogEntry, models_dir: Path) -> int:
     return 0 if st is None else st.st_size
 
 
+def _put_in_place(source: Path, dest: Path) -> None:
+    """Rename ``source`` to ``dest``; the record of what was there before goes with it."""
+    _ = source.replace(dest)
+    _discard(sidecar_path(dest))
+
+
 def _finish(entry: CatalogEntry, models_dir: Path, part: Path, digest: str) -> Path:
     """Place verified bytes, or keep them as the part when a file already sits there."""
     if digest != entry.sha256:
@@ -1181,7 +1190,7 @@ def _finish(entry: CatalogEntry, models_dir: Path, part: Path, digest: str) -> P
     dest = models_dir / entry.filename
     if _stat_or_none(dest, follow=False) is not None:
         return part
-    _ = part.replace(dest)
+    _put_in_place(part, dest)
     _ = _write_sidecar(dest, sha256=digest, source="download")
     return dest
 
@@ -1304,7 +1313,7 @@ def swap_in(entry: CatalogEntry, models_dir: Path, *, source: SidecarSource = "d
             if st is None or st.st_size != entry.size_bytes:
                 missing: ErrorKind = "hash"
                 raise AcquisitionError(missing)
-            _ = part.replace(dest)
+            _put_in_place(part, dest)
             _ = _write_sidecar(dest, sha256=entry.sha256, source=source)
         except OSError as exc:
             raise _replace_error(dest, exc) from exc
@@ -1443,7 +1452,7 @@ def _place_pinned(entry: CatalogEntry, models_dir: Path, copy: Path) -> Path:
     dest = models_dir / entry.filename
     try:
         if _stat_or_none(dest, follow=False) is None:
-            _ = copy.replace(dest)
+            _put_in_place(copy, dest)
             _ = _write_sidecar(dest, sha256=entry.sha256, source="import")
             return dest
         if file_status(models_dir, entry, dest) == "verified":
