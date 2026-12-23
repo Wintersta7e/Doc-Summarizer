@@ -683,7 +683,8 @@ def test_run_bounded_kills_the_tree(tmp_path: Path) -> None:
 
 
 _SET_DIRS = {"vulkan": "lib_vulkan", "cpu": "lib", "legacy": "lib_legacy"}
-_Answer = tuple[int, "dict[str, object] | None"]
+_IMPORT_FAILED = "failed: import-failed error=FileNotFoundError: no shared library"
+_Answer = tuple[int, "dict[str, object] | str | None"]
 
 
 def _record(
@@ -702,7 +703,10 @@ def _record(
 
 
 def _fake_boot(answers: Mapping[str, _Answer], seen: list[dict[str, str]]) -> release_gate.Run:
-    """A boot that logs the native line ``answers`` gives for the requested set."""
+    """A boot that logs the native line ``answers`` gives for the requested set.
+
+    A string is what the app writes after the prefix when no set loads.
+    """
 
     def run(_cmd: list[str], env: Mapping[str, str], _timeout: float) -> int:
         seen.append(dict(env))
@@ -711,7 +715,8 @@ def _fake_boot(answers: Mapping[str, _Answer], seen: list[dict[str, str]]) -> re
         logs.mkdir(parents=True)
         text = "2026-12-16 10:00:00 | INFO     | Application started\n"
         if record is not None:
-            line = native.NATIVE_LOG_PREFIX + json.dumps(record)
+            logged = record if isinstance(record, str) else json.dumps(record)
+            line = native.NATIVE_LOG_PREFIX + logged
             text += f"2026-12-16 10:00:01 | INFO     | {line}\n"
         _ = (logs / "docsummarizer_20261216.log").write_text(text, encoding="utf-8")
         return code
@@ -775,6 +780,7 @@ def test_g7_boot_expectations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         ("legacy", (0, "legacy"), "legacy: exited 0 inside the 40 s boot window"),
         ("vulkan", (124, None), "vulkan: no native-selection line in the log"),
         ("cpu", (124, "foreign"), "cpu: foreign module"),
+        ("legacy", (124, "failed"), f"legacy: native-selection {_IMPORT_FAILED}"),
     ],
 )
 def test_g7_wrong_boots_fail(
@@ -784,16 +790,17 @@ def test_g7_wrong_boots_fail(
     answer: tuple[int, str | None],
     expected: str,
 ) -> None:
-    """A wrong set, an early exit, a missing native line or a foreign module each fail one boot."""
+    """A wrong set, early exit, no native line, foreign module or failed load fails one boot."""
     root = tmp_path / "bundle"
     code, kind = answer
-    record = {
+    records: dict[str | None, dict[str, object] | str | None] = {
         None: None,
+        "failed": _IMPORT_FAILED,
         "vulkan": _record(root, "vulkan", "override"),
         "legacy": _record(root, "legacy", "override"),
         "foreign": _record(root, "cpu", "override", tmp_path / "elsewhere" / "libggml-base.so"),
-    }[kind]
-    answers = {**_boots(root), set_name: (code, record)}
+    }
+    answers = {**_boots(root), set_name: (code, records[kind])}
     result = _g7(monkeypatch, tmp_path, answers)
     assert len(result.failures) == 1
     assert result.failures[0].startswith(expected)

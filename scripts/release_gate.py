@@ -978,14 +978,23 @@ def _case(requested: str, answer: Mapping[str, object], *, emulated: bool = Fals
     return None
 
 
-def _native_record(app_data: Path) -> dict[str, object] | None:
-    """The last native line the app logs under ``app_data`` hold, parsed."""
-    record = None
+def _native_record(app_data: Path) -> dict[str, object] | str | None:
+    """The last native line the app logs under ``app_data`` hold.
+
+    Returns:
+        The selection it records, or the line itself when it is no record: the
+        app logs a set that did not load in plain words. None without a line.
+    """
+    record: dict[str, object] | str | None = None
     for log in sorted(app_data.rglob(_LOG_GLOB)):
         for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
             _, found, text = line.partition(native.NATIVE_LOG_PREFIX)
             if found:
-                record = cast("dict[str, object]", json.loads(text))
+                record = (
+                    cast("dict[str, object]", json.loads(text))
+                    if text.startswith("{")
+                    else native.NATIVE_LOG_PREFIX + text
+                )
     return record
 
 
@@ -1001,7 +1010,7 @@ def _foreign(record: Mapping[str, object]) -> list[str]:
 
 
 def _boot_verdict(
-    set_name: str, code: int, record: Mapping[str, object] | None
+    set_name: str, code: int, record: Mapping[str, object] | str | None
 ) -> tuple[list[str], list[str]]:
     lines = [f"{set_name}: exit {code}"]
     failures: list[str] = []
@@ -1009,6 +1018,9 @@ def _boot_verdict(
         failures.append(f"{set_name}: exited {code} inside the {_BOOT_TIMEOUT_S:g} s boot window")
     if record is None:
         failures.append(f"{set_name}: no {native.NATIVE_LOG_PREFIX.strip()} line in the log")
+        return lines, failures
+    if isinstance(record, str):
+        failures.append(f"{set_name}: {record}")
         return lines, failures
     case = _case(set_name, record)
     answer = f"{record.get('set')}/{record.get('reason')}"
