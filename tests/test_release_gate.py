@@ -391,7 +391,6 @@ def _staged(tmp_path: Path, platform: str) -> tuple[Path, Path, dict[str, bytes]
         ("linux", {"llama_cpp/lib/libllama.so.0": b"lib/libllama.so"}, "", "duplicates: 1"),
         ("linux", {"other/libggml.so.0": b"copy"}, "", "duplicates: 1"),
         ("linux", {}, "lib_legacy", "no legacy set"),
-        ("linux", {}, "libxcb-cursor.so.0", "X11 libraries not bundled: libxcb-cursor.so.0"),
         (
             "linux",
             {"llama_cpp/lib_vulkan/libllama.so": b"lib_vulkan/libllama.so"},
@@ -417,6 +416,27 @@ def test_g3_archive_counts(
     result = release_gate.g3(_entries({**changed, **add}), root, manifest, platform)
     _LOG.info("%s %s -%s: %s", platform, sorted(add), drop, result.failures)
     assert any(expected in failure for failure in result.failures)
+
+
+def test_g3_names_each_missing_x11_library(tmp_path: Path) -> None:
+    """Catches any one library Qt needs on X11 left out of the file, not only the best known one.
+
+    ``_X11_LIBS`` here is written out, not read from the gate: a name dropped from
+    the gate's list would else be dropped from the test with it.
+    """
+    root, manifest, archive = _staged(tmp_path, "linux")
+    found = {
+        name: release_gate.g3(
+            _entries({key: data for key, data in archive.items() if key != name}),
+            root,
+            manifest,
+            "linux",
+        ).failures
+        for name in _X11_LIBS
+    }
+    _LOG.info("%d libraries: %s", len(found), found)
+    assert len(found) == 17
+    assert found == {name: [f"X11 libraries not bundled: {name}"] for name in _X11_LIBS}
 
 
 _SECTIONS = {

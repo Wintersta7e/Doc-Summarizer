@@ -8,6 +8,7 @@ so re-wrapping a line cannot hide one.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import logging
@@ -384,6 +385,21 @@ def test_qt_licence_texts_are_the_published_ones() -> None:
     }
     _LOG.info("%s: %s", stage_native.QT_LICENCES, found)
     assert found == published
+
+
+def test_spec_adds_the_system_notices_to_a_linux_build() -> None:
+    """Catches a spec that no longer writes the notices of the build machine's libraries.
+
+    ``write_notices`` starts the file anew, so the call belongs after it, and a
+    Windows build has no package record to read.
+    """
+    tree = ast.parse(_read("DocSummarizer.spec"))
+    statements = [ast.unparse(node) for node in tree.body]
+    writes = [i for i, text in enumerate(statements) if text.startswith("write_notices(")]
+    _LOG.info("%d statements; write_notices at %s", len(statements), writes)
+    assert len(writes) == 1
+    call = "add_system_notices(a.binaries, native_root, notices)"
+    assert f"if HOST_PLATFORM == 'linux':\n    {call}" in statements[writes[0] + 1 :]
 
 
 def test_pre_commit_type_check_hook_uses_the_dev_environment() -> None:

@@ -64,6 +64,24 @@ _BUILD_ORDER = (
     "check_binary.py",
     "actions/upload-artifact@",
 )
+# The packages the build machine needs so that PyInstaller finds every library Qt
+# loads on X11; the others G3 asks for come in as dependencies of these.
+_QT_PACKAGES = {
+    "libdbus-1-3",
+    "libegl1",
+    "libgl1",
+    "libxcb-cursor0",
+    "libxcb-icccm4",
+    "libxcb-image0",
+    "libxcb-keysyms1",
+    "libxcb-randr0",
+    "libxcb-render-util0",
+    "libxcb-shape0",
+    "libxcb-util1",
+    "libxcb-xkb1",
+    "libxkbcommon-x11-0",
+    "libxkbcommon0",
+}
 _HASH = re.compile(r"--hash=sha256:[0-9a-f]{64}(?:\s|$)")
 _HASH_OPTION = re.compile(r"\s*--hash=\S+")
 _LLAMA_DEPENDENCIES = ("jinja2", "diskcache", "typing-extensions", "numpy")
@@ -359,6 +377,21 @@ def _texts(job: Node) -> list[str]:
 
 def _first(texts: list[str], marker: str) -> int | None:
     return next((i for i, text in enumerate(texts) if marker in text), None)
+
+
+def test_build_installs_every_package_qt_needs_on_x11() -> None:
+    """Catches a package gone from the release build's install step.
+
+    The build would go on without its library, and only G3 would say so, at the release.
+    """
+    scripts = [
+        script
+        for script in _texts(_workflow(_WORKFLOW)["build"])
+        if "apt-get install" in script and "libxcb-cursor0" in script
+    ]
+    _LOG.info("install steps: %s", scripts)
+    assert len(scripts) == 1
+    assert _QT_PACKAGES - set(scripts[0].split()) == set()
 
 
 def _checksum_problems(publish: list[str]) -> list[str]:
