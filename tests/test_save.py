@@ -114,10 +114,12 @@ def test_save_format_is_decided_in_python(summarized: tuple[ConsoleBridge, Path]
     assert _issue(bridge) == {}
     before = _files(folder)
 
-    bridge.saveSummary(str(folder / "x.pdf"))
+    _ = _proposed(bridge, "docx")
+    bridge.saveSummary(str(folder / "x.pdf"), "docx")
 
     assert _kind(bridge) == "save-failed"
     detail = str(_issue(bridge)["detail"])
+    assert "add .docx to the name" in detail
     assert [ending for ending in (".txt", ".md", ".docx") if ending not in detail] == []
     assert _files(folder) == before
 
@@ -144,6 +146,31 @@ def test_a_bare_name_gets_an_ending_and_replaces_nothing(
     assert (folder / "notes.txt").read_text(encoding="utf-8") == "mine"
     assert str(_issue(bridge)["detail"]).startswith("notes.txt already exists")
     assert len(toasts) == 2
+
+
+@pytest.mark.parametrize(
+    "name", ["Minutes 12.05.2026", "Report v1.2", "Dr. Smith", "first.txt.detailed"]
+)
+def test_a_name_with_a_dot_gets_the_ending_picked(
+    summarized: tuple[ConsoleBridge, Path], name: str
+) -> None:
+    """What follows its last dot is no file type, and the file it comes to is not replaced.
+
+    Mutation caught: a date taken for a file type the summary cannot have.
+    """
+    bridge, source = summarized
+    target = source.with_name(f"{name}.docx")
+    _ = _proposed(bridge, "docx")
+    bridge.saveSummary(str(source.with_name(name)), "docx")
+    assert _issue(bridge) == {}
+    assert target.read_bytes().startswith(b"PK")
+    _ = target.write_bytes(b"mine")
+    _ = _proposed(bridge, "docx")
+
+    bridge.saveSummary(str(source.with_name(name)), "docx")
+
+    assert target.read_bytes() == b"mine"
+    assert str(_issue(bridge)["detail"]).startswith(f"{target.name} already exists")
 
 
 def test_the_proposed_name_takes_the_ending_of_the_format_picked(

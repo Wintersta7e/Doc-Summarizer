@@ -392,23 +392,26 @@ def resolve_save_target(
 ) -> tuple[Path, str, bool]:
     """Where a Save to the chosen `path` writes, in which format, and whether it may replace.
 
-    A bare name gets the ending of the format `picked` in the dialog, and so
-    does the name the dialog `proposed`; any other name is the user's own, and
-    its ending decides. The dialog asked about `path` only, so a file there
-    under any other name must stay.
+    A name without a file type gets the ending of the format `picked` in the
+    dialog: a date or a title can have a dot in it, so only the types the app
+    knows count as one. The name the dialog `proposed` changes its ending to it;
+    any other name is the user's own, and its ending decides. The dialog asked
+    about `path` only, so a file there under any other name must stay.
 
     Raises:
         SaveRefusedError: The ending is no export format, or the file is
             `source`, the summarized document, under whatever name.
     """
     target = path
-    if not path.suffix:
+    if path.suffix.lower() not in SUPPORTED_EXTENSION_SET:
         target = path.with_name(f"{path.name}.{picked}")
     elif path.name == proposed:
         target = path.with_suffix(f".{picked}")
     fmt = format_for_path(target)
     if fmt is None:
-        msg = f"{target.name}: a summary is written as {export_endings()}"
+        msg = (
+            f"{target.name}: a summary is written as {export_endings()}; add .{picked} to the name"
+        )
         raise SaveRefusedError(msg)
     if same_file(target, source):
         msg = "A summary cannot replace the document it was made from"
