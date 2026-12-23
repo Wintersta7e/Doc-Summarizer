@@ -523,9 +523,9 @@ def test_a_control_of_a_hidden_screen_works_no_key(screen: str, name: str, key: 
     # Under the top bar, whose dot pulses. One pixel's rounding is none of the user's
     # business; a colour that changed is thousands.
     under = QRect(0, top, looks.width(), looks.height() - top)
-    pairs = zip(
-        bytes(looks.copy(under).constBits()), bytes(shown.copy(under).constBits()), strict=True
-    )
+    # `constBits` does not keep its image alive: both cuts need a name.
+    first, second = looks.copy(under), shown.copy(under)
+    pairs = zip(bytes(first.constBits()), bytes(second.constBits()), strict=True)
     assert sum(was != now for was, now in pairs) < 50
 
 
