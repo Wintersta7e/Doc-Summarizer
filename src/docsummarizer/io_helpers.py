@@ -9,6 +9,8 @@ replaced unless the caller asked for that.
 """
 
 import contextlib
+import errno
+import functools
 import io
 import os
 import re
@@ -212,6 +214,21 @@ def prepare_output_dir(output_dir: Path, *, overwrite: bool) -> str | None:
         with contextlib.suppress(OSError):
             probe.unlink(missing_ok=True)
             linked.unlink(missing_ok=True)
+    return None
+
+
+def output_lost(output_dir: Path, error: OSError, *, overwrite: bool) -> str | None:
+    """Why no other summary can go into `output_dir` after a write into it gave `error`.
+
+    None when only the one file was refused, so that a run may go on. The folder
+    is never made anew: one that is gone was on a drive that went away.
+    """
+    if not output_dir.is_dir():
+        return f"the output folder {output_dir} is gone; bring it back or choose another one"
+    if error.errno in {errno.ENOSPC, errno.EDQUOT}:
+        return f"there is no space left in {output_dir}; make room or choose another output folder"
+    if prepare_output_dir(output_dir, overwrite=overwrite) is not None:
+        return f"nothing can be written to {output_dir} any more; choose another output folder"
     return None
 
 

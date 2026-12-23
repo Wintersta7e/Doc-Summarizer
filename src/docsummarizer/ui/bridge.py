@@ -94,6 +94,7 @@ from docsummarizer.io_helpers import (
     PlannedOutput,
     SaveRefusedError,
     export_summary,
+    output_lost,
     plan_folder_run,
     prepare_output_dir,
     publish_planned,
@@ -519,6 +520,8 @@ class _BatchRun:
     cancel: threading.Event = field(default_factory=threading.Event)
     # What ended it before its last file: the first cause counts. A quit gives none.
     cause: BatchEndCause | None = None
+    # Why its output folder takes no more summaries, once a write has failed for that.
+    lost: str = ""
 
 
 @dataclass(frozen=True)
@@ -1179,15 +1182,29 @@ def _step_poster(
     return on_progress
 
 
-def _batch_end_toast(counts: Mapping[str, int], cause: BatchEndCause | None) -> str:
-    """The line a batch ends with; files it never ran, or not to their end, are named."""
+def _publish_in_batch(run: _BatchRun, item: PlannedOutput, summary: StructuredSummary) -> bool:
+    """Write a summary of ``run``; a write that fails looks whether the next one could work."""
+    overwrite = run.request.overwrite
+    try:
+        return publish_planned(item, summary, fmt=run.request.fmt, replace=overwrite)
+    except OSError as error:
+        run.lost = output_lost(run.request.out, error, overwrite=overwrite) or ""
+        raise
+
+
+def _batch_end_toast(counts: Mapping[str, int], cause: BatchEndCause | None, lost: str = "") -> str:
+    """The line a batch ends with; files it never ran, or not to their end, are named.
+
+    ``lost`` says what ended a run without a ``cause``.
+    """
     written, not_run = counts["written"], counts["notRun"]
     if not (counts["stopped"] or not_run):
         skipped, failed = counts["skipped"], counts["failed"]
         return f"Batch finished: {written} written · {skipped} skipped · {failed} failed"
     stopped = f" · {counts['stopped']} stopped" if counts["stopped"] else ""
-    why = "" if cause is None else f" — {_BATCH_END_CAUSES[cause]}"
-    return f"Batch stopped: {written} written{stopped} · {not_run} not run{why}"
+    why = lost if cause is None else _BATCH_END_CAUSES[cause]
+    ended = f"Batch stopped: {written} written{stopped} · {not_run} not run"
+    return f"{ended} — {why}" if why else ended
 
 
 _GIB = 2**30
@@ -4586,7 +4603,7 @@ class ConsoleBridge(QObject):
         url = QUrl.fromLocalFile(out).toString()
         self.batchComplete.emit({**counts, "total": len(ended), "outFolder": out, "outUrl": url})
         if not self._quitting:
-            self.toast.emit(_batch_end_toast(counts, run.cause))
+            self.toast.emit(_batch_end_toast(counts, run.cause, run.lost))
 
     def _on_batch_leg_done(self, run: _BatchRun, stop: tuple[int, _GpuFatal] | None) -> None:
         """Finish the batch, or hand the slot to a processor reload that resumes it.
@@ -4657,7 +4674,9 @@ class ConsoleBridge(QObject):
 
         Returns where a fatal graphics-card error stopped the leg: that input
         goes back to the queue, for one retry after the reload. A cancelled run
-        ends where it is and leaves the row of its file to ``_end_batch``.
+        ends where it is and leaves the row of its file to ``_end_batch``. One
+        whose output folder is lost ends too: each further summary would be made
+        for nothing.
         """
         request = run.request
         for place in range(start, len(run.to_run)):
@@ -4675,9 +4694,7 @@ class ConsoleBridge(QObject):
                     item.source,
                     summary_type=request.summary_type,
                     language=run.language,
-                    publish=functools.partial(
-                        publish_planned, item, fmt=request.fmt, replace=request.overwrite
-                    ),
+                    publish=functools.partial(_publish_in_batch, run, item),
                     should_cancel=run.cancel.is_set,
                     on_progress=_step_poster(index, post),
                     fatal=None if retry else functools.partial(_gpu_fatal, on_gpu=run.on_gpu),
@@ -4695,7 +4712,12 @@ class ConsoleBridge(QObject):
                 _log_batch_failure(run, index, outcome.error_class if extracted else "extraction")
             seconds = time.monotonic() - started
             files = replace(files, target=_stamp(item.target))
-            post(_RowChange(index, _ended_row(outcome, item.name, seconds), files))
+            row = _ended_row(outcome, item.name, seconds)
+            if run.lost:
+                row["reason"] = run.lost[0].upper() + run.lost[1:]
+            post(_RowChange(index, row, files))
+            if run.lost:
+                break
         return None
 
     def begin_quit(self) -> None:

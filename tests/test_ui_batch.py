@@ -7,7 +7,9 @@ import errno
 import json
 import logging
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import time
 from typing import TYPE_CHECKING, NoReturn, cast
@@ -20,6 +22,7 @@ from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QSignalSpy
 from typing_extensions import override
 
+from docsummarizer import io_helpers
 from docsummarizer.io_helpers import EXPORT_FORMATS, plan_folder_run
 from docsummarizer.model_manager import SummarizationCancelledError, SummaryProgress
 from docsummarizer.ui import bridge as bridge_mod
@@ -600,6 +603,50 @@ def test_batch_stop_ends_batch_and_resumes(tmp_path: Path, ending: str, *, overw
     assert (out / first).stat().st_mtime_ns == kept
     bridge.batchScan(str(src), str(out), options)  # asked for anew
     assert _column(bridge, "status") == ["QUEUED" if overwrite else "SKIPPED"] * 4
+
+
+@pytest.mark.parametrize("trouble", ["gone", "full", "locked", "one file"])
+def test_a_lost_output_folder_ends_the_batch(
+    trouble: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No summary is made that could not be written; the run goes on once one can be.
+
+    Mutation caught: a night of summaries thrown away one by one, or a run that
+    ends because of a single file.
+    """
+    src, out = _make(tmp_path / "in", *(f"{n}.txt" for n in range(4))), tmp_path / "out"
+    real, broken = io_helpers._write_and_publish, True
+
+    def write(target: Path, render: Callable[[Path], None], *, replace: bool) -> bool:
+        if broken and target.name.startswith("1"):
+            if trouble == "gone":
+                shutil.rmtree(out)
+            if trouble == "locked":
+                monkeypatch.setattr(tempfile, "mkstemp", _no_link)
+            raise OSError(errno.ENOSPC if trouble == "full" else errno.EIO, "a write failed")
+        return real(target, render, replace=replace)
+
+    monkeypatch.setattr(io_helpers, "_write_and_publish", write)
+    bridge, model = _ready()
+    toasts = QSignalSpy(bridge.toast)
+    bridge.batchProcess(str(src), str(out), {})
+    said = str(_said(toasts)[0])
+    if trouble == "one file":
+        assert _column(bridge, "status") == ["DONE", "FAILED", "DONE", "DONE"]
+        assert "stopped" not in said
+        return
+    assert _column(bridge, "status") == ["DONE", "FAILED", "QUEUED", "QUEUED"]
+    why = str(_rows(bridge)[1]["reason"])
+    _LOG.info("%s: %s", trouble, why)
+    assert str(out) in why
+    assert said == f"Batch stopped: 1 written · 2 not run — {why[0].lower()}{why[1:]}"
+    assert (model.calls, out.exists()) == (2, trouble != "gone")
+
+    broken = False
+    monkeypatch.undo()
+    bridge.batchProcess(str(src), str(out), {})
+    assert "FAILED" not in _column(bridge, "status")
+    assert len(list(out.iterdir())) == 4
 
 
 def test_a_broken_input_under_a_stop_is_failed_and_the_last(tmp_path: Path) -> None:
