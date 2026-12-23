@@ -3719,6 +3719,29 @@ def _batch_folder(tmp_path: Path) -> tuple[str, str]:
     return str(folder), str(tmp_path / "out")
 
 
+@pytest.mark.usefixtures("qapp")
+def test_a_word_file_that_is_no_zip_is_called_damaged(tmp_path: Path) -> None:
+    """A single document and a Batch row say it alike, and neither shrugs.
+
+    Mutation caught: ``PackageNotFoundError`` left to the words for anything unforeseen.
+    """
+    folder, out = _batch_folder(tmp_path)
+    broken = tmp_path / "folder" / "broken.docx"
+    _ = broken.write_bytes(b"not a zip")
+    bridge, _ = _scripted()
+    damaged = "The document file is damaged"
+
+    bridge.loadDocument(str(broken))
+    issue = _issue(bridge)
+    bridge.batchProcess(folder, out, {})
+
+    assert issue["kind"] == "file-unreadable"
+    assert damaged in str(issue["detail"])
+    rows = [(row["name"], row["status"], row["reason"]) for row in bridge._batch_rows]
+    assert rows[0] == ("broken.docx", "FAILED", damaged)
+    assert _batch_states(bridge)[1:] == ["DONE", "DONE"]
+
+
 def _batch_states(bridge: ConsoleBridge) -> list[object]:
     return [row["status"] for row in bridge._batch_rows]
 

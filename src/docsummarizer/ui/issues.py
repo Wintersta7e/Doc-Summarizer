@@ -136,6 +136,7 @@ _FAILURE_TEXT: dict[str, str] = {
     "ValueError": "Something was not in the expected form",
     "UnicodeDecodeError": "The text uses an encoding that could not be read",
     "BadZipFile": "The document file is damaged",
+    "PackageNotFoundError": "The document file is damaged",
     "TimeoutError": "Something took too long to answer",
     "ThinkingOutputError": "This model wrote its reasoning instead of a summary",
 }
