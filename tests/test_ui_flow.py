@@ -131,6 +131,29 @@ def _broken(*_args: object, **_kwargs: object) -> NoReturn:
     raise RuntimeError(_QUOTED)
 
 
+@pytest.mark.usefixtures("qapp")
+def test_startup_log_records_version(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The log of a normal start names the version that wrote it, before anything can fail.
+
+    Mutation caught: the line missing, or written after the window is up.
+    """
+
+    def launch(_app: QGuiApplication) -> NoReturn:
+        msg = "no window"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(app_mod, "__version__", "9.9.9")
+    monkeypatch.setattr(app_mod, "launch", launch)
+    caplog.set_level(logging.INFO)
+    with pytest.raises(RuntimeError, match="no window"):
+        _ = app_mod.main(["DocSummarizer"])
+    lines = [record.getMessage() for record in caplog.records]
+    assert lines.count("version=9.9.9") == 1
+    assert lines.index("DocSummarizer Starting") < lines.index("version=9.9.9")
+
+
 def _logged(caplog: pytest.LogCaptureFixture) -> str:
     """Every record as the log file writes it, tracebacks included."""
     return "\n".join(logging.Formatter().format(record) for record in caplog.records)

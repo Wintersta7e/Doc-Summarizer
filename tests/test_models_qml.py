@@ -57,6 +57,8 @@ _ACTIONS = ("modelRowSelect", "modelRowDownload", "modelRowRemove")
 _FOLDER = ("modelsFolderChoose", "modelsFolderDefault")
 # Shows about three model rows, so a control a few rows off is out of sight.
 _SHORT_WINDOW = 300
+# Wider than everything the top bar shows.
+_WIDE_WINDOW = 1920
 
 
 @pytest.fixture(scope="session")
@@ -706,6 +708,9 @@ def test_no_model_leaves_no_gap(models_root: ModelsRoot) -> None:
         bridge._active = dataclasses.replace(local, name="long name " * 12)
         bridge._publish_active()
         name = _named(view.contentItem(), "topBarModel")
+        view.resize(_WIDE_WINDOW, view.height())  # room for the whole name
+        wait_until(lambda: _screen(view).width() == view.width(), "resized")
+        _ = view.grabWindow()  # the bar's layout sets the name's width
         named = shown_texts(view)
         width = name.width()
 

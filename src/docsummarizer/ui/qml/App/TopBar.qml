@@ -3,8 +3,10 @@ import QtQuick
 import QtQuick.Layouts
 import App
 
-// Persistent top bar: hex logo + identity + breathing secure badge + live
-// model/compute readout + theme toggle. Model strings come from the bridge.
+// Persistent top bar: hex logo + identity + network badge + the model, where it
+// runs and its state + theme toggle. Everything it says comes from the bridge.
+// Where the window is too narrow, the model's name and the card's give way; the
+// version, the badge and the state are always whole.
 Rectangle {
     id: bar
 
@@ -12,6 +14,42 @@ Rectangle {
     required property var bridge
     height: 66
     color: "transparent"
+
+    // What the model is doing, with how far a download or the reading of its file is.
+    function stateText(): string {
+        const words = {
+            missing: "NO MODEL",
+            downloading: "DOWNLOADING",
+            loading: "LOADING",
+            preparing: "PREPARING",
+            ready: "READY",
+            failed: "LOAD FAILED"
+        };
+        const state = bar.bridge.modelState;
+        const info = bar.bridge.downloadInfo;
+        // A file read to its end still has to be loaded, and one at 0 may be waiting.
+        const reading = state === "loading" && ["importing", "verifying"].includes(info.state) && info.bytesDone > 0 && info.bytesDone < info.bytesTotal;
+        const counted = reading || (state === "downloading" && info.bytesTotal > 0);
+        return words[state] + (counted ? " " + Math.round(100 * Math.min(1, info.bytesDone / info.bytesTotal)) + "%" : "");
+    }
+
+    component Separator: Text {
+        text: "   |   "
+        color: Theme.dim
+        font.family: Theme.mono
+        font.pixelSize: 10
+    }
+
+    // A readout's text; a screen reader hears it whole where it is cut short on screen.
+    component Readout: Text {
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+        textFormat: Text.PlainText
+        color: Theme.accent
+        font.family: Theme.mono
+        font.pixelSize: 10
+        font.letterSpacing: 1
+    }
 
     RowLayout {
         anchors.fill: parent
@@ -46,7 +84,7 @@ Rectangle {
                 font.weight: Font.DemiBold
             }
             Text {
-                text: "ABSTRACT CONSOLE · v2.0.1"
+                text: "ABSTRACT CONSOLE · v" + bar.bridge.appVersion
                 color: Theme.faint
                 font.family: Theme.mono
                 font.pixelSize: 9
@@ -66,15 +104,17 @@ Rectangle {
                 anchors.centerIn: parent
                 spacing: 8
                 Rectangle {
+                    id: dot
                     width: 6
                     height: 6
                     radius: 3
                     anchors.verticalCenter: parent.verticalCenter
                     color: Theme.brassDot
-                    // Breathing pulse.
+                    // Breathing pulse; it holds still while the network is in use.
                     SequentialAnimation on opacity {
-                        running: true
+                        running: !bar.bridge.networkActive
                         loops: Animation.Infinite
+                        onStopped: dot.opacity = 1
                         NumberAnimation {
                             to: 0.5
                             duration: 1600
@@ -88,7 +128,9 @@ Rectangle {
                     }
                 }
                 Text {
-                    text: "SECURE · AIRGAPPED · LOCAL CORE"
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                    text: bar.bridge.networkActive ? "MODEL DOWNLOAD · NETWORK" : "OFFLINE · LOCAL CORE"
                     color: Theme.brass
                     font.family: Theme.ui
                     font.pixelSize: 10
@@ -98,53 +140,54 @@ Rectangle {
             }
         }
 
+        // Right-side readout, per-segment coloring.
         Item {
             Layout.fillWidth: true
-        }
+            Layout.fillHeight: true
 
-        // Right-side readout, per-segment coloring.
-        Row {
-            spacing: 0
-            Layout.alignment: Qt.AlignVCenter
-            Text {
-                objectName: "topBarModel"
-                visible: text !== ""
-                // A local file names itself; a long name never pushes the bar apart.
-                width: Math.min(implicitWidth, 260)
-                elide: Text.ElideRight
-                text: bar.bridge.modelName.toUpperCase()
-                textFormat: Text.PlainText
-                color: Theme.faint
-                font.family: Theme.mono
-                font.pixelSize: 10
-                font.letterSpacing: 1
-            }
-            Text {
-                visible: bar.bridge.modelName !== ""
-                text: "   |   "
-                color: Theme.dim
-                font.family: Theme.mono
-                font.pixelSize: 10
-            }
-            Text {
-                text: bar.bridge.computeLabel
-                color: Theme.accent
-                font.family: Theme.mono
-                font.pixelSize: 10
-                font.letterSpacing: 1
-            }
-            Text {
-                text: "   |   "
-                color: Theme.dim
-                font.family: Theme.mono
-                font.pixelSize: 10
-            }
-            Text {
-                text: "ONLINE·LOCAL"
-                color: Theme.accent
-                font.family: Theme.mono
-                font.pixelSize: 10
-                font.letterSpacing: 1
+            RowLayout {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.min(implicitWidth, parent.width)
+                spacing: 0
+
+                Text {
+                    id: modelText
+                    objectName: "topBarModel"
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                    visible: text !== ""
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: Math.min(modelText.implicitWidth, 50)
+                    // A local file names itself; a long name never pushes the bar apart.
+                    Layout.preferredWidth: Math.min(Math.ceil(modelText.implicitWidth), 260)
+                    elide: Text.ElideRight
+                    text: bar.bridge.modelName.toUpperCase()
+                    textFormat: Text.PlainText
+                    color: Theme.faint
+                    font.family: Theme.mono
+                    font.pixelSize: 10
+                    font.letterSpacing: 1
+                }
+                Separator {
+                    visible: modelText.visible
+                }
+                Readout {
+                    id: computeText
+                    visible: text !== ""
+                    Layout.fillWidth: true
+                    // Room for "GPU · " and the layer count, whatever the card is called.
+                    Layout.minimumWidth: Math.min(computeText.implicitWidth, 190)
+                    Layout.preferredWidth: Math.ceil(computeText.implicitWidth)
+                    elide: Text.ElideMiddle
+                    text: bar.bridge.computeLabel
+                }
+                Separator {
+                    visible: computeText.visible
+                }
+                Readout {
+                    text: bar.stateText()
+                }
             }
         }
 

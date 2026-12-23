@@ -25,9 +25,11 @@ screen and theme, torn down after the test.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import gc
 import itertools
 import logging
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -37,7 +39,12 @@ from PySide6.QtGui import QAccessible, QColor, QGuiApplication, QKeyEvent
 from PySide6.QtQml import QJSValue, QQmlEngine, QQmlExpression
 from PySide6.QtQuick import QQuickWindow
 
-from docsummarizer.model_manager import StructuredSummary, SummaryPoint, SummaryProgress
+from docsummarizer.model_manager import (
+    StructuredSummary,
+    SummaryPoint,
+    SummaryProgress,
+    build_model_record,
+)
 from docsummarizer.ui.app import create_engine
 from docsummarizer.ui.bridge import ConsoleBridge
 from docsummarizer.ui.issues import failure_text
@@ -707,6 +714,31 @@ def test_a_screen_reader_gets_what_the_summary_screen_waits_for(qapp: QGuiApplic
 
     assert "Extracting text from notes.txt…" in reading
     assert any(name.startswith("Waiting for the batch") for name in waiting)
+
+
+def test_a_screen_reader_gets_the_top_bar_in_full(qapp: QGuiApplication) -> None:
+    """The badge, the model, where it runs and its state are read out, shortened on screen or not.
+
+    Mutation caught: a line with no accessible name; one read as it is cut off.
+    """
+    name = "a-local-model-with-a-very-long-file-name-instruct-Q4_K_M"
+    with _main_window(qapp, model=True) as window:
+        bridge = cast("object", window.property("bridge"))
+        assert isinstance(bridge, ConsoleBridge)
+        bridge._active = dataclasses.replace(build_model_record(Path("m.gguf"), None), name=name)
+        bridge._publish_active()
+        bridge._set_summarizer(ReportingModel())
+        bridge._keep_report(fake_report(16 * 2**30))
+        label = cast("str", bridge.property("computeLabel"))
+        idle = list(_read_out(QAccessible.queryAccessibleInterface(window)))
+        bridge._set_network_active(active=True)
+        busy = list(_read_out(QAccessible.queryAccessibleInterface(window)))
+        bridge._set_network_active(active=False)
+    told = ["OFFLINE · LOCAL CORE", name.upper(), label, "READY"]
+    assert label.startswith("CPU · ")
+    assert [text for text in told if text not in idle] == []
+    assert "MODEL DOWNLOAD · NETWORK" in busy
+    assert told[0] not in busy
 
 
 def _all_items(window: QQuickWindow) -> Iterator[QQuickItem]:

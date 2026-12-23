@@ -193,6 +193,10 @@ def _compute(bridge: ConsoleBridge) -> dict[str, object]:
     return cast("dict[str, object]", bridge.property("compute"))
 
 
+def _label(bridge: ConsoleBridge) -> str:
+    return cast("str", bridge.property("computeLabel"))
+
+
 def _idle(bridge: ConsoleBridge) -> None:
     """Settle until the slot is free: a finished call can start a waiting load."""
     for _ in range(10):
@@ -346,7 +350,8 @@ def test_compute_comes_from_loaded_plan(monkeypatch: pytest.MonkeyPatch) -> None
     """``compute`` and its label say where the model loaded, not what the setting asks for.
 
     Mutation caught: the label read from the graphics setting, which names
-    the GPU after the load fell back to the CPU.
+    the GPU after the load fell back to the CPU; the processor or the card
+    named before a model runs on it.
     """
     factory = _Factory()
     bridge, _ = _gpu_bridge(monkeypatch, factory)
@@ -354,12 +359,16 @@ def test_compute_comes_from_loaded_plan(monkeypatch: pytest.MonkeyPatch) -> None
     before = _compute(bridge)
     assert (set(before), before["loaded"], before["onGpu"]) == (_COMPUTE_KEYS, False, False)
     assert before["ramShortfall"] == {}
+    assert (before["device"], bridge.property("computeLabel")) == ("", "")
+    bridge._keep_report(_GPU_MACHINE)
+    planned = _compute(bridge)["device"], bridge.property("computeLabel")
+    assert planned == ("Test GPU A", "")  # a card nothing runs on yet
 
     bridge.request_load(_record(), "acquired")
     on_gpu = _compute(bridge)
     label = cast("str", bridge.property("computeLabel"))
     assert (on_gpu["loaded"], on_gpu["onGpu"], on_gpu["device"]) == (True, True, "Test GPU A")
-    assert label == f"GPU · {on_gpu['layersOnGpu']}/{on_gpu['layersTotal']}"
+    assert label == f"GPU · Test GPU A · {on_gpu['layersOnGpu']}/{on_gpu['layersTotal']} LAYERS"
     assert changes.count() > 0
 
     factory.gpu_error = RuntimeError("device lost")
@@ -375,7 +384,63 @@ def test_compute_comes_from_loaded_plan(monkeypatch: pytest.MonkeyPatch) -> None
         "fallback_load",
         "auto",
     )
-    assert label == f"CPU · {after['threads']}T"
+    assert label == f"CPU · {after['threads']} THREADS"
+
+
+@pytest.mark.usefixtures("qapp")
+def test_the_label_names_the_processor_where_no_card_would_run() -> None:
+    """Without a usable card the processor is where a model will run, loaded or not.
+
+    One thread is one thread. Mutation caught: the label empty on every machine
+    without a model; "1 THREADS".
+    """
+    machine = replace(_GPU_MACHINE, gpus=())
+    bridge = _bridge(_Factory(), machine)
+    bridge._keep_report(machine)
+    labels: list[object] = []
+    for threads in (3, 1):
+        bridge.setThreads(threads)
+        labels.append(_label(bridge))
+    assert labels == ["CPU · 3 THREADS", "CPU · 1 THREAD"]
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("reason", ["user_off", "guard_suspended", "fallback_load"])
+def test_the_label_names_the_processor_where_the_card_is_ruled_out(
+    monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """A card that is there but will not be used leaves the processor, before a model is loaded.
+
+    The user switched it off, the crash guard did, or a load on it failed and
+    the model is gone again. Mutation caught: the label empty wherever the
+    machine has a card.
+    """
+    if reason == "guard_suspended":
+        guard = app_data_dir("config") / "gpu-guard.json"
+        suspended = {"suspended_for": __version__, "device": "Test GPU A"}
+        _ = guard.write_text(json.dumps(suspended), encoding="utf-8")
+    factory = _Factory()
+    bridge, _ = _gpu_bridge(monkeypatch, factory)
+    bridge._keep_report(_GPU_MACHINE)
+    bridge.setThreads(3)
+    labels = [_label(bridge)]
+    if reason == "user_off":
+        bridge.setGpuMode("off")
+    elif reason == "fallback_load":
+        factory.gpu_error = RuntimeError("device lost")
+        bridge.request_load(_record(), "acquired")
+        labels.append(_label(bridge))
+        bridge.release_model()
+    compute = _compute(bridge)
+    labels.append(_label(bridge))
+    assert (compute["loaded"], compute["device"], compute["reason"]) == (False, "", reason)
+    cpu = "CPU · 3 THREADS"
+    expected = {
+        "user_off": ["", cpu],
+        "guard_suspended": [cpu, cpu],
+        "fallback_load": ["", cpu, cpu],
+    }
+    assert labels == expected[reason]
 
 
 @pytest.mark.usefixtures("qapp")

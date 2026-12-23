@@ -28,7 +28,7 @@ _ = os.environ.setdefault("QT_QUICK_BACKEND", "software")
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from PySide6.QtCore import QEventLoop, QTimer, QUrl
+from PySide6.QtCore import Property, QEventLoop, QTimer, QUrl
 from PySide6.QtGui import QGuiApplication, QImage
 from PySide6.QtQuick import QQuickView
 
@@ -62,6 +62,8 @@ SCREENS = ("summary", "extract", "batch", "config", "firstrun")
 THEMES = ("dark", "light")
 # How long a screen runs before it is grabbed: its fades have finished.
 SETTLE_MS = 600
+# The version every still shows; a release's own number would change them all.
+_PREVIEW_VERSION = "0.0.0"
 # The free space the first-run still shows, whatever disk renders it.
 _PREVIEW_DISK_FREE = 40e9
 # When the config still's model file was last hashed, whatever disk renders it.
@@ -145,6 +147,11 @@ def _fake_factory(_record: ModelRecord, _plan: ComputePlan, n_ctx: int) -> _Fake
 @final
 class _PreviewBridge(ConsoleBridge):
     """A bridge seeded with a machine, a ready model, a document and batch rows, for a still."""
+
+    def _get_preview_version(self) -> str:
+        return _PREVIEW_VERSION
+
+    appVersion: Property = Property(str, _get_preview_version, constant=True)
 
     def seed_document(self, name: str, text: str) -> None:
         # The default model, loaded; its record needs only the file's name.

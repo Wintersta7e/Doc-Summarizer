@@ -918,6 +918,7 @@ class ConsoleBridge(QObject):
     # A model's row changed: its file, its status, or which one is active.
     modelsChanged: Signal = Signal()
     issueChanged: Signal = Signal()
+    networkActiveChanged: Signal = Signal()
 
     # One-shot events.
     toast: Signal = Signal(str)
@@ -1223,6 +1224,11 @@ class ConsoleBridge(QObject):
             self.toast.emit(f"The logs are in {folder}")
 
     # -- read-state properties --------------------------------------------- #
+    def _get_app_version(self) -> str:
+        return __version__
+
+    appVersion: Property = Property(str, _get_app_version, constant=True)
+
     def _get_busy(self) -> bool:
         return self._slot_holder is not None
 
@@ -1389,9 +1395,15 @@ class ConsoleBridge(QObject):
     def _get_compute_label(self) -> str:
         compute = self._get_compute()
         if compute["onGpu"]:
-            return f"GPU · {compute['layersOnGpu']}/{compute['layersTotal']}"
-        return f"CPU · {compute['threads']}T"
+            layers = f"{compute['layersOnGpu']}/{compute['layersTotal']} LAYERS"
+            return f"GPU · {compute['device']} · {layers}"
+        if not compute["loaded"] and (self._report is None or compute["device"]):
+            return ""
+        return f"CPU · {compute['threads']} THREAD{'' if compute['threads'] == 1 else 'S'}"
 
+    # Where the loaded model runs, or would on a machine without a usable card;
+    # empty while that is open: before the machine is read, and while a card
+    # waits for a model that nothing has put on it yet.
     computeLabel: Property = Property(str, _get_compute_label, notify=computeChanged)
 
     def _get_gpu_mode(self) -> str:
@@ -1563,6 +1575,12 @@ class ConsoleBridge(QObject):
         )
 
     modelState: Property = Property(str, _get_model_state, notify=modelReadyChanged)
+
+    def _get_network_active(self) -> bool:
+        return self._network_active
+
+    # Whether a model download may be on the network, its retries and their waits included.
+    networkActive: Property = Property(bool, _get_network_active, notify=networkActiveChanged)
 
     def _get_download_info(self) -> dict[str, object]:
         return dict(self._download_info)
@@ -3174,7 +3192,9 @@ class ConsoleBridge(QObject):
 
     def _set_network_active(self, *, active: bool) -> None:
         """Whether a transfer may be on the network: from its start until its worker returns."""
-        self._network_active = active
+        if self._network_active != active:
+            self._network_active = active
+            self.networkActiveChanged.emit()
 
     def _on_download_done(
         self, entry: ModelConfig, result: Path | AcquisitionError | AcquisitionCancelledError

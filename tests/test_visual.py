@@ -11,8 +11,8 @@ render that is the new intended look is copied over its baseline.
 
 The baselines were rendered with PySide6 6.12.0 on Linux; another Qt version or
 platform rasterises text differently, so only Linux compares pixels. The
-preview bridge pins the machine it reports (CPUs, library set, no GPU), so the
-top bar and the Config screen read the same everywhere.
+preview bridge pins the machine it reports (CPUs, library set, no GPU) and the
+version, so the top bar and the Config screen read the same everywhere.
 """
 
 from __future__ import annotations

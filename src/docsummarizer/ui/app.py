@@ -361,6 +361,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if SMOKE_TEST_FLAG in args:
         return _smoke_main([arg for arg in args if arg != SMOKE_TEST_FLAG])
     log_startup()
+    log_info(f"version={__version__}")
     app = _application(args)
     # Keep the engine referenced for the app's lifetime (GC would tear down the
     # window).

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import http.server
+import itertools
 import logging
 import re
 import threading
@@ -29,7 +30,7 @@ from PySide6.QtCore import (
     Slot,
     qInstallMessageHandler,
 )
-from PySide6.QtGui import QGuiApplication, QTextDocument
+from PySide6.QtGui import QFont, QFontMetricsF, QGuiApplication, QTextDocument
 from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
 from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlEngine, QQmlExpression
 from PySide6.QtQuick import QQuickItem, QQuickWindow
@@ -37,7 +38,12 @@ from PySide6.QtTest import QTest
 from typing_extensions import override
 
 from docsummarizer import document_parser, hardware, model_manager, native
-from docsummarizer.acquisition import idle_download_info
+from docsummarizer.acquisition import (
+    AcquisitionCancelledError,
+    AcquisitionError,
+    TransferProgress,
+    idle_download_info,
+)
 from docsummarizer.model_manager import (
     RunStats,
     StructuredSummary,
@@ -46,10 +52,11 @@ from docsummarizer.model_manager import (
     build_model_record,
 )
 from docsummarizer.provenance import SourceSpan
+from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.app import LocalOnlyNetworkAccessManagerFactory, create_engine
 from docsummarizer.ui.bridge import ConsoleBridge
 from docsummarizer.ui.issues import ISSUE_ACTION_LABELS
-from tests.acquisition_support import make_bridge
+from tests.acquisition_support import fake_report, make_bridge, model_entry
 from tests.models_support import (
     WAIT_S,
     FakeClock,
@@ -69,6 +76,8 @@ _LOG = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+    from docsummarizer.acquisition import DownloadInfo, DownloadState
+    from docsummarizer.model_manager import ModelConfig
     from tests.acquisition_support import ModelsRoot
 
 _APP_QML = Path(__file__).resolve().parents[1] / "src" / "docsummarizer" / "ui" / "qml" / "App"
@@ -752,6 +761,8 @@ _FAKE_METADATA = (
     "UTF-8 · pypdf",
     *(f"{_MINUS}{figure}%" for figure in (96, 99, 94)),
     "0 POINTS",
+    "ONLINE",
+    "AIRGAPPED",
 )
 
 
@@ -829,6 +840,345 @@ def _placed(item: QQuickItem) -> QRectF:
 _WINDOW_SIZES = ((1000, 640), (1240, 760))
 # QML's ScrollBar.AlwaysOn.
 _ALWAYS_ON = 2
+
+
+# The top bar's height; everything it shows lies above this line. Its badge has a dot.
+_BAR_HEIGHT = 66
+_DOT = 6
+_SEPARATOR = "   |   "
+
+
+def _bar(window: QQuickWindow) -> list[QQuickItem]:
+    """Everything on show in the top bar, laid out."""
+    _ = window.grabWindow()
+    return [
+        item
+        for item in _items(window)
+        if item.isVisible()
+        and 0 < item.height() <= _BAR_HEIGHT
+        and _placed(item).bottom() <= _BAR_HEIGHT
+    ]
+
+
+def _bar_texts(window: QQuickWindow) -> list[QQuickItem]:
+    """The top bar's texts left to right, without the lines between them.
+
+    The app's name, the version, the badge, then the model and where it runs
+    where they are known, its state, and the theme button's glyph.
+    """
+    texts = [
+        item
+        for item in _bar(window)
+        if item.inherits("QQuickText") and _property(item, "text").strip(" |")
+    ]
+    return sorted(texts, key=lambda item: _placed(item).left())
+
+
+def _bar_words(window: QQuickWindow) -> list[str]:
+    """What the top bar's texts say, in the order ``_bar_texts`` has them."""
+    return [_property(item, "text") for item in _bar_texts(window)]
+
+
+def _download(state: DownloadState, done: float, total: float) -> DownloadInfo:
+    """A model file's map: its state and how many of its bytes are done."""
+    info = idle_download_info(state=state, model_id="m", name="M", bytes_total=total)
+    info["bytesDone"] = done
+    return info
+
+
+def test_topbar_identity(qapp: QGuiApplication, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The version is the package's own, and each of the six model states has its own word.
+
+    Mutation caught: a version written into the bar; one word for two states.
+    """
+    monkeypatch.setattr(bridge_mod, "__version__", "9.9.9")
+    engine, bridge = create_engine(qapp)
+    window = engine.rootObjects()[0]
+    assert isinstance(window, QQuickWindow)
+    words: dict[str, str] = {}
+    try:
+
+        def look() -> None:
+            words[_property(bridge, "modelState")] = _bar_words(window)[-2]  # the toggle is last
+
+        bridge._set_download_info(_download("missing", 0, 100))
+        look()
+        identity = _bar_words(window)
+        bridge._set_download_info(_download("downloading", 42, 100))
+        look()
+        bridge._set_download_info(_download("verified", 0, 100))
+        bridge._set_load_phase("building")
+        look()
+        bridge._set_load_phase("warming")
+        look()
+        bridge._set_load_phase("idle")
+        bridge._set_load_error(("load-failed", "no"))
+        look()
+        bridge._set_load_error(None)
+        bridge._set_summarizer(_FakeSummarizer())
+        look()
+    finally:
+        shiboken6.delete(engine)
+    _LOG.info("%d states: %s, identity %s", len(words), words, identity)
+    assert "ABSTRACT CONSOLE · v9.9.9" in identity
+    assert words == {
+        "missing": "NO MODEL",
+        "downloading": "DOWNLOADING 42%",
+        "loading": "LOADING",
+        "preparing": "PREPARING",
+        "failed": "LOAD FAILED",
+        "ready": "READY",
+    }
+
+
+@pytest.mark.parametrize(
+    ("state", "done", "total", "word"),
+    [
+        ("downloading", 0, 100, "DOWNLOADING 0%"),
+        ("downloading", 100, 100, "DOWNLOADING 100%"),
+        ("downloading", 0, 0, "DOWNLOADING"),
+        ("verifying", 30, 100, "LOADING 30%"),
+        ("importing", 71.6, 100, "LOADING 72%"),
+        # Every byte is read, and the model still has to be built.
+        ("verifying", 100, 100, "LOADING"),
+        # The file waits for its turn: nothing is being read.
+        ("verifying", 0, 100, "LOADING"),
+    ],
+)
+def test_the_state_counts_only_bytes_that_move(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+    state: DownloadState,
+    done: float,
+    total: float,
+    word: str,
+) -> None:
+    """A download and a file being read tell how far they are, and nothing else does.
+
+    Mutation caught: "NaN%" of an unknown size; "LOADING 100%" while the model is built.
+    """
+    _, bridge, window = console
+    bridge._set_download_info(_download(state, done, total))
+    assert _bar_words(window)[-2] == word
+
+
+_IDLE_BADGE = "OFFLINE · LOCAL CORE"
+_NETWORK_BADGE = "MODEL DOWNLOAD · NETWORK"
+# How a transfer ends: it fails, the user cancels it, it breaks, or the file arrives.
+_ENDINGS: dict[str, Exception | None] = {
+    "fails": AcquisitionError("network"),
+    "cancelled": AcquisitionCancelledError(),
+    "breaks": ValueError("broken"),
+    "arrives": None,
+}
+
+
+class _HeldDownload:
+    """A download held before it connects and again in a retry's wait, half the file done."""
+
+    def __init__(self, models_root: ModelsRoot, ending: str) -> None:
+        self._root: ModelsRoot = models_root
+        self._error: Exception | None = _ENDINGS[ending]
+        self.connecting: threading.Event = threading.Event()
+        self.waiting: threading.Event = threading.Event()
+        self.go_on: threading.Event = threading.Event()
+        self.end: threading.Event = threading.Event()
+
+    def __call__(
+        self,
+        entry: ModelConfig,
+        _models_dir: Path,
+        *,
+        on_progress: Callable[[TransferProgress], None],
+        should_cancel: Callable[[], bool],
+    ) -> Path:
+        del should_cancel
+        self.connecting.set()
+        assert self.go_on.wait(WAIT_S)
+        size = entry.size_bytes
+        on_progress(TransferProgress(size // 2, size, 0.0, None, 2, 8.0))
+        self.waiting.set()
+        assert self.end.wait(WAIT_S)
+        if self._error is not None:
+            raise self._error
+        return self._root.write_verified(entry)
+
+    def let_go(self) -> None:
+        self.go_on.set()
+        self.end.set()
+
+
+def _networked(bridge: ConsoleBridge) -> bool:
+    return cast("bool", bridge.property("networkActive"))
+
+
+@pytest.mark.usefixtures("roomy_pool")
+@pytest.mark.parametrize("ending", list(_ENDINGS))
+def test_the_badge_names_the_network_while_a_transfer_runs(
+    qapp: QGuiApplication, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """From before the first connection until the worker is back, a retry's wait included.
+
+    The badge says so and holds still; then it is offline again and breathes.
+    Mutation caught: the badge offline during a transfer; the network still named
+    after one that failed, was cancelled or broke.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    download = _HeldDownload(models_root, ending)
+    monkeypatch.setattr(bridge_mod, "download", download)
+    bridge = make_bridge(GatedFactory(), synchronous=False)
+    engine, _ = create_engine(qapp, bridge=bridge)
+    window = engine.rootObjects()[0]
+    assert isinstance(window, QQuickWindow)
+    badges: list[str] = []
+    pulses: list[bool] = []
+
+    def look() -> None:
+        badges.append(_bar_words(window)[2])
+        (dot,) = [item for item in _bar(window) if item.width() == item.height() == _DOT]
+        _spin(120)  # so that a pulse is on its way
+        pulses.append(cast("float", dot.property("opacity")) != 1)
+
+    changes: list[bool] = []
+    try:
+        wait_until(lambda: _allowed(bridge), "the model can be downloaded")
+        look()
+        _ = bridge.networkActiveChanged.connect(lambda: changes.append(_networked(bridge)))
+        bridge.beginDownload(entry.id)
+        assert download.connecting.wait(WAIT_S)
+        look()
+        download.go_on.set()
+        assert download.waiting.wait(WAIT_S)
+        wait_until(lambda: "50%" in _bar_words(window)[-2], "the wait shown")
+        look()
+        download.end.set()
+        wait_until(lambda: bridge._acq is None, "the worker is back")
+        look()
+        wait_until(lambda: not bridge.property("busy"), "settled")
+        bridge._set_network_active(active=False)  # nothing changes, so nothing is told
+    finally:
+        download.let_go()
+        wait_until(lambda: bridge._acq is None, "ended")
+        shiboken6.delete(engine)
+    _LOG.info("%s: badges %s, breathing %s, changes %s", ending, badges, pulses, changes)
+    assert badges == [_IDLE_BADGE, _NETWORK_BADGE, _NETWORK_BADGE, _IDLE_BADGE]
+    assert not re.search("air.?gapped|offline", _NETWORK_BADGE, re.IGNORECASE)
+    assert pulses == [True, False, False, True]
+    assert changes == [True, False]
+
+
+def _allowed(bridge: ConsoleBridge) -> bool:
+    return bool(cast("dict[str, object]", bridge.property("downloadInfo"))["allowed"])
+
+
+def test_the_bar_claims_no_card_before_a_model_runs_on_it(
+    qapp: QGuiApplication, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a card and no model yet the bar names neither the card nor the processor.
+
+    Once the model runs, it names the card and the layers on it. Mutation
+    caught: the processor named while the card warms up; a line with nothing before it.
+    """
+    bars: list[list[str]] = []
+    bridge = make_bridge(GatedFactory(), report=_GPU_MACHINE)
+    engine, _ = create_engine(qapp, bridge=bridge)
+    window = engine.rootObjects()[0]
+    assert isinstance(window, QQuickWindow)
+
+    def look(_model: GatedModel | None = None) -> None:
+        lines = sum(_property(item, "text") == _SEPARATOR for item in _bar(window))
+        bars.append([*_bar_words(window)[3:-1], str(lines)])
+
+    monkeypatch.setattr(GatedModel, "warm_up", look)
+    try:
+        look()
+        _ = models_root.install_verified()
+        bridge.checkModel()
+        name = _property(bridge, "modelName").upper()
+        look()
+        compute = cast("dict[str, object]", bridge.property("compute"))
+    finally:
+        shiboken6.delete(engine)
+    layers = f"{compute['layersOnGpu']}/{compute['layersTotal']}"
+    _LOG.info("without a model, warming up, ready: %s", bars)
+    assert bars == [
+        ["NO MODEL", "0"],
+        [name, "PREPARING", "1"],
+        [name, f"GPU · Test GPU A · {layers} LAYERS", "READY", "2"],
+    ]
+
+
+_MODEL = "Mill 4B Instruct 2507"
+# A model file's and a card's name as long as they come.
+_LONG_MODEL = "a-local-model-with-a-very-long-file-name-instruct-Q4_K_M"
+_LONG_CARD = "Example Graphics Accelerator 9999 Ti OEM"
+
+
+@pytest.mark.parametrize(("width", "height"), _WINDOW_SIZES)
+@pytest.mark.parametrize("names", ["longest", "short"])
+def test_the_top_bar_never_runs_into_itself(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+    width: int,
+    height: int,
+    names: str,
+) -> None:
+    """The model's and the card's name give way; version, badge and state are always whole.
+
+    Of the compute text the middle goes, so "GPU" and the layer count stay.
+    Mutation caught: texts drawn over one another, or a button pushed out of the
+    window; a shortened state; names shortened with room to spare.
+    """
+    _, bridge, window = console
+    longest = names == "longest"
+    window.resize(width, height)
+    record = build_model_record(Path("m.gguf"), None)
+    bridge._active = dataclasses.replace(record, name=_LONG_MODEL if longest else _MODEL)
+    bridge._publish_active()
+    if longest:
+        card = dataclasses.replace(_GPU_MACHINE.gpus[0], description=_LONG_CARD)
+        plan = hardware.plan_from_layers(100, 8, request="auto", reason=hardware.REASON_GPU_FULL)
+        bridge._loaded_plan = dataclasses.replace(
+            plan, device=card, layers_on_gpu=100, layers_total=100
+        )
+        bridge._set_download_info(_download("downloading", 100, 100))
+        bridge._set_network_active(active=True)
+    else:
+        bridge._set_summarizer(_FakeSummarizer())
+        bridge._keep_report(fake_report(16 * 2**30))
+    bridge.computeChanged.emit()
+    wait_until(lambda: window.contentItem().width() == width, "laid out")
+
+    texts = _bar_texts(window)
+    places = [_placed(item) for item in texts]
+    cut = [_property(item, "text") for item in texts if item.property("truncated")]
+    lines = [_placed(item) for item in _bar(window) if _property(item, "text") == _SEPARATOR]
+    spans = [(round(at.left()), round(at.right())) for at in places]
+    _LOG.info("%d wide: %s at %s, cut short: %s", width, _bar_words(window), spans, cut)
+    everything = places + lines
+    assert [
+        (one, other)
+        for one, other in itertools.combinations(everything, 2)
+        if one.intersects(other) and one.intersected(other).width() > 0.01
+    ] == []
+    assert all(at.left() >= 22 and at.right() <= width - 22 for at in everything)
+    if not longest:
+        assert cut == []
+        return
+    assert [_property(item, "text") for item in texts[3:-2]] == [
+        _LONG_MODEL.upper(),
+        f"GPU · {_LONG_CARD} · 100/100 LAYERS",
+    ]
+    assert set(cut) <= {_property(item, "text") for item in texts[3:-2]}
+    compute = texts[4]
+    drawn = QFontMetricsF(cast("QFont", compute.property("font"))).elidedText(
+        _property(compute, "text"),
+        Qt.TextElideMode(cast("int", _evaluate(compute, "elide"))),
+        compute.width(),
+    )
+    _LOG.info("the compute text as drawn: %s", drawn)
+    assert drawn.startswith("GPU · ")
+    assert drawn.endswith(" 100/100 LAYERS")
+    assert texts[3].width() > 40  # some of the model's name is left
 
 
 @pytest.mark.parametrize(("width", "height"), _WINDOW_SIZES)

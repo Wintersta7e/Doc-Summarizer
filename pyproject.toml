@@ -185,11 +185,11 @@ extend-ignore-names = [
     "activeModelChanged", "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRows", "batchRowsChanged", "beginDownload",
     "busyChanged", "canSummarize", "cancelSummarize", "checkModel", "computeChanged", "computeLabel", "contextSize",
     "cancelDownload", "cpuCount", "createRequest", "currentFileName", "discardPartialDownload", "dismissFirstRun", "dismissIssue",
-    "engineMissing", "docChanged", "docState", "docStats", "firstRun", "firstRunChanged",
+    "appVersion", "engineMissing", "docChanged", "docState", "docStats", "firstRun", "firstRunChanged",
     "downloadAttempts", "downloadChanged", "downloadPercent",
     "extractedText", "gpuMode", "hasDoc", "importModelFile", "issueChanged", "loadDocument",
     "downloadInfo", "modelDownloadable", "modelDownloaded", "modelName", "modelQuant", "modelReadyChanged",
-    "modelSizeGb", "modelState", "modelsChanged", "modelsDir", "modelsDirIsDefault", "openLogFolder", "outgoingData", "outputLanguage", "outputLanguages",
+    "modelSizeGb", "modelState", "modelsChanged", "modelsDir", "modelsDirIsDefault", "networkActive", "networkActiveChanged", "openLogFolder", "outgoingData", "outputLanguage", "outputLanguages",
     "refreshModels", "removeModel", "resumeGpu",
     "saveSummary", "savedFlash", "selectModel", "setAppearance", "setGpuMode", "setModelsDir", "setOutputLanguage", "setSummaryType", "setThreads",
     "settingsChanged", "summaryChanged", "summaryProgress", "summaryProgressChanged", "summaryState",
@@ -207,10 +207,10 @@ extend-ignore-names = [
     # 476 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 262 hits: an assert compares against the literal the behaviour must
+    # 265 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 578 hits: white-box tests of module-private helpers and bridge state;
+    # 607 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -348,7 +348,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 752 hits: white-box tests of module-private helpers and bridge state; making
+# 781 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
