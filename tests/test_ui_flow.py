@@ -8,6 +8,7 @@ back from the ``issue`` property the banner shows.
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import sys
 import threading
@@ -59,7 +60,13 @@ from tests.test_models_bridge import (
 )
 from tests.test_pipeline import _failures_before, _path_steps
 from tests.test_ui_bridge import _FakeSummarizer
-from tests.test_ui_qml_flow import _evaluate, _items_under, _shown_texts, _summary_screen
+from tests.test_ui_qml_flow import (
+    _button,
+    _evaluate,
+    _items_under,
+    _shown_texts,
+    _summary_screen,
+)
 from tests.test_ui_startup import _REPORT as _GPU_MACHINE
 
 if TYPE_CHECKING:
@@ -720,6 +727,7 @@ class _Scripted(_FakeSummarizer):
     def __init__(self) -> None:
         super().__init__()
         self.calls: int = 0
+        self.seeds: list[int] = []
         self.during: Callable[[], None] = lambda: None
         # Whether a stopped call ends there; unset, it finishes in spite of the Stop.
         self.stops: bool = True
@@ -737,6 +745,7 @@ class _Scripted(_FakeSummarizer):
         on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> StructuredSummary:
         self.calls += 1
+        self.seeds.append(seed)
         self.during()
         if self.stops and should_cancel is not None and should_cancel():
             raise SummarizationCancelledError
@@ -973,9 +982,10 @@ def test_each_type_keeps_its_own_last_summary() -> None:
     shown: list[object] = []
     for summary_type in ("brief", "detailed"):
         bridge.setSummaryType(summary_type)
-        shown.append(_summary(bridge).get("summaryType"))
-    assert shown == [None, "detailed"]
-    assert model.calls == 3
+        bridge.regenerate()
+        shown.append((_summary(bridge).get("summaryType"), _read(bridge, "summaryState")))
+    assert shown == [(None, "stopped"), ("detailed", "stopped")]
+    assert model.calls == 4
 
 
 @pytest.mark.usefixtures("qapp")
@@ -1740,6 +1750,362 @@ def test_choosing_the_type_that_runs_changes_nothing(
     unblock()
     _settle(bridge)
     assert (asked, _calls(factory)) == (False, [(_A, "text")])
+
+
+def _opened(factory: GatedFactory, document: Path) -> ConsoleBridge:
+    """An asynchronous bridge whose document has its first summary."""
+    bridge = _started(factory)
+    _open(bridge, document)
+    _settle(bridge)
+    return bridge
+
+
+def _hold(factory: GatedFactory, ask: Callable[[], None]) -> Callable[[], None]:
+    """Ask for a summary on the newest model; it runs until the result is called."""
+    model = factory.models[-1]
+    model.started.clear()
+    model.let_go.clear()
+    ask()
+    assert model.started.wait(WAIT_S)
+    return model.let_go.set
+
+
+def _seeds(factory: GatedFactory) -> list[int]:
+    """The seed of every summary call; the models never take turns."""
+    return [seed for model in factory.models for _, seed in model.asked]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_regenerate_seed_sequence(models_root: ModelsRoot, tmp_path: Path) -> None:
+    """Each Regenerate takes the next seed of its document, type and language.
+
+    Another language or model asks for nothing and makes the summary on show an
+    old one; the numbers go on after a model change only. Mutation caught: seed 0
+    for each Regenerate; the model counted in, or the language left out.
+    """
+    _ = _three(models_root)
+    factory = GatedFactory()
+    bridge = make_bridge(factory)
+    first, second = _documents(tmp_path)
+    steps: list[tuple[str, Callable[[], None], list[int], bool]] = [
+        ("first document", lambda: bridge.loadDocument(str(first)), [0], True),
+        ("summarize", bridge.summarize, [0], True),
+        ("regenerate", bridge.regenerate, [1], True),
+        ("regenerate 2", bridge.regenerate, [2], True),
+        ("regenerate 3", bridge.regenerate, [3], True),
+        ("language", lambda: bridge.setOutputLanguage("French"), [], False),
+        ("summarize in it", bridge.summarize, [0], True),
+        ("regenerate in it", bridge.regenerate, [1], True),
+        ("model", lambda: bridge.selectModel(_B), [], False),
+        ("summarize on it", bridge.summarize, [0], True),
+        ("regenerate on it", bridge.regenerate, [2], True),
+        ("type", lambda: bridge.setSummaryType("brief"), [0], True),
+        ("regenerate as it", bridge.regenerate, [1], True),
+        ("second document", lambda: bridge.loadDocument(str(second)), [0], True),
+        ("regenerate that", bridge.regenerate, [1], True),
+    ]
+    seen: dict[str, tuple[list[int], object]] = {}
+    for name, step, _, _ in steps:
+        before = len(_seeds(factory))
+        step()
+        seen[name] = (_seeds(factory)[before:], _summary(bridge).get("current"))
+    _LOG.info("seeds: %s", seen)
+    assert seen == {name: (seeds, current) for name, _, seeds, current in steps}
+
+
+@pytest.mark.usefixtures("qapp")
+def test_production_seed_callers() -> None:
+    """Every model call of a request samples at the request's seed; only seed 0 starts cold.
+
+    Mutation caught: a Regenerate at seed 0, which writes the shown summary again.
+    """
+    (path,) = [path for path in PATHS if path.label == "detailed-consolidated-k"]
+    bridge, llm, _ = _piped(path)
+    seen: list[tuple[set[object], int]] = []
+    for ask in (bridge.summarize, bridge.regenerate, bridge.regenerate, bridge.summarize):
+        llm.calls.clear()
+        llm.resets.clear()
+        ask()
+        assert len(llm.calls) > 1
+        seen.append(({call.kwargs.get("seed") for call in llm.calls}, len(llm.resets)))
+    _LOG.info("seeds and resets per request: %s", seen)
+    assert seen == [({0}, 1), ({1}, 0), ({2}, 0), ({0}, 1)]
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("ending", ["stops", "finishes", "breaks"])
+@pytest.mark.parametrize("trigger", ["stop", "switch"])
+def test_an_interrupted_regenerate_uses_one_number(
+    trigger: str, ending: str, models_root: ModelsRoot, tmp_path: Path
+) -> None:
+    """Its number is spent when the user stops it, and stays its own on the next model.
+
+    Asking again while it runs spends none. Mutation caught: a number given back
+    by a Stop, or taken twice by a model change.
+    """
+    _ = _three(models_root)
+    factory = GatedFactory()
+    bridge = _opened(factory, _documents(tmp_path)[0])
+    let_go = _hold(factory, bridge.regenerate)
+    factory.models[0].ending = ending
+    bridge.regenerate()
+    _interrupt(trigger, bridge, tmp_path)
+    let_go()
+    _settle(bridge)
+    bridge.regenerate()
+    _settle(bridge)
+    assert _seeds(factory) == ([0, 1, 2] if trigger == "stop" else [0, 1, 1, 2])
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_failed_regenerate_uses_its_number() -> None:
+    """Mutation caught: the number counted when a summary is done."""
+    bridge, model = _scripted()
+    hold_document(bridge)
+    bridge.summarize()
+    model.during = _broken
+    bridge.regenerate()
+    failed = _read(bridge, "summaryState")
+    model.during = lambda: None
+    bridge.regenerate()
+    assert (failed, model.seeds) == ("failed", [0, 1, 2])
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("while_it", ["runs", "waits"])
+def test_a_regenerate_rerun_in_another_language_is_its_first_summary(
+    while_it: str, models_root: ModelsRoot, tmp_path: Path
+) -> None:
+    """A number belongs to its language: the re-run in a new one is the plain summary there.
+
+    Mutation caught: the old number carried over, which the new language's own
+    count then hands out a second time.
+    """
+    _ = _three(models_root)
+    factory = GatedFactory()
+    bridge = _opened(factory, _documents(tmp_path)[0])
+    let_go = _hold(factory, bridge.regenerate)
+    factory.gates[_B] = threading.Event()
+    if while_it == "runs":
+        bridge.setOutputLanguage("French")
+    bridge.selectModel(_B)
+    let_go()
+    wait_until(lambda: _read(bridge, "summaryState") == "queued", "waiting")
+    if while_it == "waits":
+        bridge.setOutputLanguage("French")
+    factory.gates[_B].set()
+    _settle(bridge)
+    bridge.regenerate()
+    _settle(bridge)
+    assert factory.models[1].language == "French"
+    assert _seeds(factory) == [0, 1, 0, 1]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_type_round_trip_reuses_retained_result(models_root: ModelsRoot, tmp_path: Path) -> None:
+    """Going back to a type whose summary is current shows that one, and its count goes on.
+
+    Mutation caught: ``setSummaryType`` that always asks for a summary.
+    """
+    _ = _three(models_root)
+    factory = GatedFactory()
+    bridge = make_bridge(factory)
+    bridge.loadDocument(str(_documents(tmp_path)[0]))
+    for _ in range(2):
+        bridge.regenerate()
+    detailed = _summary(bridge)
+    bridge.setSummaryType("brief")
+    before = len(_seeds(factory))
+    bridge.setSummaryType("detailed")
+    calls = len(_seeds(factory)) - before
+    _LOG.info("calls=%d, seeds=%s", calls, _seeds(factory))
+    assert calls == 0
+    assert (_summary(bridge), detailed["current"]) == (detailed, True)
+    assert _read(bridge, "summaryState") == "done"
+    bridge.regenerate()
+    assert _seeds(factory) == [0, 1, 2, 0, 3]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_type_asked_for_anew_counts_from_one(models_root: ModelsRoot, tmp_path: Path) -> None:
+    """A type whose summary is another model's is summarized again, and starts its count over.
+
+    Mutation caught: an old summary shown as if it were current; the count kept.
+    """
+    _ = _three(models_root)
+    factory = GatedFactory()
+    bridge = make_bridge(factory)
+    bridge.loadDocument(str(_documents(tmp_path)[0]))
+    for _ in range(2):
+        bridge.regenerate()
+    bridge.setSummaryType("brief")
+    bridge.selectModel(_B)
+    bridge.setSummaryType("detailed")
+    bridge.regenerate()
+    assert factory.models[0].asked[-1] == ("brief", 0)
+    assert factory.models[1].asked == [("detailed", 0), ("detailed", 1)]
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("ending", ["stops", "finishes", "breaks"])
+@pytest.mark.parametrize("stop_first", [False, True])
+def test_going_back_to_a_current_summary_ends_the_one_that_runs(
+    ending: str, models_root: ModelsRoot, tmp_path: Path, *, stop_first: bool
+) -> None:
+    """The summary on show is whole, so the request ends as done, whichever way its call ends.
+
+    Mutation caught: the request run again; the state left at stopped; a late
+    result or an error of the call that was told to stop.
+    """
+    _ = _three(models_root)
+    factory = GatedFactory()
+    bridge = _opened(factory, _documents(tmp_path)[0])
+    detailed = _summary(bridge)
+    let_go = _hold(factory, lambda: bridge.setSummaryType("brief"))
+    factory.models[0].ending = ending
+    states = _states(bridge)
+    if stop_first:
+        bridge.cancelSummarize()
+    bridge.setSummaryType("detailed")
+    asked = stop_asked(bridge)
+    let_go()
+    _settle(bridge)
+
+    _LOG.info("%s, stop first=%s: %s %s", ending, stop_first, states, _asked(factory))
+    assert asked
+    assert states == ["running", "stopping", "done"]
+    assert (_summary(bridge), detailed["current"]) == (detailed, True)
+    assert _kind(bridge) is None
+    bridge.setSummaryType("brief")  # what the call gave in spite of the Stop was not kept
+    _settle(bridge)
+    assert factory.models[0].asked == [("detailed", 0), ("brief", 0), ("brief", 0)]
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_type_round_trip_during_a_regenerate_keeps_the_summary_on_show(
+    models_root: ModelsRoot, tmp_path: Path
+) -> None:
+    """The Regenerate it ends has the type gone back to, and its number is spent.
+
+    Mutation caught: the end read from the type of the request.
+    """
+    _ = _three(models_root)
+    factory = GatedFactory()
+    bridge = _opened(factory, _documents(tmp_path)[0])
+    detailed = _summary(bridge)
+    let_go = _hold(factory, bridge.regenerate)
+    for summary_type in ("brief", "detailed"):
+        bridge.setSummaryType(summary_type)
+    let_go()
+    _settle(bridge)
+    assert (_read(bridge, "summaryState"), _summary(bridge)) == ("done", detailed)
+    bridge.regenerate()
+    _settle(bridge)
+    assert _seeds(factory) == [0, 1, 2]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_going_back_to_a_current_summary_drops_the_one_that_waits() -> None:
+    """Mutation caught: the claim left in place, so it runs once the slot is free."""
+    bridge, model = _scripted()
+    hold_document(bridge)
+    bridge.summarize()
+    bridge._claim_slot("batch")
+    bridge.setSummaryType("brief")
+    waited = _read(bridge, "summaryState")
+    bridge.setSummaryType("detailed")
+    back = _read(bridge, "summaryState")
+    bridge._release_slot()
+    assert (waited, back, model.calls) == ("queued", "done", 1)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_going_back_to_a_current_summary_ends_the_other_types_failure() -> None:
+    """Mutation caught: "failed" and its message left over a summary that is whole."""
+    bridge, model = _scripted()
+    hold_document(bridge)
+    bridge.summarize()
+    model.during = _broken
+    bridge.setSummaryType("brief")
+    seen = [(_read(bridge, "summaryState"), _kind(bridge))]
+    bridge.setSummaryType("detailed")
+    seen.append((_read(bridge, "summaryState"), _kind(bridge)))
+    assert seen == [("failed", "summary-failed"), ("done", None)]
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_type_chosen_while_a_replaced_documents_call_ends_is_summarized(
+    models_root: ModelsRoot, tmp_path: Path
+) -> None:
+    """Mutation caught: the choice given to the old document's call, which nothing runs again."""
+    _ = _three(models_root)
+    factory = GatedFactory()
+    first, second = _documents(tmp_path)
+    bridge = _opened(factory, first)
+    let_go = _hold(factory, bridge.regenerate)
+    _open(bridge, second)
+    bridge.cancelSummarize()
+    bridge.setSummaryType("brief")
+    let_go()
+    _settle(bridge)
+    assert _asked(factory)[2:] == [(_A, "BRAVO", "brief", 0)]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_summary_type_persists(tmp_path: Path) -> None:
+    """The type chosen last is the one the next session's first summary has.
+
+    Mutation caught: a start that always takes the default; a stored type that
+    is none of the three used as it is.
+    """
+    first, _ = _documents(tmp_path)
+    ConsoleBridge(synchronous=True).setSummaryType("brief")
+    stored = cast("dict[str, object]", json.loads(settings_path().read_text(encoding="utf-8")))
+    seen: dict[object, object] = {}
+    for written in (stored["summary_type"], "haiku"):
+        _ = settings_path().write_text(json.dumps({"summary_type": written}), encoding="utf-8")
+        bridge, _ = _scripted()
+        bridge.loadDocument(str(first))
+        seen[written] = (_read(bridge, "summaryType"), _summary(bridge).get("summaryType"))
+    _LOG.info("type stored -> on screen, summarized: %s", seen)
+    assert seen == {"brief": ("brief", "brief"), "haiku": ("detailed", "detailed")}
+
+
+def test_the_footer_button_does_what_it_says(
+    screen: tuple[ConsoleBridge, _Scripted, QQuickItem],
+) -> None:
+    """It offers a new wording only of a summary that is current, and a plain one otherwise.
+
+    Mutation caught: a fixed label; a label and a click that read different things.
+    """
+    bridge, model, item = screen
+    hold_document(bridge)
+    seen: list[tuple[str, list[int]]] = []
+
+    def look() -> None:
+        (label,) = [name for name in ("Summarize", "Regenerate") if name in _buttons(item)]
+        assert _buttons(item)[label] == (True, True)
+        seen.append((label, list(model.seeds)))
+
+    def press() -> None:
+        _ = _evaluate(_button(item, "Summarize", "Regenerate"), "clicked()")
+        _settle(bridge)
+        look()
+
+    look()
+    press()
+    press()
+    bridge.setOutputLanguage("French")
+    look()
+    press()
+    _LOG.info("label and seeds so far: %s", seen)
+    assert seen == [
+        ("Summarize", []),
+        ("Regenerate", [0]),
+        ("Regenerate", [0, 1]),
+        ("Summarize", [0, 1]),
+        ("Regenerate", [0, 1, 0]),
+    ]
 
 
 def test_the_pane_says_what_a_waiting_summary_waits_for(

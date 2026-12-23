@@ -97,7 +97,6 @@ from docsummarizer.model_manager import (
     CATALOG,
     DEFAULT_MODEL_ID,
     OUTPUT_LANGUAGES,
-    SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPES,
     CancelledRun,
     ModelConfig,
@@ -176,6 +175,8 @@ LoadError = tuple[LoadErrorKind, str]
 ModelState = Literal["missing", "downloading", "loading", "preparing", "ready", "failed"]
 DocState = Literal["none", "extracting", "ready", "failed"]
 SummaryState = Literal["idle", "queued", "running", "stopping", "done", "stopped", "failed"]
+# What a summary is once its stopped call has returned.
+StoppedAs = Literal["stopped", "queued", "done"]
 SlotHolder = Literal["summary", "batch", "load", "file"]
 
 # A summary was asked for and has not ended yet.
@@ -388,9 +389,10 @@ class _SummaryRequest:
     model_id: str
     seed: int = 0
     cancel: threading.Event = field(default_factory=threading.Event)
-    # Stopped for a change the user made elsewhere: once its call returns, the
-    # summary waits again, for whatever model and type are in place by then.
-    again: bool = False
+    # What a call that was stopped leaves once it returns. ``queued`` = stopped for
+    # a change the user made elsewhere: the summary waits again, for whatever model
+    # and type are in place by then. ``done`` = a finished one is on show instead.
+    then: StoppedAs = "stopped"
 
 
 @dataclass(frozen=True)
@@ -947,7 +949,7 @@ class ConsoleBridge(QObject):
 
         # What the headers say about the document; empty until it is read.
         self._doc_stats: dict[str, object] = {}
-        self._summary_type: str = SUMMARY_TYPE_DETAILED
+        self._summary_type: str = self._settings.summary_type
         # The one acquisition job (download, import, hash) running, if any.
         self._acq: _AcquisitionJob | _ImportJob | None = None
         # A transfer may be on the network: from its start until its worker returns.
@@ -980,6 +982,9 @@ class ConsoleBridge(QObject):
         self._batch_rows: list[dict[str, object]] = []
         # The last finished summary of the document on show, by the type asked for.
         self._retained: dict[str, _Retained] = {}
+        # By type: how often Regenerate ran, and for which document, type and
+        # language as asked for; the count starts over when one of them changes.
+        self._regen: dict[str, tuple[tuple[int, str, str], int]] = {}
         # Hold running workers: QThreadPool.start() does not keep a Python
         # reference, so without this the Worker (and its signals) is GC'd before
         # run() finishes and the done/failed signal is silently lost.
@@ -1433,11 +1438,7 @@ class ConsoleBridge(QObject):
         shown = self._shown()
         if shown is None:
             return {}
-        # Its document and type are today's: another document drops it, and the
-        # type is what it was found by.
-        asked, now = shown.request, (self._settings.output_language, self._active_key())
-        current = (asked.language, asked.model_id) == now
-        return {**summary_to_variant(shown.result), "current": current}
+        return {**summary_to_variant(shown.result), "current": self._is_current(shown)}
 
     # The document's last finished summary of the chosen type, as
     # ``summary_to_variant`` has it, and whether a new one would be asked for the
@@ -1575,6 +1576,16 @@ class ConsoleBridge(QObject):
     def _shown(self) -> _Retained | None:
         """The finished summary on show: the document's last one of the chosen type."""
         return self._retained.get(self._summary_type)
+
+    def _is_current(self, shown: _Retained) -> bool:
+        """Whether a summary asked for now would be asked for the way ``shown`` was.
+
+        Its document and type are today's: another document drops it, and the
+        type is what it was found by.
+        """
+        asked = shown.request
+        now = (self._settings.output_language, self._active_key())
+        return (asked.language, asked.model_id) == now
 
     def _active_key(self) -> str:
         return "" if self._active is None else self._active.key
@@ -3021,6 +3032,7 @@ class ConsoleBridge(QObject):
         self._extracted_text = ""
         self._doc_stats = {}
         self._retained = {}
+        self._regen = {}
         self._issue_event("document-changed")
         self._set_summary_state("idle")
         self._set_doc_state(state)
@@ -3064,23 +3076,39 @@ class ConsoleBridge(QObject):
 
     @Slot(str)
     def setSummaryType(self, summary_type: str) -> None:
-        """Switch the summary type and summarize a loaded document that way.
+        """Switch the summary type, also for the next session, and show the document that way.
 
-        A running summary is stopped and starts over as the new type, one the
-        user had just stopped too: the type was chosen after that.
+        A summary of that type that is still current is shown as it is, and one
+        that waits or runs is dropped for it. Otherwise a new one is asked for: a
+        running summary is stopped and starts over as the new type, one the user
+        had just stopped too, since the type was chosen after that.
         """
         if summary_type not in SUMMARY_TYPES or summary_type == self._summary_type:
             return
-        self._summary_type = summary_type
+        self._summary_type = self._settings.summary_type = summary_type
+        _ = self._save_setting("summary_type")
         self.summaryTypeChanged.emit()
         self.summaryChanged.emit()  # the one on show is of the type chosen
+        shown = self._shown()
+        if shown is not None and self._is_current(shown):
+            self._settle_for_shown()
+            return
+        _ = self._regen.pop(summary_type, None)
         if self._summary_state == "queued":
             self._queued_seed = 0
         elif self._request is not None and self._summary_state in _ASKED_STATES:
             self._request.seed = 0
-            self._stop_running(self._request, again=True)
+            self._stop_running(self._request, then="queued")
         else:
             self.summarize()
+
+    def _settle_for_shown(self) -> None:
+        """End whatever was asked for: the finished summary on show answers it."""
+        self._issue_event("summary-done")
+        if self._request is None:
+            self._set_summary_state("done")
+        else:
+            self._stop_running(self._request, then="done")
 
     @Slot()
     def summarize(self) -> None:
@@ -3089,12 +3117,30 @@ class ConsoleBridge(QObject):
         It starts now, or by itself once a model is ready and the slot is free.
         Nothing happens while one already waits or runs.
         """
+        self._ask_summary(reword=False)
+
+    @Slot()
+    def regenerate(self) -> None:
+        """Ask for the summary in a new wording; it takes the shown one's place once done."""
+        self._ask_summary(reword=True)
+
+    def _ask_summary(self, *, reword: bool) -> None:
+        """Queue a summary: seed 0, or for a new wording the next one not used yet."""
         if self._doc_state != "ready" or self._summary_state in _ASKED_STATES:
             return
-        self._summary_state, self._queued_seed = "queued", 0
+        self._queued_seed = self._next_regenerate() if reword else 0
+        self._summary_state = "queued"
         self._pump()
         if self._get_summary_state() == "queued":  # told only when it has to wait
             self.summaryChanged.emit()
+
+    def _next_regenerate(self) -> int:
+        """Take the next Regenerate number, spent however that summary ends."""
+        key = (self._doc_token, self._summary_type, self._settings.output_language)
+        counted, count = self._regen.get(self._summary_type, (key, 0))
+        number = count + 1 if counted == key else 1
+        self._regen[self._summary_type] = (key, number)
+        return number
 
     def _start_summary(self, summarizer: SummaryEngine) -> None:
         """Run the summary that waited, with the type, language and model of this moment."""
@@ -3152,24 +3198,24 @@ class ConsoleBridge(QObject):
                 (-1, -1) if result is None else (result.parts_total, result.parts_failed)
             )
             log_info(f"summary: cancelled parts_total={total} parts_failed={failed}")
-        if not self._is_stale("summary", request.token) and not request.again:
+        if not self._is_stale("summary", request.token) and request.then != "queued":
             if isinstance(result, StructuredSummary) and not request.cancel.is_set():
                 self._retained[request.summary_type] = _Retained(request, result)
                 self._issue_event("summary-done")
                 self._set_summary_state("done")
             else:
-                self._set_summary_state("stopped")
+                self._set_summary_state(request.then)
         self._end_request()
 
     def _on_summary_failed(self, request: _SummaryRequest, error_class: str, message: str) -> None:
         """End ``request`` on an error; the user hears of it while its document is on show.
 
         One that runs again says nothing: should the error stay, that run tells it.
-        One the user stopped just stops; the log has its error.
+        One told to end ends as it was told to; the log has its error.
         """
-        if not self._is_stale("summary", request.token) and not request.again:
+        if not self._is_stale("summary", request.token) and request.then != "queued":
             if request.cancel.is_set():
-                self._set_summary_state("stopped")
+                self._set_summary_state(request.then)
             else:
                 self._set_summary_state("failed")
                 facts = {"op": "summary", "error": error_class, "message": message}
@@ -3180,11 +3226,13 @@ class ConsoleBridge(QObject):
         """The summary's worker returned: free the slot, last, for what waits to take it.
 
         A summary that runs again waits before that, or the slot would be
-        handed out without it.
+        handed out without it. It keeps its seed in its own language; in another
+        one it is the first summary there.
         """
         request, self._request = self._request, None
-        if request is not None and request.again and request.token == self._doc_token:
-            self._queued_seed = request.seed
+        if request is not None and request.then == "queued" and request.token == self._doc_token:
+            same = request.language == self._settings.output_language
+            self._queued_seed = request.seed if same else 0
             self._set_summary_state("queued")
         self._release_slot()
 
@@ -3197,7 +3245,7 @@ class ConsoleBridge(QObject):
         if self._summary_state == "queued":
             self._set_summary_state("stopped")
         elif self._request is not None:
-            self._stop_running(self._request, again=False)
+            self._stop_running(self._request, then="stopped")
 
     def _stop_for_model_change(self) -> None:
         """Stop the running summary because its model goes; it runs again on the next one.
@@ -3207,19 +3255,14 @@ class ConsoleBridge(QObject):
         """
         request = self._request
         if request is not None and not request.cancel.is_set():
-            self._stop_running(request, again=True)
+            self._stop_running(request, then="queued")
 
-    def _stop_running(self, request: _SummaryRequest, *, again: bool) -> None:
-        """Abort ``request``'s call and start no other of its calls; ``again`` = then rerun it."""
-        request.again = again
+    def _stop_running(self, request: _SummaryRequest, *, then: StoppedAs) -> None:
+        """Abort ``request``'s call and start no other of its calls; ``then`` is what it leaves."""
+        request.then = then
         if not request.cancel.is_set():
             self._set_summary_state("stopping")
             request.cancel.set()
-
-    @Slot()
-    def regenerate(self) -> None:
-        """Summarize the current document again."""
-        self.summarize()
 
     @Slot(str)
     def saveSummary(self, file_path: str) -> None:
@@ -3406,6 +3449,7 @@ class ConsoleBridge(QObject):
         if chosen == self._settings.output_language:
             return
         self._settings.output_language = chosen
+        self._queued_seed = 0  # a waiting summary is the first one in this language
         saved = self._save_setting("output_language")  # persists immediately
         self.settingsChanged.emit()
         self.summaryChanged.emit()  # the shown one is not what the next would be

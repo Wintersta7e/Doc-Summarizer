@@ -867,7 +867,7 @@ def test_copy_and_save_disabled_without_summary(
 ) -> None:
     """Whether a summary can start is told on every change of what it hangs on.
 
-    Regenerate follows it on screen, and Copy and Save stay off with nothing to
+    Summarize follows it on screen, and Copy and Save stay off with nothing to
     copy or save. Mutation caught: ``canSummarize`` that one of its inputs moves
     without a word.
     """
@@ -891,7 +891,7 @@ def test_copy_and_save_disabled_without_summary(
     for name, change, _ in changes:
         told.clear()
         change()
-        seen[name] = (told[-1:], _button(screen, "Regenerate").isEnabled())
+        seen[name] = (told[-1:], _button(screen, "Summarize").isEnabled())
         assert not _button(screen, "Copy").isEnabled(), name
         assert not _button(screen, "Save Summary").isEnabled(), name
     _LOG.info("told and shown: %s", seen)

@@ -78,6 +78,7 @@ def test_setters_keep_unknown_keys() -> None:
         ("setGpuMode", lambda: bridge.setGpuMode("off")),
         ("setAppearance", lambda: bridge.setAppearance("Dark")),
         ("setOutputLanguage", lambda: bridge.setOutputLanguage("German")),
+        ("setSummaryType", lambda: bridge.setSummaryType("brief")),
     ]
     for name, setter in setters:
         setter()
@@ -87,6 +88,7 @@ def test_setters_keep_unknown_keys() -> None:
     written = _on_disk()
     assert (written["appearance"], written["output_language"]) == ("Dark", "German")
     assert (written["gpu_mode"], written["n_threads"]) == ("off", 3)
+    assert written["summary_type"] == "brief"
 
 
 @pytest.mark.usefixtures("qapp")
@@ -173,6 +175,7 @@ def test_set_threads_persists_without_model(monkeypatch: pytest.MonkeyPatch) -> 
         ("setGpuMode", "off", "gpu_mode", "gpuMode"),
         ("setAppearance", "Light", "appearance", "appearance"),
         ("setOutputLanguage", "German", "output_language", "outputLanguage"),
+        ("setSummaryType", "brief", "summary_type", "summaryType"),
     ],
 )
 def test_failed_save_posts_an_issue(

@@ -693,9 +693,11 @@ Item {
                 }
             }
             ConsoleButton {
-                text: "Regenerate"
+                // A new wording only of a summary that still answers today's request.
+                readonly property bool rewords: screen.summary.current === true
+                text: rewords ? "Regenerate" : "Summarize"
                 enabled: screen.bridge.canSummarize
-                onClicked: screen.bridge.regenerate()
+                onClicked: rewords ? screen.bridge.regenerate() : screen.bridge.summarize()
             }
             ConsoleButton {
                 text: "Save Summary"
