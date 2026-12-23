@@ -24,7 +24,12 @@ from PySide6.QtTest import QSignalSpy
 from typing_extensions import override
 
 from docsummarizer import acquisition, document_parser, hardware, model_manager, native
-from docsummarizer.acquisition import AcquisitionError, load_gate, sidecar_path
+from docsummarizer.acquisition import (
+    AcquisitionCancelledError,
+    AcquisitionError,
+    load_gate,
+    sidecar_path,
+)
 from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.model_files import resolve_models_dir
 from docsummarizer.model_manager import (
@@ -62,6 +67,7 @@ from tests.models_support import (
 from tests.pipeline_fakes import PATHS, PipelinePath, ScriptLLM, make_summarizer
 from tests.test_bridge_acquisition import _fail, _file_url, _source, _stub_download
 from tests.test_document_parser import _write_pdf
+from tests.test_gpu_fallback_inference import _FATAL as _CARD_LOST
 from tests.test_models_bridge import (
     _A,
     _B,
@@ -2211,7 +2217,7 @@ def test_a_waiting_summary_that_was_ended_never_runs(
         case "replace":
             _open(bridge, second)
         case _:
-            bridge.shutdown()
+            bridge.begin_quit()
     ended = _read(bridge, "summaryState")
     unblock()
     _settle(bridge)
@@ -2228,11 +2234,12 @@ def test_nothing_is_granted_while_quitting(
     bridge, factory, unblock = _blocked("summary", models_root, monkeypatch, tmp_path)
     ran: list[str] = []
     monkeypatch.setattr(bridge, "_unload", lambda: ran.append("unload"))
-    bridge.shutdown()
+    bridge.begin_quit()
     assert bridge.run_model_file_op(tmp_path / "other.gguf", lambda: ran.append("file"))
     _open(bridge, first)
     unblock()
     _settle(bridge)
+    bridge.shutdown()
     assert ran == ["unload"]
     assert (factory.builds, _calls(factory)) == ([_A], [(_A, "text")])
 
@@ -3681,3 +3688,321 @@ def test_a_model_that_failed_is_not_offered_again(models_root: ModelsRoot) -> No
         offered.append(dict(_offered(bridge)).get("use-model"))
     assert offered == [_B, _C, None]
     assert all(row["lastError"] for row in _rows(bridge))
+
+
+class _Ended(threading.Event):
+    """A worker's end that tells ``awaited`` when someone starts to wait for it."""
+
+    def __init__(self, awaited: threading.Event) -> None:
+        super().__init__()
+        self._awaited: threading.Event = awaited
+
+    @override
+    def wait(self, timeout: float | None = None) -> bool:
+        self._awaited.set()
+        return super().wait(timeout)
+
+
+def _shut_down(bridge: ConsoleBridge, awaited: threading.Event) -> None:
+    """Shut ``bridge`` down; work held by ``awaited`` goes on only once it is waited for."""
+    for worker in bridge._active_workers:
+        worker.finished = _Ended(awaited)
+    bridge.shutdown()
+
+
+def _batch_folder(tmp_path: Path) -> tuple[str, str]:
+    """A folder of two documents, and one for what is written."""
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    for name in ("one", "two"):
+        _ = (folder / f"{name}.txt").write_text(name.upper(), encoding="utf-8")
+    return str(folder), str(tmp_path / "out")
+
+
+def _batch_states(bridge: ConsoleBridge) -> list[object]:
+    return [row["status"] for row in bridge._batch_rows]
+
+
+def _hold_load(
+    monkeypatch: pytest.MonkeyPatch, factory: GatedFactory, awaited: threading.Event
+) -> ConsoleBridge:
+    """A bridge whose first load is warming its model up until ``awaited``."""
+
+    def warm_up(model: GatedModel) -> None:
+        assert awaited.wait(WAIT_S)
+        model.log.append(f"warmed {model.key}")
+
+    monkeypatch.setattr(GatedModel, "warm_up", warm_up)
+    bridge = make_bridge(factory, synchronous=False, report=_GPU_MACHINE)
+    wait_until(lambda: _state(bridge)[1] == "preparing", "preparing")
+    return bridge
+
+
+def _hold_work(
+    case: str,
+    bridge: ConsoleBridge,
+    factory: GatedFactory,
+    root: ModelsRoot,
+    awaited: threading.Event,
+) -> None:
+    """Start ``case``'s work on the loaded model; it runs until ``awaited``."""
+    model, log, folder = factory.models[0], factory.log, root.path.parent
+
+    def held(word: str) -> None:
+        assert awaited.wait(WAIT_S)
+        log.append(word)
+
+    match case:
+        case "summary":
+            model.let_go = awaited
+            hold_document(bridge)
+            bridge.summarize()
+            assert model.started.wait(WAIT_S)
+        case "batch":
+            model.let_go = awaited
+            bridge.batchProcess(*_batch_folder(folder))
+            assert model.started.wait(WAIT_S)
+        case "save":
+            hold_document(bridge)
+            bridge.summarize()
+            _settle(bridge)
+
+            def export(*_args: object, **_kwargs: object) -> None:
+                held("saved")
+
+            root.monkeypatch.setattr(bridge_mod, "export_summary", export)
+            bridge.saveSummary(str(folder / "saved.txt"))
+        case "file":
+            assert bridge.run_model_file_op(bridge._models.rows[2].path, lambda: held("moved"))
+        case _:
+            started = threading.Event()
+
+            def step(_on_progress: Callable[[TransferProgress], None]) -> NoReturn:
+                started.set()
+                assert awaited.wait(WAIT_S)
+                raise AcquisitionCancelledError
+
+            _ = _stub_download(root.monkeypatch, step)
+            bridge._models.rows[2].path.unlink()
+            bridge.beginDownload(_C)
+            assert started.wait(WAIT_S)
+
+
+def _told_to_end(bridge: ConsoleBridge, case: str) -> bool:
+    """Whether the quit reached ``case``'s work; what has no Stop only runs to its end."""
+    match case:
+        case "summary":
+            return stop_asked(bridge)
+        case "batch":
+            return bridge._batch is not None and bridge._batch.cancel.is_set()
+        case "transfer":
+            return bridge._acq is not None and bridge._acq.cancel.is_set()
+        case _:
+            return bridge._quitting
+
+
+@pytest.mark.usefixtures("roomy_pool")
+@pytest.mark.parametrize(
+    ("case", "returned"),
+    [
+        ("summary", [f"stopped {_A}"]),
+        ("preparing", [f"warmed {_A}"]),
+        ("batch", [f"stopped {_A}"]),
+        ("save", ["saved"]),
+        ("file", ["moved"]),
+        ("transfer", []),
+    ],
+)
+def test_shutdown_waits_for_worker_before_close(
+    qapp: QGuiApplication, models_root: ModelsRoot, case: str, returned: list[str]
+) -> None:
+    """Closing the window tells the work to end, hides, waits for it, then frees the model.
+
+    A model that is still loading is closed by that same quit. A transfer is
+    told to stop and never waited for: here it does not end before the quit has.
+
+    Mutation caught: the model closed before the wait, or no wait at all, which
+    frees it under a running call; the flags set only once the window is gone.
+    """
+    _ = _three(models_root)
+    factory, awaited = GatedFactory(), threading.Event()
+    if case == "preparing":
+        bridge = _hold_load(models_root.monkeypatch, factory, awaited)
+    else:
+        bridge = _started(factory)
+        _hold_work(case, bridge, factory, models_root, awaited)
+    log = factory.log
+    log.clear()  # what is held adds nothing before it is awaited
+
+    try:
+        with _window(qapp, bridge) as window:
+
+            def hidden() -> None:
+                if _told_to_end(bridge, case):
+                    log.append("told to end")
+                log.append("hidden")
+
+            _ = window.visibleChanged.connect(hidden)
+            assert window.close()
+            bridge.begin_quit()  # a second one changes nothing
+            _shut_down(bridge, awaited)
+            seen = log.copy()
+            bridge.shutdown()
+    finally:
+        awaited.set()
+    wait_until(lambda: bridge._acq is None and not bridge._active_workers, "ended")
+
+    _LOG.info("%s: %s", case, " -> ".join(seen))
+    assert seen == ["told to end", "hidden", *returned, f"close {_A}"]
+    assert log.count(f"close {_A}") == 1
+    assert [model.closed_in_call for model in factory.models] == [False]
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize(
+    ("ending", "states"),
+    [("stops", ["PROCESSING", "QUEUED"]), ("finishes", ["DONE", "QUEUED"])],
+)
+def test_a_batch_leaves_its_loop_at_the_quit(
+    models_root: ModelsRoot, tmp_path: Path, ending: str, states: list[str]
+) -> None:
+    """The input the quit stopped did not fail, and the next one never starts.
+
+    An input whose summary came through all the same is written, and says so.
+    Mutation caught: the flag never set; a stopped input counted as failed.
+    """
+    _ = _three(models_root)
+    factory, awaited = GatedFactory(), threading.Event()
+    bridge = _started(factory)
+    model = factory.models[0]
+    model.let_go, model.ending = awaited, ending
+    folder, out = _batch_folder(tmp_path)
+    bridge.batchProcess(folder, out)
+    assert model.started.wait(WAIT_S)
+
+    try:
+        _shut_down(bridge, awaited)
+    finally:
+        awaited.set()
+
+    assert (_batch_states(bridge), model.texts) == (states, ["ONE"])
+    assert len(list((tmp_path / "out").iterdir())) == states.count("DONE")
+    assert (bridge._batch, model.closed) == (None, True)
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_batch_that_breaks_is_over(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Nothing of it runs any more, so nothing of it is left to stop.
+
+    Mutation caught: a broken batch that counts as running for good.
+    """
+    _ = models_root.install_verified()
+    bridge = make_bridge(FakeFactory())
+    _break_batch(monkeypatch, bridge, _documents(tmp_path)[0])
+    assert (_kind(bridge), bridge._batch) == ("uncaught", None)
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_quit_during_a_batchs_reload_ends_the_batch_there(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The card failed and the model loads again on the processor; the batch never goes on.
+
+    Mutation caught: a wait for the leg the quit dropped, which never ends; the
+    reloaded model left open.
+    """
+    _ = _three(models_root)
+    factory, awaited = GatedFactory(), threading.Event()
+    bridge = make_bridge(factory, synchronous=False, report=_GPU_MACHINE)
+    wait_until(lambda: _state(bridge)[1] == "ready", "loaded")
+
+    def card_lost(*_args: object, **_kwargs: object) -> NoReturn:
+        raise RuntimeError(_CARD_LOST)
+
+    monkeypatch.setattr(factory.models[0], "summarize_structured", card_lost)
+    factory.gates[_A] = awaited
+    bridge.batchProcess(*_batch_folder(tmp_path))
+    wait_until(lambda: len(factory.builds) == 2, "reloading")
+    batch = bridge._batch
+    assert batch is not None
+
+    try:
+        _shut_down(bridge, awaited)
+    finally:
+        awaited.set()
+
+    assert batch.cancel.is_set()
+    assert _batch_states(bridge) == ["QUEUED", "QUEUED"]
+    assert [(model.closed, model.texts) for model in factory.models] == [(True, [])] * 2
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("waits", ["load", "remove", "summary"])
+def test_what_waits_at_the_quit_never_starts(
+    models_root: ModelsRoot, tmp_path: Path, waits: str
+) -> None:
+    """A load, a delete and a summary behind the running one are dropped; the quit ends.
+
+    Mutation caught: a request handed the slot by the results the quit delivers.
+    """
+    _ = _three(models_root)
+    factory, awaited = GatedFactory(), threading.Event()
+    bridge = _started(factory)
+    model, removable = factory.models[0], bridge._models.rows[2]
+    model.let_go = awaited
+    hold_document(bridge)
+    bridge.summarize()
+    assert model.started.wait(WAIT_S)
+    match waits:
+        case "load":
+            bridge.selectModel(_B)
+        case "remove":
+            bridge.removeModel(removable.key)
+        case _:
+            _open(bridge, _documents(tmp_path)[0])
+            assert _read(bridge, "summaryState") == "queued"
+
+    try:
+        _shut_down(bridge, awaited)
+    finally:
+        awaited.set()
+
+    assert (factory.builds, _calls(factory)) == ([_A], [(_A, "text")])
+    assert removable.path.is_file()
+    assert model.closed
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_quit_during_a_repairs_first_move_starts_no_transfer(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The move ends and is waited for; the download that follows it would only be cut off.
+
+    Mutation caught: a connection opened by a result the quit delivered.
+    """
+    entries = _three(models_root)
+    bridge = _started(GatedFactory())
+    _ = models_root.write_damaged(entries[_C])
+    calls = _stub_download(monkeypatch, _fail(AcquisitionCancelledError()))
+    moving, awaited, moved = threading.Event(), threading.Event(), threading.Event()
+
+    def adopt(*_args: object) -> None:
+        moving.set()
+        assert awaited.wait(WAIT_S)
+        moved.set()
+
+    monkeypatch.setattr(bridge_mod, "_adopt", adopt)
+    bridge.refreshModels()
+    _settle(bridge)
+    bridge.beginDownload(_C)
+    assert moving.wait(WAIT_S)
+
+    try:
+        _shut_down(bridge, awaited)
+        ended = moved.is_set()
+    finally:
+        awaited.set()
+
+    assert (ended, calls, _read(bridge, "networkActive")) == (True, [], False)

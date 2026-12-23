@@ -26,7 +26,17 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar, cast
 
-from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import (
+    Property,
+    QCoreApplication,
+    QMutex,
+    QObject,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import QDesktopServices
 from typing_extensions import override
 
@@ -448,6 +458,8 @@ class _BatchRun:
     # Inputs that already stopped a leg on the graphics card; each gets one retry.
     retried: set[int] = field(default_factory=set)
     on_gpu: bool = False
+    # The input that runs stops, and no other starts.
+    cancel: threading.Event = field(default_factory=threading.Event)
 
 
 def _gpu_fatal(exc: BaseException, *, on_gpu: bool) -> bool:
@@ -559,10 +571,6 @@ class _Issue:
             "detail": self.detail,
             "actions": list(self.actions),
         }
-
-
-def _ignore_post(_post: object) -> None:
-    """Drop a post: the work behind ``_run`` reports only through its result."""
 
 
 @dataclass(frozen=True)
@@ -946,6 +954,8 @@ class ConsoleBridge(QObject):
     _queued_seed: int = 0
     # The summary request holding the slot, until its worker returns.
     _request: _SummaryRequest | None = None
+    # The batch, from its start to its ``batchComplete``, a reload between two legs included.
+    _batch: _BatchRun | None = None
     # The clock a summary's reports are timed by, and the one that says when it started.
     _clock: Callable[[], float] = time.monotonic
     _wall_clock: Callable[[], float] = time.time
@@ -1071,6 +1081,7 @@ class ConsoleBridge(QObject):
         on_done: Callable[[_T], None],
         *,
         on_failed: Callable[[str, str], None] | None = None,
+        waits_on_quit: bool = False,
     ) -> None:
         """Run ``work`` off-thread (or inline in synchronous/test mode).
 
@@ -1078,9 +1089,10 @@ class ConsoleBridge(QObject):
         under the name ``op``, so a silent hang shows up in the log as a
         "started" with no matching "done". An exception goes to ``on_failed`` as
         its class and message; by default it is shown as a problem and nothing
-        else. Work that took the slot frees it in its own ``on_failed``.
+        else. Work that took the slot frees it in its own ``on_failed``. That
+        work, and a write to the user's own file, sets ``waits_on_quit``.
         """
-        self._run_posting(op, lambda _post: work(), on_done, _ignore_post, on_failed=on_failed)
+        self._start_worker(op, Worker(work, waits_on_quit=waits_on_quit), on_done, on_failed)
 
     def _run_posting(
         self,
@@ -1093,18 +1105,30 @@ class ConsoleBridge(QObject):
     ) -> None:
         """As ``_run``; ``work`` gets a ``post`` whose values reach ``on_post`` on this thread.
 
-        Posts arrive in the order made, all before ``on_done``.
+        Posts arrive in the order made, all before ``on_done``. For work that
+        holds the slot, so the quit waits for it.
         """
+        worker = Worker(lambda: work(worker.post), waits_on_quit=True)
+        _ = worker.signals.post.connect(on_post)
+        self._start_worker(op, worker, on_done, on_failed)
+
+    def _start_worker(
+        self,
+        op: str,
+        worker: Worker,
+        on_done: Callable[[_T], None],
+        on_failed: Callable[[str, str], None] | None,
+    ) -> None:
+        """Run ``worker``, whose work returns what ``on_done`` takes; log it as ``op``."""
         fail = on_failed or functools.partial(self._report_error, op)
         if self._synchronous:
-            outcome = attempt(lambda: work(on_post))
+            outcome = attempt(worker.fn)
             if isinstance(outcome, WorkError):
                 fail(outcome.error_class, outcome.message)
             else:
-                on_done(outcome)
+                on_done(cast("_T", outcome))
             return
         started = time.monotonic()
-        worker = Worker(lambda: work(worker.signals.post.emit))
         self._active_workers.add(worker)  # keep alive until run() finishes
         log_debug(f"{op}: started")
 
@@ -1118,7 +1142,6 @@ class ConsoleBridge(QObject):
             log_error(f"{op}: failed after {time.monotonic() - started:.2f}s — {error_class}")
             fail(error_class, message)
 
-        _ = worker.signals.post.connect(on_post)
         _ = worker.signals.done.connect(on_success)
         _ = worker.signals.failed.connect(on_failure)
         self._pool.start(worker)
@@ -2427,7 +2450,8 @@ class ConsoleBridge(QObject):
             if unload:
                 self._unload()
             what = "Model file operation"
-            self._run(what, op, finished, on_failed=functools.partial(self._fail_holder, what))
+            failed = functools.partial(self._fail_holder, what)
+            self._run(what, op, finished, on_failed=failed, waits_on_quit=True)
 
         self._enqueue(run)
         return True
@@ -2784,7 +2808,12 @@ class ConsoleBridge(QObject):
         job: _AcquisitionJob,
         on_done: Callable[[Path | AcquisitionError | AcquisitionCancelledError], None],
     ) -> None:
-        """Run ``job``'s pinned transfer; ``on_done`` gets where the bytes are, or why not."""
+        """Run ``job``'s pinned transfer; ``on_done`` gets where the bytes are, or why not.
+
+        Not once the app quits: Repair's first move can end that late.
+        """
+        if self._quitting:
+            return
         entry, models_dir = job.entry, self._models_dir()
         job.kind = "download"
 
@@ -3659,7 +3688,7 @@ class ConsoleBridge(QObject):
             facts = {"file": path.name, "error": error_class, "message": message}
             self._post_issue("save-failed", facts)
 
-        self._run("Saving the summary", work, done, on_failed=failed)
+        self._run("Saving the summary", work, done, on_failed=failed, waits_on_quit=True)
 
     # -- settings ----------------------------------------------------------- #
     def _save_setting(self, field_name: str) -> bool:
@@ -3871,6 +3900,7 @@ class ConsoleBridge(QObject):
         run = _BatchRun(planned, out, summary_type, self._settings.output_language)
         self._batch_rows = _batch_rows(planned)
         self.batchRowsChanged.emit()
+        self._batch = run
         self._claim_slot("batch")
         self._start_batch_leg(run, 0, summarizer)
 
@@ -3881,8 +3911,19 @@ class ConsoleBridge(QObject):
             "Batch",
             lambda: self._run_batch(run, start, summarizer),
             functools.partial(self._on_batch_leg_done, run),
-            on_failed=functools.partial(self._fail_holder, "Batch"),
+            on_failed=self._on_batch_broken,
+            waits_on_quit=True,
         )
+
+    def _on_batch_broken(self, error_class: str, message: str) -> None:
+        """End the batch on an error no input explains."""
+        self._batch = None
+        self._fail_holder("Batch", error_class, message)
+
+    def _end_batch(self, run: _BatchRun) -> None:
+        """Nothing of ``run`` runs any more: say what became of it."""
+        self._batch = None
+        self.batchComplete.emit(run.done_count, len(run.planned), run.failures, str(run.out))
 
     def _on_batch_leg_done(self, run: _BatchRun, stop: tuple[int, _GpuFatal] | None) -> None:
         """Finish the batch, or hand the slot to a processor reload that resumes it."""
@@ -3894,7 +3935,7 @@ class ConsoleBridge(QObject):
             self._release_slot()  # the waiting reload takes it
             return
         self._release_slot()
-        self.batchComplete.emit(run.done_count, len(run.planned), run.failures, str(run.out))
+        self._end_batch(run)
 
     def _resume_batch(self, run: _BatchRun, start: int, *, loaded: bool) -> None:
         """Go on from input ``start`` on the reloaded model; without one, end the batch there.
@@ -3903,7 +3944,7 @@ class ConsoleBridge(QObject):
         """
         summarizer = self._get_summarizer() if loaded else None
         if summarizer is None:
-            self.batchComplete.emit(run.done_count, len(run.planned), run.failures, str(run.out))
+            self._end_batch(run)
             return
         self._claim_slot("batch")
         self._start_batch_leg(run, start, summarizer)
@@ -3931,10 +3972,13 @@ class ConsoleBridge(QObject):
         """Summarize each planned input from ``start`` on, tallying into ``run``.
 
         Returns where a fatal graphics-card error stopped the leg: that input
-        goes back to the queue, for one retry after the reload.
+        goes back to the queue, for one retry after the reload. A cancelled run
+        ends where it is and leaves the rows as they are.
         """
         total = len(run.planned)
         for index in range(start, total):
+            if run.cancel.is_set():
+                break
             item = run.planned[index]
             if self._batch_rows[index]["status"] == "SKIPPED":  # planned skip
                 continue
@@ -3948,6 +3992,7 @@ class ConsoleBridge(QObject):
                     summary_type=run.summary_type,
                     language=run.language,
                     publish=functools.partial(_publish_txt, item),
+                    should_cancel=run.cancel.is_set,
                     on_progress=functools.partial(self._set_batch_step, index),
                     fatal=None if retry else functools.partial(_gpu_fatal, on_gpu=run.on_gpu),
                 )
@@ -3955,6 +4000,8 @@ class ConsoleBridge(QObject):
                 run.retried.add(index)
                 self._set_batch_row(index, "QUEUED")
                 return index, _GpuFatal(type(exc).__name__)
+            if outcome.status == "stopped":
+                break
             self._tally(run, index, outcome)
         return None
 
@@ -3970,19 +4017,39 @@ class ConsoleBridge(QObject):
             self._set_batch_row(index, "FAILED", reason=outcome.reason)
             run.failures.append({"name": run.planned[index].name, "error": outcome.reason})
 
-    @Slot()
-    def shutdown(self) -> None:
-        """Cancel the acquisition job, release the model and drop every request still waiting."""
-        log_info("UI shutting down; releasing model")
-        # A transfer stops on its own; nothing waits for its daemon thread.
-        if self._acq is not None:
-            self._acq.cancel.set()
+    def begin_quit(self) -> None:
+        """The window closes: tell what runs to end and drop what waits; ``shutdown`` waits.
+
+        A quit is final: from here on nothing loads and nothing gets the slot, so
+        a close must never be taken back. Calling it again changes nothing.
+        """
         self._quitting = True
         self._pending = None
         self._resume_after_reload = None
         self._queued.clear()
         if self._summary_state == "queued":
             self._set_summary_state("idle")
+        for running in (self._request, self._batch, self._acq):
+            if running is not None:
+                running.cancel.set()
+
+    @Slot()
+    def shutdown(self) -> None:
+        """Quit: end what runs, wait for what uses the model or writes a file, free the model.
+
+        The wait has no limit, since a model freed under a running call crashes
+        the process. Nothing waits for a transfer, a listing or the start-up read.
+        """
+        self.begin_quit()
+        waiting = [worker for worker in self._active_workers if worker.waits_on_quit]
+        log_info(f"UI shutting down; waiting for {len(waiting)} running operations")
+        started = time.monotonic()
+        for worker in waiting:
+            _ = worker.finished.wait()
+        # The event loop is over, so nothing else would deliver what they returned;
+        # a model that was still loading is in there, and is closed on arrival.
+        QCoreApplication.sendPostedEvents()
+        log_info(f"UI shut down after {time.monotonic() - started:.2f}s; releasing model")
         self._unload()
 
 

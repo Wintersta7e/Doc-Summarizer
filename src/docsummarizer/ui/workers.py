@@ -10,6 +10,8 @@ directly — it reports back via signals, which Qt delivers on the receiver's
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import threading
 import traceback
 from dataclasses import dataclass
@@ -22,6 +24,8 @@ from docsummarizer.logger import log_error
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from PySide6.QtCore import SignalInstance
 
 _T = TypeVar("_T")
 
@@ -77,13 +81,22 @@ def attempt(fn: Callable[[], _T]) -> _T | WorkError:
         return WorkError(type(exc).__name__, str(exc))
 
 
+def _tell(signal: SignalInstance, *values: object) -> None:
+    """Emit ``signal``, or do nothing once the app deleted it: nobody is left to tell.
+
+    Work the quit does not wait for can end that late, while the process winds down.
+    """
+    with contextlib.suppress(RuntimeError):  # all an emit raises: its source is deleted
+        signal.emit(*values)
+
+
 def _call_and_report(signals: WorkerSignals, fn: Callable[[], object]) -> None:
     """Call ``fn`` and emit its result or its error; the thread never crashes."""
     outcome = attempt(fn)
     if isinstance(outcome, WorkError):
-        signals.failed.emit(outcome.error_class, outcome.message)
+        _tell(signals.failed, outcome.error_class, outcome.message)
     else:
-        signals.done.emit(outcome)
+        _tell(signals.done, outcome)
 
 
 @final
@@ -92,18 +105,29 @@ class Worker(QRunnable):
 
     Emits ``signals.done(result)`` on success or ``signals.failed(error_class,
     message)`` on any exception — the pool thread never crashes on a backend error.
+    ``finished`` is set after that, whatever happened. ``waits_on_quit`` marks work
+    the app may not quit under: it uses the model or its file, or writes the user's.
     """
 
-    def __init__(self, fn: Callable[[], object]) -> None:
+    def __init__(self, fn: Callable[[], object], *, waits_on_quit: bool = False) -> None:
         """Wrap ``fn``; nothing runs until the pool calls :meth:`run`."""
         super().__init__()
-        self._fn = fn
+        self.fn = fn
+        self.waits_on_quit = waits_on_quit
+        self.finished = threading.Event()
         self.signals = WorkerSignals()
+
+    def post(self, value: object) -> None:
+        """Emit ``signals.post``; for ``fn`` to call while it runs."""
+        _tell(self.signals.post, value)
 
     @override
     def run(self) -> None:
         """Call ``fn`` and emit its result or its error."""
-        _call_and_report(self.signals, self._fn)
+        try:
+            _call_and_report(self.signals, self.fn)
+        finally:
+            self.finished.set()
 
 
 @final
@@ -126,4 +150,5 @@ class DaemonWorker:
         self.thread.start()
 
     def _run(self) -> None:
-        _call_and_report(self.signals, lambda: self._fn(self.signals.post.emit))
+        post = functools.partial(_tell, self.signals.post)
+        _call_and_report(self.signals, lambda: self._fn(post))

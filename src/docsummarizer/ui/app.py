@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from types import TracebackType
 
+    from PySide6.QtQuick import QQuickWindow
+
 _QML_DIR = Path(__file__).parent / "qml"
 _MAIN_QML = _QML_DIR / "App" / "Main.qml"
 _LOCAL_SCHEMES = frozenset({"file", "qrc"})
@@ -141,7 +143,8 @@ def create_engine(
     """Build the QML engine + bridge and load the root window.
 
     Returns the engine and bridge (kept alive by the caller); ``bridge`` stands in
-    for the one built here. The engine refuses
+    for the one built here. Closing the window tells what runs to end, before
+    the window hides; the app's own quit then waits for it. The engine refuses
     every non-local URL; ``engine.networkAccessManagerFactory()`` returns its
     ``LocalOnlyNetworkAccessManagerFactory``. Raises ``RuntimeError`` if the QML
     failed to instantiate.
@@ -158,6 +161,15 @@ def create_engine(
     if not engine.rootObjects():
         msg = f"Failed to load QML from {_MAIN_QML}"
         raise RuntimeError(msg)
+    window = cast("QQuickWindow", engine.rootObjects()[0])  # an ApplicationWindow
+
+    # A function, because a plain method as the receiver would give the bridge a
+    # metaobject of its own, which dies with it and crashes whoever still reads it.
+    # It takes nothing: PySide cannot convert the event, and would not call it.
+    def closing() -> None:
+        bridge.begin_quit()
+
+    _ = window.closing.connect(closing)
     return engine, bridge
 
 

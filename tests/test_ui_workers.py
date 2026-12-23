@@ -7,6 +7,7 @@ import logging
 from typing import NoReturn
 
 import pytest
+import shiboken6
 
 from docsummarizer.ui.workers import Worker, WorkError, attempt
 
@@ -110,3 +111,56 @@ def test_the_log_of_a_circular_chain_ends(caplog: pytest.LogCaptureFixture) -> N
     _ = attempt(broken)
 
     assert [caplog.text.count(name) for name in ("ValueError\n", "OSError\n")] == [1, 1]
+
+
+@pytest.mark.parametrize("ends", ["result", "error"])
+def test_a_worker_has_finished_once_its_result_is_on_its_way(ends: str) -> None:
+    """Who waits for the end finds the result already sent, after an error too.
+
+    Mutation caught: the end told before the result, or only when nothing broke.
+    """
+
+    def work() -> None:
+        if ends == "error":
+            raise OSError
+
+    worker = Worker(work)
+    finished: list[bool] = []
+
+    def note(*_values: object) -> None:
+        finished.append(worker.finished.is_set())
+
+    _ = worker.signals.done.connect(note)
+    _ = worker.signals.failed.connect(note)
+
+    worker.run()
+
+    assert (finished, worker.finished.is_set()) == ([False], True)
+
+
+@pytest.mark.parametrize("sends", ["result", "error", "post"])
+def test_a_worker_that_outlives_its_receiver_ends_without_a_word(
+    sends: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The app is gone when the work ends: nobody is left to tell, so nothing breaks.
+
+    Mutation caught: an emit that raises "Signal source has been deleted".
+    """
+    ended: list[str] = []
+
+    def work() -> None:
+        if sends == "post":
+            worker.post("progress")
+        ended.append(sends)
+        if sends == "error":
+            raise OSError
+
+    worker = Worker(work)
+    shiboken6.delete(worker.signals)
+
+    worker.run()
+
+    assert (ended, worker.finished.is_set()) == ([sends], True)
+    assert [record.message.split(":")[0] for record in caplog.records] == (
+        ["Worker failed"] if sends == "error" else []
+    )
