@@ -27,7 +27,7 @@ from docsummarizer import hardware, non_thinking
 from docsummarizer.gguf import IncompatibleModelError
 from docsummarizer.model_manager import DEFAULT_MODEL, ModelRecord, build_model_record
 from docsummarizer.ui import bridge as bridge_mod
-from docsummarizer.ui.bridge import ConsoleBridge, LoadError
+from docsummarizer.ui.bridge import ConsoleBridge, LoadError, _SummaryRequest
 from tests.acquisition_fakes import count_connections
 from tests.acquisition_support import (
     ModelsRoot,
@@ -38,7 +38,7 @@ from tests.acquisition_support import (
 )
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
 from tests.gguf_writer import write_model_gguf
-from tests.models_support import hold_document
+from tests.models_support import hold_document, stop_asked
 from tests.test_ui_bridge import _FakeSummarizer
 from tests.test_ui_startup import _REPORT as _GPU_MACHINE
 
@@ -87,6 +87,7 @@ class _Model(_FakeSummarizer):
         *,
         should_cancel: Callable[[], bool] | None,
         language: str,
+        seed: int = 0,
         on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> StructuredSummary:
         self.in_call = True
@@ -97,6 +98,7 @@ class _Model(_FakeSummarizer):
                 summary_type,
                 should_cancel=should_cancel,
                 language=language,
+                seed=seed,
                 on_progress=on_progress,
             )
         finally:
@@ -327,7 +329,7 @@ def test_repeat_request_never_stops_a_running_call(tmp_path: Path) -> None:
 
     def during_call() -> None:
         bridge.request_load(record, "switch")
-        stopped.append(bridge._cancel_requested)
+        stopped.append(stop_asked(bridge))
 
     factory.models[0].during_call = during_call
     bridge.summarize()
@@ -369,7 +371,7 @@ def test_entry_point_graphics_cases(
         factory.log.append("call")
         for mode in modes:
             bridge.setGpuMode(mode)
-        stopped.append(bridge._cancel_requested)
+        stopped.append(stop_asked(bridge))
 
     factory.models[0].during_call = during_call
     bridge.summarize()
@@ -396,9 +398,9 @@ def test_pending_load_waits_for_the_slot() -> None:
 
     bridge.request_load(record, "graphics")
     assert factory.builds == 0
-    assert bridge._cancel_requested is False
+    assert not stop_asked(bridge)
 
-    bridge._finish("done")
+    bridge._set_busy(busy=False)
     assert factory.builds == 1
     assert bridge.property("modelReady") is True
 
@@ -408,14 +410,16 @@ def test_switch_while_the_slot_is_held_stops_the_holder() -> None:
     factory = _Factory()
     bridge = _bridge(factory)
     record = _record()
+    bridge._request = _SummaryRequest(0, "detailed", "auto", "")
     bridge._set_busy(busy=True)
 
     bridge.request_load(record, "graphics")
+    assert not stop_asked(bridge)
     bridge.request_load(None, "switch")
-    assert bridge._cancel_requested is True
+    assert stop_asked(bridge)
     assert factory.builds == 0
 
-    bridge._finish("stopped")
+    bridge._end_request()
     assert factory.builds == 1
 
 
@@ -475,7 +479,7 @@ def test_file_op_refused_for_pending_target_and_unloads_loaded(tmp_path: Path) -
     factory.during_build = lambda: in_flight.append(
         bridge.run_model_file_op(record.path, lambda: ran.append("op"))
     )
-    bridge._finish("done")
+    bridge._set_busy(busy=False)
     assert in_flight == [False]
     assert ran == []
     factory.during_build = lambda: None
@@ -513,7 +517,7 @@ def test_file_op_on_loaded_file_waits_for_a_running_call(tmp_path: Path) -> None
 
     def during_call() -> None:
         assert bridge.run_model_file_op(path, lambda: seen.append("op")) is True
-        seen.append(f"stop={bridge._cancel_requested} closed={model.closed}")
+        seen.append(f"stop={stop_asked(bridge)} closed={model.closed}")
 
     model.during_call = during_call
     bridge.summarize()
@@ -997,9 +1001,9 @@ def test_entry_point_through_callers(
         factory.log.append("call")
         if case == "graphics, then switch":
             bridge.setGpuMode("off")
-            stopped.append(bridge._cancel_requested)
+            stopped.append(stop_asked(bridge))
         bridge.selectModel(second.id)
-        stopped.append(bridge._cancel_requested)
+        stopped.append(stop_asked(bridge))
 
     bridge = make_bridge(factory)
     phases = _phases(bridge)

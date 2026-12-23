@@ -49,7 +49,7 @@ from docsummarizer.model_manager import (
     build_model_record,
 )
 from docsummarizer.provenance import SourceSpan
-from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
+from docsummarizer.ui.bridge import ConsoleBridge
 from docsummarizer.ui.fonts import register_fonts
 
 if TYPE_CHECKING:
@@ -299,7 +299,7 @@ def load_preview(screen: str, theme: str) -> QQuickView:
     bridge.modelReadyChanged.emit()
     bridge.docChanged.emit()
     if screen == "summary":
-        bridge.summaryReady.emit(summary_to_variant(_sample_summary()))
+        bridge.summarize()
     if screen == "batch":
         bridge.seed_batch_rows(
             [

@@ -27,6 +27,7 @@ from typing import Literal, Protocol, TypeVar, cast
 
 from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
+from typing_extensions import override
 
 from docsummarizer import __version__, document_parser, hardware, native
 from docsummarizer.acquisition import (
@@ -98,6 +99,7 @@ from docsummarizer.model_manager import (
     OUTPUT_LANGUAGES,
     SUMMARY_TYPE_DETAILED,
     SUMMARY_TYPES,
+    CancelledRun,
     ModelConfig,
     ModelRecord,
     StructuredSummary,
@@ -137,6 +139,21 @@ class SummaryEngine(ItemSummarizer, Protocol):
     # The context window the model was built with, in tokens.
     n_ctx: int
 
+    @override
+    def summarize_structured(
+        self,
+        text: str,
+        summary_type: str,
+        /,
+        *,
+        should_cancel: Callable[[], bool] | None,
+        language: str,
+        seed: int = 0,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
+    ) -> StructuredSummary:
+        """The summary of ``text``, every completion sampled at ``seed``."""
+        ...
+
     def warm_up(self) -> None:
         """Run one content-free completion, so the first summary starts warm."""
         ...
@@ -158,6 +175,7 @@ LoadErrorKind = Literal["load-failed", "out-of-memory", "refused"]
 LoadError = tuple[LoadErrorKind, str]
 ModelState = Literal["missing", "downloading", "loading", "preparing", "ready", "failed"]
 DocState = Literal["none", "extracting", "ready", "failed"]
+SummaryState = Literal["idle", "running", "stopping", "done", "stopped", "failed"]
 
 # Download states that decide the model state ahead of a load error...
 _ACTIVE_DOWNLOAD_STATES: dict[DownloadState, ModelState] = {
@@ -344,6 +362,28 @@ class _GpuFatal:
     """A call the graphics card failed fatally: its error's class, never its message."""
 
     exc_class: str
+
+
+@dataclass
+class _SummaryRequest:
+    """One summary of the document on show: what was asked for, and its own Stop."""
+
+    # The document's number: once another is on show, the result is dropped.
+    token: int
+    summary_type: str
+    # As the setting reads, ``auto`` included, never the language it led to.
+    language: str
+    model_id: str
+    seed: int = 0
+    cancel: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass(frozen=True)
+class _Retained:
+    """A finished summary and the request it answers."""
+
+    request: _SummaryRequest
+    result: StructuredSummary
 
 
 @dataclass
@@ -750,8 +790,10 @@ def summary_to_variant(summary: StructuredSummary) -> dict[str, object]:
 
     QML cannot consume a frozen dataclass, so points become dicts and section
     lists become a dict of lists. Citation offsets are preserved for the
-    source-pane provenance highlight.
+    source-pane provenance highlight. ``elapsedSec`` is -1 when the result says
+    nothing of its cost.
     """
+    stats = summary.run_stats
     return {
         "summaryType": summary.summary_type,
         "lead": summary.lead or "",
@@ -761,6 +803,13 @@ def summary_to_variant(summary: StructuredSummary) -> dict[str, object]:
             for name, pts in (summary.sections or {}).items()
         },
         "text": summary.text,
+        "degraded": summary.degraded_reason is not None,
+        "cutShort": summary.cut_short,
+        "partsTotal": summary.parts_total,
+        "partsFailed": summary.parts_failed,
+        "language": summary.language or "",
+        "elapsedSec": -1.0 if stats is None else stats.wall_seconds,
+        "words": document_parser.count_words(summary.text),
     }
 
 
@@ -787,21 +836,18 @@ def _publish_txt(item: PlannedOutput, result: StructuredSummary) -> bool:
 
 _GIB = 2**30
 
-# Qt takes a C++ type name where the stub types Signal's arguments as Python
-# types; through ``object``, since a string and a type share no members.
-_QVARIANT = cast("type", cast("object", "QVariant"))
-
 
 class ConsoleBridge(QObject):
     """Controller object registered with the QML engine as ``bridge``."""
 
     # Property-change notifications.
     busyChanged: Signal = Signal()
-    statusChanged: Signal = Signal()
     modelReadyChanged: Signal = Signal()
     docChanged: Signal = Signal()
     settingsChanged: Signal = Signal()
     summaryTypeChanged: Signal = Signal()
+    # The request's state, the summary on show, or whether that one is current.
+    summaryChanged: Signal = Signal()
     downloadChanged: Signal = Signal()
     firstRunChanged: Signal = Signal()
     computeChanged: Signal = Signal()
@@ -812,9 +858,6 @@ class ConsoleBridge(QObject):
     issueChanged: Signal = Signal()
 
     # One-shot events.
-    # "QVariant" so the marshalled dict reaches QML as a property-accessible map.
-    summaryReady: Signal = Signal(_QVARIANT)
-    summaryError: Signal = Signal(str)
     loadComplete: Signal = Signal(bool, str)
     toast: Signal = Signal(str)
     savedFlash: Signal = Signal()
@@ -834,6 +877,9 @@ class ConsoleBridge(QObject):
     # Goes up with every load and unload: a result that started under another
     # number is about a document that is gone.
     _doc_token: int = 0
+    _summary_state: SummaryState = "idle"
+    # The summary request holding the slot, until its worker returns.
+    _request: _SummaryRequest | None = None
     # The problem on show, and the notices waiting behind it, the oldest first.
     _issue: _Issue | None = None
     _pending_issues: tuple[_Issue, ...] = ()
@@ -876,8 +922,6 @@ class ConsoleBridge(QObject):
         self._restart_needed: bool = False
 
         self._busy: bool = False
-        self._status_text: str = ""
-        self._status_color: str = "ok"  # ok | warn | error
         # What the headers say about the document; empty until it is read.
         self._doc_stats: dict[str, object] = {}
         self._summary_type: str = SUMMARY_TYPE_DETAILED
@@ -911,8 +955,8 @@ class ConsoleBridge(QObject):
         # The model whose last load failed.
         self._failed_key: str | None = None
         self._batch_rows: list[dict[str, object]] = []
-        self._last_summary: StructuredSummary | None = None
-        self._cancel_requested: bool = False
+        # The last finished summary of the document on show, by the type asked for.
+        self._retained: dict[str, _Retained] = {}
         # Hold running workers: QThreadPool.start() does not keep a Python
         # reference, so without this the Worker (and its signals) is GC'd before
         # run() finishes and the done/failed signal is silently lost.
@@ -998,7 +1042,7 @@ class ConsoleBridge(QObject):
     def _fail_holder(self, op: str, error_class: str, message: str) -> None:
         """End ``op``, which holds the slot, on an error it did not foresee."""
         self._report_error(op, error_class, message)
-        self._finish(f"Error: {message}", "error")
+        self._set_busy(busy=False)
 
     # -- issues -------------------------------------------------------------- #
     def _get_issue(self) -> dict[str, object]:
@@ -1094,16 +1138,6 @@ class ConsoleBridge(QObject):
         return self._busy
 
     busy: Property = Property(bool, _get_busy, notify=busyChanged)
-
-    def _get_status_text(self) -> str:
-        return self._status_text
-
-    statusText: Property = Property(str, _get_status_text, notify=statusChanged)
-
-    def _get_status_color(self) -> str:
-        return self._status_color
-
-    statusColor: Property = Property(str, _get_status_color, notify=statusChanged)
 
     def _get_model_ready(self) -> bool:
         return self._get_summarizer() is not None
@@ -1354,6 +1388,27 @@ class ConsoleBridge(QObject):
 
     summaryTypes: Property = Property(list, _get_summary_types, constant=True)
 
+    def _get_summary_state(self) -> str:
+        return self._summary_state
+
+    # idle · running · stopping · done · stopped · failed
+    summaryState: Property = Property(str, _get_summary_state, notify=summaryChanged)
+
+    def _get_summary(self) -> dict[str, object]:
+        shown = self._shown()
+        if shown is None:
+            return {}
+        # Its document and type are today's: another document drops it, and the
+        # type is what it was found by.
+        asked, now = shown.request, (self._settings.output_language, self._active_key())
+        current = (asked.language, asked.model_id) == now
+        return {**summary_to_variant(shown.result), "current": current}
+
+    # The document's last finished summary of the chosen type, as
+    # ``summary_to_variant`` has it, and whether a new one would be asked for the
+    # same way (``current``); empty when there is none.
+    summary: Property = Property(dict, _get_summary, notify=summaryChanged)
+
     def _get_model_state(self) -> str:
         return model_state(
             loaded=self._get_summarizer() is not None,
@@ -1430,16 +1485,16 @@ class ConsoleBridge(QObject):
         if not busy:
             self._drain()  # the slot is free: run what waited for it
 
-    def _set_status(self, text: str, color: str = "ok") -> None:
-        self._status_text = text
-        self._status_color = color
-        self.statusChanged.emit()
+    def _set_summary_state(self, state: SummaryState) -> None:
+        self._summary_state = state
+        self.summaryChanged.emit()
 
-    def _finish(self, status: str, color: str = "ok") -> None:
-        """Publish a final status and clear the busy flag (operation done)."""
-        # Said before the slot is free: what waited for it takes it and says its own.
-        self._set_status(status, color)
-        self._set_busy(busy=False)
+    def _shown(self) -> _Retained | None:
+        """The finished summary on show: the document's last one of the chosen type."""
+        return self._retained.get(self._summary_type)
+
+    def _active_key(self) -> str:
+        return "" if self._active is None else self._active.key
 
     def _set_download_info(self, info: DownloadInfo) -> None:
         """Store the download map; the model state re-derives when its state moved.
@@ -1475,8 +1530,11 @@ class ConsoleBridge(QObject):
             else _ActiveFacts(record.key, record.path, record.name, record.size_bytes, n_ctx)
         )
         if facts != self._published_model:
+            switched = facts.key != self._published_model.key
             self._published_model = facts
             self.activeModelChanged.emit()
+            if switched:
+                self.summaryChanged.emit()  # the shown one is another model's now
         self._publish_models()
 
     def _publish_models(self) -> None:
@@ -1677,13 +1735,11 @@ class ConsoleBridge(QObject):
         match resolution:
             case Resolved(record):
                 self._active = record
-                self._set_status(f"{record.name} ready", "ok")
                 self.request_load(record, "startup")
             case Missing() as missing:
                 self._active_missing = missing
-                self._set_status(f"{self._subject().name} not downloaded", "warn")
             case Unset():
-                self._set_status(f"{self._subject().name} not downloaded", "warn")
+                pass
         self._publish_active()
         self._refresh_download_info()
         self._publish_first_run()
@@ -2113,7 +2169,6 @@ class ConsoleBridge(QObject):
         self._gate_failure = None  # this load's gate hashes again
         self._set_load_phase("building")
         self._unload()  # two models never coexist (a reload would run out of VRAM)
-        self._set_status("Reloading…" if request.trigger == "graphics" else "Loading model…", "ok")
         self._run_posting(
             "Loading the model",
             lambda post: self._load_job_worker(request.record, snapshot, post),
@@ -2254,11 +2309,6 @@ class ConsoleBridge(QObject):
         if request.trigger in _REPORTED_TRIGGERS:
             self.loadComplete.emit(error is None, "" if error is None else error[1])
         self._queue_resume(loaded=error is None)
-        # Said before the slot is free: a load that waited takes it and says its own.
-        if error is None:
-            self._set_status("Ready")
-        else:
-            self._set_status(f"Error: {error[1]}", "error")
         self._set_busy(busy=False)
 
     def _report_load_failure(self, request: _LoadRequest, error: LoadError) -> None:
@@ -2350,7 +2400,6 @@ class ConsoleBridge(QObject):
             log_info(f"download {entry.id}: the file is {status}; nothing to download")
             return
         self._job_failure = None
-        self._set_status("Downloading model…", "ok")
         job = _AcquisitionJob("download", entry)
         self._start_transfer(job, functools.partial(self._on_download_done, entry))
 
@@ -2392,7 +2441,6 @@ class ConsoleBridge(QObject):
         path = models_dir / entry.filename
         job = _AcquisitionJob("repair", entry)
         self._job_failure = None
-        self._set_status("Repairing model…", "ok")
         self._show_job(job, "downloading")
         if self._is_loaded(path):
             self._start_transfer(job, functools.partial(self._on_repair_transfer_done, job, before))
@@ -2440,7 +2488,6 @@ class ConsoleBridge(QObject):
         info["state"] = "failed"
         info["errorKind"] = "busy"
         info["error"] = text
-        self._set_status(text, "error")
         self._set_download_info(info)
 
     def _on_adopted(
@@ -2468,7 +2515,7 @@ class ConsoleBridge(QObject):
         models_dir = self._models_dir()
         dest = models_dir / entry.filename
         if result == dest:
-            self._relist_after(entry.id, "Model repaired", self._on_repaired)
+            self._relist_after(entry.id, "repair", self._on_repaired)
             return
         job.kind = "repair"
         self._repair_file_op(
@@ -2485,7 +2532,7 @@ class ConsoleBridge(QObject):
         if isinstance(result, AcquisitionError):
             self._fail_job(entry, result, "repair")
             return
-        self._relist_after(entry.id, "Model repaired", self._on_repaired)
+        self._relist_after(entry.id, "repair", self._on_repaired)
 
     def _on_repaired(self, key: str, listing: _Listing | OSError) -> None:
         """Publish the repaired file; load it when it is the active model and nothing is loaded.
@@ -2523,7 +2570,6 @@ class ConsoleBridge(QObject):
             return
         path, models_dir = record.path, self._models_dir()
         self._job_failure = None
-        self._set_status("Verifying model…", "ok")
 
         def work(post: Callable[[object], None]) -> FileStatus | OSError:
             try:
@@ -2544,15 +2590,11 @@ class ConsoleBridge(QObject):
         outcome = type(result).__name__ if isinstance(result, OSError) else result
         log_info(f"verify {entry.id}: {outcome}")
         if result == "verified":
-            self._set_status("Model verified", "ok")
             self.toast.emit("Model verified")
-        elif result == "damaged":
-            self._set_status("The model file is damaged. Repair downloads a fresh copy.", "error")
         elif isinstance(result, OSError) or result == "unchecked":
             # Unreadable, or changed while it was hashed: nothing was recorded.
             text = _error_text("source", "gate")
             self._job_failure = (entry.id, ("source", text))
-            self._set_status(text, "error")
         self._set_download_info(self._rest_info(self._entry_subject(entry)))
         self._relist()
 
@@ -2579,7 +2621,6 @@ class ConsoleBridge(QObject):
         before = self._download_info.copy()
         models_dir = self._models_dir()
         job = _ImportJob(_Subject(source.name, source.name, None, None, size))
-        self._set_status("Importing model…", "ok")
 
         def work(post: Callable[[object], None]) -> _ImportResult:
             # Read on the worker: it may import the runtime.
@@ -2615,7 +2656,6 @@ class ConsoleBridge(QObject):
         """
         if isinstance(result, AcquisitionCancelledError):
             log_info("import: cancelled")
-            self._set_status("Import cancelled", "ok")
             self._refresh_download_info()
             self._relist()
             return
@@ -2625,12 +2665,12 @@ class ConsoleBridge(QObject):
             return
         placed, entry = result
         if entry is None:
-            self._relist_after(str(placed.absolute()), "Model imported", self._on_acquired)
+            self._relist_after(str(placed.absolute()), "import", self._on_acquired)
             return
         models_dir = self._models_dir()
         dest = models_dir / entry.filename
         if placed == dest:
-            self._relist_after(entry.id, "Model imported", self._on_acquired)
+            self._relist_after(entry.id, "import", self._on_acquired)
             return
         # The verified copy waits as the part; the next import or Repair finds it complete.
         self._repair_file_op(
@@ -2647,7 +2687,7 @@ class ConsoleBridge(QObject):
         if isinstance(result, AcquisitionError):
             self._fail_job(entry, result, "import")
             return
-        self._relist_after(entry.id, "Model imported", self._on_acquired)
+        self._relist_after(entry.id, "import", self._on_acquired)
 
     def _fail_import(self, job: _ImportJob, error: AcquisitionError) -> None:
         """Show why the copy failed on the map it replaced, until the next job starts."""
@@ -2659,7 +2699,6 @@ class ConsoleBridge(QObject):
             text = self._error_words(error, job.subject.size_bytes + DISK_HEADROOM_BYTES, free)
         log_warning(f"import: failed ({error.kind})")
         self._job_failure = (self._subject().model_id, (error.kind, text))
-        self._set_status(text, "error")
         self.toast.emit("Import failed")
         self._refresh_download_info()
         self._relist()
@@ -2687,7 +2726,6 @@ class ConsoleBridge(QObject):
         if job.restore is not None:
             log_info(f"repair {job.entry.id}: cancelled before its first move")
             self._acq = None
-            self._set_status("Repair cancelled", "ok")
             self._set_download_info(job.restore)
             return
         if job.kind != "download":
@@ -2711,7 +2749,6 @@ class ConsoleBridge(QObject):
             text = self._job_error_text(entry, exc)
             log_warning(f"discard partial {entry.id}: failed ({exc.kind})")
             self._job_failure = (entry.id, (exc.kind, text))
-            self._set_status(text, "error")
         else:
             log_info(f"discard partial {entry.id}: deleted")
             self._job_failure = None
@@ -2754,7 +2791,6 @@ class ConsoleBridge(QObject):
             self._acq = None
             self._set_network_active(active=False)
             self._report_error(job.kind, error_class, message)
-            self._set_status(f"Error: {message}", "error")
             self._refresh_download_info()
             self._relist()
 
@@ -2785,20 +2821,18 @@ class ConsoleBridge(QObject):
         self._set_network_active(active=False)
         if isinstance(result, AcquisitionCancelledError):
             log_info(f"download {entry.id}: cancelled")
-            self._set_status("Download cancelled", "ok")
             self._set_download_info(self._rest_info(self._entry_subject(entry)))
             self._relist()
         elif isinstance(result, AcquisitionError):
             self._fail_job(entry, result, "download")
         else:
-            self._relist_after(entry.id, "Model downloaded", self._on_acquired)
+            self._relist_after(entry.id, "download", self._on_acquired)
 
     def _fail_job(self, entry: ModelConfig, error: AcquisitionError, what: str) -> None:
         """Show why ``what`` (a download, repair or import) failed until the next job starts."""
         text = self._job_error_text(entry, error)
         log_warning(f"{what} {entry.id}: failed ({error.kind})")
         self._job_failure = (entry.id, (error.kind, text))
-        self._set_status(text, "error")
         self.toast.emit(f"{what.capitalize()} failed")
         self._set_download_info(self._rest_info(self._entry_subject(entry)))
         self._relist()
@@ -2806,13 +2840,13 @@ class ConsoleBridge(QObject):
     def _relist_after(
         self,
         key: str,
-        status: str,
+        what: str,
         then: Callable[[str, _Listing | OSError], None],
     ) -> None:
-        """A job placed row ``key``'s file: list the folder off the GUI thread, then ``then``."""
+        """``what`` placed row ``key``'s file: list the folder off the GUI thread, then ``then``."""
+        log_info(f"{what} {Path(key).name}: done")
         self._acquisition_succeeded = True
         self._publish_first_run()
-        self._set_status(status, "ok")
         self._list_models(functools.partial(then, key))
 
     def _on_job_listing_failed(self, error: OSError) -> None:
@@ -2868,11 +2902,14 @@ class ConsoleBridge(QObject):
 
     @Slot(str)
     def loadDocument(self, file_path: str) -> None:
-        """Extract the text of the document at ``file_path`` (a URL or a path)."""
-        if self._busy:
-            return
+        """Extract the text of the document at ``file_path`` (a URL or a path).
+
+        It takes the place of the one on show whatever else runs; a summary of
+        that one is stopped.
+        """
         path = _url_to_path(file_path)
-        self._set_status("")  # what is said of the last document ends with it
+        if not path:
+            return
         self._replace_document(Path(path).name, "extracting")
 
         def work() -> tuple[Extraction, dict[str, object]]:
@@ -2900,10 +2937,14 @@ class ConsoleBridge(QObject):
     def _replace_document(self, name: str, state: DocState) -> None:
         """Drop the current document; whatever still runs for it is stale from here on."""
         self._doc_token += 1
+        if self._request is not None:
+            self._request.cancel.set()
         self._current_file = name
         self._extracted_text = ""
         self._doc_stats = {}
-        self._last_summary = None
+        self._retained = {}
+        self._issue_event("document-changed")
+        self._set_summary_state("idle")
         self._set_doc_state(state)
 
     def _set_doc_state(self, state: DocState) -> None:
@@ -2952,71 +2993,101 @@ class ConsoleBridge(QObject):
         if summary_type in SUMMARY_TYPES and summary_type != self._summary_type:
             self._summary_type = summary_type
             self.summaryTypeChanged.emit()
+            self.summaryChanged.emit()  # the one on show is of the type chosen
             if self._extracted_text:
                 self.summarize()
 
     @Slot()
     def summarize(self) -> None:
-        """Summarize the extracted text off-thread with the current settings."""
+        """Summarize the document on show with the current settings.
+
+        Nothing happens while no model is loaded or something holds the slot.
+        """
         summarizer = self._get_summarizer()
         if summarizer is None or self._doc_state != "ready" or self._busy:
             return
         text = self._extracted_text
-        summary_type = self._summary_type
         language = self._settings.output_language
+        request = _SummaryRequest(self._doc_token, self._summary_type, language, self._active_key())
         on_gpu = self._on_gpu()
-        self._cancel_requested = False
-        self._set_busy(busy=True)
-        self._set_status("Generating summary…", "ok")
 
-        def work() -> StructuredSummary | _GpuFatal | None:
+        def work() -> StructuredSummary | CancelledRun | _GpuFatal | None:
             try:
                 return summarizer.summarize_structured(
                     text,
-                    summary_type,
-                    should_cancel=lambda: self._cancel_requested,
-                    language=language,
+                    request.summary_type,
+                    should_cancel=request.cancel.is_set,
+                    language=request.language,
+                    seed=request.seed,
                 )
-            except SummarizationCancelledError:
-                return None
+            except SummarizationCancelledError as stopped:
+                return stopped.result
             except RuntimeError as exc:
                 if not _gpu_fatal(exc, on_gpu=on_gpu):
                     raise
                 return _GpuFatal(type(exc).__name__)
 
-        def done(summary: StructuredSummary | _GpuFatal | None) -> None:
-            if isinstance(summary, _GpuFatal):
-                self._fail_on_gpu(summary)
-                return
-            if summary is None:  # cancelled cleanly between chunks
-                self._finish("Stopped", "warn")
-                return
-            self._last_summary = summary
-            self._finish("Summary complete")
-            self.summaryReady.emit(summary_to_variant(summary))
-
-        self._run("Summary", work, done, on_failed=self._on_summary_failed)
-
-    def _on_summary_failed(self, error_class: str, message: str) -> None:
-        self._fail_holder("Summary", error_class, message)
-        self.summaryError.emit(message)
-
-    def _fail_on_gpu(self, fatal: _GpuFatal) -> None:
-        """Fail the summary once, naming the error's class, then free the slot for the reload."""
-        self._on_gpu_fatal("summary", fatal, None)
-        message = (
-            f"The graphics card failed ({fatal.exc_class}); the model reloads on the processor"
+        self._request = request
+        self._set_busy(busy=True)
+        self._set_summary_state("running")
+        self._run(
+            "summary",
+            work,
+            functools.partial(self._on_summary_done, request),
+            on_failed=functools.partial(self._on_summary_failed, request),
         )
-        self._set_status(f"Error: {message}", "error")
-        self.summaryError.emit(message)
-        self._set_busy(busy=False)  # the waiting reload takes the slot
+
+    def _on_summary_done(
+        self,
+        request: _SummaryRequest,
+        result: StructuredSummary | CancelledRun | _GpuFatal | None,
+    ) -> None:
+        """Show what ``request`` gave, unless it was stopped or its document is gone.
+
+        Of a stopped run only the counts are read, for the log. A fatal
+        graphics-card error fails the request and reloads the model.
+        """
+        if isinstance(result, _GpuFatal):
+            self._on_gpu_fatal("summary", result, None)
+            self._fail_summary(request, {"error": result.exc_class, "reason": "gpu"})
+            return
+        if not isinstance(result, StructuredSummary):
+            total, failed = (
+                (-1, -1) if result is None else (result.parts_total, result.parts_failed)
+            )
+            log_info(f"summary: cancelled parts_total={total} parts_failed={failed}")
+        if not self._is_stale("summary", request.token):
+            if isinstance(result, StructuredSummary) and not request.cancel.is_set():
+                self._retained[request.summary_type] = _Retained(request, result)
+                self._issue_event("summary-done")
+                self._set_summary_state("done")
+            else:
+                self._set_summary_state("stopped")
+        self._end_request()
+
+    def _on_summary_failed(self, request: _SummaryRequest, error_class: str, message: str) -> None:
+        self._fail_summary(request, {"error": error_class, "message": message})
+
+    def _fail_summary(self, request: _SummaryRequest, facts: Mapping[str, object]) -> None:
+        """End ``request`` on an error; the user hears of it while its document is on show."""
+        if not self._is_stale("summary", request.token):
+            self._set_summary_state("failed")
+            self._post_issue("summary-failed", {"op": "summary", **facts})
+        self._end_request()
+
+    def _end_request(self) -> None:
+        """The summary's worker returned: free the slot, last, for what waits to take it."""
+        self._request = None
+        self._set_busy(busy=False)
 
     @Slot()
     def cancelSummarize(self) -> None:
-        """Request a clean stop; the worker aborts at the next chunk boundary."""
-        if self._busy:
-            self._cancel_requested = True
-            self._set_status("Stopping…", "warn")
+        """Stop the running summary: its call aborts and no other of its calls starts."""
+        request = self._request
+        if request is None or request.cancel.is_set():
+            return
+        self._set_summary_state("stopping")
+        request.cancel.set()
 
     @Slot()
     def regenerate(self) -> None:
@@ -3032,19 +3103,18 @@ class ConsoleBridge(QObject):
         # Write the summary already on screen — never re-run inference (that both
         # wasted compute and could save text different from what the user saw,
         # and a second concurrent run is unsafe on the shared llama context).
-        summary = self._last_summary
-        if summary is None:
+        shown = self._shown()
+        if shown is None:
             self.toast.emit("Generate a summary first")
             return
         path = Path(_url_to_path(file_path))
         fmt = format_for_path(path) or "txt"
         source = self._current_file
-        self._set_status("Saving summary…", "ok")
 
         def work() -> None:
             # The save dialog already confirmed replacing an existing file, so
             # the "already exists" result cannot occur.
-            _ = export_summary(path, summary, source_name=source, fmt=fmt, replace=True)
+            _ = export_summary(path, shown.result, source_name=source, fmt=fmt, replace=True)
 
         def done(_result: None) -> None:
             self.toast.emit(f"Saved: {path.name}")
@@ -3170,8 +3240,6 @@ class ConsoleBridge(QObject):
         self._queue_resume(loaded=False)  # a batch waiting for that model's reload ends
         rows = self._models.rows  # a later listing may have found more
         self._on_listing(_Listing(rows, self._models.statuses) if rows else listing)
-        if self._failure is not None:
-            self._set_status(self._failure[1], "error")
 
     @Slot(int)
     def setThreads(self, n_threads: int) -> None:
@@ -3213,6 +3281,7 @@ class ConsoleBridge(QObject):
         self._settings.output_language = chosen
         saved = self._save_setting("output_language")  # persists immediately
         self.settingsChanged.emit()
+        self.summaryChanged.emit()  # the shown one is not what the next would be
         if saved:
             self.savedFlash.emit()
 
@@ -3256,7 +3325,6 @@ class ConsoleBridge(QObject):
         self._batch_rows = _batch_rows(planned)
         self.batchRowsChanged.emit()
         self._set_busy(busy=True)
-        self._set_status(f"Processing 0/{len(planned)}…", "ok")
         self._start_batch_leg(run, 0, summarizer)
 
     def _start_batch_leg(self, run: _BatchRun, start: int, summarizer: SummaryEngine) -> None:
@@ -3278,10 +3346,8 @@ class ConsoleBridge(QObject):
             )
             self._set_busy(busy=False)  # the waiting reload takes the slot
             return
-        total = len(run.planned)
-        color = "ok" if not run.failures else "warn"
-        self._finish(f"Batch complete: {run.done_count}/{total}", color)
-        self.batchComplete.emit(run.done_count, total, run.failures, str(run.out))
+        self._set_busy(busy=False)
+        self.batchComplete.emit(run.done_count, len(run.planned), run.failures, str(run.out))
 
     def _resume_batch(self, run: _BatchRun, start: int, *, loaded: bool) -> None:
         """Go on from input ``start`` on the reloaded model; without one, end the batch there.
@@ -3293,7 +3359,6 @@ class ConsoleBridge(QObject):
             self.batchComplete.emit(run.done_count, len(run.planned), run.failures, str(run.out))
             return
         self._set_busy(busy=True)
-        self._set_status(f"Processing {start}/{len(run.planned)}…", "ok")
         self._start_batch_leg(run, start, summarizer)
 
     def _set_batch_row(self, index: int, status: str, tokens: int = 0, reason: str = "") -> None:

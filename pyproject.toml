@@ -192,7 +192,7 @@ extend-ignore-names = [
     "modelSizeGb", "modelState", "modelsChanged", "modelsDir", "modelsDirIsDefault", "openLogFolder", "outgoingData", "outputLanguage", "outputLanguages",
     "refreshModels", "removeModel", "resumeGpu",
     "saveSummary", "savedFlash", "selectModel", "setAppearance", "setGpuMode", "setModelsDir", "setOutputLanguage", "setSummaryType", "setThreads",
-    "settingsChanged", "statusChanged", "statusColor", "statusText", "summaryError", "summaryReady",
+    "settingsChanged", "summaryChanged", "summaryState",
     "summaryType", "summaryTypeChanged", "summaryTypes", "supportedExtensions", "threadsAuto", "unloadDocument", "urlToPath",
     "verifyModel",
     # 2 hits: the chat-format protocol's read-only member and its test stand-in
@@ -204,13 +204,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 475 hits: a test's name states the behaviour it checks; a docstring that
+    # 474 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
     # 260 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 502 hits: white-box tests of module-private helpers and bridge state;
+    # 503 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -348,7 +348,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 654 hits: white-box tests of module-private helpers and bridge state; making
+# 659 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false

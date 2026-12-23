@@ -55,7 +55,7 @@ QtObject {
     readonly property color brassDot: dark ? "#c7a96b" : "#b08d45"
     readonly property color brassRing: dark ? Qt.rgba(0.78, 0.66, 0.42, 0.32) : Qt.rgba(0.59, 0.47, 0.22, 0.36)
 
-    // Status colors (keyed by ConsoleBridge.statusColor: ok|warn|error)
+    // Status colors (statusColorFor's keys: ok|warn|error)
     readonly property color statusOk: accent
     readonly property color statusWarn: brass
     readonly property color statusError: dark ? "#e0726a" : "#af3427"

@@ -24,6 +24,7 @@ from eval import run
 from tests.acquisition_support import install_verified
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
 from tests.gguf_writer import write_model_gguf
+from tests.models_support import stop_asked
 from tests.test_hardware import indexed_card
 from tests.test_load_entry import (
     _GIB,
@@ -200,6 +201,10 @@ def _idle(bridge: ConsoleBridge) -> None:
     pytest.fail("the bridge never freed its slot")
 
 
+def _summary_state(bridge: ConsoleBridge) -> object:
+    return cast("object", bridge.property("summaryState"))
+
+
 def _hold(model: _Model) -> tuple[threading.Event, threading.Event]:
     """Make the model's calls wait for ``release``; ``entered`` is set when one starts."""
     entered, release = threading.Event(), threading.Event()
@@ -228,7 +233,8 @@ def test_graphics_change_never_stops_a_job(tmp_path: Path) -> None:
     _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
     bridge.loadDocument(str(doc))
     _idle(bridge)
-    summaries = QSignalSpy(bridge.summaryReady)
+    states: list[object] = []
+    _ = bridge.summaryChanged.connect(lambda: states.append(_summary_state(bridge)))
 
     entered, release = _hold(factory.models[0])
     try:
@@ -236,13 +242,13 @@ def test_graphics_change_never_stops_a_job(tmp_path: Path) -> None:
         assert entered.wait(5)
         bridge.setGpuMode("off")
         bridge.summarize()  # the slot is held: this one is dropped, not queued
-        assert (_compute(bridge)["pendingSwitch"], bridge._cancel_requested) == (True, False)
+        assert (_compute(bridge)["pendingSwitch"], stop_asked(bridge)) == (True, False)
         assert (load_settings().gpu_mode, factory.builds) == ("off", 1)
     finally:
         release.set()
     _idle(bridge)
     _LOG.info("queued summary present: no")
-    assert summaries.count() == 1
+    assert states == ["running", "done"]
     assert [plan.request for plan, _ in factory.calls] == ["auto", "off"]
     assert _compute(bridge)["pendingSwitch"] is False
 
@@ -255,7 +261,7 @@ def test_graphics_change_never_stops_a_job(tmp_path: Path) -> None:
     finally:
         release.set()
     _idle(bridge)
-    assert (summaries.count(), factory.builds) == (2, 2)
+    assert (states.count("running"), states[-1], factory.builds) == (2, "done", 2)
     assert _compute(bridge)["pendingSwitch"] is False
 
 

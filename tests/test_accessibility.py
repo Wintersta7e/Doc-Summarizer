@@ -39,10 +39,11 @@ from PySide6.QtQuick import QQuickWindow
 
 from docsummarizer.model_manager import StructuredSummary, SummaryPoint
 from docsummarizer.ui.app import create_engine
-from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
+from docsummarizer.ui.bridge import ConsoleBridge
 from docsummarizer.ui.issues import failure_text
 from render_qml import SCREENS, THEMES, load_preview
 from tests.acquisition_support import fake_report
+from tests.models_support import show_summary
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator
@@ -287,7 +288,7 @@ def test_a_disabled_click_target_takes_no_tab_stop_and_ignores_keys() -> None:
     with _loaded("summary", "dark") as view:
         bridge = cast("object", view.rootObject().property("bridge"))
         assert isinstance(bridge, ConsoleBridge)
-        bridge.summaryReady.emit(summary_to_variant(_section_without_a_quote()))
+        show_summary(bridge, _section_without_a_quote())
         _spin(_SETTLE_MS)
         section = _named(view, "Method")
         active = QQmlExpression(

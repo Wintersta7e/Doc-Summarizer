@@ -1007,8 +1007,7 @@ def test_unexpected_job_error_frees_the_job(
     _settle(bridge, lambda: bridge._acq is None)
 
     info = _info(bridge)
-    status = cast("str", bridge.property("statusText"))
-    _LOG.info("after the crash: status %r, map %r", status, info)
+    _LOG.info("after the crash: map %r", info)
     assert (info["state"], info["allowed"]) == ("missing", True)
     assert bridge._network_active is False
 
@@ -1135,7 +1134,7 @@ def test_file_op_refused_for_pending_target(
     click()
     status_after = file_status(models_root.path, entry, dest)
     second_moves = _moves(ops)
-    bridge._finish("Summary complete")  # the slot frees; the waiting load is refused by the gate
+    bridge._set_busy(busy=False)  # the slot frees; the waiting load is refused by the gate
 
     # The next click swaps the complete part in: no request, then the load.
     monkeypatch.setattr(bridge_mod, "download", acquisition.download)
@@ -1347,7 +1346,7 @@ def test_cancel_drops_a_repair_waiting_for_the_slot(
     waiting = (_info(bridge)["state"], bridge._acq is not None)
     bridge.cancelDownload()
     dropped = (_info(bridge), bridge._acq)
-    bridge._finish("Summary complete")  # the slot frees: the dropped move must not run
+    bridge._set_busy(busy=False)  # the slot frees: the dropped move must not run
 
     _LOG.info("waiting %s, file ops %s, fetched %s", waiting, ops.log, fetched)
     assert before["state"] == "damaged"
@@ -1875,7 +1874,10 @@ def test_import_cancel_restores_prior_state(
 
 @pytest.mark.usefixtures("qapp")
 def test_import_cancel_during_copy_inspection(
-    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    models_root: ModelsRoot,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Cancel pressed while the finished copy is inspected drops it: nothing placed, nothing loads.
 
@@ -1902,6 +1904,7 @@ def test_import_cancel_during_copy_inspection(
 
     monkeypatch.setattr(bridge_mod, "inspect_gguf", inspect)
 
+    caplog.set_level(logging.INFO)
     bridge.importModelFile(_file_url(source))
     try:
         assert inspecting_copy.wait(_IMPORT_WAIT_S)
@@ -1911,11 +1914,10 @@ def test_import_cancel_during_copy_inspection(
     _settle(bridge, lambda: bridge._acq is None)
 
     after = _info(bridge)
-    status = cast("str", bridge.property("statusText"))
-    _LOG.info("before %r, after %r, status %r", before, after, status)
+    _LOG.info("before %r, after %r", before, after)
     # Free space is the disk's own, which other programs move.
     assert {**after, "diskFree": 0.0} == {**before, "diskFree": 0.0}
-    assert "cancel" in status.casefold()
+    assert "import: cancelled" in caplog.messages
     assert sorted(path.name for path in models_root.path.glob("*.gguf")) == []
     assert list((models_root.path / ".partial").glob("import-*")) == []
     assert (factory.builds, _loaded_key(bridge)) == (0, None)

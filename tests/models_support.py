@@ -51,6 +51,47 @@ def hold_document(bridge: ConsoleBridge, name: str = "", text: str = "text") -> 
     bridge.docChanged.emit()
 
 
+def stop_asked(bridge: ConsoleBridge) -> bool:
+    """Whether the summary holding ``bridge``'s slot was told to stop."""
+    return bridge._request is not None and bridge._request.cancel.is_set()
+
+
+class _Answers(_FakeSummarizer):
+    """A model with one answer to everything."""
+
+    def __init__(self, answer: StructuredSummary) -> None:
+        super().__init__()
+        self.answer: StructuredSummary = answer
+
+    @override
+    def summarize_structured(
+        self,
+        text: str,
+        summary_type: str,
+        /,
+        *,
+        should_cancel: Callable[[], bool] | None,
+        language: str,
+        seed: int = 0,
+        on_progress: Callable[[SummaryProgress], None] | None = None,
+    ) -> StructuredSummary:
+        return self.answer
+
+
+def show_summary(bridge: ConsoleBridge, summary: StructuredSummary) -> None:
+    """Have ``bridge`` summarize its document with a model that answers ``summary``.
+
+    The model it had, if any, is back in place afterwards.
+    """
+    had, bridge._summarizer = bridge._summarizer, _Answers(summary)
+    bridge._summary_type = summary.summary_type
+    bridge.summaryTypeChanged.emit()
+    bridge.summarize()
+    wait_until(lambda: not bridge.property("busy"), "summarized")
+    bridge._summarizer = had
+    assert bridge.property("summaryState") == "done"
+
+
 class FakeFactory:
     """Builds models whose window is ``n_ctx``, whatever was asked for, or raises ``error``."""
 
@@ -94,6 +135,7 @@ class GatedModel(_FakeSummarizer):
         *,
         should_cancel: Callable[[], bool] | None,
         language: str,
+        seed: int = 0,
         on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> StructuredSummary:
         self._in_call = True
@@ -109,6 +151,7 @@ class GatedModel(_FakeSummarizer):
             summary_type,
             should_cancel=should_cancel,
             language=language,
+            seed=seed,
             on_progress=on_progress,
         )
 

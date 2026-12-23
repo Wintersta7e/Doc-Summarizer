@@ -65,6 +65,10 @@ def _unchecked(root: ModelsRoot, entry: ModelConfig) -> None:
     _ = root.write_unchecked(entry)
 
 
+def _summarized(bridge: ConsoleBridge) -> bool:
+    return cast("object", bridge.property("summaryState")) == "done"
+
+
 _STARTS: dict[str, Callable[[ModelsRoot, ModelConfig], None]] = {
     "verified": _verified,
     "unchecked": _unchecked,
@@ -91,7 +95,6 @@ def test_gui_no_click_flows_open_no_socket(
     attempts = refuse_connections(monkeypatch)
     doc = tmp_path / "d.txt"
     _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
-    summaries: list[object] = []
     per_flow: dict[str, list[str]] = {}
 
     def flow(name: str, act: Callable[[], None], done: Callable[[], bool]) -> None:
@@ -104,7 +107,6 @@ def test_gui_no_click_flows_open_no_socket(
         )
 
     bridge = make_bridge(_Factory(), synchronous=False)
-    _ = bridge.summaryReady.connect(summaries.append)
     with _main_window(bridge):
         flow(
             "start-up",
@@ -117,7 +119,7 @@ def test_gui_no_click_flows_open_no_socket(
             lambda: bridge.property("hasDoc") is True,
         )
         if start != "missing":
-            flow("summarize", bridge.summarize, lambda: bool(summaries))
+            flow("summarize", bridge.summarize, lambda: _summarized(bridge))
             flow("verify", bridge.verifyModel, lambda: _info(bridge)["state"] == "verified")
 
     expected = ["start-up", "open a document"]
@@ -128,6 +130,7 @@ def test_gui_no_click_flows_open_no_socket(
     if start == "missing":
         assert (_info(bridge)["state"], _first_run(bridge)["visible"]) == ("missing", True)
     else:
-        assert (_state(bridge), _info(bridge)["state"], len(summaries)) == ("ready", "verified", 1)
+        assert (_state(bridge), _info(bridge)["state"]) == ("ready", "verified")
+        assert _summarized(bridge)
     assert {name: len(found) for name, found in per_flow.items()} == dict.fromkeys(expected, 0)
     assert attempts == []

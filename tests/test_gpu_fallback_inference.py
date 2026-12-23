@@ -67,6 +67,7 @@ class _Engine(_FakeSummarizer):
         *,
         should_cancel: Callable[[], bool] | None,
         language: str,
+        seed: int = 0,
         on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> StructuredSummary:
         word = text.split(maxsplit=1)[0]
@@ -80,6 +81,7 @@ class _Engine(_FakeSummarizer):
             summary_type,
             should_cancel=should_cancel,
             language=language,
+            seed=seed,
             on_progress=on_progress,
         )
 
@@ -134,6 +136,7 @@ def _loaded(
 
     def post_issue(kind: str, detail: Mapping[str, object]) -> None:
         issues.append((kind, dict(detail)))
+        factory.events.append(f"issue {kind}")
 
     monkeypatch.setattr(bridge, "_post_issue", post_issue)
     factory.busy = lambda: cast("bool", bridge.property("busy"))
@@ -150,11 +153,9 @@ def _open(bridge: ConsoleBridge, tmp_path: Path) -> None:
     _idle(bridge)
 
 
-def _errors(bridge: ConsoleBridge, events: list[str]) -> None:
-    def record(message: str) -> None:
-        events.append(f"error {message}")
-
-    _ = bridge.summaryError.connect(record)
+def _failed(**facts: str) -> tuple[str, dict[str, object]]:
+    """The report of a summary that failed."""
+    return "summary-failed", {"op": "summary", "error": "RuntimeError", **facts}
 
 
 @pytest.mark.usefixtures("qapp")
@@ -178,7 +179,10 @@ def test_gpu_fatal_decode_reloads_on_cpu(
 
     cpu = factory.plans[1:]
     assert [(plan.device, plan.reason) for plan in cpu] == [(None, "fallback_inference")]
-    assert issues == [("gpu-fallback", {"reason": "fallback_inference"})]
+    assert issues == [
+        ("gpu-fallback", {"reason": "fallback_inference"}),
+        _failed(reason="gpu"),
+    ]
     assert any(
         "RuntimeError" in r.getMessage() and "summary" in r.getMessage() for r in caplog.records
     )
@@ -201,29 +205,23 @@ def test_single_document_gpu_fatal_fails_once_then_reloads(
     _open(bridge, tmp_path)
     resumes: list[object] = []
     factory.on_build = lambda: resumes.append(bridge._resume_after_reload)
-    _errors(bridge, factory.events)
-    ready: list[object] = []
-    _ = bridge.summaryReady.connect(ready.append)
 
     bridge.summarize()
     _idle(bridge)
 
     events = factory.events[1:]
     _LOG.info("events after the failure: %s", events)
-    assert [e.split()[0] for e in events] == ["error", "build"]
-    assert "RuntimeError" in events[0]
-    assert "llama_decode" not in events[0]
-    assert events[1] == "build cpu"
+    assert events == ["issue gpu-fallback", "issue summary-failed", "build cpu"]
     assert resumes == [None]
     assert bridge._resume_after_reload is None
     assert [engine.calls for engine in factory.cpu] == [[]]
-    assert ready == []
+    assert (bridge.property("summaryState"), bridge.property("summary")) == ("failed", {})
 
     bridge.summarize()
     _idle(bridge)
 
     assert [engine.calls for engine in factory.cpu] == [["Alpha"]]
-    assert len(ready) == 1
+    assert bridge.property("summaryState") == "done"
     assert len(factory.plans) == 2
 
 
@@ -241,15 +239,13 @@ def test_benign_decode_codes_do_not_reload(
     factory.gpu_raises["Alpha"] = RuntimeError(f"llama_decode returned {code}")
     bridge, issues = _loaded(monkeypatch, factory)
     _open(bridge, tmp_path)
-    errors: list[str] = []
-    _errors(bridge, errors)
 
     bridge.summarize()
     _idle(bridge)
 
     assert len(factory.plans) == 1
-    assert errors == [f"error llama_decode returned {code}"]
-    assert [kind for kind, _ in issues] == ["uncaught"]  # the failure, no graphics notice
+    # The failure, no graphics notice.
+    assert issues == [_failed(message=f"llama_decode returned {code}")]
 
 
 @pytest.mark.usefixtures("qapp")
@@ -264,15 +260,12 @@ def test_cpu_plan_decode_error_does_not_reload(
     factory.cpu_raises["Alpha"] = RuntimeError(_FATAL)
     bridge, issues = _loaded(monkeypatch, factory, gpu=False)
     _open(bridge, tmp_path)
-    errors: list[str] = []
-    _errors(bridge, errors)
 
     bridge.summarize()
     _idle(bridge)
 
     assert len(factory.plans) == 1
-    assert errors == [f"error {_FATAL}"]
-    assert [kind for kind, _ in issues] == ["uncaught"]  # the failure, no graphics notice
+    assert issues == [_failed(message=_FATAL)]  # the failure, no graphics notice
 
 
 def _folder(tmp_path: Path) -> Path:

@@ -44,9 +44,9 @@ from docsummarizer.model_manager import (
     build_model_record,
 )
 from docsummarizer.ui.app import LocalOnlyNetworkAccessManagerFactory, create_engine
-from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
+from docsummarizer.ui.bridge import ConsoleBridge
 from docsummarizer.ui.issues import ISSUE_ACTION_LABELS
-from tests.models_support import hold_document, wait_until
+from tests.models_support import hold_document, show_summary, wait_until
 from tests.test_e2e_flow import _WRITERS
 
 _LOG = logging.getLogger(__name__)
@@ -204,7 +204,7 @@ def _render_everything(
             degraded_reason=None,
         ),
     ):
-        bridge.summaryReady.emit(summary_to_variant(summary))
+        show_summary(bridge, summary)
         settle()
     _ = window.setProperty("activeScreen", "extract")
     settle()
@@ -444,7 +444,7 @@ def test_summary_text_loads_no_local_file_image(
                 degraded_reason=None,
             ),
         ):
-            bridge.summaryReady.emit(summary_to_variant(summary))
+            show_summary(bridge, summary)
             _ = window.grabWindow()
             _spin(500)
             for item in _items(window):

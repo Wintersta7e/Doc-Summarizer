@@ -135,12 +135,10 @@ class _Fixed:
         self,
         text: str,
         summary_type: str = SUMMARY_TYPE_DETAILED,
-        *,
-        should_cancel: Callable[[], bool] | None = None,
-        language: str = LANGUAGE_AUTO,
-        on_progress: Callable[[SummaryProgress], None] | None = None,
+        **options: Unpack[_Options],
     ) -> StructuredSummary:
-        del text, should_cancel, language
+        del text
+        on_progress = options.get("on_progress")
         if self.error is not None:
             raise self.error
         for k in range(self.steps if on_progress is not None else 0):

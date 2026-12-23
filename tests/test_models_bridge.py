@@ -35,6 +35,7 @@ from tests.models_support import (
     hold_document,
     post_spy,
     seed_models,
+    stop_asked,
     wait_until,
 )
 
@@ -125,10 +126,6 @@ def _column(bridge: ConsoleBridge, name: str) -> dict[object, object]:
 
 def _info(bridge: ConsoleBridge) -> dict[str, object]:
     return cast("dict[str, object]", bridge.property("downloadInfo"))
-
-
-def _text(bridge: ConsoleBridge) -> object:
-    return cast("object", bridge.property("statusText"))
 
 
 def _save_active(key: str) -> None:
@@ -501,8 +498,6 @@ def test_every_job_end_lists_the_folder_again(
     path = seed_models(models_root, verified=[active])[active.id]
     factory = FakeFactory()
     bridge = make_bridge(factory)
-    status_text: list[object] = []
-    _ = bridge.statusChanged.connect(lambda: status_text.append(_text(bridge)))
     error = _JOB_ENDS[end]
 
     def stopped(*_args: object, **_kwargs: object) -> Path:
@@ -521,9 +516,8 @@ def test_every_job_end_lists_the_folder_again(
     else:
         bridge.importModelFile(str(path))
 
-    _LOG.info("%s: %s, said %s", end, _column(bridge, "status"), status_text)
+    _LOG.info("%s: %s", end, _column(bridge, "status"))
     assert _column(bridge, "status") == {active.id: "verified", other.id: "partial"}
-    assert len(status_text) == 2
     assert factory.builds == [active.id]
 
 
@@ -547,7 +541,6 @@ def test_a_crashed_job_lists_the_folder_again(
     bridge.beginDownload(other.id)
 
     wait_until(lambda: _column(bridge, "status")[other.id] == "partial", "listed again")
-    assert _text(bridge) == "Error: unforeseen"
     issue = cast("dict[str, object]", bridge.property("issue"))
     assert (issue["kind"], issue["detail"]) == ("uncaught", "unforeseen")
 
@@ -619,7 +612,7 @@ def test_refresh_keeps_the_loaded_model_active(models_root: ModelsRoot) -> None:
     _ = path.rename(source)
     bridge.importModelFile(str(source))
     assert factory.builds == [loaded.id]
-    status = QSignalSpy(bridge.statusChanged)
+    phases = QSignalSpy(bridge.modelReadyChanged)
     told = _told(bridge)
 
     bridge.refreshModels()
@@ -630,7 +623,7 @@ def test_refresh_keeps_the_loaded_model_active(models_root: ModelsRoot) -> None:
     assert _column(bridge, "present") == {saved.id: False, loaded.id: False}
     assert _column(bridge, "active") == {saved.id: False, loaded.id: True}
     assert (bridge.property("modelName"), told) == (loaded.name, [])
-    assert (status.count(), factory.builds) == (0, [loaded.id])
+    assert (phases.count(), factory.builds) == (0, [loaded.id])
 
 
 @pytest.mark.usefixtures("qapp")
@@ -674,7 +667,7 @@ def test_refresh_without_a_model_reads_the_saved_one(models_root: ModelsRoot) ->
     factory = FakeFactory()
     bridge = make_bridge(factory)
     bridge.release_model()
-    status = QSignalSpy(bridge.statusChanged)
+    issues = QSignalSpy(bridge.issueChanged)
 
     path.unlink()
     bridge.refreshModels()
@@ -686,7 +679,7 @@ def test_refresh_without_a_model_reads_the_saved_one(models_root: ModelsRoot) ->
     bridge.refreshModels()
 
     assert bridge.property("modelName") == entry.name
-    assert (status.count(), factory.builds) == (0, [entry.id])
+    assert (issues.count(), factory.builds) == (0, [entry.id])
 
 
 @pytest.mark.usefixtures("qapp")
@@ -759,7 +752,7 @@ def test_a_failed_refresh_never_frees_the_slot(
         return summarize(*args, **kwargs)
 
     monkeypatch.setattr(model, "summarize_structured", gated)
-    errors = QSignalSpy(bridge.summaryError)
+    issues = QSignalSpy(bridge.issueChanged)
     hold_document(bridge)
     bridge.summarize()
     assert started.wait(WAIT_S)
@@ -770,17 +763,16 @@ def test_a_failed_refresh_never_frees_the_slot(
         raise RuntimeError(msg)
 
     monkeypatch.setattr(bridge_mod, "list_models", broken)
-    text = _text(bridge)
 
     bridge.refreshModels()
     wait_until(lambda: len(bridge._active_workers) == 1, "the listing ended")
-    seen = (bridge.property("busy"), _text(bridge), list(factory.builds))
+    seen = (bridge.property("busy"), bridge.property("summaryState"), list(factory.builds))
     release.set()
     wait_until(lambda: len(factory.builds) == 2 and not bridge.property("busy"), "loaded")
 
-    assert seen == (True, text, [first.id])
+    assert seen == (True, "running", [first.id])
     assert factory.builds == [first.id, second.id]
-    assert errors.count() == 0
+    assert (issues.count(), bridge.property("summaryState")) == (0, "done")
     assert [row["key"] for row in _rows(bridge)] == [row["key"] for row in rows]
 
 
@@ -874,9 +866,9 @@ def _settle(bridge: ConsoleBridge) -> None:
     wait_until(lambda: not (bridge.property("busy") or bridge._active_workers), "settled")
 
 
-def _state(bridge: ConsoleBridge) -> tuple[object, object, object]:
-    """The name on show, the model state and the status text."""
-    return bridge.property("modelName"), bridge.property("modelState"), _text(bridge)
+def _state(bridge: ConsoleBridge) -> tuple[object, object]:
+    """The name on show and the model state."""
+    return bridge.property("modelName"), bridge.property("modelState")
 
 
 def _switch_issue(
@@ -911,7 +903,7 @@ def test_select_model_switch_and_rollback(
 
     _LOG.info("%s posts %s", factory.log, posts)
     assert factory.builds == [_A, _B, _A]
-    assert _state(bridge) == (entries[_A].name, "ready", "Ready")
+    assert _state(bridge) == (entries[_A].name, "ready")
     assert _info(bridge)["modelId"] == _A
     assert settings_path().read_bytes() == saved
     assert posts == [_switch_issue(entries, _B, _A, "out-of-memory")]
@@ -923,7 +915,7 @@ def test_select_model_switch_and_rollback(
     _settle(bridge)
 
     assert factory.builds == [_A, _B, _A, _B]
-    assert _state(bridge) == (entries[_B].name, "ready", "Ready")
+    assert _state(bridge) == (entries[_B].name, "ready")
     assert all(spy.count() for spy in signals)
     assert (load_settings().active_model, len(posts)) == (_B, 1)
     assert "lastError" not in settings_path().read_text(encoding="utf-8")
@@ -982,13 +974,13 @@ def test_select_ignores_what_it_cannot_or_need_not_load(models_root: ModelsRoot)
     paths = seed_models(models_root, verified=[loaded], refused=["broken.gguf"])
     factory = GatedFactory()
     bridge = make_bridge(factory)
-    status = QSignalSpy(bridge.statusChanged)
+    phases = QSignalSpy(bridge.modelReadyChanged)
 
     for key in (*paths, absent.id, "no-such-model"):
         bridge.selectModel(key)
 
     assert len(paths) == 2
-    assert (factory.builds, status.count()) == ([_A], 0)
+    assert (factory.builds, phases.count()) == ([_A], 0)
 
 
 @pytest.mark.usefixtures("qapp")
@@ -1056,7 +1048,7 @@ def test_select_during_another_models_build(
 
     in_place = kept or _C
     assert factory.builds == builds
-    assert _state(bridge) == (entries[in_place].name, "ready", "Ready")
+    assert _state(bridge) == (entries[in_place].name, "ready")
     assert posts == ([] if kept is None else [_switch_issue(entries, _C, kept)])
     assert {key for key, text in _column(bridge, "lastError").items() if text} == set(failing)
     assert (load_settings().active_model, factory.peak) == (in_place, 1)
@@ -1236,7 +1228,7 @@ def test_remove_model_waits_for_the_summary(
 
     bridge.removeModel(_B)
     bridge.removeModel(_B)
-    during, stopping = snapshot(models_root.path), bridge._cancel_requested
+    during, stopping = snapshot(models_root.path), stop_asked(bridge)
     let_go.set()
     _settle(bridge)
 
@@ -1374,8 +1366,8 @@ def test_remove_model_reports_a_failed_delete(
 ) -> None:
     """The failure is told once, by file name and error class; the row says what is left.
 
-    Mutation caught: the error reaching the summary's error line, whose text
-    holds the whole path; the row's last error dropped while the file stays.
+    Mutation caught: the error taken for the summary's, whose issue
+    shows the whole path; the row's last error dropped while the file stays.
     """
     entries = _three(models_root)
     factory = GatedFactory()
@@ -1392,14 +1384,13 @@ def test_remove_model_reports_a_failed_delete(
 
     monkeypatch.setattr(bridge_mod, "remove_model", remove)
     posts, rows, state = post_spy(bridge, monkeypatch), _rows(bridge), _state(bridge)
-    errors = QSignalSpy(bridge.summaryError)
 
     bridge.removeModel(_B)
     _settle(bridge)
 
     name = entries[_B].filename
     assert posts == [("model-remove-failed", {"file": name, "error": "PermissionError"})]
-    assert (errors.count(), _state(bridge)) == (0, state)
+    assert (bridge.property("summaryState"), _state(bridge)) == ("idle", state)
     assert (_rows(bridge) == rows) is not file_goes
     assert _column(bridge, "present")[_B] is not file_goes
     assert _column(bridge, "lastError")[_B] == (

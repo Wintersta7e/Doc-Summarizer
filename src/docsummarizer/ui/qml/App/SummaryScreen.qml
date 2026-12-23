@@ -14,13 +14,11 @@ Item {
     // The ConsoleBridge, passed down from Main.qml.
     required property var bridge
 
-    property var summary: ({
-            "summaryType": "detailed",
-            "lead": "",
-            "points": [],
-            "sections": ({}),
-            "text": ""
-        })
+    // The summary on show; empty when the document has none of the chosen type.
+    readonly property var summary: screen.bridge.summary
+    readonly property bool hasSummary: screen.summary.text !== undefined
+    readonly property string shownType: screen.summary.summaryType ?? screen.bridge.summaryType
+    readonly property bool generating: ["running", "stopping"].includes(screen.bridge.summaryState)
     property int activePoint: -1
     property string activeSection: ""
     property int hlStart: -1
@@ -95,22 +93,34 @@ Item {
         return pages + stats.words.toLocaleString(Qt.locale(), "f", 0) + " WORDS · " + stats.chars.toLocaleString(Qt.locale(), "f", 0) + " CHARS";
     }
 
+    // The status dot: what became of the last summary asked for.
+    function statusKey() {
+        switch (screen.bridge.summaryState) {
+        case "failed":
+            return "error";
+        case "stopping":
+        case "stopped":
+            return "warn";
+        default:
+            return "ok";
+        }
+    }
+
     // Per-summary-type compression label (matches the prototype's strip).
     function compressionLabel() {
-        switch (screen.summary.summaryType) {
+        switch (screen.shownType) {
         case "brief":
             return "1 PARAGRAPH";
         case "structured":
-            return (screen.summary.sections ? Object.keys(screen.summary.sections).length : 4) + " SECTIONS";
+            return Object.keys(screen.summary.sections ?? {}).length + " SECTIONS";
         default:
-            return (screen.summary.points ? screen.summary.points.length : 3) + " POINTS";
+            return (screen.summary.points ?? []).length + " POINTS";
         }
     }
 
     Connections {
         target: screen.bridge
-        function onSummaryReady(variant) {
-            screen.summary = variant;
+        function onSummaryChanged() {
             screen.resetProvenance();
         }
         function onDocChanged() {
@@ -346,7 +356,7 @@ Item {
                 }
             }
             Text {
-                text: screen.summary.summaryType === "brief" ? "−99%" : screen.summary.summaryType === "structured" ? "−94%" : "−96%"
+                text: screen.shownType === "brief" ? "−99%" : screen.shownType === "structured" ? "−94%" : "−96%"
                 color: Theme.accent
                 font.family: Theme.mono
                 font.pixelSize: 9
@@ -411,17 +421,17 @@ Item {
                     anchors.fill: parent
                     anchors.margins: 16
                     spacing: 10
-                    opacity: screen.bridge.busy ? 0 : 1
+                    opacity: screen.generating ? 0 : 1
                     RowLayout {
                         Layout.fillWidth: true
                         SectionLabel {
-                            text: "DISTILLED · " + String(screen.summary.summaryType).toUpperCase()
+                            text: "DISTILLED · " + screen.shownType.toUpperCase()
                         }
                         Item {
                             Layout.fillWidth: true
                         }
                         Text {
-                            visible: screen.summary.summaryType !== "brief"
+                            visible: screen.shownType !== "brief"
                             text: screen.activePoint >= 0 ? "POINT " + (screen.activePoint + 1) + " → SOURCE" : "POINT n → SOURCE"
                             color: screen.activePoint >= 0 ? Theme.accent : Theme.dim
                             font.family: Theme.mono
@@ -432,25 +442,25 @@ Item {
 
                     // Lead (Detailed + Brief)
                     Text {
-                        visible: String(screen.summary.lead) !== ""
+                        visible: (screen.summary.lead ?? "") !== ""
                         Layout.fillWidth: true
-                        text: screen.escapeImages(screen.summary.lead)
+                        text: screen.escapeImages(screen.summary.lead ?? "")
                         textFormat: Text.MarkdownText
                         wrapMode: Text.WordWrap
                         color: Theme.ink
                         font.family: Theme.serif
-                        font.pixelSize: screen.summary.summaryType === "brief" ? 21 : 19
+                        font.pixelSize: screen.shownType === "brief" ? 21 : 19
                         lineHeight: 1.35
                     }
 
                     // Detailed: key-point rows with hex markers
                     ListView {
-                        visible: screen.summary.summaryType === "detailed"
+                        visible: screen.shownType === "detailed"
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         clip: true
                         spacing: 8
-                        model: screen.summary.points
+                        model: screen.summary.points ?? []
                         delegate: Rectangle {
                             id: point
                             required property var modelData
@@ -509,7 +519,7 @@ Item {
 
                     // Structured: PURPOSE / METHOD / RESULTS / CONCLUSIONS
                     ColumnLayout {
-                        visible: screen.summary.summaryType === "structured"
+                        visible: screen.shownType === "structured"
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         spacing: 12
@@ -579,7 +589,7 @@ Item {
 
                     // Trace hint
                     Text {
-                        visible: screen.summary.summaryType !== "brief"
+                        visible: screen.shownType !== "brief"
                         text: "TRACE — Select a point to follow it back to its source."
                         color: Theme.dim
                         font.family: Theme.mono
@@ -596,7 +606,7 @@ Item {
                     anchors.leftMargin: 16
                     anchors.rightMargin: 16
                     anchors.topMargin: 52
-                    visible: screen.bridge.busy
+                    visible: screen.generating
                 }
             }
         }
@@ -611,10 +621,10 @@ Item {
                     width: 7
                     height: 7
                     radius: 3.5
-                    color: Theme.statusColorFor(screen.bridge.statusColor)
+                    color: Theme.statusColorFor(screen.statusKey())
                 }
                 Text {
-                    text: screen.bridge.busy ? "GENERATING…" : "GENERATED LOCALLY"
+                    text: screen.generating ? "GENERATING…" : "GENERATED LOCALLY"
                     color: Theme.faint
                     font.family: Theme.mono
                     font.pixelSize: 9
@@ -625,13 +635,14 @@ Item {
                 Layout.fillWidth: true
             }
             ConsoleButton {
-                text: "Stop"
-                visible: screen.bridge.busy
+                text: screen.bridge.summaryState === "stopping" ? "Stopping…" : "Stop"
+                visible: screen.generating
+                enabled: screen.bridge.summaryState === "running"
                 onClicked: screen.bridge.cancelSummarize()
             }
             ConsoleButton {
                 text: "Copy"
-                enabled: !screen.bridge.busy
+                enabled: screen.hasSummary && !screen.generating
                 onClicked: {
                     copyHelper.text = screen.summary.text;
                     copyHelper.selectAll();
@@ -647,7 +658,7 @@ Item {
             ConsoleButton {
                 text: "Save Summary"
                 primary: true
-                enabled: screen.bridge.canSummarize && !screen.bridge.busy
+                enabled: screen.hasSummary && !screen.generating
                 onClicked: saveDialog.open()
             }
         }

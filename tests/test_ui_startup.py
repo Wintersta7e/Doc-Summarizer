@@ -161,4 +161,3 @@ def test_native_load_error_posts_and_skips_load(monkeypatch: pytest.MonkeyPatch)
     assert warnings == ["Issue engine-unavailable: reason=import-failed"]
     assert checks == []
     assert bridge._report is None
-    assert bridge.property("statusText") == ""

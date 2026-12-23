@@ -166,6 +166,7 @@ _ISSUE_COPY: dict[str, tuple[str, str]] = {
     ),
 }
 _ENGINE_TOO_OLD = "This computer's processor is too old for it."
+_GPU_LOST = "The graphics card failed, so the model reloads on the processor."
 
 
 def replaces(shown: str | None, new: str) -> bool:
@@ -210,8 +211,8 @@ def issue_words(kind: str, facts: Mapping[str, object]) -> tuple[str, str]:
     Raises:
         KeyError: ``kind`` has no words here, or a fact they name is absent.
     """
-    if kind == "uncaught":
-        message = str(facts.get("message", ""))
+    if kind in {"uncaught", "summary-failed"}:
+        message = _GPU_LOST if facts.get("reason") == "gpu" else str(facts.get("message", ""))
         return failure_text(str(facts["error"])), message or "The log file has the details."
     title, detail = _ISSUE_COPY[kind]
     match kind:

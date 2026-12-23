@@ -243,7 +243,7 @@ def _bridge_state(bridge: ConsoleBridge) -> dict[str, object]:
     """
     pool = QThreadPool.globalInstance()
     state: dict[str, object] = {
-        name: bridge.property(name) for name in ("busy", "hasDoc", "modelReady", "statusText")
+        name: bridge.property(name) for name in ("busy", "hasDoc", "modelReady", "summaryState")
     }
     state["poolActive"] = pool.activeThreadCount()
     state["poolMax"] = pool.maxThreadCount()
@@ -336,13 +336,18 @@ def _summarize(app: _App, start: Callable[[], object]) -> dict[str, object]:
     Returns:
         The summary variant.
     """
-    received: list[dict[str, object]] = []
-    _ = app.bridge.summaryReady.connect(received.append)
+    bridge = app.bridge
+    states: list[object] = []
+
+    def record() -> None:
+        states.append(cast("object", bridge.property("summaryState")))
+
+    _ = bridge.summaryChanged.connect(record)
     try:
-        _wait_for(app.bridge.summaryReady, lambda: bool(received), start, app.bridge)
+        _wait_for(bridge.busyChanged, lambda: states[-1:] == ["done"], start, bridge)
     finally:
-        _ = app.bridge.summaryReady.disconnect(received.append)
-    return received[-1]
+        _ = bridge.summaryChanged.disconnect(record)
+    return cast("dict[str, object]", bridge.property("summary"))
 
 
 def _save(app: _App, target: Path) -> None:
@@ -378,8 +383,7 @@ def _check_exports(app: _App, tmp_path: Path, source: Path, summary: dict[str, o
     txt = tmp_path / f"out-{summary_type}.txt"
     _save(app, txt)
     written = txt.read_text(encoding="utf-8")
-    shown = app.bridge._last_summary
-    assert shown is not None
+    shown = app.bridge._retained[summary_type].result
     assert shown.text == text
     assert written.splitlines()[:2] == [f"Summary of: {source.name}", f"Type: {summary_type}"]
     assert written == io_helpers.render_summary(shown, source_name=source.name, fmt="txt")

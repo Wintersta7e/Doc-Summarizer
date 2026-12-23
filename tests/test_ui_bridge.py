@@ -19,8 +19,8 @@ from typing_extensions import override
 
 from docsummarizer.model_manager import (
     LANGUAGE_AUTO,
+    RunStats,
     StructuredSummary,
-    SummarizationCancelledError,
     SummaryPoint,
     SummaryProgress,
 )
@@ -85,6 +85,7 @@ class _FakeSummarizer(SummaryEngine):
         # Last output language the bridge asked for, so tests can assert the
         # saved setting actually reaches inference.
         self.language: str | None = None
+        self.seed: int | None = None
         # Every thread count the bridge handed the loaded model, in order.
         self.threads: list[int] = []
 
@@ -97,9 +98,11 @@ class _FakeSummarizer(SummaryEngine):
         *,
         should_cancel: Callable[[], bool] | None,
         language: str,
+        seed: int = 0,
         on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> StructuredSummary:
         self.language = language
+        self.seed = seed
         return StructuredSummary(
             summary_type,
             "the lead",
@@ -160,13 +163,31 @@ def test_summary_to_variant_shapes_points_and_sections() -> None:
         cut_short=False,
         degraded_reason=None,
     )
-    variant = _as_variant(summary_to_variant(summary))
+    marshalled = summary_to_variant(summary)
+    variant = _as_variant(marshalled)
     assert variant["summaryType"] == "structured"
     purpose = variant["sections"]["PURPOSE"][0]
     assert purpose["start"] == 2
     assert purpose["end"] == 7
     assert purpose["hasCitation"] is True
     assert variant["sections"]["CONCLUSIONS"][0]["hasCitation"] is False
+    told = ("degraded", "cutShort", "partsTotal", "partsFailed", "language", "elapsedSec", "words")
+    assert [marshalled[name] for name in told] == [False, False, 1, 0, "", -1.0, 1]
+    prose = StructuredSummary(
+        "detailed",
+        "The river mill 水車",
+        [],
+        None,
+        "The river mill 水車",
+        parts_total=3,
+        parts_failed=3,
+        cut_short=True,
+        degraded_reason="all_parts",
+        run_stats=RunStats(4, 1, None, None, None, 90, None, 12.5),
+        language="English",
+    )
+    marshalled = summary_to_variant(prose)
+    assert [marshalled[name] for name in told] == [True, True, 3, 3, "English", 12.5, 5]
 
 
 # --------------------------------------------------------------------------- #
@@ -178,28 +199,6 @@ def test_check_model_loads_when_present(models_root: ModelsRoot) -> None:
     bridge = _bridge()
     bridge.checkModel()
     assert _qt(bridge, "modelReady") is True
-
-
-@pytest.mark.usefixtures("qapp")
-def test_summarize_emits_marshalled_summary(tmp_path: Path, models_root: ModelsRoot) -> None:
-    _ = models_root.install_verified()
-    bridge = _bridge()
-    bridge.checkModel()
-
-    doc = tmp_path / "d.txt"
-    _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
-    bridge.loadDocument(str(doc))
-    assert _qt(bridge, "canSummarize") is True
-
-    spy = QSignalSpy(bridge.summaryReady)
-    bridge.summarize()
-    assert spy.count() == 1
-    variant = _as_variant(_signal_args(spy)[0])
-    assert variant["summaryType"] == "detailed"
-    assert variant["lead"] == "the lead"
-    assert variant["points"][0]["text"] == "a point"
-    assert variant["points"][0]["hasCitation"] is True
-    assert _qt(bridge, "busy") is False
 
 
 class _CountingFake(_FakeSummarizer):
@@ -218,6 +217,7 @@ class _CountingFake(_FakeSummarizer):
         *,
         should_cancel: Callable[[], bool] | None,
         language: str,
+        seed: int = 0,
         on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> StructuredSummary:
         self.calls += 1
@@ -226,6 +226,7 @@ class _CountingFake(_FakeSummarizer):
             summary_type,
             should_cancel=should_cancel,
             language=language,
+            seed=seed,
             on_progress=on_progress,
         )
 
@@ -357,39 +358,6 @@ def test_async_load_document_completes_off_thread(tmp_path: Path, models_root: M
     assert _qt(bridge, "busy") is False
 
 
-class _CancelledFake(_FakeSummarizer):
-    @override
-    def summarize_structured(
-        self,
-        text: str,
-        summary_type: str,
-        /,
-        *,
-        should_cancel: Callable[[], bool] | None,
-        language: str,
-        on_progress: Callable[[SummaryProgress], None] | None = None,
-    ) -> StructuredSummary:
-        raise SummarizationCancelledError
-
-
-@pytest.mark.usefixtures("qapp")
-def test_summarize_handles_cancellation(tmp_path: Path, models_root: ModelsRoot) -> None:
-    bridge, _ = _loaded_bridge(tmp_path, models_root, fake=_CancelledFake())
-    spy = QSignalSpy(bridge.summaryReady)
-    bridge.summarize()
-    assert spy.count() == 0  # no summary emitted on a clean stop
-    assert _qt(bridge, "statusText") == "Stopped"
-    assert _qt(bridge, "busy") is False
-
-
-@pytest.mark.usefixtures("qapp")
-def test_cancel_summarize_sets_flag_when_busy() -> None:
-    bridge = _bridge()
-    bridge._busy = True
-    bridge.cancelSummarize()
-    assert bridge._cancel_requested is True
-
-
 @pytest.mark.usefixtures("qapp")
 def test_batch_same_stem_inputs_do_not_overwrite(tmp_path: Path, models_root: ModelsRoot) -> None:
     _ = models_root.install_verified()
@@ -476,7 +444,7 @@ def test_output_language_reaches_summarize(tmp_path: Path, models_root: ModelsRo
     bridge, _ = _loaded_bridge(tmp_path, models_root, fake=fake)
     bridge.setOutputLanguage("Japanese")
     bridge.summarize()
-    assert fake.language == "Japanese"
+    assert (fake.language, fake.seed) == ("Japanese", 0)
 
 
 @pytest.mark.usefixtures("qapp")
@@ -567,6 +535,7 @@ class _CountingSummarizer(_FakeSummarizer):
         *,
         should_cancel: Callable[[], bool] | None,
         language: str,
+        seed: int = 0,
         on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> StructuredSummary:
         self.calls += 1
@@ -577,6 +546,7 @@ class _CountingSummarizer(_FakeSummarizer):
             summary_type,
             should_cancel=should_cancel,
             language=language,
+            seed=seed,
             on_progress=on_progress,
         )
 

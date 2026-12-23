@@ -49,7 +49,6 @@ from tests.test_models_bridge import (
     _settle,
     _started,
     _state,
-    _text,
     _three,
     _warnings,
 )
@@ -97,7 +96,6 @@ def _released(bridge: ConsoleBridge, name: str) -> None:
     assert bridge.property("modelState") == "missing"
     assert (bridge._get_summarizer(), bridge.property("contextSize")) == (None, 0)
     assert (_info(bridge)["state"], _info(bridge)["name"]) == ("missing", name)
-    assert _text(bridge) == f"{name} not downloaded"
 
 
 @pytest.mark.usefixtures("qapp", "roomy_pool")
@@ -139,7 +137,7 @@ def test_set_models_dir_without_the_model(
     assert (load_settings().models_dir, bridge._previous_models_dir) == (None, str(new.path))
     assert bridge.property("modelsDir") == str(models_root.path)
     assert factory.builds == [_A, _A]
-    assert _state(bridge) == (entries[_A].name, "ready", "Ready")
+    assert _state(bridge) == (entries[_A].name, "ready")
 
 
 @pytest.mark.usefixtures("qapp", "roomy_pool")
@@ -203,7 +201,7 @@ def test_set_models_dir_with_the_model(
     if fails:
         assert (bridge.property("modelState"), _loaded_path(bridge)) == ("failed", None)
         return
-    assert _state(bridge) == (entries[_A].name, "ready", "Ready")
+    assert _state(bridge) == (entries[_A].name, "ready")
     assert _loaded_path(bridge) == new.file(entries[_A])
     assert bridge._active is not None
     assert bridge._active.path == new.file(entries[_A])
@@ -343,7 +341,6 @@ def _unreadable(bridge: ConsoleBridge, folder: Path) -> None:
     words = f"The models folder is missing or cannot be read: {folder}"
     assert (bridge.property("modelState"), bridge._get_summarizer()) == ("missing", None)
     assert (info["state"], info["errorKind"], info["error"]) == ("failed", "folder", words)
-    assert _text(bridge) == words
     assert _column(bridge, "key") == {}
 
 
@@ -637,15 +634,15 @@ def test_a_pick_in_the_new_folder_never_falls_back_to_the_old(
     wait_until(lambda: bool(bridge._queued), "listed")
     if fails:
         factory.failing[_B] = RuntimeError("no")
-    said: list[object] = []
-    _ = bridge.statusChanged.connect(lambda: said.append(_text(bridge)))
+    states: list[object] = []
+    _ = bridge.modelReadyChanged.connect(lambda: states.append(_state(bridge)[1]))
 
     bridge.selectModel(_B)
     let_go.set()
     _settle(bridge)
 
-    assert "Stopped" in said
-    assert f"{entries[_A].name} not downloaded" not in said
+    assert f"stopped {_A}" in factory.log
+    assert "missing" not in states
     assert (factory.builds, posts) == ([_A, _B], [])
     assert bridge.property("modelState") == ("failed" if fails else "ready")
     assert load_settings().active_model == (_A if fails else _B)
