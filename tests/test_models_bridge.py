@@ -1725,6 +1725,35 @@ def test_a_file_found_by_a_refresh_says_that_nothing_loads_it(
     assert (_state(bridge)[1], factory.builds) == ("ready", [_A])
 
 
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_removal_the_close_drops_was_told_and_is_logged(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file that waits to be deleted needs the app open: the message says so, the log its loss.
+
+    Mutation caught: a promise that closing the window breaks without a trace.
+    """
+    entries = _three(models_root)
+    factory = GatedFactory()
+    bridge = _started(factory)
+    said, lines = list[str](), _warnings(monkeypatch)
+    _ = bridge.toast.connect(said.append)
+    let_go = _hold_summary(bridge, factory)
+
+    bridge.removeModel(_B)
+    bridge.begin_quit()
+    bridge.begin_quit()
+    let_go.set()
+    bridge.shutdown()
+
+    assert models_root.file(entries[_B]).exists()
+    assert len(said) == 1
+    assert "Keep the app open" in said[0]
+    assert [line for line in lines if "dropped" in line] == [
+        "UI closing: 1 waiting operations dropped; any model file waiting for removal stays"
+    ]
+
+
 def test_last_error_copy_total() -> None:
     """Every kind of load failure has words for its row."""
     kinds = typing.get_args(LoadErrorKind)

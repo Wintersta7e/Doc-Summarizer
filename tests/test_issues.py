@@ -132,6 +132,22 @@ def test_load_words_fit_the_files_status(status: str) -> None:
     assert detail.endswith("then try again.") is (status == "unread")
 
 
+def test_switch_words_give_the_reason() -> None:
+    """A model that needs more memory, one the app cannot use and a failed start each read so.
+
+    Mutation caught: ``did not load`` for all three, with the reason in a row nobody looks at.
+    """
+    names = {"failed": "{f}", "kept": "{k}"}
+    details = {
+        kind: issues.issue_words("model-switch-failed", {**names, "kind": kind})[1]
+        for kind in ("load-failed", "out-of-memory", "refused")
+    }
+    assert [text for text in details.values() if "{f}" not in text or "{k}" not in text] == []
+    assert "did not load" in details["load-failed"]
+    assert "memory" in details["out-of-memory"]
+    assert "cannot be used" in details["refused"]
+
+
 def test_an_action_is_offered_only_with_what_it_works_on() -> None:
     """An action whose slot needs a model or a folder is left out when there is none.
 

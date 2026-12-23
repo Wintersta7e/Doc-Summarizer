@@ -227,6 +227,14 @@ _LOAD_FAILED_BY_STATUS: dict[str, str] = {
     ),
     "verified": "{name} did not start, though its file is complete. The log file has the details.",
 }
+# Why a switch fell back, for a load that failed for a reason the user can act on.
+_SWITCH_FAILED_BY_KIND: dict[str, str] = {
+    "out-of-memory": (
+        "{failed} needs more memory than was free, so {kept} is back in use. "
+        "Close other programs and select it again, or use a smaller model."
+    ),
+    "refused": "{failed} cannot be used by this app, so {kept} is back in use.",
+}
 # The other jobs that end in ``download-failed``.
 _JOB_COPY: dict[str, tuple[str, str]] = {
     "repair": ("The model file could not be repaired", "{name}: {message}"),
@@ -355,6 +363,8 @@ def _copy(kind: str, facts: Mapping[str, object]) -> tuple[str, str]:
             detail = _LOAD_FAILED_BY_STATUS.get(str(facts["status"]), detail)
         case "model-remove-failed" if facts.get("reason") == "in-use":
             detail = _REMOVE_IN_USE
+        case "model-switch-failed":
+            detail = _SWITCH_FAILED_BY_KIND.get(str(facts.get("kind")), detail)
         case "save-failed" if facts.get("reason") == "no-summary":
             detail = _NOTHING_TO_SAVE
         case "save-failed" if "refused" in facts:

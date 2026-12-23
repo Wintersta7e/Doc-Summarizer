@@ -279,6 +279,14 @@ _ERROR_COPY_BY_REASON: dict[tuple[str, str], str] = {
         "The model file could not be read, or it changed while it was checked. "
         "Close any program using it, then try again."
     ),
+    ("folder", "denied"): (
+        "The app may not save files in the models folder, {folder}. "
+        "Choose another folder in Config, or allow writing there, then try again."
+    ),
+    ("exists", "name-taken"): (
+        "Another file with that name is already in the models folder. "
+        "Rename the file you chose, then add it again."
+    ),
     ("busy", "import"): (
         "The model is about to reload. Import the file again once the current "
         "summary finishes or is stopped."
@@ -2610,7 +2618,10 @@ class ConsoleBridge(QObject):
             log_warning(f"Remove refused, the model file is about to load: {record.path.name}")
             self._refuse_remove(record)
         elif waits:
-            self.toast.emit(f"{record.path.name} will be deleted when the current work ends")
+            name = record.path.name
+            self.toast.emit(
+                f"{name} will be deleted when the current work ends. Keep the app open until then."
+            )
 
     def _refuse_remove(self, record: ModelRecord) -> None:
         """Say that something here still uses ``record``'s file."""
@@ -2722,6 +2733,7 @@ class ConsoleBridge(QObject):
         op: Callable[[], _T],
         *,
         on_done: Callable[[_T], None] | None = None,
+        on_crashed: Callable[[], None] | None = None,
         should_run: Callable[[], bool] | None = None,
     ) -> bool:
         """Run ``op`` on a model file once nothing uses it; ``False`` = refused.
@@ -2730,6 +2742,8 @@ class ConsoleBridge(QObject):
         and nothing is emitted. The loaded file is unloaded first: a running
         call is stopped and ends before that. ``op`` runs off the GUI thread,
         holding the slot; ``on_done`` gets its result here once the slot is free.
+        ``on_crashed`` runs in its place after an error ``op`` did not foresee,
+        which is reported here.
         ``should_run`` is asked here when the slot frees: ``False`` drops the
         operation, and nothing unloads, runs or reports.
         """
@@ -2737,6 +2751,7 @@ class ConsoleBridge(QObject):
         if any(request is not None and same_file(request.record.path, path) for request in loading):
             log_debug("model file operation refused: the file is being loaded")
             return False
+        what = "Model file operation"
         unload = self._is_loaded(path)
         if unload:
             self._stop_for_model_change()
@@ -2746,15 +2761,18 @@ class ConsoleBridge(QObject):
             if on_done is not None:
                 on_done(result)
 
+        def crashed(error_class: str, message: str) -> None:
+            self._fail_holder(what, error_class, message)
+            if on_crashed is not None:
+                on_crashed()
+
         def run() -> None:
             if should_run is not None and not should_run():
                 return
             self._claim_slot("file")
             if unload:
                 self._unload()
-            what = "Model file operation"
-            failed = functools.partial(self._fail_holder, what)
-            self._run(what, op, finished, on_failed=failed, waits_on_quit=True)
+            self._run(what, op, finished, on_failed=crashed, waits_on_quit=True)
 
         self._enqueue(run)
         return True
@@ -3207,7 +3225,8 @@ class ConsoleBridge(QObject):
         self._acq = job
         # A job that Cancel may still drop asks, when the slot frees, whether it was.
         waits = functools.partial(self._first_move_starts, job) if job.droppable else None
-        if self.run_model_file_op(path, op, on_done=on_done, should_run=waits):
+        crashed = functools.partial(self._on_move_crashed, job)
+        if self.run_model_file_op(path, op, on_done=on_done, on_crashed=crashed, should_run=waits):
             return
         self._acq = None
         text = _error_text("busy", "import" if job.kind == "import" else "")
@@ -3216,6 +3235,12 @@ class ConsoleBridge(QObject):
         self._publish_job_end(job.entry)
         self._publish_models()
         self._post_job_failure(job.kind, job.entry, "busy", text)
+
+    def _on_move_crashed(self, job: _AcquisitionJob) -> None:
+        """End ``job``, whose move broke off, and show the files as they are now."""
+        self._acq = None
+        self._publish_job_end(job.entry)
+        self._relist()
 
     def _on_adopted(self, job: _AcquisitionJob, error: AcquisitionError | None) -> None:
         """Repair's first move ended: fetch the fresh copy, or say why the file could not move."""
@@ -3295,6 +3320,7 @@ class ConsoleBridge(QObject):
             return
         if self._acq is not None:
             log_info(f"verify {entry.id}: ignored, a {self._acq.kind} job is running")
+            self.toast.emit(_JOB_RUNNING)
             return
         path, models_dir = record.path, self._models_dir()
         self._job_failure = None
@@ -3340,6 +3366,7 @@ class ConsoleBridge(QObject):
         """
         if self._acq is not None:
             log_info(f"import: ignored, a {self._acq.kind} job is running")
+            self.toast.emit(_JOB_RUNNING)
             return
         source = Path(_url_to_path(url))
         try:
@@ -3630,10 +3657,7 @@ class ConsoleBridge(QObject):
         )
 
     def _on_acquired(self, key: str, listing: _Listing | OSError) -> None:
-        """Publish the new file's state; load it when nothing is loaded, loading or waiting.
-
-        The user asked for this model, so once it loads it is the one to start with.
-        """
+        """Publish the new file's state; load it when nothing is loaded, loading or waiting."""
         if isinstance(listing, OSError):
             self._on_job_listing_failed(listing)
             return
@@ -3644,6 +3668,7 @@ class ConsoleBridge(QObject):
             return
         self._active, self._active_missing = record, None
         self._publish_active()
+        # The user asked for this model, so once it loads it is the one to start with.
         saved = functools.partial(self._persist_active_model, record, replace=True)
         self.request_load(record, "acquired", on_loaded=saved)
 
@@ -4506,6 +4531,11 @@ class ConsoleBridge(QObject):
         self._quitting = True
         self._pending = None
         self._resume_after_reload = None
+        if self._queued:
+            log_warning(
+                f"UI closing: {len(self._queued)} waiting operations dropped; "
+                "any model file waiting for removal stays"
+            )
         self._queued.clear()
         if self._summary_state == "queued":
             self._set_summary_state("idle")

@@ -21,7 +21,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NoReturn, cast
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QUrl
@@ -491,6 +491,19 @@ def test_error_copy_covers_every_kind() -> None:
     assert [text for text in texts if "inspect" in text.casefold()] == []
 
 
+def test_a_refused_folder_and_a_taken_name_say_what_to_do() -> None:
+    """Two causes the user can mend themselves: no right to write, and a file name in use."""
+    denied = bridge_mod._error_text("folder", "denied", folder="models-here")
+    taken = bridge_mod._error_text("exists", "name-taken")
+
+    assert denied != bridge_mod._error_text("folder", folder="models-here")
+    assert "models-here" in denied
+    assert "missing" not in denied
+    assert "another folder" in denied
+    assert taken != bridge_mod._error_text("exists")
+    assert "Rename" in taken
+
+
 def _spy_hashes(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Record the thread of every full hash the load gate runs."""
     threads: list[int] = []
@@ -806,18 +819,21 @@ def test_acquired_trigger(
 
 @pytest.mark.usefixtures("qapp")
 def test_one_acquisition_job_at_a_time(
-    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A click while a job runs starts nothing, and the map does not offer one."""
+    """A click while a job runs starts nothing and says why; the map does not offer one."""
     entry = model_entry("new-model")
     models_root.use_catalog(entry)
     bridge = make_bridge(_Factory())
     offered: list[object] = []
+    said: list[str] = []
+    _ = bridge.toast.connect(said.append)
 
     def step(_on_progress: Callable[[TransferProgress], None]) -> Path:
         offered.append(_info(bridge)["allowed"])
         bridge.beginDownload("")
         bridge.beginDownload(entry.id)
+        bridge.importModelFile(_file_url(tmp_path / "chosen.gguf"))
         raise _NETWORK_FAILURE
 
     calls = _stub_download(monkeypatch, step)
@@ -827,6 +843,7 @@ def test_one_acquisition_job_at_a_time(
     _LOG.info("transfers %s, offered while running %s", calls, offered)
     assert calls == [entry.id]
     assert offered == [False]
+    assert said == [bridge_mod._JOB_RUNNING] * 3
 
 
 # One unit of the hub's body, and a model four units long: a stall after the
@@ -1012,6 +1029,46 @@ def test_unexpected_job_error_frees_the_job(
     assert bridge._network_active is False
 
 
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("move", ["adopt_interrupted", "swap_in"])
+def test_a_repair_whose_move_breaks_frees_the_job(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, move: str
+) -> None:
+    """A move that ends on an unforeseen error ends the job too, and Repair works again.
+
+    Mutation caught: the slot freed and the job kept, which refuses every later
+    download, import, Verify and folder change until a restart.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    _ = models_root.write_damaged(entry, smaller=False)
+    bridge = make_bridge(_Factory())
+    _ = _stub_download(
+        monkeypatch, lambda _post: models_root.write_partial(entry, entry.size_bytes)
+    )
+    real = cast("object", getattr(acquisition, move))
+
+    def broken(*_args: object, **_kwargs: object) -> NoReturn:
+        message = "unforeseen"
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(bridge_mod, move, broken)
+    bridge.beginDownload(entry.id)
+    after = (_info(bridge)["state"], bridge._acq, bridge.property("busy"))
+    issue = cast("dict[str, object]", bridge.property("issue"))
+
+    def swapped(*_args: object, **_kwargs: object) -> Path:
+        return models_root.write_verified(entry)
+
+    monkeypatch.setattr(bridge_mod, move, real)
+    monkeypatch.setattr(bridge_mod, "swap_in", swapped)
+    bridge.beginDownload(entry.id)
+
+    assert after == ("damaged", None, False)
+    assert (issue["kind"], issue["detail"]) == ("uncaught", "unforeseen")
+    assert (_info(bridge)["state"], _loaded_key(bridge)) == ("verified", entry.id)
+
+
 # -- Verify and Repair ------------------------------------------------------- #
 
 
@@ -1033,10 +1090,11 @@ def _spy_file_ops(monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge) -> _Fi
         op: Callable[[], object],
         *,
         on_done: Callable[[object], None] | None = None,
+        on_crashed: Callable[[], None] | None = None,
         should_run: Callable[[], bool] | None = None,
     ) -> bool:
         ops.log.append(("file_op", path.name))
-        ran = real_op(path, op, on_done=on_done, should_run=should_run)
+        ran = real_op(path, op, on_done=on_done, on_crashed=on_crashed, should_run=should_run)
         ops.answers.append(ran)
         return ran
 
