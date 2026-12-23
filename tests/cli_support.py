@@ -433,14 +433,29 @@ def _native_load_running_no_python(_plan: ComputePlan) -> None:
     _ = sleep(int(_CALL_SECONDS))
 
 
+def _default_end_signals() -> None:
+    """Give the signals that end a process their default action.
+
+    A child inherits an ignored SIGHUP from a test run started under ``nohup``.
+    """
+    if sys.platform != "win32":
+        for ending in (signal.SIGHUP, signal.SIGTERM):
+            _ = signal.signal(ending, signal.SIG_DFL)
+
+
 def _drive(mode: str, workdir: Path) -> int:
     """Run ``cli.main`` the way ``mode`` names, on fakes; return its exit code.
 
     ``download``: ``--download-only`` of ``transfer_model()`` from the hub
     ``HF_ENDPOINT`` names. ``gpu-summary``: a GPU run on one document whose
     summary request is ``_native_call_ignoring_stop``. ``gpu-load``: the same
-    run, its model build ``_native_load_running_no_python``.
+    run, its model build ``_native_load_running_no_python``. ``folder``: a
+    processor run printing the summary of each document in ``workdir / "in"``;
+    ``folder-held``: the same run, its second request
+    ``_native_call_ignoring_stop``. Both leave the number of requests in
+    ``workdir / "requests"``. ``list``: ``--list-models``.
     """
+    _default_end_signals()
     mp = pytest.MonkeyPatch()
     if mode == "download":
         entry, _data = transfer_model()
@@ -449,6 +464,8 @@ def _drive(mode: str, workdir: Path) -> int:
         return cli.main(["--download-only"])
     entry, data = synthetic_catalog(mp, workdir)
     _ = present_verified(entry, data)
+    if mode in {"folder", "folder-held", "list"}:
+        return _drive_folder(mp, mode, workdir)
     _ = fake_native(mp, fake_report(gpu=True), chat_format=render_fakes)
     if mode == "gpu-load":
         factory = FakeFactory(during_build=_native_load_running_no_python)
@@ -460,10 +477,33 @@ def _drive(mode: str, workdir: Path) -> int:
     return cli.main([str(document)])
 
 
+def _drive_folder(mp: pytest.MonkeyPatch, mode: str, workdir: Path) -> int:
+    """The processor modes of ``_drive``: a folder printed to stdout, or the model list."""
+    _ = fake_native(mp, fake_report(gpu=False), chat_format=render_fakes)
+    if mode == "list":
+        return cli.main(["--list-models"])
+    factory = FakeFactory()
+
+    def request(plan: ComputePlan, options: dict[str, object]) -> None:
+        _ = (workdir / "requests").write_text(str(len(factory.requests)), encoding="utf-8")
+        if mode == "folder-held" and len(factory.requests) > 1:
+            _native_call_ignoring_stop(plan, options)
+
+    factory.during_request = request
+    _ = factory.install(mp)
+    return cli.main([str(workdir / "in")])
+
+
 def start_driver(
-    mode: str, workdir: Path, *, env: Mapping[str, str] | None = None
+    mode: str,
+    workdir: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    stdout: int = subprocess.DEVNULL,
 ) -> subprocess.Popen[str]:
     """Start a child interpreter running ``_drive(mode, workdir)``; its stderr is piped.
+
+    Its stdout is the null device unless ``stdout`` is a file descriptor.
 
     The child imports this checkout's sources, so a mutated copy runs its own
     tree; it inherits the test's app-data folders. It starts in the checkout's
@@ -480,7 +520,7 @@ def start_driver(
         cwd=root,
         env=child_env,
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
+        stdout=stdout,
         stderr=subprocess.PIPE,
         encoding="utf-8",
     )

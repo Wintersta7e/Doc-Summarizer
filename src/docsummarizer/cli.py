@@ -6,7 +6,9 @@ line goes to stderr, so a summary can be piped or redirected on its own.
 """
 
 import argparse
+import contextlib
 import ctypes
+import errno
 import io
 import multiprocessing
 import os
@@ -22,7 +24,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from types import FrameType
-from typing import Literal, NoReturn, Protocol, TypeVar, cast
+from typing import Literal, NoReturn, Protocol, TextIO, TypeVar, cast
 
 from docsummarizer import __version__, acquisition, hardware, model_files, model_manager, native
 from docsummarizer.document_parser import SUPPORTED_EXTENSION_SET, find_documents
@@ -64,9 +66,9 @@ from docsummarizer.model_manager import (
 from docsummarizer.non_thinking import ChatFormatModule, check_render, refusal_message
 from docsummarizer.settings import GPU_MODE_AUTO, GPU_MODE_OFF, Settings, load_settings
 
-# The process exit codes: every input summarized; an input or the model failed;
-# a usage error, refused before any model or network step; no model to run;
-# stopped by Ctrl-C.
+# The process exit codes: every input summarized; an input or the model failed,
+# or what was printed did not all reach its reader; a usage error, refused
+# before any model or network step; no model to run; stopped by Ctrl-C.
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_USAGE = 2
@@ -84,9 +86,52 @@ def _terminal_safe(text: str) -> str:
     return _UNSAFE.sub(lambda match: match[0].encode("unicode_escape").decode("ascii"), text)
 
 
+def _discard(stream: TextIO) -> None:
+    """Send `stream`, whose last write failed, to the null device from here on.
+
+    The text that failed is still in its buffer: Python would write it again
+    as it exits, fail again, and exit 120.
+    """
+    with contextlib.suppress(OSError):  # a stream without a descriptor has nothing to redirect
+        descriptor = stream.fileno()
+        null = os.open(os.devnull, os.O_WRONLY)
+        try:
+            _ = os.dup2(null, descriptor)
+        finally:
+            os.close(null)
+
+
+def _say(text: str) -> None:
+    """Write `text` to stderr at once; a stderr that is gone costs the text, never the run."""
+    try:
+        print(text, end="", file=sys.stderr, flush=True)
+    except OSError:
+        _discard(sys.stderr)
+
+
 def _status(line: str = "") -> None:
     """Print one line that is not a summary to stderr, every control shown as an escape."""
-    print(_terminal_safe(line), file=sys.stderr)
+    _say(_terminal_safe(line) + "\n")
+
+
+class _OutputLostError(Exception):
+    """stdout took no more text, so nothing after it can be printed; its message says why."""
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__(f"could not write to standard output: {error.strerror or error}")
+        # A pipe whose reader left is EPIPE; Windows can say EINVAL instead.
+        self.reader_left: bool = isinstance(error, BrokenPipeError) or (
+            sys.platform == "win32" and error.errno == errno.EINVAL
+        )
+
+
+def _print_out(text: str) -> None:
+    """Write `text` to stdout and out of this process, or raise `_OutputLostError`."""
+    try:
+        print(text, end="", flush=True)
+    except OSError as error:
+        _discard(sys.stdout)
+        raise _OutputLostError(error) from error
 
 
 class _StopError(Exception):
@@ -100,6 +145,22 @@ class _StopError(Exception):
 def _stop(code: int, message: str, *, label: str = "Error") -> NoReturn:
     _status(f"{label}: {message}")
     raise _StopError(code)
+
+
+def _open_closed_streams() -> bool:
+    """Give each standard stream that was never open the null device; whether stdout was one.
+
+    Python shows such a stream as None: it has no `isatty`, and `print` to it
+    goes to stdout instead.
+    """
+    closed = [
+        name for name in ("stdin", "stdout", "stderr") if cast("object", getattr(sys, name)) is None
+    ]
+    for name in closed:
+        null = io.FileIO(os.devnull, "r" if name == "stdin" else "w")
+        buffer = io.BufferedReader(null) if name == "stdin" else io.BufferedWriter(null)
+        setattr(sys, name, io.TextIOWrapper(buffer, encoding="utf-8"))
+    return "stdout" in closed
 
 
 def _utf8_streams() -> None:
@@ -321,7 +382,7 @@ def _publisher(
         if output is None:
             name = _terminal_safe(source.name)
             rendering = render_summary(result, source_name=name, fmt=options.fmt)
-            print(("\n" if separate else "") + rendering, end="")
+            _print_out(("\n" if separate else "") + rendering)
             return True
         return publish_planned(output, result, fmt=options.fmt, replace=options.replace)
 
@@ -342,7 +403,7 @@ class _StepLine:
             return
         self._shown = label
         if self._console:
-            print(f"\r  step {label}", end="", file=sys.stderr, flush=True)
+            _say(f"\r  step {label}")
         else:
             _status(f"  step {label}")
 
@@ -399,7 +460,11 @@ class _Processing:
     printed: int = 0  # renderings on stdout so far; a blank line goes between two
 
     def run(self, plan: list[PlannedInput]) -> None:
-        """Process each planned input in order; a stop, or a card lost under `--gpu`, ends it."""
+        """Process each planned input in order; a stop, or a card lost under `--gpu`, ends it.
+
+        So does a stdout that takes no more text: no later summary could be
+        printed. `_OutputLostError` gets out when its reader left.
+        """
         for number, (source, output, exists) in enumerate(plan, start=1):
             _status(f"[{number}/{len(plan)}] {source.name}")
             if exists:
@@ -409,6 +474,12 @@ class _Processing:
                 try:
                     outcome = self._summarize(f"{number}/{len(plan)}", source, output)
                 except _DeviceLostError:
+                    self.counts["failed"] += 1
+                    return
+                except _OutputLostError as lost:
+                    if lost.reader_left:
+                        raise
+                    _failed(f"{number}/{len(plan)}", str(lost), lost)
                     self.counts["failed"] += 1
                     return
                 self.counts[outcome] += 1
@@ -435,7 +506,7 @@ class _Processing:
                 publish=publish,
                 should_cancel=self.stop.cancel.is_set,
                 on_progress=steps,
-                fatal=self.model.lost_device,
+                fatal=lambda exc: isinstance(exc, _OutputLostError) or self.model.lost_device(exc),
             )
 
         try:
@@ -903,7 +974,7 @@ class _ProgressLine:
             f"Downloading: {percent}% ({progress.bytes_done:,} of {progress.bytes_total:,} bytes)"
         )
         if self._console:
-            print(f"\r{text}", end="", file=sys.stderr, flush=True)
+            _say(f"\r{text}")
         elif percent // _PROGRESS_STEP > self._shown:
             self._shown = percent // _PROGRESS_STEP
             _status(text)
@@ -967,7 +1038,7 @@ def _ask_to_download(entry: ModelConfig, folder: Path, hint: str) -> None:
         f"{entry.name} is not downloaded. Download {need / 10**9:.1f} GB ({need:,} bytes) "
         f"from {acquisition.download_host()}? This is a one-time download. [y/N] "
     )
-    print(_terminal_safe(prompt), end="", file=sys.stderr, flush=True)
+    _say(_terminal_safe(prompt))
     try:
         answer = sys.stdin.readline()
     except KeyboardInterrupt:
@@ -1243,12 +1314,14 @@ def _list_models(stop: _Stop) -> int:
     )
     resolution = model_files.resolve_active_model(settings.active_model, records)
     active = resolution.record.key if isinstance(resolution, model_files.Resolved) else None
+    lines: list[str] = []
     for record in records:
         status = acquisition.file_status(models_dir, record.config, record.path)
         named = (record.key, record.name, str(record.size_bytes), record.license or "")
         fields = tuple(_terminal_safe(field) for field in named)
         mark = "*" if record.key == active else ""
-        print("\t".join((*fields, status, _verdict(record), mark)))
+        lines.append("\t".join((*fields, status, _verdict(record), mark)) + "\n")
+    _print_out("".join(lines))
     return EXIT_OK
 
 
@@ -1272,6 +1345,9 @@ def _run(args: CliArgs) -> int:
             return _summarize_all(args, checked, stop, counts)
         except KeyboardInterrupt:
             return _stopped(counts, len(checked.plan))
+        except _OutputLostError:  # the reader of stdout left: nobody is there for the rest
+            _ = _stopped(counts, len(checked.plan))
+            return EXIT_FAILED
 
 
 def _stopped(counts: Counter[Outcome], total: int) -> int:
@@ -1325,14 +1401,24 @@ def main(argv: list[str] | None = None) -> int:
 
     A usage error exits 2 through argparse, before any model or network step.
     """
+    stdout_closed = _open_closed_streams()
     _utf8_streams()
     parser = _build_parser()
     args = parser.parse_args(argv, namespace=CliArgs())
     _check_combinations(parser, args)
     try:
+        if stdout_closed and args.input is not None and args.output is None:
+            _refuse(
+                "standard output is closed, so nothing can be printed; "
+                "name a file or folder with -o"
+            )
         return _run(args)
     except _StopError as stop:
         return stop.code
+    except _OutputLostError as lost:
+        if not lost.reader_left:
+            _status(f"Error: {lost}")
+        return EXIT_FAILED
     except KeyboardInterrupt:
         _status("Stopped.")
         return EXIT_INTERRUPTED
