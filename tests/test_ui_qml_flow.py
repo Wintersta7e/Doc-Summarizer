@@ -82,10 +82,12 @@ from tests.acquisition_support import fake_report, make_bridge, model_entry
 from tests.models_support import (
     WAIT_S,
     FakeClock,
+    FakeFactory,
     GatedFactory,
     GatedModel,
     ReportingModel,
     hold_document,
+    seed_models,
     show_summary,
     stop_asked,
     wait_until,
@@ -729,6 +731,59 @@ def test_banner_buttons_run_their_actions(
             assert _property(window, "activeScreen") == "config"
             assert bridge.property("issue") != {}
     assert bridge.property("issue") == {}
+
+
+@pytest.mark.parametrize("opened_from", ["config", "summary"])
+@pytest.mark.parametrize(
+    ("kind", "shown"),
+    [
+        ("model-refused", "modelRowSelect"),
+        ("model-out-of-memory", "modelRowSelect"),
+        ("gpu-fallback", "graphicsMode_automatic"),
+    ],
+)
+def test_a_problem_that_leads_to_config_shows_the_place(
+    qapp: QGuiApplication,
+    models_root: ModelsRoot,
+    kind: str,
+    shown: str,
+    opened_from: str,
+) -> None:
+    """In the smallest window, with Config open or not, the control is in sight with the keyboard.
+
+    Mutation caught: a button that only opens the screen it is pressed on.
+    """
+    entries = [model_entry("test-model-a"), model_entry("test-model-b", seed=1)]
+    models_root.use_catalog(*entries)
+    _ = seed_models(models_root, verified=entries)
+    facts = {"model-refused": {"message": "No."}, "model-out-of-memory": {"name": "It"}}
+    engine, bridge = create_engine(qapp, bridge=make_bridge(FakeFactory()))
+    window = engine.rootObjects()[0]
+    assert isinstance(window, QQuickWindow)
+    window.resize(1000, 520)
+    window.requestActivate()
+    _ = window.setProperty("activeScreen", opened_from)
+    bridge._post_issue(kind, facts.get(kind, {"reason": "fallback_load"}))
+    _ = window.grabWindow()
+    actions = cast("dict[str, list[dict[str, str]]]", bridge.property("issue"))["actions"]
+    offered = f"issueAction_{actions[0]['id']}"
+    (button,) = [i for i in _items(window) if i.objectName() == offered]
+    center = button.mapToScene(button.boundingRect().center()).toPoint()
+    QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=center)
+    _spin(50)
+    _ = window.grabWindow()
+    held = window.activeFocusItem()
+    assert held is not None
+    (config,) = [i for i in _items(window) if i.objectName() == "configScreen"]
+    place = held.mapRectToScene(held.boundingRect())
+    sight = config.mapRectToScene(config.boundingRect())
+    names = {held.objectName(), held.parentItem().objectName()}
+    seen = (_property(window, "activeScreen"), sight.contains(place), held.isVisible())
+    _LOG.info("%s: %s at %s in %s", kind, names, place, sight)
+    shiboken6.delete(engine)
+
+    assert shown in names
+    assert seen == ("config", True, True)
 
 
 def _batch_screen(window: QQuickWindow) -> QQuickItem:

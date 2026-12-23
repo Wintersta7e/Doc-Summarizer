@@ -114,11 +114,32 @@ Item {
         return null;
     }
 
+    // The first of the controls that stay, whatever the list does, that takes the keyboard.
+    function lastingControl(): Item {
+        return [folderChoose, importAction, cancelAction, languageBox].find(item => item.visible && item.enabled);
+    }
+
     // Give the keyboard to model `key`'s first action, else to a control that stays.
     function focusRow(key: string, reason: int) {
-        const others = [folderChoose, importAction, cancelAction, languageBox];
-        const action = screen.rowOf(key)?.firstAction() ?? others.find(item => item.visible && item.enabled);
+        const action = screen.rowOf(key)?.firstAction() ?? screen.lastingControl();
         action.forceActiveFocus(reason);
+    }
+
+    // The problem notice's ways into this screen, which may be open already: the
+    // keyboard goes there, and its ring shows where, also after a mouse click.
+    function show(control: Item) {
+        scroller.awaitingLayout = true;
+        control.forceActiveFocus(Qt.TabFocusReason);
+    }
+    // A model that can be selected, else one to download, else what else there is.
+    function showModels() {
+        const offers = screen.rows.map(model => screen.rowOf(model.key)?.firstAction() ?? null).filter(action => action !== null);
+        const named = name => offers.find(action => action.objectName === name);
+        screen.show(named("modelRowSelect") ?? named("modelRowDownload") ?? offers[0] ?? screen.lastingControl());
+    }
+    function showGraphics() {
+        performanceAdvanced.expanded = true;
+        screen.show(graphicsMode.nextItemInFocusChain(true));
     }
 
     // Every change of the list rebuilds its rows; the one with the keyboard gets it back.
@@ -721,6 +742,7 @@ Item {
                             font.letterSpacing: 0.6
                         }
                         SegmentedControl {
+                            id: graphicsMode
                             objectName: "graphicsMode"
                             Accessible.name: "Graphics card"
                             options: ["automatic", "off"]

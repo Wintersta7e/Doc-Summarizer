@@ -41,8 +41,15 @@ ApplicationWindow {
             summaryScreen.openSaveDialog("failed");
             return true;
         case "choose-model":
+            win.activeScreen = "config";
+            configScreen.showModels();
+            return true;
         case "open-config":
             win.activeScreen = "config";
+            if (win.bridge.issue.kind === "gpu-fallback")
+                configScreen.showGraphics();
+            else
+                configScreen.showModels();
             return true;
         case "download-model":
         case "retry-download":
@@ -216,6 +223,7 @@ ApplicationWindow {
                     bridge: win.bridge
                 }
                 ConfigScreen {
+                    id: configScreen
                     bridge: win.bridge
                 }
             }
