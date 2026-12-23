@@ -472,9 +472,14 @@ def _dist_info(
     license_files: tuple[str, ...],
     package_files: tuple[str, ...] = (),
 ) -> None:
-    """A stand-in installed distribution; ``package_files`` are written beside it and recorded."""
-    info = site / f"{name}-1.0.dist-info"
-    fields = ["Metadata-Version: 2.4", f"Name: {name}", "Version: 1.0"]
+    """A stand-in installed distribution; ``package_files`` are written beside it and recorded.
+
+    ``name`` may end in a version after a space; else it is 1.0.
+    """
+    name, _, version = name.partition(" ")
+    version = version or "1.0"
+    info = site / f"{name}-{version}.dist-info"
+    fields = ["Metadata-Version: 2.4", f"Name: {name}", f"Version: {version}"]
     fields += [f"License-File: {entry}" for entry in license_files]
     all_files = {"METADATA": "\n".join(fields) + "\n", **files}
     for relative, text in all_files.items():
@@ -521,6 +526,61 @@ def test_notices_read_metadata_and_record(
     sections = dict(_sections(text))
     assert sections["== standin_bare 1.0 =="] == "(no licence file in its metadata)"
     assert "notices: 2 distributions, 3 licence files" in printed
+
+
+def test_qt_distributions_share_one_licence_section(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches Qt shipped without the licence this app uses it under, or under another one.
+
+    Its Linux wheels bring no licence file and its Windows wheels only a pointer to
+    Qt's commercial terms; a later wheel may bring texts of its own, which stay.
+    Mutation: keeping the commercial pointer tells a Windows user the wrong terms.
+    """
+    site = tmp_path / "site"
+    commercial = "LicenseRef-Qt-Commercial.txt"
+    _dist_info(site, "PySide6_Bare 6.12.0.140", {}, license_files=())
+    _dist_info(
+        site,
+        "PySide6_Texts 6.12.0.1",
+        {f"licenses/{commercial}": "commercial terms\n", "licenses/LICENSE": "wheel's own text\n"},
+        license_files=(commercial, "LICENSE"),
+    )
+    _dist_info(site, "shiboken6 6.12.0.1", {}, license_files=())
+    monkeypatch.setattr(sys, "path", [str(site), *sys.path])
+    texts = tmp_path / "licences"
+    texts.mkdir()
+    _ = (texts / "LGPL-3.txt").write_text("lesser terms\n", encoding="utf-8")
+    _ = (texts / "GPL-3.txt").write_text("general terms\n", encoding="utf-8")
+    monkeypatch.setattr(stage_native, "QT_LICENCES", texts)
+    names = ["PySide6_Bare", "PySide6_Texts", "shiboken6"]
+    out = tmp_path / "notices.txt"
+    assert stage_native.write_notices(names, *_licences(tmp_path), out) == 3
+    text = out.read_text(encoding="utf-8")
+    _LOG.info("%s", text)
+    assert "commercial terms" not in text
+    sections = dict(_sections(text))
+    pointer = "(its licence is in the section on Qt for Python and Qt)"
+    assert sections["== PySide6_Bare 6.12.0.140 =="] == pointer
+    assert sections["== PySide6_Texts 6.12.0.1 =="] == f"{pointer}\n\nwheel's own text"
+    qt = sections["== Qt for Python and Qt 6.12.0 (bundled libraries) =="]
+    assert qt.startswith(
+        "Bundled distributions: PySide6_Bare 6.12.0.140, PySide6_Texts 6.12.0.1, "
+        "shiboken6 6.12.0.1\n"
+    )
+    assert "(LGPL-3.0)" in qt
+    assert "pyside-setup.git/tag/?h=v6.12.0.1\n" in qt
+    assert "qt5.git/tag/?h=v6.12.0\n" in qt
+    assert "builds with another Qt" in qt
+    assert sections["== Qt licence LGPL-3.0 (full text) =="] == "lesser terms"
+    assert sections["== Qt licence GPL-3.0 (full text) =="] == "general terms"
+
+    _ = (texts / "GPL-3.txt").write_text("\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"GPL-3\.txt is empty"):
+        _ = stage_native.write_notices(names, *_licences(tmp_path), out)
+    (texts / "LGPL-3.txt").unlink()
+    with pytest.raises(SystemExit, match=r"LGPL-3\.txt is missing"):
+        _ = stage_native.write_notices(names, *_licences(tmp_path), out)
 
 
 _RECORD_FIELDS = {

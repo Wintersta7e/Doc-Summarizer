@@ -15,9 +15,9 @@ failure, and exits 1 when the gate failed or scanned nothing.
 - ``g3``: every staged library in the built archive as staged, and no copy of
   one, mtmd library or Vulkan loader where the loader could find it first.
 - ``g4``: the download stack ``pyproject.toml`` declares is bundled and the one
-  it dropped is not; the licence notices name every bundled distribution,
-  llama.cpp, the interpreter and the fonts, and on Linux every library
-  bundled from the build machine's packages.
+  it dropped is not; the licence notices hold the licence of every bundled
+  distribution, Qt, llama.cpp, the interpreter and the fonts, and on Linux
+  of every library bundled from the build machine's packages.
 - ``g5``: the asset's size, by the binary budget of the OS its magic names.
 - ``g6``: the newest glibc the asset's ELF files need, held to the oldest
   supported build image and, on a tag run, to the floor README states.
@@ -542,7 +542,19 @@ _CACERT = "certifi/cacert.pem"
 _NOTICES = "THIRD_PARTY_NOTICES.txt"
 _HEADER = re.compile(r"^== .* ==$")
 _DIST_HEADER = re.compile(r"^== (\S+) (\S+) ==$")
+# What stands under a distribution whose licence is not there: none, or in Qt's section.
 _NO_LICENCE = "(no licence file in its metadata)"
+_QT_NOTICE = "(its licence is in the section on Qt for Python and Qt)"
+_QT_SECTION = "== Qt for Python and Qt "
+_QT_FILES = "Bundled distributions: "
+_OWN_SECTIONS = (
+    "llama.cpp",
+    "CPython",
+    "Bundled fonts",
+    "Qt for Python and Qt",
+    "Qt licence LGPL-3.0",
+    "Qt licence GPL-3.0",
+)
 _SYSTEM_HEADER = re.compile(r"^== \S+ \S+ \(system library\) ==$")
 _SYSTEM_FILES = "Bundled files: "
 _COMMON_LICENCE = "== Licence text of "
@@ -753,13 +765,23 @@ def _sections(text: str) -> list[tuple[str, str]]:
 
 def _section_failures(sections: list[tuple[str, str]]) -> list[str]:
     failures: list[str] = []
-    for name in ("llama.cpp", "CPython", "Bundled fonts"):
+    for name in _OWN_SECTIONS:
         bodies = [body for header, body in sections if header.startswith(f"== {name} ")]
         if not bodies:
             failures.append(f"no {name} section in the notices")
         elif not bodies[0]:
             failures.append(f"the {name} section is empty")
     return failures
+
+
+def _qt_names(sections: list[tuple[str, str]]) -> set[str]:
+    """The distributions whose licence the section on Qt gives, by its first line."""
+    return {
+        normalize(entry.split(" ", 1)[0])
+        for header, body in sections
+        if header.startswith(_QT_SECTION)
+        for entry in body.split("\n", 1)[0].removeprefix(_QT_FILES).split(", ")
+    }
 
 
 def _notice_checks(entries: Entries, pyz: set[str]) -> tuple[list[str], list[str]]:
@@ -783,9 +805,13 @@ def _notice_checks(entries: Entries, pyz: set[str]) -> tuple[list[str], list[str
         f"{noticed[k]} has a notice but is not bundled"
         for k in sorted(noticed.keys() - bundled.keys())
     ]
-    bare = [name for name, body in heads if body == _NO_LICENCE]
-    if bare:
-        lines.append(f"no licence file: {', '.join(bare)}")
+    bare = [name for name, body in heads if body in {"", _NO_LICENCE, _QT_NOTICE}]
+    by_qt = _qt_names(sections)
+    covered = [name for name in bare if normalize(name) in by_qt]
+    lines.append(f"licence in the Qt section: {', '.join(covered) or 'none'}")
+    failures += [
+        f"the notice of {name} holds no licence text" for name in bare if name not in covered
+    ]
     return lines, [*failures, *_section_failures(sections)]
 
 

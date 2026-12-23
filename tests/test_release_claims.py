@@ -8,6 +8,7 @@ so re-wrapping a line cannot hide one.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import check_binary
+import stage_native
 from docsummarizer.acquisition import DISK_HEADROOM_BYTES
 from docsummarizer.model_manager import CATALOG
 
@@ -364,6 +366,24 @@ def test_release_lock_ships_what_ci_tests() -> None:
 
 _PRE_COMMIT = ".pre-commit-config.yaml"
 _TYPES_HOOK_ID = re.compile(r"^\s*-\s*id:\s*basedpyright\s*$", re.MULTILINE)
+
+
+def test_qt_licence_texts_are_the_published_ones() -> None:
+    """Catches an edited or cut licence text: the build copies these two into the notices.
+
+    The hashes are those of the texts with Unix line ends; a Windows checkout may
+    hold others.
+    """
+    published = {
+        "LGPL-3.txt": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
+        "GPL-3.txt": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+    }
+    found = {
+        path.name: hashlib.sha256(path.read_text(encoding="utf-8").encode()).hexdigest()
+        for path in stage_native.QT_LICENCES.iterdir()
+    }
+    _LOG.info("%s: %s", stage_native.QT_LICENCES, found)
+    assert found == published
 
 
 def test_pre_commit_type_check_hook_uses_the_dev_environment() -> None:

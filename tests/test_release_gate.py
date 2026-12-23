@@ -419,19 +419,26 @@ def test_g3_archive_counts(
     assert any(expected in failure for failure in result.failures)
 
 
-def _notices(
-    *dists: str,
-    llama: str | None = "stand-in llama.cpp licence",
-    cpython: str | None = "stand-in interpreter licence",
-    fonts: str | None = "stand-in font licence",
-) -> bytes:
+_SECTIONS = {
+    "llama": ("llama.cpp (bundled native libraries)", "stand-in llama.cpp licence"),
+    "cpython": ("CPython 3.12.0 (bundled interpreter)", "stand-in interpreter licence"),
+    "fonts": ("Bundled fonts (SIL Open Font License 1.1)", "stand-in font licence"),
+    "qt": (
+        "Qt for Python and Qt 1.0 (bundled libraries)",
+        "Bundled distributions: PySide6_Essentials 1.0, shiboken6 1.0\nstand-in",
+    ),
+    "lgpl": ("Qt licence LGPL-3.0 (full text)", "stand-in lesser licence"),
+    "gpl": ("Qt licence GPL-3.0 (full text)", "stand-in general licence"),
+}
+
+
+def _notices(*dists: str, **change: str | None) -> bytes:
+    """Notices of ``dists`` and every other section; ``change`` gives one a body, or drops it."""
     sections = [f"== {name} 1.0 ==\nstand-in licence of {name}" for name in dists]
-    if llama is not None:
-        sections.append(f"== llama.cpp (bundled native libraries) ==\n{llama}")
-    if cpython is not None:
-        sections.append(f"== CPython 3.12.0 (bundled interpreter) ==\n{cpython}")
-    if fonts is not None:
-        sections.append(f"== Bundled fonts (SIL Open Font License 1.1) ==\n{fonts}")
+    for key, (header, default) in _SECTIONS.items():
+        body = change.get(key, default)
+        if body is not None:
+            sections.append(f"== {header} ==\n{body}")
     return "\n\n".join(sections).encode()
 
 
@@ -487,10 +494,16 @@ def test_g4_lines_owned_elsewhere(tmp_path: Path) -> None:
         (_notices("pytest", "pluggy", cpython=""), "the CPython section is empty"),
         (_notices("pytest", "pluggy", fonts=None), "no Bundled fonts section"),
         (_notices("pytest", "pluggy", fonts=""), "the Bundled fonts section is empty"),
+        (_notices("pytest", "pluggy", qt=None), "no Qt for Python and Qt section"),
+        (_notices("pytest", "pluggy", qt=""), "the Qt for Python and Qt section is empty"),
+        (_notices("pytest", "pluggy", lgpl=None), "no Qt licence LGPL-3.0 section"),
+        (_notices("pytest", "pluggy", lgpl=""), "the Qt licence LGPL-3.0 section is empty"),
+        (_notices("pytest", "pluggy", gpl=None), "no Qt licence GPL-3.0 section"),
+        (_notices("pytest", "pluggy", gpl=""), "the Qt licence GPL-3.0 section is empty"),
     ],
 )
 def test_g4_notices_count(tmp_path: Path, notices: bytes | None, expected: str) -> None:
-    """AC-P1-2-10: the notices name every distribution, llama.cpp, the interpreter and the fonts.
+    """AC-P1-2-10: the notices name every distribution, Qt, llama.cpp, the interpreter, the fonts.
 
     Mutation: a check that only tests the notices entry exists passes every
     case here but the missing entry; skipping the check of the CPython or the
@@ -511,15 +524,41 @@ def test_g4_notices_count(tmp_path: Path, notices: bytes | None, expected: str) 
     assert "distributions: 0 / notices: 0" in nothing.failures
 
 
-def test_g4_lists_distributions_without_licence(tmp_path: Path) -> None:
-    """A distribution whose metadata ships no licence file is named, not hidden."""
-    bare = b"(no licence file in its metadata)"
-    notices = _notices("pytest").replace(b"stand-in licence of pytest", bare)
-    archive = {"_pytest/main.pyc": b"", "THIRD_PARTY_NOTICES.txt": notices}
+@pytest.mark.parametrize(
+    "terms",
+    [
+        "",
+        "(no licence file in its metadata)",
+        "(its licence is in the section on Qt for Python and Qt)",
+    ],
+)
+def test_g4_distribution_needs_its_licence_text(tmp_path: Path, terms: str) -> None:
+    """Catches a distribution shipped without its licence, Qt's own ones among them.
+
+    A Qt distribution may leave it to the section on Qt, if that names it; one
+    that brings texts of its own passes too.
+    Mutation: excusing Qt's distributions by name passes the one the section leaves out.
+    """
     pyproject = _pyproject(tmp_path, "huggingface-hub")
-    result = release_gate.g4(_entries(archive), set(), pyproject, "windows")
-    assert result.ok
-    assert "no licence file: pytest" in result.lines
+    files = {"_pytest/main.pyc": b"", "shiboken6/Shiboken.abi3.so": b"qt"}
+
+    def judged(bare: str, **sections: str) -> release_gate.GateResult:
+        notices = _notices("pytest", "shiboken6", **sections)
+        notices = notices.replace(f"stand-in licence of {bare}".encode(), terms.encode())
+        entries = _entries({**files, "THIRD_PARTY_NOTICES.txt": notices})
+        result = release_gate.g4(entries, set(), pyproject, "windows")
+        _LOG.info("%s %r %s: %s", bare, terms, sections, result)
+        return result
+
+    assert judged("pytest").failures == ["the notice of pytest holds no licence text"]
+    named = judged("shiboken6")
+    assert named.ok
+    assert "licence in the Qt section: shiboken6" in named.lines
+    unnamed = judged("shiboken6", qt="Bundled distributions: PySide6_Essentials 1.0\nstand-in")
+    assert unnamed.failures == ["the notice of shiboken6 holds no licence text"]
+    own = judged("neither")
+    assert own.ok
+    assert "licence in the Qt section: none" in own.lines
 
 
 def test_g4_names_every_system_library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

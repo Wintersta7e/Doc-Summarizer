@@ -13,8 +13,9 @@ into ``<out>/lib_legacy``. It records the pinned version in
 
 ``DocSummarizer.spec`` imports its bundle helpers: the staged files to ship,
 the filter for the copies dependency analysis hoists to the bundle root, and
-the licence notices of everything bundled, on Linux those of the build
-machine's own libraries too.
+the licence notices of everything bundled: Qt's from ``assets/licences``, since
+its wheels bring none, and on Linux those of the build machine's own libraries
+too.
 
 Standard library only: it runs before the package is installed.
 
@@ -69,6 +70,13 @@ _CHUNK = 1 << 20
 _SET_FOLDERS = "llama_cpp/lib*"
 _NATIVE_PREFIXES = ("ggml", "llama", "libggml", "libllama")
 _LICENCE_FILES = ("licen[cs]e*", "copying*", "notice*")
+# Qt for Python's distributions, by the start of their names. Their wheels hold no
+# licence text (Linux) or only a pointer to Qt's commercial terms (Windows), which
+# are not the ones this app ships Qt under.
+_QT_DISTRIBUTIONS = ("pyside6", "shiboken6")
+_QT_COMMERCIAL = "licenseref-qt-commercial"
+_QT_NOTICE = "(its licence is in the section on Qt for Python and Qt)"
+QT_LICENCES = Path(__file__).resolve().parents[1] / "assets" / "licences"
 # A package's version and the source package it was built from, as dpkg-query prints them.
 _PACKAGE_FIELDS = "${Package}\t${Version}\t${source:Package}\t${source:Version}\n"
 _SHARE = Path("/usr/share")
@@ -582,7 +590,10 @@ def python_license() -> Path:
 
 
 def _licence_texts(dist: importlib.metadata.Distribution) -> list[str]:
-    """The texts of the licence files ``dist`` ships in its ``.dist-info``, each once."""
+    """The texts of the licence files ``dist`` ships in its ``.dist-info``, each once.
+
+    Qt's commercial terms are left out: this app does not ship Qt under them.
+    """
     texts: dict[str, str] = {}
     for entry in cast("list[str]", dist.metadata.get_all("License-File") or []):
         for key in (f"licenses/{entry}", entry):
@@ -598,7 +609,52 @@ def _licence_texts(dist: importlib.metadata.Distribution) -> list[str]:
             text = dist.read_text(key)
             if text is not None:
                 _ = texts.setdefault(key, text)
-    return list(texts.values())
+    return [text for key, text in texts.items() if _QT_COMMERCIAL not in key.lower()]
+
+
+def _is_qt(name: str) -> bool:
+    return name.lower().startswith(_QT_DISTRIBUTIONS)
+
+
+def _qt_sections(dists: Sequence[str]) -> list[str]:
+    """The section on the Qt distributions ``dists``, then the two licence texts it names.
+
+    The LGPL is written as additions to the GPL, so it needs both.
+
+    Raises:
+        SystemExit: a licence text is missing or empty.
+    """
+    # Every Qt for Python distribution needs shiboken6 of its own release; Qt's
+    # version is the first three numbers of that.
+    version = importlib.metadata.version("shiboken6")
+    qt_version = ".".join(version.split(".")[:3])
+    named = ", ".join(f"{name} {importlib.metadata.version(name)}" for name in dists)
+    return [
+        f"== Qt for Python and Qt {qt_version} (bundled libraries) ==",
+        (
+            f"Bundled distributions: {named}\n"
+            f"They hold Qt for Python {version} and the libraries of Qt {qt_version}."
+        ),
+        (
+            "This app uses them under the GNU Lesser General Public License, version 3\n"
+            "(LGPL-3.0). Qt offers some of its modules under the GNU General Public License,\n"
+            "version 3, and not under the LGPL; https://doc.qt.io/qt-6/licensing.html lists\n"
+            "them, and any of those in this file is here under the GPL-3.0. Both texts follow."
+        ),
+        (
+            f"Source of Qt for Python {version}: "
+            f"https://code.qt.io/cgit/pyside/pyside-setup.git/tag/?h=v{version}\n"
+            f"Source of Qt {qt_version}: https://code.qt.io/cgit/qt/qt5.git/tag/?h=v{qt_version}"
+        ),
+        (
+            "The source of this app is public, at https://github.com/Wintersta7e/Doc-Summarizer,\n"
+            "and builds with another Qt."
+        ),
+        "== Qt licence LGPL-3.0 (full text) ==",
+        _copyright_text(QT_LICENCES / "LGPL-3.txt", "LGPL-3.0 text for Qt"),
+        "== Qt licence GPL-3.0 (full text) ==",
+        _copyright_text(QT_LICENCES / "GPL-3.txt", "GPL-3.0 text for Qt"),
+    ]
 
 
 def write_notices(
@@ -610,11 +666,13 @@ def write_notices(
 ) -> int:
     """Write the licence notices of ``dists``, llama.cpp, CPython and the fonts to ``out``.
 
+    The Qt distributions among them share one section of their own.
+
     Returns:
         The number of distributions written.
 
     Raises:
-        SystemExit: a licence file is missing, or ``dists`` is empty.
+        SystemExit: a licence file is missing, one of Qt's is empty, or ``dists`` is.
     """
     for path in (llama_license, python_license, fonts_license):
         if not path.is_file():
@@ -630,8 +688,10 @@ def write_notices(
         texts = _licence_texts(dist)
         files += len(texts)
         sections.append(f"== {dist.name} {dist.version} ==")
+        if _is_qt(name):
+            sections.append(_QT_NOTICE)
         sections.extend(text.strip() for text in texts)
-        if not texts:
+        if not texts and not _is_qt(name):
             sections.append("(no licence file in its metadata)")
     sections += [
         "== llama.cpp (bundled native libraries) ==",
@@ -641,6 +701,9 @@ def write_notices(
         "== Bundled fonts (SIL Open Font License 1.1) ==",
         fonts_license.read_text(encoding="utf-8").strip(),
     ]
+    qt = [name for name in dists if _is_qt(name)]
+    if qt:
+        sections += _qt_sections(qt)
     out.parent.mkdir(parents=True, exist_ok=True)
     _ = out.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
     print(f"notices: {len(dists)} distributions, {files} licence files")
