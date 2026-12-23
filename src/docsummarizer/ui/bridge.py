@@ -1021,14 +1021,37 @@ def _report_map(request: _SummaryRequest, report: SummaryProgress) -> dict[str, 
     return {"stage": report.stage, "step": report.step, "steps": report.steps, "etaSec": eta}
 
 
-def _ended_row(outcome: ItemOutcome) -> dict[str, object]:
-    """What changes in the row of an input that came to its end."""
+def _failure_words(outcome: ItemOutcome, file: str) -> str:
+    """Why ``file`` failed, in the words the same problem of a single document has."""
+    if outcome.failure is None or outcome.failure is ExtractFailure.unreadable:
+        return failure_text(outcome.error_class)
+    title, _ = issue_words(_FILE_ISSUES[outcome.failure], {"file": file})
+    return title
+
+
+def _failed_row(reason: str, message: str) -> dict[str, object]:
+    """What changes in the row of an input that failed: plain words, and the error's own."""
+    return {"status": "FAILED", "reason": reason, "detail": message, "step": ""}
+
+
+def _ended_row(outcome: ItemOutcome, file: str, seconds: float) -> dict[str, object]:
+    """What changes in the row of ``file``, whose input came to its end after ``seconds``."""
     if outcome.status == "written" and outcome.result is not None:
-        tokens = max(len(outcome.result.text) // 4, 1)
-        return {"status": "DONE", "reason": "; ".join(outcome.notes), "step": "", "tokens": tokens}
-    # Skipped: another writer created the file after the plan.
-    status = "SKIPPED" if outcome.status == "skipped" else "FAILED"
-    return {"status": status, "reason": outcome.reason, "step": ""}
+        return {
+            "status": "DONE",
+            "reason": " · ".join(outcome.notes),
+            "seconds": round(seconds, 1),
+            "step": "",
+            "tokens": max(len(outcome.result.text) // 4, 1),
+        }
+    if outcome.status == "skipped":  # another writer created the file after the plan
+        return {"status": "SKIPPED", "reason": outcome.reason, "step": ""}
+    return _failed_row(_failure_words(outcome, file), outcome.reason)
+
+
+def _log_batch_failure(run: _BatchRun, index: int, error_class: str) -> None:
+    """Name the failed file by its place, and the class only: a message can quote the document."""
+    log_error(f"batch file {index + 1}/{len(run.planned)} failed: {error_class}")
 
 
 def _step_poster(
@@ -4133,9 +4156,11 @@ class ConsoleBridge(QObject):
         alone, its input skipped without inference, unless ``overwrite`` is set.
         ``batchRows`` shows each file as it goes from QUEUED over PROCESSING to
         DONE, FAILED or SKIPPED: ``reason`` says why it was skipped or failed, or
-        carries a DONE summary's notes; ``step`` is ``"k/m"`` while a many-step
-        summary runs, else ``""``. A run that cannot start says why in
-        ``batchRefusal``; one that ends sends ``batchComplete`` once.
+        carries a DONE summary's notes; ``detail`` is a failure's own message,
+        which can quote the document; ``seconds`` is what a DONE file took;
+        ``step`` is ``"k/m"`` while a many-step summary runs, else ``""``. A run
+        that cannot start says why in ``batchRefusal``; one that ends sends
+        ``batchComplete`` once.
         """
         if self._batch is not None or self._slot_holder is not None:
             log_info(f"Batch not started: the slot is with {self._slot_holder or 'batch'}")
@@ -4176,9 +4201,9 @@ class ConsoleBridge(QObject):
         """End the batch on an error no input explains; the file that ran gets the blame."""
         for index, row in enumerate(self._batch_rows):
             if row["status"] == "PROCESSING":
-                reason = failure_text(error_class)
-                failed = _RowChange(index, {"status": "FAILED", "reason": reason, "step": ""})
-                self._on_batch_row(run, failed)
+                _log_batch_failure(run, index, error_class)
+                failed = _failed_row(failure_text(error_class), message)
+                self._on_batch_row(run, _RowChange(index, failed))
         run.cause = "error"
         self._end_batch(run)
         self._fail_holder("Batch", error_class, message)
@@ -4250,6 +4275,7 @@ class ConsoleBridge(QObject):
             item = run.planned[index]
             post(_RowChange(index, {"status": "PROCESSING", "reason": ""}))
             retry = index in run.retried
+            started = time.monotonic()
             try:
                 outcome = summarize_item(
                     summarizer,
@@ -4269,7 +4295,12 @@ class ConsoleBridge(QObject):
                 return place, _GpuFatal(type(exc).__name__)
             if outcome.status == "stopped":
                 break
-            post(_RowChange(index, _ended_row(outcome)))
+            if outcome.status == "failed":
+                # One word for every input without text, as in the CLI's log.
+                extracted = outcome.failure is None
+                _log_batch_failure(run, index, outcome.error_class if extracted else "extraction")
+            seconds = time.monotonic() - started
+            post(_RowChange(index, _ended_row(outcome, item.name, seconds)))
         return None
 
     def begin_quit(self) -> None:

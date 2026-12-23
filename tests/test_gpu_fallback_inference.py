@@ -422,7 +422,7 @@ def test_batch_gpu_fatal_reloads_on_cpu(
 
     rows = cast("list[dict[str, object]]", bridge.property("batchRows"))
     states = [row["status"] for row in rows]
-    failures = [(row["name"], row["reason"]) for row in rows if row["status"] == "FAILED"]
+    failures = [(row["name"], row["detail"]) for row in rows if row["status"] == "FAILED"]
     _LOG.info("%s: rows %s, completions %s", variant, states, completions)
     assert issues[0] == ("gpu-fallback", {"reason": "fallback_inference"})
     failed = ["model-load-failed"] if variant == "reload-fails" else []

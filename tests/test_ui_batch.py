@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from typing import TYPE_CHECKING, NoReturn, cast
 
 import pytest
@@ -372,6 +373,80 @@ def test_batch_rows_change_on_gui_thread(tmp_path: Path) -> None:
     assert told == [[0, 2, "a.txt"], [1, 2, "c.txt"]]
 
 
+def test_batch_failure_reason_reaches_row_and_log(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The row says in plain words why a file failed; the log names the error's class.
+
+    Mutation caught: a FAILED row without its reason, a failure nobody logs, or
+    a log line with the message, which can quote the document.
+    """
+    src = _make(tmp_path / "in", "a.txt", "b.txt", "c.txt")
+    message = "fake failure that quotes text of b.txt"
+
+    def fail(text: str) -> None:
+        time.sleep(0.06)  # a time that shows once it is rounded
+        if text == "text of b.txt":
+            raise RuntimeError(message)
+
+    bridge, _ = _ready(_CountingSummarizer(fail))
+    toasts, issues = QSignalSpy(bridge.toast), QSignalSpy(bridge.issueChanged)
+    caplog.set_level(logging.DEBUG)
+    bridge.batchProcess(str(src), str(tmp_path / "out"), {})
+
+    done, failed, last = _rows(bridge)
+    lines = [record.getMessage() for record in caplog.records]
+    _LOG.info("log lines scanned: %d", len(lines))
+    assert (failed["status"], failed["reason"]) == ("FAILED", failure_text("RuntimeError"))
+    assert (failed["detail"], failed["step"]) == (message, "")
+    assert [line for line in lines if "batch file" in line] == [
+        "batch file 2/3 failed: RuntimeError"
+    ]
+    assert not [line for line in lines if "text of" in line]
+    assert [(row["status"], row["reason"], row["detail"]) for row in (done, last)] == [
+        ("DONE", "", "")
+    ] * 2
+    seconds = cast("float", done["seconds"])
+    assert 0.1 <= seconds == round(seconds, 1)
+    assert _said(toasts) == ["Batch finished: 2 written · 0 skipped · 1 failed"]
+    assert issues.count() == 0
+
+
+def test_a_file_without_text_says_why(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """The row has the words the single document's problem has; the log has one word for all.
+
+    Mutation caught: "Something went wrong" beside a scanned page, or the
+    parser's message in the log.
+    """
+    src = _make(tmp_path / "in", "broken.docx", "empty.txt", "gone.txt", "good.txt")
+    _ = (src / "empty.txt").write_text("  ", encoding="utf-8")
+    bridge, _ = _ready()
+
+    def started(_done: int, _total: int, name: str) -> None:
+        if name == "gone.txt":
+            (src / name).unlink()
+
+    _ = bridge.batchProgress.connect(started)
+    caplog.set_level(logging.DEBUG)
+    bridge.batchProcess(str(src), str(tmp_path / "out"), {})
+
+    rows = _rows(bridge)
+    lines = [record.getMessage() for record in caplog.records]
+    assert _column(bridge, "status") == ["FAILED", "FAILED", "FAILED", "DONE"]
+    assert _column(bridge, "reason") == [
+        failure_text("PackageNotFoundError"),
+        "No text was found in the file",
+        "The file could not be found",
+        "",
+    ]
+    assert [line for line in lines if "batch file" in line] == [
+        f"batch file {place}/4 failed: extraction" for place in (1, 2, 3)
+    ]
+    for row in rows[:3]:
+        assert row["detail"]
+        assert str(row["detail"]) not in caplog.text
+
+
 def _no_link(*_args: object, **_kwargs: object) -> NoReturn:
     raise PermissionError(errno.EPERM, "no links here")
 
@@ -477,7 +552,7 @@ def test_batch_complete_reports_counts_and_toasts_info(tmp_path: Path) -> None:
 
 
 def test_batch_worker_error_names_not_run_in_toast(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The file that ran gets the blame, and the ones left are counted.
 
@@ -498,6 +573,9 @@ def test_batch_worker_error_names_not_run_in_toast(
     (result,) = cast("list[dict[str, object]]", _said(complete))
     assert _column(bridge, "status") == ["FAILED", "QUEUED", "QUEUED"]
     assert _rows(bridge)[0]["reason"] == failure_text("ValueError")
+    assert _rows(bridge)[0]["detail"] == _QUOTED
+    assert "batch file 1/3 failed: ValueError" in caplog.text
+    assert _QUOTED not in caplog.text
     assert (result["failed"], result["notRun"]) == (1, 2)
     assert _said(toasts) == ["Batch stopped: 0 written · 2 not run — an error ended the run"]
     assert cast("dict[str, object]", bridge.property("issue"))["kind"] == "uncaught"

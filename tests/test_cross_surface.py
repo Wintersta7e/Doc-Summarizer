@@ -36,6 +36,7 @@ from docsummarizer.model_manager import (
 )
 from docsummarizer.provenance import SourceSpan
 from docsummarizer.ui.bridge import ConsoleBridge
+from docsummarizer.ui.issues import failure_text
 from tests.acquisition_support import install_verified
 from tests.cli_support import fake_native, fake_report
 from tests.gguf_writer import install_model
@@ -491,8 +492,16 @@ def test_batch_and_cli_pass_seed_zero(tmp_path: Path, monkeypatch: pytest.Monkey
 
 
 @pytest.mark.usefixtures("qapp")
-def test_batch_rows_report_step_and_notes(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """Catches a row without its step, notes written into the file, or a logged failure message."""
+def test_batch_rows_report_step_and_notes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A row shows the steps and notes the CLI prints for the same request.
+
+    Catches a row without its step, notes written into the file, or a logged failure message.
+    """
     caplog.set_level(logging.DEBUG, logger="DocSummarizer")
     long_doc = _source(tmp_path, long_document())
     llm = ScriptLLM(consolidate(DETAILED_REPLY, DETAILED_CT_REPLY))
@@ -516,12 +525,29 @@ def test_batch_rows_report_step_and_notes(tmp_path: Path, caplog: pytest.LogCapt
         parts_total=14,
         cut_short=True,
     )
-    bridge = _bridge(_Fixed({SUMMARY_TYPE_DETAILED: noted}))
+    bridge = _bridge(_Fixed({SUMMARY_TYPE_DETAILED: noted}, steps=4))
+    steps.clear()
+    _ = bridge.batchRowsChanged.connect(
+        lambda: steps.append(
+            str(cast("list[dict[str, object]]", bridge.property("batchRows"))[0]["step"])
+        )
+    )
     _batch(bridge, long_doc.parent, SUMMARY_TYPE_DETAILED, tmp_path / "noted")
+    _ = capsys.readouterr()
+    engine = _Fixed({SUMMARY_TYPE_DETAILED: noted}, steps=4)
+    _cli(monkeypatch, lambda: engine, str(long_doc), "-o", str(tmp_path / "cli.txt"))
+    printed = [line.strip() for line in capsys.readouterr().err.splitlines()]
     row = cast("list[dict[str, object]]", bridge.property("batchRows"))[0]
     written = (tmp_path / "noted" / f"{_SOURCE}.detailed.txt").read_text(encoding="utf-8")
     _LOG.info("noted row: %s", row)
     assert row["status"] == "DONE"
+    assert [f"step {step}" for step in steps if step] == [
+        line for line in printed if line.startswith("step ")
+    ]
+    assert len([step for step in steps if step]) == 4
+    assert row["reason"] == " · ".join(
+        line.removeprefix("Note: ") for line in printed if line.startswith("Note: ")
+    )
     assert "2 of 14 parts could not be summarized" in str(row["reason"])
     assert "cut short" in str(row["reason"])
     assert "could not be summarized" not in written
@@ -533,7 +559,7 @@ def test_batch_rows_report_step_and_notes(tmp_path: Path, caplog: pytest.LogCapt
     _batch(bridge, long_doc.parent, SUMMARY_TYPE_DETAILED, tmp_path / "failed")
     row = cast("list[dict[str, object]]", bridge.property("batchRows"))[0]
     assert row["status"] == "FAILED"
-    assert row["reason"] == marker
+    assert (row["reason"], row["detail"]) == (failure_text("RuntimeError"), marker)
     assert any("RuntimeError" in r.getMessage() for r in caplog.records)
     assert marker not in caplog.text
     assert all(r.exc_info is None for r in caplog.records)
