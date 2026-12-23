@@ -556,6 +556,8 @@ _QUIET: dict[str, object] = {
 _GIB = 1024**3
 _P1_SHA = "a1" * 20
 _PIPELINE = "b2" * 32
+# The files whose faithfulness the `wide` campaign compares, the base arm first.
+_COMPARED = ("inc-full", "new-full", "new-base")
 
 
 @dataclasses.dataclass
@@ -1408,14 +1410,15 @@ def test_verdict_command_prints_table_decision_and_writes_record(
     ) in lines
     assert "T-L: no candidate" in lines
     assert "catalog inc-q4_k_m n_ctx: 8192 absent" in lines
-    assert lines[-1].startswith("decision: default inc, ")
+    assert lines[-2].startswith("decision: default inc, ")
+    assert lines[-1].startswith("M9 advisory: faithfulness did not gate")
 
     (path,) = _records(tmp_path)
     record = cast("dict[str, object]", json.loads(path.read_text(encoding="utf-8")))
     assert record["p1_sha"] == _P1_SHA
     assert {"commit", "dirty", "gated_hash", "evidence", "resources", "catalog"} <= record.keys()
     assert cast("dict[str, object]", record["manifest"])["models"] == list(wide.models.values())
-    assert cast("dict[str, object]", record["verdict"])["decision"] == lines[-1].partition(": ")[2]
+    assert cast("dict[str, object]", record["verdict"])["decision"] == lines[-2].partition(": ")[2]
 
 
 def test_verdict_command_shows_a_new_default_beside_every_model(
@@ -1584,40 +1587,81 @@ def test_verdict_command_refuses_malformed_terms(
     assert "the manifest needs p1_sha (text), ships_v (true or false)" in out
 
 
-def test_verdict_command_gates_faithfulness_for_every_file_or_none(
-    wide: _Campaign, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Calibrated judges gate when every compared file used them; one other file ends that.
-
-    Catches the gate read from one pair, and a lost gate nobody is told about.
-    """
+def _judge_alike(wide: _Campaign, folder: Path, *, gating: bool = True) -> None:
+    """Every compared file judged by the judges ``folder``'s calibration was made with."""
+    judges = [{"sha256": _JUDGE}]
     wide.judge({"inc": 8, "new": 8})
     wide.files["new-base"].m9 = list(wide.files["new-full"].m9)
-    judges = [{"sha256": _JUDGE}]
-    for name in ("inc-full", "new-full", "new-base"):
+    for name in _COMPARED:
         wide.files[name].header["judged"] = {"judges": judges, "prompt_hash": "asked"}
     calibration = {
         "judges": judges,
         "judge_prompt_hash": "asked",
-        "languages": {"en": {"gating": True, "primary": _JUDGE}},
+        "languages": {"en": {"gating": gating, "primary": _JUDGE}},
     }
-    for name in ("alike", "mixed"):
-        folder = tmp_path / name / "calibration"
-        folder.mkdir(parents=True)
-        _ = (folder / "calibration.json").write_text(json.dumps(calibration), "utf-8")
+    (folder / "calibration").mkdir(parents=True)
+    _ = (folder / "calibration" / "calibration.json").write_text(json.dumps(calibration), "utf-8")
 
-    def corpus_row(out: str) -> list[str]:
-        rows = [line.split() for line in out.splitlines()]
-        # The row the rules read; each judge's own row carries its sha256 as well.
-        return next(row[2:] for row in rows if row[:2] == ["aggregate", "M9"] and len(row) == 5)
 
-    code, out = wide.command(tmp_path / "alike", capsys)
-    assert (code, corpus_row(out)) == (0, ["96/120", "96/120", "tie"])
-    assert "M9 of B inc-full and C new-base:" in out
-    wide.files["new-base"].header["judged"] = {"judges": judges, "prompt_hash": "reworded"}
-    code, out = wide.command(tmp_path / "mixed", capsys)
-    assert (code, corpus_row(out)) == (0, ["0/0", "0/0", "advisory"])
-    assert "M9 advisory everywhere" in out
+def _faithfulness_row(out: str) -> list[str]:
+    """The corpus row the rules read; each judge's own row carries its sha256 as well."""
+    rows = [line.split() for line in out.splitlines()]
+    return next(row[2:] for row in rows if row[:2] == ["aggregate", "M9"] and len(row) == 5)
+
+
+@pytest.mark.parametrize("gating", [True, False])
+def test_verdict_command_says_whether_faithfulness_gated(
+    wide: _Campaign, tmp_path: Path, capsys: pytest.CaptureFixture[str], *, gating: bool
+) -> None:
+    """Files judged alike gate together; when no language gates, the decision says so.
+
+    Catches a lost gate nobody is told about, and the warning printed when M9 did gate.
+    """
+    _judge_alike(wide, tmp_path, gating=gating)
+    code, out = wide.command(tmp_path, capsys)
+    assert code == 0
+    assert _faithfulness_row(out) == (
+        ["96/120", "96/120", "tie"] if gating else ["0/0", "0/0", "advisory"]
+    )
+    assert f"M9 gates in: {'en' if gating else 'no language'}" in out.splitlines()
+    after = out.splitlines()[-1]
+    assert after.startswith("decision: " if gating else "M9 advisory: faithfulness did not gate")
+
+
+@pytest.mark.parametrize("odd", _COMPARED)
+@pytest.mark.parametrize(
+    "judged",
+    [
+        {"judges": [{"sha256": _JUDGE}], "prompt_hash": "reworded"},
+        {"judges": [{"sha256": "another"}], "prompt_hash": "asked"},
+        None,
+    ],
+    ids=["prompt", "judge", "unjudged"],
+)
+def test_verdict_command_refuses_files_that_gate_differently(
+    wide: _Campaign,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    odd: str,
+    judged: dict[str, object] | None,
+) -> None:
+    """One file judged otherwise stops the verdict, and every file is named with what it gates.
+
+    Catches a default decided without faithfulness because of one file, the first one
+    included: every pair with it agrees that nothing gates.
+    """
+    _judge_alike(wide, tmp_path)
+    del wide.files[odd].header["judged"]
+    if judged is not None:
+        wide.files[odd].header["judged"] = judged
+    code, out = wide.command(tmp_path, capsys)
+    assert code == 2
+    gates = "gates no language" if judged else "not judged"
+    refusal = next(line for line in out.splitlines() if line.startswith("refused: "))
+    for name in _COMPARED:
+        assert f"{name}: {gates if name == odd else 'gates en'}" in refusal
+    assert "decision:" not in out
+    assert _records(tmp_path) == []
 
 
 def test_verdict_command_is_a_mode_of_its_own(

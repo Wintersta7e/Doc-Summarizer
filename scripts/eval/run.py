@@ -3818,6 +3818,26 @@ def _read_calibration(eval_dir: Path) -> dict[str, object] | None:
     return record
 
 
+def _calibrated_by(record: Mapping[str, object], block: tuple[frozenset[str], object]) -> bool:
+    """Whether a file's judges and judge prompt are the ones the calibration measured."""
+    judges = _judge_shas(record.get("judges"))
+    return bool(judges) and block == (judges, record.get("judge_prompt_hash"))
+
+
+def _calibrated_languages(record: Mapping[str, object]) -> dict[str, str]:
+    """Each language the calibration marks gating, mapped to its primary judge's sha256."""
+    languages = _object_dict(record.get("languages")) or {}
+    return {
+        language: str(entry["primary"]).casefold()
+        for language, value in languages.items()
+        if (entry := _object_dict(value)) is not None and entry.get("gating") is True
+    }
+
+
+def _languages(gating: Mapping[str, str]) -> str:
+    return ", ".join(sorted(gating)) or "no language"
+
+
 def _m9_gating(eval_dir: Path | None, base: Results, candidate: Results) -> dict[str, str]:
     """Each target language where M9 gates, mapped to its primary judge's sha256.
 
@@ -3836,17 +3856,11 @@ def _m9_gating(eval_dir: Path | None, base: Results, candidate: Results) -> dict
     if record is None:
         print("M9 advisory: no calibration.json")
         return {}
-    calibrated = (_judge_shas(record.get("judges")), record.get("judge_prompt_hash"))
-    if not calibrated[0] or blocks[0] != calibrated or blocks[1] != calibrated:
+    if not (_calibrated_by(record, blocks[0]) and _calibrated_by(record, blocks[1])):
         print("M9 advisory: the arms' judges or judge prompt differ from calibration.json's")
         return {}
-    languages = _object_dict(record.get("languages")) or {}
-    gating = {
-        language: str(entry["primary"]).casefold()
-        for language, value in languages.items()
-        if (entry := _object_dict(value)) is not None and entry.get("gating") is True
-    }
-    print(f"M9 gates in: {', '.join(sorted(gating)) or 'no language'}")
+    gating = _calibrated_languages(record)
+    print(f"M9 gates in: {_languages(gating)}")
     return gating
 
 
@@ -4029,16 +4043,34 @@ def _verdict_terms(manifest: Mapping[str, object]) -> tuple[str, bool, list[str]
 def _verdict_gating(
     eval_dir: Path, files: Sequence[_NamedFile], results: Mapping[str, Results]
 ) -> dict[str, str]:
-    """Where M9 gates for every compared file at once; nowhere when two pairs disagree."""
-    compared = [file.name for file in files if file.run in ("gpu_full", "gpu_full_base")]
-    found: list[dict[str, str]] = []
-    for name in compared[1:]:
-        print(f"M9 of B {compared[0]} and C {name}:")
-        found.append(_m9_gating(eval_dir, results[compared[0]], results[name]))
-    if any(gating != found[0] for gating in found):
-        print("M9 advisory everywhere: it does not gate the same languages in the files above")
-        return {}
-    return found[0] if found else {}
+    """Each language where M9 gates in every compared file, and its primary judge.
+
+    Each file is read on its own: a pair agrees that nothing gates as soon as one
+    of its files was judged by others. Files that differ are refused, because one
+    odd file would otherwise take faithfulness out of the decision.
+    """
+    record = _read_calibration(eval_dir)
+    gates: dict[str, dict[str, str] | None] = {}  # None: never judged
+    for file in files:
+        if file.run not in ("gpu_full", "gpu_full_base"):
+            continue
+        block = _judged_block(results[file.name])
+        if block is None:
+            gates[file.name] = None
+        elif record is None or not _calibrated_by(record, block):
+            gates[file.name] = {}
+        else:
+            gates[file.name] = _calibrated_languages(record)
+    first = next(iter(gates.values()), None)
+    if any(found != first for found in gates.values()):
+        listed = "; ".join(
+            f"{name}: " + ("not judged" if found is None else f"gates {_languages(found)}")
+            for name, found in gates.items()
+        )
+        msg = f"M9 must gate alike in every compared file: {listed}; run --judge on the odd one"
+        raise _RefusedError(msg)
+    print(f"M9 gates in: {_languages(first or {})}")
+    return first or {}
 
 
 def _catalog_fields(rows: Sequence[CatalogRow]) -> list[dict[str, object]]:
@@ -4183,6 +4215,8 @@ def _print_verdict(decision: _Decision) -> None:
         differs = f" {entry['tree']}" if entry["state"] == "!=" else ""
         print(f"catalog {entry['id']} {entry['field']}: {entry['value']} {entry['state']}{differs}")
     print(f"decision: {outcome.decision}")
+    if not decision.gating:
+        print("M9 advisory: faithfulness did not gate this decision")
 
 
 def decide_default(eval_dir: Path | None, path: Path) -> int:
@@ -4191,8 +4225,8 @@ def decide_default(eval_dir: Path | None, path: Path) -> int:
     Prints every comparison, check and figure, the catalog values the decision
     implies and the decision, and keeps them all in
     ``<eval-dir>/results/<UTC>-verdict-<sha>.json``. 0 once decided, whoever
-    wins; 2, with nothing written, when a file is missing or unreadable or
-    cannot carry its figure.
+    wins; 2, with nothing written, when a file is missing or unreadable, cannot
+    carry its figure, or was judged unlike the files it is compared with.
     """
     from eval import verdict
 

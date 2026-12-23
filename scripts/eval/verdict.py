@@ -50,7 +50,8 @@ The manifest is one JSON object:
         set_l_case: the case timed on the ``windows-legacy`` leg; optional.
         runs: results files by name:
             gpu_full: the full tier with every layer on the graphics card,
-                judged when faithfulness gates anywhere.
+                judged when faithfulness gates anywhere. Every model's file and
+                every gpu_full_base by the same judges, or by none.
             gpu_full_base: the same at `N_CTX_BASE`; only with a larger n_ctx.
             cpu4_ref: the smoke tier on the CPU library set, four threads, each
                 automatic-language case three times.
