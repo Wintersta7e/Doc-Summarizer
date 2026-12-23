@@ -932,6 +932,23 @@ def _consolidation_schema(summary_type: str, points: int, caps: _FieldCaps) -> d
 _LOOP_WINDOW = 20
 # A full stop after a digit may be a decimal's point, a list's number or a date.
 _NUMBER_STOP = re.compile(r"\d\.$")
+# The word before a sentence's full stop, and the closing marks after it.
+_LAST_WORD = re.compile(r"([^\W\d_]+)\.\W*$")
+# Words whose full stop ends no sentence, beside the English ones that
+# ``split_sentences`` knows. Kept here: where a cut text may end is a stricter
+# question than where a source's sentences lie, which citations are built on.
+_ABBREVIATION = re.compile(
+    # German
+    "abb|abs|anm|art|aufl|bd|bspw|buchst|bzw|ca|d|evtl|gem|ggf|hrsg|i|inkl|insb|kap|mio|mrd|n|nr|"
+    "o|rn|rz|s|str|tel|u|v|vgl|z|zzgl|ziff|"
+    # French, Spanish, Italian
+    "ap|apr|aprox|artt|av|avda|avv|capp|chap|dott|dra|ee|ej|env|lett|mlle|mme|núm|núms|p|pag|"
+    "pagg|pág|págs|réf|sect|sig|sra|éd|"
+    # Russian
+    "акад|гл|им|млн|млрд|напр|п|проф|рис|см|ст|стр|т|табл|тыс|ул"
+)
+# An unlisted word this short may be an abbreviation too, if the text runs on.
+_SHORT_WORD = 3
 
 
 class _LoopedError(Exception):
@@ -951,13 +968,37 @@ def _whole_sentences(text: str) -> list[tuple[int, int]]:
     return split_sentences(f"{text} x")[:-1]
 
 
+def _is_sure_end(sentence: str, rest: str) -> bool | None:
+    """Whether ``sentence`` ends before ``rest``, not at an abbreviation; ``None``: it may."""
+    if _NUMBER_STOP.search(sentence):
+        return False
+    last = _LAST_WORD.search(sentence)
+    word = last[1].lower() if last else ""
+    # Only a script with capitals shows by a small letter that a sentence runs on.
+    if not word.islower():
+        return True
+    if _ABBREVIATION.fullmatch(word):
+        return False
+    after = rest.lstrip()[:1]
+    if len(word) > _SHORT_WORD or not (after.isdigit() or after.islower()):
+        return True
+    return False if len(word) == 1 else None
+
+
 def _trimmed(text: str) -> str:
-    """``text`` up to its last whole sentence, or all of it when less than half would stay."""
+    """``text`` up to its last whole sentence, or all of it when less than half would stay.
+
+    An end that may be an abbreviation's is passed over once: items that begin
+    with a number or a small letter would otherwise be passed over all the way up.
+    """
+    passed = False
     for start, end in reversed(_whole_sentences(text)):
         if 2 * end < len(text):
             break
-        if not _NUMBER_STOP.search(text[start:end]):
+        sure = _is_sure_end(text[start:end], text[end:])
+        if sure or (sure is None and passed):
             return text[:end]
+        passed = passed or sure is None
     return text
 
 

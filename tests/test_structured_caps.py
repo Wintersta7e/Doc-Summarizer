@@ -564,6 +564,47 @@ def test_a_conclusion_cut_at_its_cap_ends_at_its_last_whole_sentence(
     assert _shown_conclusion(text, document(6)) == text.removesuffix(dropped)
 
 
+_SAID = "Das Gericht wies die Klage ab."
+
+
+@pytest.mark.parametrize(
+    ("kept", "cut"),
+    [
+        (_SAID, "Es stützte sich auf Art. 5 Abs. 2 der Verordn"),
+        (_SAID, "Es stützte sich auf Art. 5 Abs."),
+        (_SAID, "Es nannte Rz. 5 der Beg"),
+        (_SAID, "Betroffen sind Mieter bzw. Eigentümer, z. B. Bauern usw. in Berl"),
+        (_SAID, "Das gilt d. h. für die Gesellschaft (Pächter usw.) im Rah"),
+        ("Le tribunal retient une faute.", "Elle est réparée au sens de l'art. 1240 du co"),
+        ("Le tribunal retient une faute.", "Il cite l'art. L. 121 et le chap. IV du co"),
+        ("El tribunal estima la demanda.", "Cita casos, p. ej. el núm. 4 y la pág. 7 del inf"),
+        ("Il giudice accoglie la domanda.", "Cita leggi, decreti, ecc. e l'art. 7 del cod"),
+        ("Суд удовлетворил иск.", "Он сослался на ст. 15 и п. 3 закона, и т. д. в пол"),
+        ("Суд удовлетворил иск.", "Он сослался на решение 1998 \u0433. и на пр"),
+        ("The court allowed the claim.", "It relied on sec. 5 of the a"),
+        # A real end that looks like an abbreviation costs its own sentence, never one more.
+        ("The mill was hot. 3 men ran.", "4 men sat. 5 men st"),
+        ("a) It was hot. b) It was dry.", "c) It was wet. d) It wa"),
+        ("The mill closed at 9 p.m.", "The ma"),
+        ("Es kamen Müller, Bauern usw.", "Die Mühle schloss früh, als si"),
+    ],
+)
+def test_an_abbreviation_is_no_place_to_end_a_cut_text(kept: str, cut: str) -> None:
+    """Catches a conclusion that stops at "Art. 5 Abs.", without the rest of what was written.
+
+    Mutation caught: only English abbreviations known, or a list of sentences
+    that begin with numbers taken for abbreviations all the way up.
+    """
+    text = _ending(f". {kept} {cut}", LATIN[2])
+    assert _shown_conclusion(text, document(6)) == text.removesuffix(f" {cut}")
+
+
+def test_a_cut_text_with_no_sure_end_stays_as_it_is() -> None:
+    """Mutation caught: the last abbreviation taken after all when no sentence ends in the text."""
+    text = _ending(" nach Art. 5 Abs. 2 der Verordn", LATIN[2]).replace("full.", "full,")
+    assert _shown_conclusion(text, document(6)) == text
+
+
 @pytest.mark.parametrize("stop", ["。", "\uff01", "\uff1f", "。」", ". "])
 def test_cjk_sentence_ends_count(stop: str) -> None:
     """Chinese and Japanese stops need no space after them; Korean uses a Latin one with a space.
