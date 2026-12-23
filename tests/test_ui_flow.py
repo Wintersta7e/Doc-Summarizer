@@ -1084,7 +1084,7 @@ def test_a_lost_setting_is_written_with_the_next_one() -> None:
     bridge.setAppearance("Light")
     lost = _kind(bridge)
     settings_path().rmdir()
-    save_settings(load_settings())
+    assert save_settings(load_settings())
     bridge.setSummaryType("brief")
     saved = load_settings()
     assert (lost, _kind(bridge)) == ("settings-save-failed", None)
@@ -2337,14 +2337,15 @@ def _interrupt(trigger: str, bridge: ConsoleBridge, tmp_path: Path) -> None:
 
 
 # How a summary goes on after each trigger, and what runs after it: the model, the
-# text, the type and the seed. The one that is interrupted has seed 5.
+# text, the type and the seed. The one that is interrupted has seed 5, which only its own
+# model goes on with.
 _RERUN = ["stopping", "queued", "running", "done"]
 _TRIGGERS: dict[str, tuple[list[str], list[tuple[str, str, str, int]]]] = {
     "stop": (["stopping", "stopped"], []),
     "unload": (["idle"], []),
     "replace": (["idle", "queued", "running", "done"], [(_A, "BRAVO", "detailed", 0)]),
     "type": (_RERUN, [(_A, "text", "brief", 0)]),
-    "switch": (_RERUN, [(_B, "text", "detailed", 5)]),
+    "switch": (_RERUN, [(_B, "text", "detailed", 0)]),
     "repair": (_RERUN, [(_A, "text", "detailed", 5)]),
     "release": (_RERUN, [(_B, "text", "detailed", 5)]),
     "folder": (["stopping", "queued"], []),
@@ -2612,7 +2613,7 @@ def test_production_seed_callers() -> None:
 def test_an_interrupted_regenerate_uses_one_number(
     trigger: str, ending: str, models_root: ModelsRoot, tmp_path: Path
 ) -> None:
-    """Its number is spent when the user stops it, and stays its own on the next model.
+    """Its number is spent when the user stops it or changes the model.
 
     Asking again while it runs spends none. Mutation caught: a number given back
     by a Stop, or taken twice by a model change.
@@ -2628,7 +2629,33 @@ def test_an_interrupted_regenerate_uses_one_number(
     _settle(bridge)
     bridge.regenerate()
     _settle(bridge)
-    assert _seeds(factory) == ([0, 1, 2] if trigger == "stop" else [0, 1, 1, 2])
+    assert _seeds(factory) == ([0, 1, 2] if trigger == "stop" else [0, 1, 0, 2])
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("trigger", ["switch", "repair", "switch while it waits"])
+def test_a_regenerate_is_the_first_summary_on_another_model(
+    trigger: str, models_root: ModelsRoot, tmp_path: Path
+) -> None:
+    """A new model starts with the summary it always gives; the same one goes on where it was.
+
+    Mutation caught: a Regenerate's seed carried over to a model nobody asked to reword.
+    """
+    _ = _three(models_root)
+    factory = GatedFactory()
+    bridge = _opened(factory, _documents(tmp_path)[0])
+    if trigger == "switch while it waits":
+        bridge._claim_slot("batch")
+        bridge.regenerate()
+        bridge.selectModel(_B)
+        bridge._release_slot()
+    else:
+        let_go = _hold(factory, bridge.regenerate)
+        _interrupt(trigger, bridge, tmp_path)
+        let_go()
+    _settle(bridge)
+    last = factory.models[-1]
+    assert (last.key, last.asked[-1][1]) == ((_A, 1) if trigger == "repair" else (_B, 0))
 
 
 @pytest.mark.usefixtures("qapp")
@@ -3397,6 +3424,52 @@ def test_the_missing_parts_told_are_those_of_the_summary_on_show(tmp_path: Path)
     kinds.append(_kind(bridge))
     gaps = "parts-failed"
     assert (model.calls, kinds) == (3, [gaps, None, gaps, None, gaps, None])
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("kind", ["parts-failed", "summary-failed"])
+def test_a_summary_asked_for_ends_what_was_said_of_the_last_one(kind: str) -> None:
+    """The notice is gone while the next summary runs, and stays gone when that is stopped.
+
+    Mutation caught: a notice only a finished summary ends, over a pane that has none.
+    """
+    bridge, model = _scripted()
+    hold_document(bridge)
+    model.parts = (1, 3)
+    if kind == "summary-failed":
+        model.during = _broken
+    bridge.summarize()
+    during: list[object] = [_kind(bridge)]
+
+    def stop() -> None:
+        during.append(_kind(bridge))
+        bridge.cancelSummarize()
+
+    model.during, model.stops = stop, True
+    if kind == "summary-failed":
+        bridge.summarize()
+    else:
+        bridge.setSummaryType("brief")
+    assert (during, _issue(bridge), _read(bridge, "summaryState")) == ([kind, None], {}, "stopped")
+
+
+@pytest.mark.usefixtures("qapp")
+def test_missing_parts_are_told_with_an_older_summary_on_show() -> None:
+    """Back at a type whose summary is of another language, the gaps are still that one's.
+
+    Mutation caught: the notice raised again only for a summary that is current.
+    """
+    bridge, model = _scripted()
+    hold_document(bridge)
+    model.parts = (1, 3)
+    bridge.summarize()
+    model.parts = (0, 3)
+    bridge.setSummaryType("brief")
+    bridge.setOutputLanguage("French")
+    during: list[object] = [_kind(bridge)]
+    model.during = lambda: during.append(_kind(bridge))
+    bridge.setSummaryType("detailed")
+    assert (during, _kind(bridge)) == ([None, "parts-failed"], None)
 
 
 @pytest.mark.usefixtures("qapp", "roomy_pool")

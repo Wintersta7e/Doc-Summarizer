@@ -1192,6 +1192,8 @@ class ConsoleBridge(QObject):
     _summary_state: SummaryState = "idle"
     # The seed the waiting summary starts with; all else is read when it starts.
     _queued_seed: int = 0
+    # The model that seed was counted for: on another one the summary is the first.
+    _queued_for: str = ""
     # The summary request holding the slot, until its worker returns.
     _request: _SummaryRequest | None = None
     # The batch, from its start to its ``batchComplete``, a reload between two legs included.
@@ -3801,12 +3803,14 @@ class ConsoleBridge(QObject):
             return
         self._summary_type = self._settings.summary_type = summary_type
         _ = self._save_setting("summary_type")
+        self._issue_event("type-changed")
         self.summaryTypeChanged.emit()
         self.summaryChanged.emit()  # the one on show is of the type chosen
         shown = self._shown()
         if shown is not None and self._is_current(shown):
             self._settle_for_shown()
             return
+        self._tell_missing_parts()  # an older one stays on show until the new one is done
         _ = self._regen.pop(summary_type, None)
         if self._summary_state == "queued":
             self._queued_seed = 0
@@ -3854,7 +3858,9 @@ class ConsoleBridge(QObject):
         """Queue a summary: seed 0, or for a new wording the next one not used yet."""
         if self._doc_state != "ready" or self._summary_state in _ASKED_STATES:
             return
+        self._issue_event("summary-asked")
         self._queued_seed = self._next_regenerate() if reword else 0
+        self._queued_for = self._active_key()
         self._summary_state = "queued"
         self._pump()
         if self._get_summary_state() == "queued":  # told only when it has to wait
@@ -3906,10 +3912,9 @@ class ConsoleBridge(QObject):
     def _start_summary(self, summarizer: SummaryEngine) -> None:
         """Run the summary that waited, with the type, language and model of this moment."""
         text = self._extracted_text
-        language = self._settings.output_language
-        request = _SummaryRequest(
-            self._doc_token, self._summary_type, language, self._active_key(), self._queued_seed
-        )
+        language, model = self._settings.output_language, self._active_key()
+        seed = self._queued_seed if self._queued_for == model else 0
+        request = _SummaryRequest(self._doc_token, self._summary_type, language, model, seed)
         on_gpu = self._on_gpu()
 
         def work(
@@ -3995,13 +4000,13 @@ class ConsoleBridge(QObject):
         """The summary's worker returned: free the slot, last, for what waits to take it.
 
         A summary that runs again waits before that, or the slot would be
-        handed out without it. It keeps its seed in its own language; in another
-        one it is the first summary there.
+        handed out without it. It keeps its seed in its own language and on its
+        own model; in or on another one it is the first summary there.
         """
         request, self._request = self._request, None
         if request is not None and request.then == "queued" and request.token == self._doc_token:
             same = request.language == self._settings.output_language
-            self._queued_seed = request.seed if same else 0
+            self._queued_seed, self._queued_for = request.seed if same else 0, request.model_id
             self._set_summary_state("queued")
         self._release_slot()
 
