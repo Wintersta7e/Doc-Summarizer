@@ -20,6 +20,8 @@ Item {
     // The models listed; replaced only in refillRows, so the keyboard keeps its place.
     property var rows: []
     readonly property bool jobRunning: ["downloading", "importing", "verifying"].includes(screen.modelInfo.state)
+    // The part of a job Cancel stops: bytes on their way, whichever model they are for.
+    readonly property bool transferring: ["downloading", "importing"].includes(screen.modelInfo.state)
     // A job or a load writes into the folder it started in, so the folder stays until it ends.
     readonly property bool folderLocked: screen.jobRunning || ["loading", "preparing"].includes(screen.bridge.modelState)
     // The active model's file is one from elsewhere that the app cannot load; its row says why.
@@ -47,7 +49,8 @@ Item {
         return (bytes / 1e9).toFixed(1);
     }
 
-    // The model file's last result. VERIFIED means it matched the published
+    // The model file's last result, or the running job and the file it is about,
+    // which may be another model's. VERIFIED means it matched the published
     // model when last hashed, never that every load checks it.
     function modelStatus(): string {
         const info = screen.modelInfo;
@@ -63,9 +66,9 @@ Item {
         case "verifying":
             return "● VERIFYING…";
         case "downloading":
-            return "● DOWNLOADING · " + screen.gb(info.bytesDone) + " of " + screen.gb(info.bytesTotal) + " GB";
+            return "● DOWNLOADING " + info.name + " · " + screen.gb(info.bytesDone) + " of " + screen.gb(info.bytesTotal) + " GB";
         case "importing":
-            return "● COPYING A MODEL FILE…";
+            return "● COPYING " + info.name + " · " + screen.gb(info.bytesDone) + " of " + screen.gb(info.bytesTotal) + " GB";
         case "failed":
             return info.error !== "" ? info.error : "● FAILED";
         default:
@@ -108,7 +111,8 @@ Item {
 
     // Give the keyboard to model `key`'s first action, else to a control that stays.
     function focusRow(key: string, reason: int) {
-        const action = screen.rowOf(key)?.firstAction() ?? (folderChoose.enabled ? folderChoose : importAction);
+        const others = [folderChoose, importAction, cancelAction, languageBox];
+        const action = screen.rowOf(key)?.firstAction() ?? others.find(item => item.visible && item.enabled);
         action.forceActiveFocus(reason);
     }
 
@@ -326,8 +330,17 @@ Item {
                             onClicked: screen.modelAction === "Verify" ? screen.bridge.verifyModel() : screen.bridge.beginDownload(screen.modelInfo.modelId)
                         }
                         ConsoleButton {
+                            id: cancelAction
+                            objectName: "configCancel"
+                            visible: screen.transferring
+                            text: "Cancel"
+                            Accessible.name: (screen.modelInfo.state === "importing" ? "Cancel the copy of " : "Cancel the download of ") + screen.modelInfo.name
+                            onClicked: screen.bridge.cancelDownload()
+                        }
+                        ConsoleButton {
                             id: importAction
                             objectName: "configImport"
+                            enabled: !screen.jobRunning
                             text: "Use a model file I already have…"
                             onClicked: importDialog.open()
                         }
@@ -339,9 +352,12 @@ Item {
                         objectName: "configModelNote"
                         Layout.fillWidth: true
                         visible: text !== ""
-                        // What a download click fetches, said before any byte moves.
+                        // What a download click fetches, said before any byte moves, or
+                        // why a file cannot be chosen now.
                         text: {
                             const info = screen.modelInfo;
+                            if (screen.jobRunning)
+                                return "Another model file can be used once the running download, copy or check has finished.";
                             if (screen.modelAction === "Repair")
                                 return "Downloads " + screen.gb(info.bytesTotal) + " GB from " + info.host;
                             if (screen.modelAction === "Resume")

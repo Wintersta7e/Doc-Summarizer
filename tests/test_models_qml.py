@@ -9,12 +9,20 @@ import threading
 from typing import TYPE_CHECKING, cast, get_args
 
 import pytest
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QUrl
 from PySide6.QtGui import QAccessible, QGuiApplication
 from PySide6.QtTest import QTest
 
 from docsummarizer import native
-from docsummarizer.acquisition import FileStatus, read_sidecar, sidecar_path, verify
+from docsummarizer.acquisition import (
+    AcquisitionCancelledError,
+    FileStatus,
+    TransferProgress,
+    idle_download_info,
+    read_sidecar,
+    sidecar_path,
+    verify,
+)
 from docsummarizer.model_manager import build_model_record
 from docsummarizer.paths import redirected_app_data
 from docsummarizer.settings import load_settings
@@ -47,11 +55,13 @@ from tests.test_ui_flow import _no_engine
 from tests.test_ui_startup import _REAL_PROBE
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from PySide6.QtGui import QAccessibleInterface, QColor
     from PySide6.QtQuick import QQuickItem, QQuickView
+
+    from docsummarizer.acquisition import DownloadState
 
 _LOG = logging.getLogger(__name__)
 _OLD = "test-model-old"
@@ -777,6 +787,100 @@ def _heard(
 
 def _heard_names(view: QQuickView) -> list[str]:
     return [name for _, name, _ in _heard(QAccessible.queryAccessibleInterface(view))]
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool", "screen_reader")
+@pytest.mark.parametrize("job", ["download", "import"])
+def test_a_transfer_beside_a_loaded_model_is_cancelled_from_config(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, job: str
+) -> None:
+    """Config names the file on its way and stops it from the keyboard; the model stays loaded.
+
+    No second file can be chosen meanwhile, and the screen says why. Mutation
+    caught: no Cancel, or one that shows with nothing to cancel; a line that
+    leaves the loaded model's name over another file's progress; the import
+    button left on.
+    """
+    entries = _three(models_root)
+    models_root.file(entries[_B]).unlink()
+    source = tmp_path / "from-a-stick.gguf"
+    _ = source.write_bytes(b"model")
+
+    def transfer(
+        *_args: object,
+        on_progress: Callable[[TransferProgress], None],
+        should_cancel: Callable[[], bool],
+        **_options: object,
+    ) -> Path:
+        on_progress(TransferProgress(1_200_000_000, 2_500_000_000, 0.0, None))
+        wait_until(should_cancel, "told to stop")
+        raise AcquisitionCancelledError
+
+    monkeypatch.setattr("docsummarizer.ui.bridge.download", transfer)
+    monkeypatch.setattr("docsummarizer.ui.bridge.import_file", transfer)
+    bridge = _started(GatedFactory())
+    _settle(bridge)
+
+    def state(view: QQuickView) -> tuple[bool, bool, str]:
+        cancel, use = (_named(_screen(view), name) for name in ("configCancel", "configImport"))
+        note = cast("str", _named(_screen(view), "configModelNote").property("text"))
+        return cancel.isVisible(), use.isEnabled(), note
+
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        view.requestActivate()
+        before = state(view)
+        if job == "download":
+            bridge.beginDownload(_B)
+        else:
+            bridge.importModelFile(QUrl.fromLocalFile(str(source)).toString())
+        wait_until(
+            lambda: cast("dict[str, float]", bridge.property("downloadInfo"))["bytesDone"] > 0,
+            "under way",
+        )
+        during = state(view)
+        status = cast("str", _named(_screen(view), "configModelStatus").property("text"))
+        heard = _heard_names(view)
+        _ = _tab_until(view, "configCancel")
+        QTest.keyClick(view, Qt.Key.Key_Space)
+        wait_until(lambda: bridge._acq is None, "cancelled")
+        _settle(bridge)
+        after = state(view)[:2]
+
+    file = entries[_B].name if job == "download" else source.name
+    doing, what = ("DOWNLOADING", "download") if job == "download" else ("COPYING", "copy")
+    assert before == (False, True, "")
+    assert during == (
+        True,
+        False,
+        "Another model file can be used once the running download, copy or check has finished.",
+    )
+    assert status == f"● {doing} {file} · 1.2 of 2.5 GB"
+    assert {status, during[2], f"Cancel the {what} of {file}"} <= set(heard)
+    assert after == (False, True)
+    assert bridge.property("modelState") == "ready"
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize(
+    ("state", "focused"), [("downloading", "configCancel"), ("verifying", "languageBox")]
+)
+def test_a_row_gone_during_a_job_leaves_the_focus_on_a_control_that_works(
+    models_root: ModelsRoot, state: DownloadState, focused: str
+) -> None:
+    """With the folder and the import buttons off, the keyboard goes to one that is on.
+
+    Mutation caught: focus given to a button that is off, which takes none.
+    """
+    bridge = _five(models_root)
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        view.requestActivate()
+        held = _named(_rows(view)["notes-model.gguf"], "modelRowRemove")
+        held.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+        info = idle_download_info(state=state, model_id=_B, name=_B, bytes_total=2e9)
+        bridge._set_download_info(info)
+        bridge._models.rows = bridge._models.rows[:2]
+        bridge._publish_models()
+        assert _focused(view).objectName() == focused
 
 
 @pytest.mark.usefixtures("qapp", "screen_reader")
