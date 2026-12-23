@@ -164,7 +164,39 @@ def test_a_folder_run_into_its_own_folder_is_refused(
     _ = (tmp_path / "doc.txt").write_text("some text", encoding="utf-8")
 
     assert _run_cli(monkeypatch, str(tmp_path), "-o", str(tmp_path)) == USAGE_ERROR
-    assert "Choose a different output folder" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert f"the output folder is the input folder; use another one, such as -o {tmp_path}" in err
+    assert "default" not in err  # without -o the command line prints: it has no default folder
+
+
+@pytest.mark.usefixtures("model_ready")
+@pytest.mark.parametrize("written", [False, True], ids=["printed", "written"])
+def test_documents_of_one_name_are_told_apart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    written: bool,
+) -> None:
+    """A run over subfolders names each input by its path in the folder.
+
+    Catches two reports of one name shown alike, on stderr and in the printed
+    summaries.
+    """
+    source = tmp_path / "in"
+    for folder in ("north", "south"):
+        (source / folder).mkdir(parents=True)
+        _ = (source / folder / "report.txt").write_text(folder, encoding="utf-8")
+
+    output = ("-o", str(tmp_path / "out")) if written else ()
+    assert _run_cli(monkeypatch, str(source), "-r", *output) == 0
+
+    out, err = capsys.readouterr()
+    assert "[1/2] north/report.txt" in err
+    assert "[2/2] south/report.txt" in err
+    if not written:
+        assert "Summary of: north/report.txt" in out
+        assert "Summary of: south/report.txt" in out
 
 
 @pytest.mark.usefixtures("model_ready")

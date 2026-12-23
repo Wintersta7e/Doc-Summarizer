@@ -884,8 +884,8 @@ def test_a_nested_summary_is_replaced_only_when_asked(
 
     assert (kept, replaced) == (0, 0)
     assert after_skipping == (SENTINEL, SENTINEL)
-    assert "] b.md\n  skipped (appeared during run)\n" in printed
-    assert "] a.txt\n  skipped: summary exists\n" in printed
+    assert "] late/b.md\n  skipped (appeared during run)\n" in printed
+    assert "] old/a.txt\n  skipped: summary exists\n" in printed
     assert there.read_text(encoding="utf-8").endswith("summary of content of old/a.txt\n")
     assert appearing.read_text(encoding="utf-8").endswith("summary of content of late/b.md\n")
     assert _tree(out) == ["late", "late/b.md.detailed.txt", "old", "old/a.txt.detailed.txt"]

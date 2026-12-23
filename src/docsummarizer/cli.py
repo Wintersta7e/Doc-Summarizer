@@ -403,12 +403,17 @@ class _Interruptible:
 
 @dataclass(frozen=True)
 class RunOptions:
-    """What every input of one run is summarized as, and whether outputs are replaced."""
+    """What every input of one run is summarized as and called, and whether outputs are replaced."""
 
     summary_type: str = SUMMARY_TYPE_DETAILED
     language: str = LANGUAGE_AUTO
     replace: bool = True
     fmt: str = "txt"
+    folder: Path | None = None  # the input folder; None for one file
+
+    def shown_name(self, source: Path) -> str:
+        """`source` by its path in the input folder: two subfolders can hold one name."""
+        return source.name if self.folder is None else source.relative_to(self.folder).as_posix()
 
 
 # One planned input: the source, its output (None = console), and whether its
@@ -427,7 +432,7 @@ def _publisher(
 
     def publish(result: StructuredSummary) -> bool:
         if output is None:
-            name = _terminal_safe(source.name)
+            name = _terminal_safe(options.shown_name(source))
             rendering = render_summary(result, source_name=name, fmt=options.fmt)
             _print_out(("\n" if separate else "") + rendering)
             return True
@@ -513,7 +518,7 @@ class _Processing:
         printed. `_OutputLostError` gets out when its reader left.
         """
         for number, (source, output, exists) in enumerate(plan, start=1):
-            _status(f"[{number}/{len(plan)}] {source.name}")
+            _status(f"[{number}/{len(plan)}] {self.options.shown_name(source)}")
             if exists:
                 _status(f"  skipped: {SKIPPED_EXISTS}")
                 self.counts["skipped"] += 1
@@ -886,6 +891,11 @@ def _plan_folder_run(
             input_dir, out, summary_type=summary_type, fmt=fmt, recursive=args.recursive
         )
     except FolderRunRefusedError as refused:
+        if refused.kind == "same_folder":  # its reason names a default only the app has
+            _refuse(
+                "the output folder is the input folder; use another one, "
+                f"such as -o {input_dir / 'summaries'}"
+            )
         _refuse(refused.reason)
     return [(p.source, p, p.exists and not args.overwrite) for p in planned]
 
@@ -917,6 +927,7 @@ class _CheckedRun:
     """A command line every check passed: what to summarize, and how to write it."""
 
     plan: list[PlannedInput]
+    folder: Path | None
     fmt: str
     replace: bool
 
@@ -954,7 +965,7 @@ def _check_run(args: CliArgs, input_path: Path, summary_type: str) -> _CheckedRu
         unusable = prepare_output_dir(output_dir, overwrite=replace)
         if unusable is not None:
             _refuse(unusable)
-    return _CheckedRun(plan, fmt, replace)
+    return _CheckedRun(plan, input_path if input_path.is_dir() else None, fmt, replace)
 
 
 # Why a load under the automatic graphics mode runs on the CPU, by plan reason.
@@ -1539,7 +1550,7 @@ def _summarize_all(
     _status()
 
     summary_type = args.type or SUMMARY_TYPE_DETAILED
-    options = RunOptions(summary_type, language, checked.replace, checked.fmt)
+    options = RunOptions(summary_type, language, checked.replace, checked.fmt, checked.folder)
     processing = _Processing(model, options, stop, counts)
     started = time.monotonic()
     try:
