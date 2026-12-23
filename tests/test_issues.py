@@ -9,6 +9,7 @@ import sys
 
 import pytest
 
+from docsummarizer import document_parser
 from docsummarizer.document_parser import SUPPORTED_EXTENSION_SET
 from docsummarizer.ui import issues
 
@@ -174,6 +175,18 @@ def test_unsupported_words_fit_the_choice(file: str, said: str) -> None:
     """A folder is called one: only a folder is turned away under an extension the app reads."""
     _, detail = issues.issue_words("file-unsupported", {"file": file})
     assert said in detail
+
+
+@pytest.mark.parametrize("extension", sorted(SUPPORTED_EXTENSION_SET))
+def test_no_text_words_fit_the_format(extension: str) -> None:
+    """A text file holds no pictures, so a blank one is empty and never a scan.
+
+    Mutation caught: one sentence for all; a plain-text format left out.
+    """
+    _, detail = issues.issue_words("file-no-text", {"file": f"{{f}}{extension.upper()}"})
+    plain = extension in document_parser._TEXT_EXTENSIONS
+    assert detail.startswith(f"{{f}}{extension.upper()} ")
+    assert ("empty" in detail, "scanned" in detail) == (plain, not plain)
 
 
 def test_engine_words_say_when_the_processor_is_the_cause() -> None:

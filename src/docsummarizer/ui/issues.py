@@ -241,6 +241,9 @@ _JOB_COPY: dict[str, tuple[str, str]] = {
     "repair": ("The model file could not be repaired", "{name}: {message}"),
     "import": ("The model file could not be added", "{message}"),
 }
+# A blank file of a format that holds text only, so no scan.
+_TEXT_ONLY: frozenset[str] = frozenset({".txt", ".md", ".text"})
+_TEXT_EMPTY = "{file} is empty or has only blank lines."
 # A Save that wrote nothing by choice, not on an error.
 _SAVE_REFUSED = "{refused}. Choose another name or folder."
 _NOTHING_TO_SAVE = "There was no summary to save. Summarize the document first."
@@ -360,6 +363,8 @@ def _copy(kind: str, facts: Mapping[str, object]) -> tuple[str, str]:
             return _JOB_COPY.get(str(facts["op"]), (title, detail))
         case "engine-unavailable" if facts["reason"] == "cpu-lacks-sse42":
             detail = _ENGINE_TOO_OLD
+        case "file-no-text" if PurePath(str(facts["file"])).suffix.lower() in _TEXT_ONLY:
+            detail = _TEXT_EMPTY
         case "model-load-failed":
             detail = _LOAD_FAILED_BY_STATUS.get(str(facts["status"]), detail)
         case "model-remove-failed" if facts.get("reason") == "in-use":
