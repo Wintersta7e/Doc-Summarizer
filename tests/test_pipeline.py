@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from docsummarizer import language as language_module
 from docsummarizer import model_manager
@@ -63,6 +65,7 @@ from tests.pipeline_fakes import (
     long_points,
     make_summarizer,
     maximal,
+    padded,
     short_document,
     steps,
     tokens,
@@ -911,6 +914,307 @@ def test_consolidation_keeps_pool_points(monkeypatch: pytest.MonkeyPatch) -> Non
     assert pool.entries[pool.selectable[-1]].section == "METHOD"
 
 
+# The spread: a choice the model took from the first parts reaches every third (§9.7.5).
+_GROUPED_SENTENCES = 200  # document(200) at n_ctx 4096: 11 Structured parts
+_GROUPED_POINT_TOKENS = 90  # their pool needs two groups, the first past the first third
+_SECTIONS = {"P": "PURPOSE", "M": "METHOD", "R": "RESULTS", "D": None}
+
+
+def _spots(spots: Sequence[str]) -> tuple[model_manager._Pool, _Request]:
+    """A pool of one unit per spot, and its request.
+
+    ``R2`` is a cited RESULTS point in the document's last third, ``D0u`` an
+    uncited Detailed one in its first.
+    """
+    req = _Request("auto", length=300, point_count=5)
+    units: list[StructuredSummary | str] = []
+    for i, spot in enumerate(spots):
+        section, third = _SECTIONS[spot[0]], int(spot[1])
+        span = None if spot.endswith("u") else SourceSpan(100 * third + i, 299, "Entry", 1.0)
+        point = SummaryPoint(f"{spot} number {i}", span)
+        req.thirds[id(point)] = third
+        units.append(
+            model_manager._make_structured(SUMMARY_TYPE_DETAILED, "L", [point], None)
+            if section is None
+            else model_manager._make_structured(
+                SUMMARY_TYPE_STRUCTURED, None, [], {section: [point]}
+            )
+        )
+    return model_manager._build_pool(units, req.point_count), req
+
+
+def _consolidated(
+    pool: model_manager._Pool, req: _Request, picks: Sequence[int]
+) -> StructuredSummary:
+    """What consolidation returns when the model picks the pool entries ``picks``."""
+    ids: dict[str | None, list[int]] = {name: [] for name in _SECTIONS.values()}
+    for entry in picks:
+        ids[pool.entries[entry].section].append(pool.selectable.index(entry))
+    result = (
+        model_manager._consolidated_detailed({"lead": "L", "select": ids[None]}, pool, req)
+        if any(entry.section is None for entry in pool.entries)
+        else model_manager._consolidated_structured(
+            {"sections": ids, "conclusions": ["C."]}, pool, req
+        )
+    )
+    assert result is not None
+    return result
+
+
+def _kept(pool: model_manager._Pool, result: StructuredSummary) -> list[int]:
+    """The pool entries ``result`` holds, by identity, in the order it holds them."""
+    at = {id(entry.point): i for i, entry in enumerate(pool.entries)}
+    return [at[id(point)] for point in _result_points(result) if id(point) in at]
+
+
+_SPREADS: dict[str, tuple[list[str], list[int], list[int]]] = {
+    "a third with no candidate is left out": (["R0", "R0", "R0", "R1"], [0, 1, 2], [0, 1, 3]),
+    "nothing to bring in": (["R0", "R0", "R0"], [0, 1, 2], [0, 1, 2]),
+    "uncited never replaces cited": (["R0", "R0", "R1u", "R2u"], [0, 1], [0, 1]),
+    "uncited leaves before cited": (
+        ["D0u", "D0", "D0", "D1", "D1u", "D2"],
+        [4, 0, 1, 3, 2],
+        [1, 2, 3, 4, 5],
+    ),
+    "a lone uncited choice holds its third": (
+        ["D0u", "D1", "D1", "D1", "D1u", "D2"],
+        [1, 2, 3, 4, 0],
+        [0, 1, 2, 3, 5],
+    ),
+    "cited replaces the uncited choice of its own third": (
+        ["D0", "D1", "D2u", "D2", "D0u", "D1u"],
+        [0, 1, 4, 5, 2],
+        [0, 1, 3, 4, 5],
+    ),
+    "RESULTS changes first": (
+        ["P0", "P0", "M0", "M0", "R0", "R0", "P1", "M1", "R1"],
+        [0, 1, 2, 3, 4, 5],
+        [0, 1, 2, 3, 4, 8],
+    ),
+    "METHOD changes before PURPOSE": (
+        ["P0", "P0", "M0", "M0", "R0", "R0", "P1", "M1"],
+        [0, 1, 2, 3, 4, 5],
+        [0, 1, 2, 4, 5, 7],
+    ),
+    "PURPOSE changes last": (
+        ["P0", "P0", "M0", "M0", "R0", "R0", "P1"],
+        [0, 1, 2, 3, 4, 5],
+        [0, 2, 3, 4, 5, 6],
+    ),
+    "a point joins where every choice is needed": (["P0", "P1", "M1", "R1", "R2"], [0], [0, 3, 4]),
+    "an empty section is filled before PURPOSE changes": (
+        ["P0", "P0", "P1", "R1"],
+        [0, 1],
+        [0, 1, 3],
+    ),
+}
+
+
+@pytest.mark.parametrize(("spots", "picks", "kept"), _SPREADS.values(), ids=_SPREADS.keys())
+def test_spread_exchanges_only_what_a_third_needs(
+    spots: list[str], picks: list[int], kept: list[int]
+) -> None:
+    """Which choice leaves, which point comes, and when nothing does.
+
+    Mutation caught: a cited point given up for an uncited one, a third emptied
+    to fill another, a section order that rewrites PURPOSE first.
+    """
+    pool, req = _spots(spots)
+    assert sorted(_kept(pool, _consolidated(pool, req, picks))) == kept
+    assert req.spread == len(set(kept) - set(picks))
+
+
+def _some_spots(letters: str) -> st.SearchStrategy[list[str]]:
+    """Pools of up to 16 points of the sections ``letters``, in document order, some uncited."""
+    spot = st.builds(
+        "{}{}{}".format,
+        st.sampled_from("012"),
+        st.sampled_from(letters),
+        st.sampled_from(["", "u"]),
+    )
+    drawn = st.lists(spot, min_size=1, max_size=16)
+    return drawn.map(lambda spots: [s[1] + s[0] + s[2:] for s in sorted(spots, key=lambda s: s[0])])
+
+
+@given(spots=st.one_of(_some_spots("D"), _some_spots("PMR")), data=st.data())
+def test_spread_holds_over_many_pools(spots: list[str], data: st.DataObject) -> None:
+    """Coverage, caps, pool order and the model's own choices, whatever the pool and the choice.
+
+    Mutation caught: a duplicate or a point past the cap, a third with a cited
+    candidate left out, a choice exchanged where the document was covered.
+    """
+    pool, req = _spots(spots)
+    picks: list[int] = []
+    for name in _SECTIONS.values():
+        mine = [i for i in pool.selectable if pool.entries[i].section == name]
+        most = req.point_count if name is None else SECTION_POINT_MAX
+        if mine:
+            choice = st.lists(
+                st.sampled_from(mine), min_size=int(name is None), max_size=most, unique=True
+            )
+            picks += data.draw(choice)
+    if spots[0].startswith("D"):  # what the top-up adds is no choice of the model's
+        picks += pool.pick(None, req.point_count - len(picks), picks)
+    result = _consolidated(pool, req, picks)
+    kept = _kept(pool, result)
+    _check_chosen_from_pool(result, pool)
+    assert len(set(kept)) == len(kept)
+    assert len(result.points) <= req.point_count
+    for points in [result.points, *(result.sections or {}).values()]:
+        own = [i for i in kept if any(pool.entries[i].point is point for point in points)]
+        assert own == sorted(own)
+    assert all(len(points) <= 3 for points in (result.sections or {}).values())
+
+    def reached(indices: Sequence[int]) -> set[str]:
+        return {spots[i][1] for i in indices if not spots[i].endswith("u")}
+
+    assert reached(kept) == reached(pool.selectable)
+    missing = len(reached(pool.selectable) - reached(picks))
+    assert len(set(kept) - set(picks)) == req.spread == missing
+
+
+def _thirds(result: StructuredSummary, text: str) -> set[int]:
+    """The thirds of ``text`` that ``result``'s citations start in."""
+    spans = [point.citation for point in _result_points(result)]
+    return {3 * span.start // len(text) for span in spans if span is not None}
+
+
+def test_a_choice_from_the_first_parts_is_spread(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A selection taken wholly from the first parts ends up reaching the whole document.
+
+    One that already covers it comes back as the model made it.
+
+    Mutation caught: returning the model's choice as it stands, or judging a
+    third by anything but where the citation starts.
+    """
+    caplog.set_level(logging.INFO, logger="DocSummarizer")
+    text = long_document()
+    early = {"PURPOSE": [0, 3, 6], "METHOD": [1, 4, 7], "RESULTS": [2, 5, 8]}
+    reply = json.dumps({"sections": early, "conclusions": ["C."]})
+    result, pool, _ = _pooled_run(monkeypatch, SUMMARY_TYPE_STRUCTURED, reply, text, 4096)
+    assert result.sections is not None
+    parts = {name: [_part_of(p) for p in result.sections[name]] for name in early}
+    _LOG.info("k %s; parts per section: %s", result.parts_total, parts)
+    assert parts["PURPOSE"] == parts["METHOD"] == [0, 1, 2]
+    assert parts["RESULTS"][0] == 0
+    assert _thirds(result, text) == {0, 1, 2}
+    assert _pipeline_line(caplog.records)["spread"] == "2"
+
+    caplog.clear()
+    last = len(pool.selectable) - 3
+    middle = 3 * (result.parts_total // 2)
+    covering = {"PURPOSE": [0, 3], "METHOD": [1, middle + 1], "RESULTS": [last + 2]}
+    reply = json.dumps({"sections": covering, "conclusions": ["C."]})
+    result, pool, _ = _pooled_run(monkeypatch, SUMMARY_TYPE_STRUCTURED, reply, text, 4096)
+    assert _kept(pool, result) == [pool.selectable[i] for ids in covering.values() for i in ids]
+    assert _pipeline_line(caplog.records)["spread"] == "0"
+
+    # Thirds are of the caller's whole text: behind blank lines, this document
+    # starts in the second, and part 10 of 21 is the first in the last.
+    text = "\n" * (3 * len(text) // 5) + text
+    reply = json.dumps({"sections": early, "conclusions": ["C."]})
+    result, _, _ = _pooled_run(monkeypatch, SUMMARY_TYPE_STRUCTURED, reply, text, 4096)
+    assert result.sections is not None
+    assert [_part_of(p) for p in result.sections["RESULTS"]] == [0, 1, 10]
+    assert _thirds(result, text) == {1, 2}
+
+
+def _placed(places: Mapping[int, Sequence[int]], select: Sequence[int]) -> Respond:
+    """Detailed map answers quoting each part's sentences at ``places``; consolidation's ``select``.
+
+    A part's point reads ``Part <part> at <place>.``. Place 99 quotes nothing,
+    and a part missing from ``places`` has that one point.
+    """
+
+    def respond(index: int, messages: Sequence[Mapping[str, str]], _k: Mapping[str, object]) -> str:
+        user = messages[-1]["content"]
+        if POOL_MARK in user:
+            return json.dumps({"lead": "Whole.", "select": select})
+        body = _body(user)
+        spans = split_sentences(body)
+        points = [
+            {
+                "text": f"Part {index} at {place}.",
+                "quote": "" if place == 99 else body[slice(*spans[place])],
+            }
+            for place in places.get(index, [99])
+        ]
+        return json.dumps({"lead": f"Part {index} lead.", "points": points})
+
+    return respond
+
+
+def test_two_parts_quoted_at_their_starts() -> None:
+    """Two parts quoted at their starts leave the last third out: only the map could reach it.
+
+    A late quote that the model left out comes in for its last choice.
+
+    Mutation caught: a third counted from the part's index instead of the
+    citation, or a spread that never ends on a third with no candidate.
+    """
+    text = document(595)  # halved at n_ctx 16384, N = 5
+    for third, thirds in ((2, {0, 1}), (-1, {0, 1, 2})):
+        llm = ScriptLLM(_placed({0: [0, 1, 2], 1: [0, 1, third]}, [0, 1, 2, 3, 4]))
+        result = make_summarizer(llm, 16384).summarize_structured(text, SUMMARY_TYPE_DETAILED)
+        chosen = [(_part_of(point), point.text.split()[-1]) for point in result.points]
+        _LOG.info("part 1 quoted at 0, 1 and %s: %s", third, chosen)
+        assert result.parts_total == 2
+        last = "1." if third == 2 else "-1."
+        assert chosen == [(0, "0."), (0, "1."), (0, "2."), (1, "0."), (1, last)]
+        assert _thirds(result, text) == thirds
+
+
+def test_an_uncited_point_stands_where_its_part_begins() -> None:
+    """An uncited choice from the last part holds the last third; the one from part 0 leaves.
+
+    Mutation caught: every uncited point placed at the document's start, or at
+    its part's place in the text without the blank lines before it.
+    """
+    body = long_document()
+    text = "\n" * (len(body) // 4) + body
+    # Pool ids: part 0 has 0-2, then one per part; 2, 4, 5 and 6 are uncited.
+    respond = _placed({0: [0, 1, 99], 1: [0]}, [0, 1, 4, 2, 6])
+    result = make_summarizer(ScriptLLM(respond), 4096).summarize_structured(
+        text, SUMMARY_TYPE_DETAILED
+    )
+    chosen = [point.text for point in result.points]
+    _LOG.info("k %s: %s", result.parts_total, chosen)
+    assert result.parts_total == 5
+    spots = ("0 at 0", "0 at 1", "1 at 0", "2 at 99", "4 at 99")
+    assert chosen == [f"Part {spot}." for spot in spots]
+
+
+def test_groups_keep_a_point_of_every_third() -> None:
+    """The last level's pool still offers every third when each group picks only its first part.
+
+    Mutation caught: spreading the final choice alone, over a pool whose groups
+    already dropped a third.
+    """
+    text = document(_GROUPED_SENTENCES)
+
+    def respond(index: int, messages: Sequence[Mapping[str, str]], _k: Mapping[str, object]) -> str:
+        user = messages[-1]["content"]
+        if POOL_MARK in user:
+            sections = {"PURPOSE": [0], "METHOD": [1], "RESULTS": [2]}
+            return json.dumps({"sections": sections, "conclusions": ["C."]})
+        reply = _tagged(index, user, SUMMARY_TYPE_STRUCTURED)
+        return re.sub(r"point \d\.", lambda m: padded(m[0], _GROUPED_POINT_TOKENS), reply)
+
+    llm = ScriptLLM(respond)
+    result = make_summarizer(llm, 4096).summarize_structured(text, SUMMARY_TYPE_STRUCTURED)
+    pools = [
+        sorted({int(found[1]) for found in re.finditer(r"\] \w+: Part (\d+)", call.user)})
+        for call in llm.calls
+        if POOL_MARK in call.user
+    ]
+    _LOG.info("k %s; parts per consolidation pool: %s", result.parts_total, pools)
+    # The middle third starts in part 4: the first group's part 0 alone would lose it.
+    assert pools == [[0, 1, 2, 3, 4, 5, 6], [7, 8, 9, 10], [0, 4, 7]]
+    assert _thirds(result, text) == {0, 1, 2}
+
+
 def test_one_part_can_fill_a_section() -> None:
     """One part holding every RESULTS sentence fills RESULTS with its 3 cited points.
 
@@ -1543,6 +1847,7 @@ def _check_logs(
         "levels": str(len(_levels(caplog))),
         "degraded": result.degraded_reason or "none",
         "points": str(len(points)),
+        "spread": line["spread"],
     }, path.label
     pool, selectable = int(line["pool"]), int(line["selectable"])
     assert (pool > 0) is (consolidation != "none"), path.label

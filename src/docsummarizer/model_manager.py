@@ -671,6 +671,9 @@ MAP_POINT_COUNT = 3
 SECTION_POINT_MAX = 3
 CONCLUSIONS_MAX = 3
 MAP_CONCLUSIONS = 1
+# The stretches of a document a summary's cited points must all reach: its
+# beginning, middle and end. Three, the fewest points a summary asks for.
+_THIRDS = 3
 # (documents below this many tokens, points they ask for); longer ones ask for
 # _LONGEST_POINT_COUNT. The one table of these thresholds.
 _POINT_COUNT_STEPS = ((8_000, 3), (32_001, 5))
@@ -1532,14 +1535,69 @@ def _valid_ids(
     return kept
 
 
+def _spare(
+    indices: Sequence[int], picked: Sequence[int], cited: set[int], thirds: Mapping[int, int]
+) -> int | None:
+    """The one of ``indices`` that ``picked`` can lose with no third losing its point.
+
+    A cited point goes only where another cited one holds its third. Uncited
+    points go first, then the last chosen; ``None`` when every one is needed.
+    """
+    free = [
+        index
+        for index in indices
+        if any(
+            thirds[other] == thirds[index] and (other in cited or index not in cited)
+            for other in picked
+            if other != index
+        )
+    ]
+    return min(reversed(free), key=cited.__contains__, default=None)
+
+
+def _spread(pool: _Pool, chosen: dict[str | None, list[int]], req: "_Request") -> None:
+    """Make ``chosen`` reach every third of the document that the pool has a cited point in.
+
+    The model favours the first parts whatever its prompt says. For a third it
+    left out, the pool's first cited point there takes the place of a choice
+    its section can spare, or joins a section that needs all it has. A full
+    section can always spare one: it holds at least as many points as there are
+    thirds, and one third has none. Sections are tried last to first: a purpose
+    stands at the beginning of most documents, so PURPOSE changes last.
+    """
+    entries = pool.entries
+    thirds = {index: req.thirds[id(entries[index].point)] for index in pool.selectable}
+    cited = {index for index in pool.selectable if entries[index].point.citation is not None}
+    for third in range(_THIRDS):
+        picked = [index for indices in chosen.values() for index in indices]
+        if any(index in cited and thirds[index] == third for index in picked):
+            continue
+        reaching = [index for index in pool.selectable if index in cited and thirds[index] == third]
+        found = next(
+            (i for name in reversed(chosen) for i in reaching if entries[i].section == name), None
+        )
+        if found is None:
+            continue
+        indices = chosen[entries[found].section]
+        # Counting the new point frees an uncited choice of its own third.
+        spare = _spare(indices, [*picked, found], cited, thirds)
+        if spare is None:
+            indices.append(found)
+        else:
+            indices[indices.index(spare)] = found
+        req.spread += 1
+
+
 def _consolidated_detailed(
-    answer: dict[str, object], pool: _Pool, points: int
+    answer: dict[str, object], pool: _Pool, req: "_Request"
 ) -> StructuredSummary | None:
-    """Detailed consolidation's choice, topped up to ``points``; ``None`` with no valid id."""
+    """Detailed consolidation's choice, topped up to N and spread; ``None`` with no valid id."""
+    points = req.point_count
     chosen = _valid_ids(answer.get("select"), pool, None, points, set())
     if not chosen:
         return None
     chosen += pool.pick(None, points - len(chosen), chosen)
+    _spread(pool, {None: chosen}, req)
     lead = answer.get("lead")
     lead = lead.strip() if isinstance(lead, str) else ""
     return _make_structured(
@@ -1547,17 +1605,20 @@ def _consolidated_detailed(
     )
 
 
-def _consolidated_structured(answer: dict[str, object], pool: _Pool) -> StructuredSummary | None:
-    """Structured consolidation's choice; ``None`` with no valid id and no conclusion.
+def _consolidated_structured(
+    answer: dict[str, object], pool: _Pool, req: "_Request"
+) -> StructuredSummary | None:
+    """Structured consolidation's choice, spread; ``None`` with no valid id and no conclusion.
 
-    Each section keeps what was selected. No written conclusion falls back to
-    the deterministic pick over the map conclusions.
+    Each section keeps what was selected, but for the points the spread
+    changes. No written conclusion falls back to the deterministic pick over
+    the map conclusions.
     """
     found = answer.get("sections")
     raw = cast("dict[str, object]", found) if isinstance(found, dict) else {}
     taken: set[int] = set()
-    sections = {
-        name: pool.points(_valid_ids(raw.get(name), pool, name, SECTION_POINT_MAX, taken))
+    chosen: dict[str | None, list[int]] = {
+        name: _valid_ids(raw.get(name), pool, name, SECTION_POINT_MAX, taken)
         for name in _STRUCTURED_SECTIONS[:-1]
     }
     written = answer.get("conclusions")
@@ -1565,8 +1626,10 @@ def _consolidated_structured(answer: dict[str, object], pool: _Pool) -> Structur
     conclusions = [
         SummaryPoint(item.strip()) for item in items if isinstance(item, str) and item.strip()
     ][:CONCLUSIONS_MAX]
-    if not conclusions and not any(sections.values()):
+    if not conclusions and not taken:
         return None
+    _spread(pool, chosen, req)
+    sections = {name: pool.points(chosen[name]) for name in _STRUCTURED_SECTIONS[:-1]}
     sections["CONCLUSIONS"] = conclusions or pool.points(pool.pick("CONCLUSIONS", CONCLUSIONS_MAX))
     return _make_structured(SUMMARY_TYPE_STRUCTURED, None, [], sections)
 
@@ -1608,7 +1671,7 @@ def _log_pipeline(req: "_Request", summary_type: str, result: StructuredSummary 
         f"pipeline type={summary_type} parts={req.parts_total} "
         f"parts_failed={req.parts_failed} pool={req.pool} selectable={req.selectable} "
         f"cited={cited} consolidation={req.consolidation} levels={req.levels} "
-        f"degraded={degraded or 'none'} points={len(points)}"
+        f"degraded={degraded or 'none'} points={len(points)} spread={req.spread}"
     )
 
 
@@ -1675,6 +1738,7 @@ class _Request:
     should_cancel: Callable[[], bool] | None = None
     # Characters stripped from the start of the caller's text; citations add them back.
     offset: int = 0
+    length: int = 0  # characters of the caller's text, which citations index
     parts_total: int = 1
     parts_failed: int = 0  # parts that gave no usable answer so far
     point_count: int = MAP_POINT_COUNT  # N: the points a Detailed single pass asks for
@@ -1690,6 +1754,11 @@ class _Request:
     selectable: int = 0
     consolidation: str = "none"
     levels: int = 0
+    # Points the code brought into a consolidation's choice for a third it left out.
+    spread: int = 0
+    # The third of the document each map point stands in, by the point's id():
+    # consolidation hands the same objects on through every level.
+    thirds: dict[int, int] = field(default_factory=dict)
 
     def emit(self, stage: str) -> None:
         """Send the caller where the request is, if it asked."""
@@ -2155,6 +2224,7 @@ class Summarizer:
             summary_type = SUMMARY_TYPE_DETAILED
         req.language, _ = _resolve_output_language(req.language, text)
         req.offset = len(text) - len(text.lstrip())
+        req.length = len(text)
         self._request = req
         result: StructuredSummary | None = None
         try:
@@ -2310,6 +2380,10 @@ class Summarizer:
                 mapped.append(partial.text)
             else:
                 mapped.append(built)
+                for point in _result_points(built):
+                    # An uncited point stands where its part begins.
+                    start = base + req.offset if point.citation is None else point.citation.start
+                    req.thirds[id(point)] = start * _THIRDS // req.length
         return mapped
 
     def _consolidate(
@@ -2409,9 +2483,9 @@ class Summarizer:
         if isinstance(answer, _Unusable):
             cause = answer.cause
         elif summary_type == SUMMARY_TYPE_DETAILED:
-            result, cause = _consolidated_detailed(answer, pool, n), "empty"
+            result, cause = _consolidated_detailed(answer, pool, req), "empty"
         else:
-            result, cause = _consolidated_structured(answer, pool), "empty"
+            result, cause = _consolidated_structured(answer, pool, req), "empty"
         if result is None:
             log_warning(f"consolidation unusable ({cause}); consolidation=deterministic")
         return result
