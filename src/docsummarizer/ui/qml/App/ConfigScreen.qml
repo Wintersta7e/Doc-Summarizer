@@ -52,30 +52,32 @@ Item {
         return (bytes / 1e9).toFixed(1);
     }
 
-    // The model file's last result, or the running job and the file it is about,
-    // which may be another model's. VERIFIED means it matched the published
+    // The model file's last result, or the running job. It names the file where that
+    // is not the model named above it. VERIFIED means it matched the published
     // model when last hashed, never that every load checks it.
     function modelStatus(): string {
         const info = screen.modelInfo;
+        const active = screen.rows.find(model => model.active)?.key ?? "";
+        const named = info.modelId === active ? "" : " " + info.name;
         switch (info.state) {
         case "verified":
-            return "● VERIFIED" + (info.hashedAt !== "" ? " · hashed " + info.hashedAt.slice(0, 10) : "");
+            return "● VERIFIED" + named + (info.hashedAt !== "" ? " · hashed " + info.hashedAt.slice(0, 10) : "");
         case "imported":
-            return screen.modelUnusable ? "● CANNOT BE USED" : "● IMPORTED · not tested by DocSummarizer";
+            return screen.modelUnusable ? "● CANNOT BE USED" : "● IMPORTED" + named + " · not tested by DocSummarizer";
         case "damaged":
-            return "● DAMAGED · " + (info.error !== "" ? info.error : "does not match the published model");
+            return "● DAMAGED" + named + " · " + (info.error !== "" ? info.error : "does not match the published model");
         case "partial":
-            return "● PARTIAL · " + screen.gb(info.bytesDone) + " of " + screen.gb(info.bytesTotal) + " GB";
+            return "● PARTIAL" + named + " · " + screen.gb(info.bytesDone) + " of " + screen.gb(info.bytesTotal) + " GB";
         case "verifying":
-            return "● VERIFYING…";
+            return "● VERIFYING" + named + "…";
         case "downloading":
             return "● DOWNLOADING " + info.name + " · " + screen.gb(info.bytesDone) + " of " + screen.gb(info.bytesTotal) + " GB";
         case "importing":
             return "● COPYING " + info.name + " · " + screen.gb(info.bytesDone) + " of " + screen.gb(info.bytesTotal) + " GB";
         case "failed":
-            return info.error !== "" ? info.error : "● FAILED";
+            return info.error !== "" ? info.error : "● FAILED" + named;
         default:
-            return "● NOT DOWNLOADED";
+            return "● NOT DOWNLOADED" + named;
         }
     }
 

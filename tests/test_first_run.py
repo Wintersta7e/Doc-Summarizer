@@ -987,7 +987,8 @@ def test_verified_label_only_for_verified_state(models_root: ModelsRoot) -> None
 
     _LOG.info("states driven: %d; lines %s; VERIFIED in %s", len(lines), lines, labelled)
     assert len(lines) == len(acquisition.DOWNLOAD_STATES) > 0
-    assert labelled == {"verified": ["● VERIFIED · hashed 2026-01-02"]}
+    # No model is in use, so the line names the one it is about.
+    assert labelled == {"verified": [f"● VERIFIED {entry.name} · hashed 2026-01-02"]}
     # No two lines alike: the screen followed every state.
     assert len(set(lines.values())) == len(lines)
 

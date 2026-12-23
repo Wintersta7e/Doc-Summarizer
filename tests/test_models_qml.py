@@ -864,6 +864,55 @@ def test_a_transfer_beside_a_loaded_model_is_cancelled_from_config(
 
 
 @pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("active", [_A, None])
+def test_the_card_names_the_file_its_line_is_about(
+    models_root: ModelsRoot, active: str | None
+) -> None:
+    """A line about a model other than the one named above it says which; its own needs no name.
+
+    Mutation caught: "VERIFYING…" under the loaded model's name while another
+    file is read; a failure's own words, which may be about a chosen file, under a
+    model's name.
+    """
+    bridge = _five(models_root)
+    if active is None:
+        bridge._active = None
+        bridge._publish_active()
+    states: tuple[DownloadState, ...] = (
+        "missing",
+        "partial",
+        "verifying",
+        "verified",
+        "damaged",
+        "failed",
+    )
+    said: dict[str, list[str]] = {_A: [], _B: []}
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        bridge._publish_models()
+        for key, lines in said.items():
+            for state in states:
+                info = idle_download_info(
+                    state=state, model_id=key, name=f"<{key}>", bytes_total=2e9
+                )
+                bridge._set_download_info(info)
+                lines.append(
+                    cast("str", _named(_screen(view), "configModelStatus").property("text"))
+                )
+            failed = idle_download_info(
+                state="failed", model_id=key, name=f"<{key}>", bytes_total=2e9
+            )
+            failed["error"] = "No space."
+            bridge._set_download_info(failed)
+            lines.append(cast("str", _named(_screen(view), "configModelStatus").property("text")))
+
+    _LOG.info("active %s: %s", active, said)
+    assert [f"<{_B}>" in line for line in said[_B]] == [True] * 6 + [False]
+    assert [f"<{_A}>" in line for line in said[_A]] == [active is None] * 6 + [False]
+    assert said[_B][2] == f"● VERIFYING <{_B}>…"
+    assert said[_B][-1] == "No space."
+
+
+@pytest.mark.usefixtures("qapp")
 @pytest.mark.parametrize(
     ("state", "focused"), [("downloading", "configCancel"), ("verifying", "languageBox")]
 )
