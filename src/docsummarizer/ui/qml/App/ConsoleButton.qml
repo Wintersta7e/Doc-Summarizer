@@ -53,6 +53,7 @@ Button {
     contentItem: Text {
         text: ctrl.text
         color: ctrl.primary ? Theme.inkOnAccent : Theme.label
+        opacity: ctrl.enabled ? 1.0 : 0.6
         font.family: Theme.ui
         font.pixelSize: 11
         font.weight: Font.Medium

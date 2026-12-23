@@ -1833,7 +1833,8 @@ def test_the_footer_follows_the_summary_request(
         texts = _shown_texts(item)
         key = _evaluate(item.childItems()[0], "screen.statusKey()")
         seen[state] = (stop, buttons["Copy"][1], buttons["Save Summary"][1], key)
-        assert ("GENERATING…" in texts) is (state in {"running", "stopping"})
+        # A summary that is hidden for the next one leaves no word on how it was made.
+        assert ("GENERATED LOCALLY · 13 S" in texts) is buttons["Copy"][1]
     bridge._release_slot()
 
     hidden = {"Stop": (False, False)}

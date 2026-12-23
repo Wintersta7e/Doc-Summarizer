@@ -21,8 +21,17 @@ Item {
     // A summary is on its way: it waits for its turn, or it runs.
     readonly property bool queued: screen.bridge.summaryState === "queued"
     readonly property bool generating: screen.queued || ["running", "stopping"].includes(screen.bridge.summaryState)
-    property int activePoint: -1
-    property string activeSection: ""
+    readonly property bool summaryShown: screen.hasSummary && !screen.generating
+    readonly property var points: screen.summary.points ?? []
+    // The sections that say something, in the order they are shown.
+    readonly property var sections: ["PURPOSE", "METHOD", "RESULTS", "CONCLUSIONS"].map(name => ({
+                name: name,
+                points: (screen.summary.sections ?? {})[name] ?? []
+            })).filter(section => section.points.length > 0)
+    // Whether any point on show has a place in the source to go to.
+    readonly property bool traceable: screen.points.concat(...screen.sections.map(section => section.points)).some(point => point.hasCitation)
+    // The point traced to the source, as the pane's header names it; "" for none.
+    property string activePoint: ""
     property int hlStart: -1
     property int hlEnd: -1
 
@@ -69,26 +78,20 @@ Item {
         else
             screen.bridge.summarize();
     }
-    function trace(point) {
-        if (point && point.hasCitation) {
-            screen.hlStart = point.start;
-            screen.hlEnd = point.end;
-        } else {
-            screen.hlStart = -1;
-            screen.hlEnd = -1;
-        }
+    // Highlight where ``point``, called ``label`` in the pane's header, comes from.
+    function trace(label: string, point: var) {
+        screen.activePoint = label;
+        screen.hlStart = point.start;
+        screen.hlEnd = point.end;
         srcText.text = screen.renderSource();
         // Scroll the highlighted sentence into view — on a long document it is
         // usually off-screen, so without this the trace looks like it did nothing.
-        if (screen.hlStart >= 0) {
-            const r = srcText.positionToRectangle(screen.hlStart);
-            const maxY = Math.max(0, srcText.implicitHeight - srcFlick.height);
-            srcFlick.contentY = Math.max(0, Math.min(r.y - srcFlick.height / 3, maxY));
-        }
+        const r = srcText.positionToRectangle(screen.hlStart);
+        const maxY = Math.max(0, srcText.implicitHeight - srcFlick.height);
+        srcFlick.contentY = Math.max(0, Math.min(r.y - srcFlick.height / 3, maxY));
     }
     function resetProvenance() {
-        screen.activePoint = -1;
-        screen.activeSection = "";
+        screen.activePoint = "";
         screen.hlStart = -1;
         screen.hlEnd = -1;
         srcText.text = screen.renderSource();
@@ -170,9 +173,11 @@ Item {
         return sec < 60 ? "less than a minute left" : "about " + screen.minutesText(Math.round(sec / 60)) + " left";
     }
     function elapsedText(sec: real): string {
-        const whole = Math.max(0, Math.floor(sec));
-        const minutes = whole < 60 ? "" : screen.minutesText(Math.floor(whole / 60)) + " ";
-        return minutes + (whole < 3600 ? whole % 60 + " s " : "") + "elapsed";
+        return screen.durationText(Math.max(0, Math.floor(sec))) + " elapsed";
+    }
+    function durationText(sec: int): string {
+        const minutes = sec < 60 ? "" : screen.minutesText(Math.floor(sec / 60));
+        return [minutes, sec < 3600 ? sec % 60 + " s" : ""].filter(words => words !== "").join(" ");
     }
     function minutesText(minutes: int): string {
         const hours = Math.floor(minutes / 60);
@@ -181,22 +186,36 @@ Item {
         return hours + " h" + (minutes % 60 === 0 ? "" : " " + minutes % 60 + " min");
     }
 
-    // Per-summary-type compression label (matches the prototype's strip).
-    function compressionLabel() {
-        switch (screen.shownType) {
-        case "brief":
-            return "1 PARAGRAPH";
-        case "structured":
-            return Object.keys(screen.summary.sections ?? {}).length + " SECTIONS";
-        default:
-            return (screen.summary.points ?? []).length + " POINTS";
-        }
+    // What the document became.
+    function compressionLabel(): string {
+        const sections = screen.sections.length;
+        if (sections > 0)
+            return sections + (sections === 1 ? " SECTION" : " SECTIONS");
+        const points = screen.points.length;
+        if (points > 0)
+            return points + (points === 1 ? " POINT" : " POINTS");
+        return "1 PARAGRAPH";
+    }
+    // How much shorter the summary is than the document, or longer; a summary on show is never nothing.
+    function compressionFigure(): string {
+        const saved = Math.min(99, Math.round(100 * (1 - compression.kept)));
+        return (saved > 0 ? "−" : saved < 0 ? "+" : "") + Math.abs(saved) + "%";
+    }
+    // Where the summary on show was made, and how long that took where it is known.
+    function footerText(): string {
+        if (screen.queued)
+            return "QUEUED";
+        if (!screen.summaryShown)
+            return "";
+        const sec = screen.summary.elapsedSec;
+        return "GENERATED LOCALLY" + (sec < 0 ? "" : " · " + screen.durationText(Math.round(sec)).toUpperCase());
     }
 
     Connections {
         target: screen.bridge
         function onSummaryChanged() {
             screen.resetProvenance();
+            pane.contentY = 0;
         }
         function onDocChanged() {
             screen.resetProvenance();
@@ -412,6 +431,11 @@ Item {
 
         // -- Compression strip --------------------------------------------- //
         RowLayout {
+            id: compression
+            // The summary's share of the document's words; -1 while either is unknown.
+            readonly property real docWords: screen.bridge.docStats.words ?? 0
+            readonly property real kept: screen.summaryShown && compression.docWords > 0 ? screen.summary.words / compression.docWords : -1
+            visible: screen.summaryShown
             Layout.fillWidth: true
             spacing: 12
             Text {
@@ -423,19 +447,21 @@ Item {
                 font.weight: Font.Medium
             }
             Text {
-                text: (screen.bridge.docStats.words ?? 0).toLocaleString(Qt.locale(), "f", 0) + "  →  " + screen.compressionLabel()
+                text: (compression.kept < 0 ? "" : compression.docWords.toLocaleString(Qt.locale(), "f", 0) + "  →  ") + screen.compressionLabel()
                 color: Theme.text
                 font.family: Theme.mono
                 font.pixelSize: 9
                 font.letterSpacing: 1
             }
             Rectangle {
+                visible: compression.kept >= 0
                 Layout.fillWidth: true
                 Layout.preferredHeight: 2
                 radius: 1
                 color: Theme.block
                 Rectangle {
-                    width: parent.width * 0.05
+                    objectName: "compressionBar"
+                    width: parent.width * Math.min(1, compression.kept)
                     height: parent.height
                     radius: 1
                     gradient: Gradient {
@@ -452,7 +478,8 @@ Item {
                 }
             }
             Text {
-                text: screen.shownType === "brief" ? "−99%" : screen.shownType === "structured" ? "−94%" : "−96%"
+                visible: compression.kept >= 0
+                text: screen.compressionFigure()
                 color: Theme.accent
                 font.family: Theme.mono
                 font.pixelSize: 9
@@ -527,170 +554,242 @@ Item {
                             Layout.fillWidth: true
                         }
                         Text {
-                            visible: screen.shownType !== "brief"
-                            text: screen.activePoint >= 0 ? "POINT " + (screen.activePoint + 1) + " → SOURCE" : "POINT n → SOURCE"
-                            color: screen.activePoint >= 0 ? Theme.accent : Theme.dim
+                            visible: screen.traceable
+                            text: (screen.activePoint || "POINT n") + " → SOURCE"
+                            color: screen.activePoint !== "" ? Theme.accent : Theme.dim
                             font.family: Theme.mono
                             font.pixelSize: 9
                             font.letterSpacing: 1
                         }
                     }
 
-                    // Lead (Detailed + Brief)
-                    Text {
-                        visible: (screen.summary.lead ?? "") !== ""
-                        Layout.fillWidth: true
-                        text: screen.escapeImages(screen.summary.lead ?? "")
-                        textFormat: Text.MarkdownText
-                        wrapMode: Text.WordWrap
-                        color: Theme.ink
-                        font.family: Theme.serif
-                        font.pixelSize: screen.shownType === "brief" ? 21 : 19
-                        lineHeight: 1.35
-                    }
-
-                    // Detailed: key-point rows with hex markers
-                    ListView {
-                        visible: screen.shownType === "detailed"
+                    // Everything the summary says, in one scroll area: however long it
+                    // is, the footer keeps its place.
+                    Flickable {
+                        id: pane
+                        objectName: "summaryPane"
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         clip: true
-                        spacing: 8
-                        model: screen.summary.points ?? []
-                        delegate: Rectangle {
-                            id: point
-                            required property var modelData
-                            required property int index
-                            width: ListView.view ? ListView.view.width : 0
-                            height: kpRow.implicitHeight + 22
-                            radius: 3
-                            color: point.index === screen.activePoint ? Theme.navOnBg : Theme.kpRest
-                            border.width: 1
-                            border.color: point.index === screen.activePoint ? Theme.navOnRing : Theme.line
-                            RowLayout {
-                                id: kpRow
-                                x: 12
-                                y: 11
-                                width: parent.width - 24
-                                spacing: 12
-                                Hex {
-                                    size: 24
-                                    glyph: String(point.index + 1).padStart(2, "0")
-                                    glyphSize: 10
-                                    accentInner: point.index === screen.activePoint
-                                }
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 3
-                                    Text {
-                                        Layout.fillWidth: true
-                                        text: screen.escapeImages(point.modelData.text)
-                                        textFormat: Text.MarkdownText
-                                        color: Theme.inkSoft
-                                        font.family: Theme.ui
-                                        font.pixelSize: 14
-                                        font.weight: Font.Medium
-                                        wrapMode: Text.WordWrap
-                                    }
-                                    Text {
-                                        visible: point.modelData.hasCitation
-                                        text: "▸ traces to source"
-                                        color: Theme.accent
-                                        font.family: Theme.mono
-                                        font.pixelSize: 9
-                                        font.letterSpacing: 0.8
-                                    }
-                                }
-                            }
-                            ClickArea {
-                                anchors.fill: parent
-                                name: "Point " + (point.index + 1) + ": " + point.modelData.text
-                                onActivated: {
-                                    screen.activePoint = point.index;
-                                    screen.trace(point.modelData);
-                                }
-                            }
+                        contentWidth: width
+                        contentHeight: content.implicitHeight
+                        ScrollBar.vertical: ScrollBar {
+                            id: paneBar
+                            // On show, too, while nothing moves: more is to come below.
+                            policy: ScrollBar.AlwaysOn
+                            visible: pane.contentHeight > pane.height
                         }
-                    }
 
-                    // Structured: PURPOSE / METHOD / RESULTS / CONCLUSIONS
-                    ColumnLayout {
-                        visible: screen.shownType === "structured"
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        spacing: 12
-                        Repeater {
-                            model: ["PURPOSE", "METHOD", "RESULTS", "CONCLUSIONS"]
-                            delegate: Rectangle {
-                                id: section
-                                required property string modelData
-                                property var pts: (screen.summary.sections && screen.summary.sections[modelData]) ? screen.summary.sections[modelData] : []
-                                property var firstPt: pts.length > 0 ? pts[0] : null
-                                property bool traceable: firstPt && firstPt.hasCitation
-                                visible: pts.length > 0
+                        // Bring a point the keyboard reached into view, from its top
+                        // when it is taller than the pane.
+                        function reveal(point: Item) {
+                            const top = point.mapToItem(pane.contentItem, 0, 0).y;
+                            const last = Math.max(0, pane.contentHeight - pane.height);
+                            if (top < pane.contentY || point.height > pane.height)
+                                pane.contentY = Math.min(top, last);
+                            else if (top + point.height > pane.contentY + pane.height)
+                                pane.contentY = top + point.height - pane.height;
+                        }
+
+                        ColumnLayout {
+                            id: content
+                            // The bar is drawn over the pane, so the text ends before it.
+                            width: pane.width - paneBar.width - 4
+                            spacing: 10
+
+                            Text {
+                                visible: !screen.hasSummary
+                                text: "No summary yet."
+                                color: Theme.faint
+                                font.family: Theme.body
+                                font.pixelSize: 15
+                            }
+
+                            // Lead (Detailed + Brief), or a plain summary
+                            Text {
+                                visible: text !== ""
                                 Layout.fillWidth: true
-                                Layout.preferredHeight: secCol.implicitHeight + 22
-                                radius: 3
-                                color: screen.activeSection === section.modelData ? Theme.navOnBg : Theme.kpRest
-                                Rectangle {
-                                    visible: section.traceable
-                                    width: 2
-                                    height: parent.height
-                                    color: screen.activeSection === section.modelData ? Theme.accent : Theme.line2
-                                }
-                                ColumnLayout {
-                                    id: secCol
-                                    x: 14
-                                    y: 11
-                                    width: parent.width - 28
-                                    spacing: 4
-                                    Text {
-                                        text: section.modelData
-                                        color: Theme.label2
-                                        font.family: Theme.ui
-                                        font.pixelSize: 9
-                                        font.letterSpacing: 1.6
-                                        font.weight: Font.Medium
-                                    }
-                                    Repeater {
-                                        model: section.pts
-                                        delegate: Text {
-                                            required property var modelData
+                                text: screen.escapeImages(screen.summary.lead ?? "")
+                                textFormat: Text.MarkdownText
+                                wrapMode: Text.WordWrap
+                                color: Theme.ink
+                                font.family: Theme.serif
+                                font.pixelSize: screen.shownType === "brief" ? 21 : 19
+                                lineHeight: 1.35
+                            }
+
+                            Text {
+                                objectName: "cutShortText"
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: text
+                                visible: screen.summary.cutShort === true
+                                Layout.fillWidth: true
+                                text: "The summary reached its length limit, so it may end in the middle of a sentence."
+                                wrapMode: Text.WordWrap
+                                color: Theme.statusWarn
+                                font.family: Theme.body
+                                font.pixelSize: 13
+                            }
+
+                            // Detailed: key-point rows with hex markers
+                            Repeater {
+                                model: screen.points
+                                delegate: Rectangle {
+                                    id: point
+                                    required property var modelData
+                                    required property int index
+                                    readonly property string label: "POINT " + (point.index + 1)
+                                    readonly property bool active: screen.activePoint === point.label
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: kpRow.implicitHeight + 22
+                                    radius: 3
+                                    color: point.active ? Theme.navOnBg : Theme.kpRest
+                                    border.width: 1
+                                    border.color: point.active ? Theme.navOnRing : Theme.line
+                                    RowLayout {
+                                        id: kpRow
+                                        x: 12
+                                        y: 11
+                                        width: parent.width - 24
+                                        spacing: 12
+                                        Hex {
+                                            size: 24
+                                            glyph: String(point.index + 1).padStart(2, "0")
+                                            glyphSize: 10
+                                            accentInner: point.active
+                                        }
+                                        ColumnLayout {
                                             Layout.fillWidth: true
-                                            text: screen.escapeImages(modelData.text)
-                                            textFormat: Text.MarkdownText
-                                            color: Theme.inkSoft
-                                            font.family: Theme.body
-                                            font.pixelSize: 13
-                                            lineHeight: 1.45
-                                            wrapMode: Text.WordWrap
+                                            spacing: 3
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: screen.escapeImages(point.modelData.text)
+                                                textFormat: Text.MarkdownText
+                                                color: Theme.inkSoft
+                                                font.family: Theme.ui
+                                                font.pixelSize: 14
+                                                font.weight: Font.Medium
+                                                wrapMode: Text.WordWrap
+                                            }
+                                            Text {
+                                                visible: point.modelData.hasCitation
+                                                text: "▸ traces to source"
+                                                color: Theme.accent
+                                                font.family: Theme.mono
+                                                font.pixelSize: 9
+                                                font.letterSpacing: 0.8
+                                            }
+                                        }
+                                    }
+                                    ClickArea {
+                                        anchors.fill: parent
+                                        enabled: point.modelData.hasCitation
+                                        name: "Point " + (point.index + 1) + ": " + point.modelData.text
+                                        onActivated: screen.trace(point.label, point.modelData)
+                                        onActiveFocusChanged: {
+                                            if (activeFocus)
+                                                pane.reveal(point);
                                         }
                                     }
                                 }
-                                ClickArea {
-                                    anchors.fill: parent
-                                    enabled: section.traceable
-                                    name: section.modelData.charAt(0) + section.modelData.slice(1).toLowerCase()
-                                    onActivated: {
-                                        screen.activeSection = section.modelData;
-                                        screen.trace(section.firstPt);
+                            }
+
+                            // Structured: PURPOSE / METHOD / RESULTS / CONCLUSIONS
+                            Repeater {
+                                model: screen.sections
+                                delegate: Rectangle {
+                                    id: section
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: secCol.implicitHeight + 22
+                                    radius: 3
+                                    color: Theme.kpRest
+                                    ColumnLayout {
+                                        id: secCol
+                                        x: 8
+                                        y: 11
+                                        width: parent.width - 16
+                                        spacing: 4
+                                        Text {
+                                            Layout.leftMargin: 8
+                                            text: section.modelData.name
+                                            color: Theme.label2
+                                            font.family: Theme.ui
+                                            font.pixelSize: 9
+                                            font.letterSpacing: 1.6
+                                            font.weight: Font.Medium
+                                        }
+                                        Repeater {
+                                            model: section.modelData.points
+                                            delegate: Rectangle {
+                                                id: sectionPoint
+                                                required property var modelData
+                                                required property int index
+                                                readonly property string label: section.modelData.name + " " + (sectionPoint.index + 1)
+                                                readonly property bool active: screen.activePoint === sectionPoint.label
+                                                Layout.fillWidth: true
+                                                Layout.preferredHeight: spCol.implicitHeight + 10
+                                                radius: 2
+                                                color: sectionPoint.active ? Theme.navOnBg : "transparent"
+                                                Rectangle {
+                                                    visible: sectionPoint.modelData.hasCitation
+                                                    width: 2
+                                                    height: parent.height
+                                                    color: sectionPoint.active ? Theme.accent : Theme.line2
+                                                }
+                                                ColumnLayout {
+                                                    id: spCol
+                                                    x: 8
+                                                    y: 5
+                                                    width: parent.width - 16
+                                                    spacing: 2
+                                                    Text {
+                                                        Layout.fillWidth: true
+                                                        text: screen.escapeImages(sectionPoint.modelData.text)
+                                                        textFormat: Text.MarkdownText
+                                                        color: Theme.inkSoft
+                                                        font.family: Theme.body
+                                                        font.pixelSize: 13
+                                                        lineHeight: 1.45
+                                                        wrapMode: Text.WordWrap
+                                                    }
+                                                    Text {
+                                                        visible: sectionPoint.modelData.hasCitation
+                                                        text: "▸ traces to source"
+                                                        color: Theme.accent
+                                                        font.family: Theme.mono
+                                                        font.pixelSize: 9
+                                                        font.letterSpacing: 0.8
+                                                    }
+                                                }
+                                                ClickArea {
+                                                    anchors.fill: parent
+                                                    enabled: sectionPoint.modelData.hasCitation
+                                                    name: section.modelData.name.charAt(0) + section.modelData.name.slice(1).toLowerCase() + " " + (sectionPoint.index + 1) + ": " + sectionPoint.modelData.text
+                                                    onActivated: screen.trace(sectionPoint.label, sectionPoint.modelData)
+                                                    onActiveFocusChanged: {
+                                                        if (activeFocus)
+                                                            pane.reveal(sectionPoint);
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Item {
-                            Layout.fillHeight: true
-                        }
-                    }
 
-                    // Trace hint
-                    Text {
-                        visible: screen.shownType !== "brief"
-                        text: "TRACE — Select a point to follow it back to its source."
-                        color: Theme.dim
-                        font.family: Theme.mono
-                        font.pixelSize: 9
-                        font.letterSpacing: 0.8
+                            // Trace hint
+                            Text {
+                                visible: screen.traceable
+                                Layout.fillWidth: true
+                                text: "TRACE — Select a point to follow it back to its source."
+                                wrapMode: Text.WordWrap
+                                color: Theme.dim
+                                font.family: Theme.mono
+                                font.pixelSize: 9
+                                font.letterSpacing: 0.8
+                            }
+                        }
                     }
                 }
 
@@ -783,6 +882,7 @@ Item {
             Layout.fillWidth: true
             spacing: 12
             RowLayout {
+                visible: madeText.text !== ""
                 spacing: 8
                 Rectangle {
                     width: 7
@@ -791,7 +891,8 @@ Item {
                     color: Theme.statusColorFor(screen.statusKey())
                 }
                 Text {
-                    text: screen.queued ? "QUEUED" : screen.generating ? "GENERATING…" : "GENERATED LOCALLY"
+                    id: madeText
+                    text: screen.footerText()
                     color: Theme.faint
                     font.family: Theme.mono
                     font.pixelSize: 9
@@ -810,7 +911,7 @@ Item {
             }
             ConsoleButton {
                 text: "Copy"
-                enabled: screen.hasSummary && !screen.generating
+                enabled: screen.summaryShown
                 onClicked: {
                     copyHelper.text = screen.summary.text;
                     copyHelper.selectAll();
@@ -820,13 +921,15 @@ Item {
             }
             ConsoleButton {
                 text: screen.rewords ? "Regenerate" : "Summarize"
+                // The accent marks the next useful step, so never a button that is off.
+                primary: screen.bridge.canSummarize && !screen.summaryShown
                 enabled: screen.bridge.canSummarize
                 onClicked: screen.summarizeAgain()
             }
             ConsoleButton {
                 text: "Save Summary"
-                primary: true
-                enabled: screen.hasSummary && !screen.generating
+                primary: screen.summaryShown
+                enabled: screen.summaryShown
                 onClicked: saveDialog.open()
             }
         }

@@ -36,14 +36,16 @@ from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QTest
 from typing_extensions import override
 
-from docsummarizer import document_parser, hardware, native
+from docsummarizer import document_parser, hardware, model_manager, native
 from docsummarizer.acquisition import idle_download_info
 from docsummarizer.model_manager import (
+    RunStats,
     StructuredSummary,
     SummaryPoint,
     SummaryProgress,
     build_model_record,
 )
+from docsummarizer.provenance import SourceSpan
 from docsummarizer.ui.app import LocalOnlyNetworkAccessManagerFactory, create_engine
 from docsummarizer.ui.bridge import ConsoleBridge
 from docsummarizer.ui.issues import ISSUE_ACTION_LABELS
@@ -740,8 +742,17 @@ def test_file_filters_derive_from_registry(
     assert [re.findall(r"\b(?:DOCX|MD|PDF|RTF|TEXT|TXT)\b", line) for line in lines] == [names] * 2
 
 
-# What the headers once showed for every document, whatever it was.
-_FAKE_METADATA = ("0x7F", "NOMINAL", "SOURCE · ABSTRACT", "UTF-8 · pypdf")
+# The sign of a figure on screen.
+_MINUS = "\N{MINUS SIGN}"
+# What the headers and the strip once showed for every document, whatever it was.
+_FAKE_METADATA = (
+    "0x7F",
+    "NOMINAL",
+    "SOURCE · ABSTRACT",
+    "UTF-8 · pypdf",
+    *(f"{_MINUS}{figure}%" for figure in (96, 99, 94)),
+    "0 POINTS",
+)
 
 
 def test_no_fake_metadata_on_screen(
@@ -1197,3 +1208,482 @@ def test_a_document_being_read_is_named(
     seen.append((_said(screen, "extractingText"), invitation in _shown_texts(screen)))
     assert seen == [("", True), (f"Extracting text from {name}…", False), ("", True)]
     assert fits == (_PLAIN, True, True)
+
+
+# The document behind each summary below: twelve sentences, one for each point to quote.
+_MILL = [f"In year {n} the miller dressed stone number {n} by hand." for n in range(1, 13)]
+_MILL_TEXT = " ".join(_MILL)
+_MILL_WORDS = document_parser.count_words(_MILL_TEXT)
+_PLAIN_TEXT = "The mill by the river ground corn for the whole valley. "
+
+
+def _filled(start: str, chars: int) -> str:
+    """``start`` and enough plain sentences after it to be ``chars`` long."""
+    return (start + " " + _PLAIN_TEXT * (chars // len(_PLAIN_TEXT) + 1))[:chars].rstrip()
+
+
+def _mill_point(number: int, chars: int, *, cited: bool = True) -> SummaryPoint:
+    """Point ``number``, ``chars`` long, which quotes the document's sentence of that number."""
+    quote = _MILL[number - 1]
+    start = _MILL_TEXT.index(quote)
+    text = _filled(f"Finding {number}.", chars)
+    return SummaryPoint(text, SourceSpan(start, start + len(quote), quote, 1.0) if cited else None)
+
+
+def _plain_result(
+    summary_type: str, text: str, *, degraded: bool = False, cut_short: bool = False
+) -> StructuredSummary:
+    """A summary that is one text: a Brief one, or one whose every part gave no points."""
+    return StructuredSummary(
+        summary_type,
+        text,
+        [],
+        None,
+        text,
+        parts_total=2,
+        parts_failed=2 if degraded else 0,
+        cut_short=cut_short,
+        degraded_reason="all_parts" if degraded else None,
+    )
+
+
+def _mill_summary(kind: str, chars: int = 600) -> StructuredSummary:
+    """A summary of the mill document whose lead and points are ``chars`` long."""
+    if kind == "degraded":
+        return _plain_result("detailed", _filled("Finding 0.", 4000), degraded=True)
+    if kind == "brief":
+        return _plain_result("brief", _filled("Finding 0.", chars))
+    if kind == "detailed":
+        points = [_mill_point(number, chars) for number in range(1, 8)]
+        return model_manager._make_structured(
+            "detailed", _filled("Finding 0.", chars), points, None
+        )
+    sections = {
+        name: [_mill_point(3 * nth + number, chars) for number in (1, 2, 3)]
+        for nth, name in enumerate(("PURPOSE", "METHOD", "RESULTS", "CONCLUSIONS"))
+    }
+    return model_manager._make_structured("structured", None, [], sections)
+
+
+def _clip(item: QQuickItem) -> QRectF:
+    """The part of ``item``'s place in the window that nothing above it cuts off."""
+    seen = _placed(item)
+    # The window's root item has no parent: the binding says QQuickItem, Qt says None.
+    parent = cast("QQuickItem | None", item.parentItem())
+    while parent is not None:
+        if parent.clip():
+            seen = seen.intersected(_placed(parent))
+        parent = parent.parentItem()
+    return seen
+
+
+def _findings(screen: QQuickItem) -> list[QQuickItem]:
+    """The texts on show of the mill summary's lead and points, from the top."""
+    texts = [
+        item
+        for item in _items_under(screen)
+        if item.inherits("QQuickText")
+        and item.isVisible()
+        and _property(item, "text").startswith("Finding ")
+    ]
+    return sorted(texts, key=lambda item: _placed(item).y())
+
+
+def _scroll_area(item: QQuickItem) -> QQuickItem | None:
+    """The scroll area ``item`` is in, when that has more to show than fits."""
+    parent = cast("QQuickItem | None", item.parentItem())
+    while parent is not None:
+        if parent.inherits("QQuickFlickable"):
+            taller = cast("float", parent.property("contentHeight")) > parent.height()
+            return parent if taller else None
+        parent = parent.parentItem()
+    return None
+
+
+@pytest.mark.parametrize(("width", "height"), [(1000, 520), (1240, 760)])
+@pytest.mark.parametrize("kind", ["degraded", "detailed", "structured"])
+def test_long_summary_never_covers_footer(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+    kind: str,
+    width: int,
+    height: int,
+) -> None:
+    """However long the summary, its footer stays whole and clear, and all of it can be read.
+
+    Lead and points scroll as one, down to the last line, and end before the bar.
+    Mutation caught: the lead outside the scroll area; sections that do not scroll.
+    """
+    _, bridge, window = console
+    assert window.setProperty("minimumHeight", height)
+    window.resize(width, height)
+    _ = window.setProperty("activeScreen", "summary")
+    screen = _summary_screen(window)
+    hold_document(bridge, "mill.txt", _MILL_TEXT)
+    wait_until(lambda: window.contentItem().width() == width, "laid out")
+    show_summary(bridge, _mill_summary(kind))
+    bridge.dismissIssue()
+    _ = window.grabWindow()
+
+    texts = _findings(screen)
+    buttons = [_button(screen, "Copy"), _button(screen, "Summarize", "Regenerate")]
+    buttons.append(_button(screen, "Save Summary"))
+    covered = [
+        f"{_property(button, 'text')} by {_property(text, 'text')[:10]}"
+        for button in buttons
+        for text in texts
+        if _placed(button).intersects(_clip(text))
+    ]
+    outside = [_property(button, "text") for button in buttons if not _inside(button, window)]
+    _LOG.info(
+        "%s at %dx%d: %d texts, covered=%s outside=%s",
+        kind,
+        width,
+        height,
+        len(texts),
+        covered,
+        outside,
+    )
+    assert len(texts) == {"degraded": 1, "detailed": 8, "structured": 12}[kind]
+    assert (covered, outside) == ([], [])
+
+    areas = [_scroll_area(text) for text in texts]
+    area = areas[0]
+    assert area is not None
+    assert all(other == area for other in areas)
+    bars = [i for i in area.childItems() if i.inherits("QQuickScrollBar") and i.isVisible()]
+    assert len(bars) == 1
+    assert not any(_placed(text).intersects(_placed(bars[0])) for text in texts)
+    end = cast("float", area.property("contentHeight")) - area.height()
+    assert area.setProperty("contentY", end)
+    last = _placed(texts[-1])
+    assert _clip(texts[-1]).bottom() == pytest.approx(last.bottom())
+
+    show_summary(bridge, dataclasses.replace(_mill_summary(kind), language="English"))
+    assert area.property("contentY") == 0
+
+
+@pytest.mark.parametrize("kind", ["detailed", "structured"])
+def test_every_cited_point_traces_to_its_own_source(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], kind: str
+) -> None:
+    """The keyboard brings each point into view and Space highlights the sentence it came from.
+
+    At the smallest window most points start out of sight. Mutation caught: a
+    section that traces only its first point; a point focused where nobody sees it.
+    """
+    _, bridge, window = console
+    window.resize(window.minimumWidth(), window.minimumHeight())
+    _ = window.setProperty("activeScreen", "summary")
+    screen = _summary_screen(window)
+    hold_document(bridge, "mill.txt", _MILL_TEXT)
+    summary = _mill_summary(kind, 160)
+    show_summary(bridge, summary)
+    _ = window.grabWindow()
+
+    points = [*summary.points, *(p for pts in (summary.sections or {}).values() for p in pts)]
+    unseen: list[str] = []
+    traced: list[str] = []
+    for text in _findings(screen)[-len(points) :]:
+        said = _property(text, "text")
+        targets = [
+            item
+            for item in _items_under(screen)
+            if item.inherits("QQuickMouseArea") and _property(item, "name").endswith(said)
+        ]
+        assert len(targets) == 1, said[:10]
+        targets[0].forceActiveFocus(Qt.FocusReason.TabFocusReason)
+        if _clip(text) != _placed(text):
+            unseen.append(said[:10])
+        QTest.keyClick(window, Qt.Key.Key_Space)
+        start, end = (int(_property(screen, name)) for name in ("hlStart", "hlEnd"))
+        traced.append(_MILL_TEXT[start:end])
+    _LOG.info("%s: %d points traced, out of sight when focused: %s", kind, len(traced), unseen)
+    assert points
+    assert traced == [point.citation.quote for point in points if point.citation is not None]
+    assert unseen == []
+
+
+@pytest.mark.parametrize("kind", ["brief", "detailed", "structured", "degraded"])
+def test_copy_copies_displayed_text(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], kind: str
+) -> None:
+    """Copy takes every text of the summary, and neither a quoted sentence nor a notice.
+
+    Mutation caught: only the lead copied; the sentences behind the points copied too.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "summary")
+    screen = _summary_screen(window)
+    hold_document(bridge, "mill.txt", _MILL_TEXT)
+    summary = dataclasses.replace(_mill_summary(kind, 160), cut_short=True)
+    show_summary(bridge, summary)
+    _ = window.grabWindow()
+    QTest.mouseClick(
+        window, Qt.MouseButton.LeftButton, pos=_placed(_button(screen, "Copy")).center().toPoint()
+    )
+
+    copied = QGuiApplication.clipboard().text()
+    shown = [_property(text, "text") for text in _findings(screen)]
+    notices = [text for text in _shown_texts(screen) if "length limit" in text]
+    notices += _shown_texts(_banner(window))
+    quoted = [quote for quote in _MILL if quote in copied]
+    _LOG.info("%s: %d texts, %d characters copied", kind, len(shown), len(copied))
+    assert shown
+    assert copied == summary.text
+    assert [text for text in shown if text not in copied] == []
+    assert quoted == []
+    assert [notice for notice in notices if notice in copied] == []
+
+
+def _strip(screen: QQuickItem) -> list[str]:
+    """What the compression strip says; nothing while it is hidden."""
+    texts = _shown_texts(screen)
+    if "COMPRESSION" not in texts:
+        return []
+    at = texts.index("COMPRESSION")
+    figures = [text for text in texts if re.fullmatch(rf"[{_MINUS}+]?\d+%", text)]
+    return [texts[at - 1] if "  →  " in texts[at - 1] else texts[at + 1], *figures]
+
+
+def _made(screen: QQuickItem) -> list[str]:
+    """What the footer says of how the summary on show was made."""
+    return [text for text in _shown_texts(screen) if text.startswith("GENERATED LOCALLY")]
+
+
+# A summary's shape, and what the strip calls it.
+_SHAPES: dict[str, tuple[StructuredSummary, str]] = {
+    "brief": (_mill_summary("brief", 160), "1 PARAGRAPH"),
+    "one point": (
+        model_manager._make_structured("detailed", None, [_mill_point(1, 160)], None),
+        "1 POINT",
+    ),
+    "points": (_mill_summary("detailed", 60), "7 POINTS"),
+    "one section": (
+        model_manager._make_structured(
+            "structured", None, [], {"PURPOSE": [_mill_point(1, 160)], "METHOD": []}
+        ),
+        "1 SECTION",
+    ),
+    "sections": (_mill_summary("structured", 30), "4 SECTIONS"),
+    "longer than its document": (_mill_summary("degraded"), "1 PARAGRAPH"),
+}
+
+
+@pytest.mark.parametrize("shape", list(_SHAPES))
+def test_the_strip_and_the_footer_tell_this_summary(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], tmp_path: Path, shape: str
+) -> None:
+    """The figure and the bar are the two word counts' share, the time is the result's own.
+
+    Without a summary neither says anything. Mutation caught: a figure or a bar
+    fixed per type; "0 POINTS" for one paragraph; the time on another clock.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "summary")
+    screen = _summary_screen(window)
+    source = tmp_path / "mill.txt"
+    _ = source.write_text(_MILL_TEXT, encoding="utf-8")
+    bridge.loadDocument(str(source))
+    wait_until(lambda: _property(bridge, "docState") == "ready", "read")
+    bridge.cancelSummarize()
+    before = (_property(bridge, "summaryState"), _strip(screen), _made(screen))
+    summary, label = _SHAPES[shape]
+    stats = RunStats(1, 0, None, None, None, 40, None, 65.2)
+    show_summary(bridge, dataclasses.replace(summary, run_stats=stats))
+    _ = window.grabWindow()
+
+    share = document_parser.count_words(summary.text) / _MILL_WORDS
+    figure = round(100 * (1 - share))
+    told = f"{_MINUS}{figure}%" if figure > 0 else f"+{-figure}%"
+    _LOG.info("%s: %s %s, share %.3f", shape, _strip(screen), _made(screen), share)
+    assert before == ("stopped", [], [])
+    assert _strip(screen) == [f"{_MILL_WORDS}  →  {label}", told]
+    (bar,) = [item for item in _items_under(screen) if item.objectName() == "compressionBar"]
+    assert bar.width() / bar.parentItem().width() == pytest.approx(min(1, share), abs=0.001)
+    assert _made(screen) == ["GENERATED LOCALLY · 1 MIN 5 S"]
+
+
+def test_a_summary_on_show_never_reads_as_nothing_left(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], tmp_path: Path
+) -> None:
+    """A summary under half a percent of its document is 99 % shorter, not 100 %.
+
+    Mutation caught: the plain rounding, which leaves nothing of a text that is on show.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "summary")
+    screen = _summary_screen(window)
+    source = tmp_path / "mill.txt"
+    _ = source.write_text("\n".join([_MILL_TEXT] * 200), encoding="utf-8")
+    bridge.loadDocument(str(source))
+    wait_until(lambda: _property(bridge, "docState") == "ready", "read")
+    bridge.cancelSummarize()
+    summary = _mill_summary("brief", 160)
+    show_summary(bridge, summary)
+    share = document_parser.count_words(summary.text) / (200 * _MILL_WORDS)
+    _LOG.info("share %.4f: %s", share, _strip(screen))
+    assert round(100 * share) == 0
+    assert _strip(screen)[1:] == [f"{_MINUS}99%"]
+
+
+def test_an_unknown_word_count_gives_no_figure(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+) -> None:
+    """The strip then says what there is and compares it with nothing; so does the footer.
+
+    Mutation caught: "0 → 7 POINTS" and a percentage of nothing; a time below zero.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "summary")
+    screen = _summary_screen(window)
+    hold_document(bridge, "mill.txt", _MILL_TEXT)
+    show_summary(bridge, _mill_summary("detailed", 60))
+    _ = window.grabWindow()
+    texts = _shown_texts(screen)
+    assert "7 POINTS" in texts
+    assert [text for text in texts if "%" in text or "→  " in text] == []
+    (bar,) = [item for item in _items_under(screen) if item.objectName() == "compressionBar"]
+    assert not bar.isVisible()
+    assert _made(screen) == ["GENERATED LOCALLY"]
+
+
+def test_the_pane_without_a_summary_offers_nothing_to_trace(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+) -> None:
+    """The hint on tracing shows only with a point that has a source.
+
+    Nor is there a scroll bar beside a pane that shows everything. Mutation
+    caught: an empty pane that asks for a click on a point, or to be scrolled.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "summary")
+    screen = _summary_screen(window)
+    hold_document(bridge, "mill.txt", _MILL_TEXT)
+    uncited = model_manager._make_structured(
+        "detailed", None, [_mill_point(1, 60, cited=False)], None
+    )
+    seen: dict[str, tuple[bool, bool]] = {}
+
+    def look(name: str) -> None:
+        texts = _shown_texts(screen)
+        hints = any("TRACE" in text or "→ SOURCE" in text for text in texts)
+        seen[name] = (hints, "No summary yet." in texts)
+
+    look("none")
+    _ = window.grabWindow()
+    (pane,) = [item for item in _items_under(screen) if item.objectName() == "summaryPane"]
+    bars = [item for item in pane.childItems() if item.inherits("QQuickScrollBar")]
+    assert [bar.isVisible() for bar in bars] == [False]
+    for name, summary in (
+        ("cited", _mill_summary("detailed", 60)),
+        ("uncited", uncited),
+        ("one text", _mill_summary("degraded")),
+    ):
+        show_summary(bridge, summary)
+        look(name)
+    assert seen == {
+        "none": (False, True),
+        "cited": (True, False),
+        "uncited": (False, False),
+        "one text": (False, False),
+    }
+
+
+def test_a_summary_cut_short_says_so(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+) -> None:
+    """The words stand by the text that ends early, and go with it.
+
+    Mutation caught: a cut summary shown as a whole one; the notice kept for the next.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "summary")
+    screen = _summary_screen(window)
+    hold_document(bridge, "mill.txt", _MILL_TEXT)
+    seen: list[list[str]] = []
+    for cut_short in (True, False):
+        show_summary(bridge, _plain_result("brief", _PLAIN_TEXT, cut_short=cut_short))
+        seen.append([text for text in _shown_texts(screen) if "length limit" in text])
+    assert [len(told) for told in seen] == [1, 0]
+
+
+def test_the_accent_and_the_dimming_follow_what_is_on_show(
+    reporting: tuple[ConsoleBridge, ReportingModel, FakeClock, QQuickItem],
+) -> None:
+    """Summarize carries the accent until a summary is on show, then Save does.
+
+    A button that is off never carries it and dims its words too; a Save that is
+    off opens no dialog. Mutation caught: Save accented with nothing to save; the
+    accent on a Summarize that cannot be pressed; only the ring dimmed.
+    """
+    bridge, model, _, screen = reporting
+    window = screen.window()
+    assert isinstance(window, QQuickWindow)
+    labels = {
+        "Copy": ("Copy",),
+        "Summarize": ("Summarize", "Regenerate"),
+        "Save": ("Save Summary",),
+    }
+    scope = screen.childItems()[0]
+    seen: dict[str, dict[str, tuple[bool, bool, bool]]] = {}
+    dialogs: dict[str, object] = {}
+
+    def look(state: str) -> None:
+        _ = window.grabWindow()
+        seen[state] = {}
+        for name, texts in labels.items():
+            button = _button(screen, *texts)
+            dimmed = cast("float", _evaluate(button, "contentItem.opacity")) < 1
+            accented = cast("bool", button.property("primary"))
+            seen[state][name] = (button.isEnabled(), accented, dimmed)
+        at = _placed(_button(screen, "Save Summary")).center().toPoint()
+        QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=at)
+        dialogs[state] = _evaluate(scope, "saveDialog.visible")
+        _ = _evaluate(scope, "saveDialog.close()")
+
+    look("first runs")
+    _finish(bridge, model)
+    look("on show")
+    bridge.regenerate()
+    look("next runs")
+    _finish(bridge, model)
+    bridge.unloadDocument()
+    hold_document(bridge)
+    look("none")
+    bridge._set_summarizer(None)
+    look("no model")
+
+    off, on, on_next = (
+        (False, False, True),
+        (True, False, False),
+        (True, True, False),
+    )
+    assert seen == {
+        "first runs": {"Copy": off, "Summarize": off, "Save": off},
+        "on show": {"Copy": on, "Summarize": on, "Save": on_next},
+        "next runs": {"Copy": off, "Summarize": off, "Save": off},
+        "none": {"Copy": off, "Summarize": on_next, "Save": off},
+        "no model": {"Copy": off, "Summarize": off, "Save": off},
+    }
+    assert [state for state, opened in dialogs.items() if opened] == ["on show"]
+
+
+def test_a_running_summary_is_told_once_and_without_old_figures(
+    reporting: tuple[ConsoleBridge, ReportingModel, FakeClock, QQuickItem],
+) -> None:
+    """The line on its stage is the only one, and the summary before it leaves no numbers.
+
+    Mutation caught: the strip still up with the last summary's figures; a
+    second "summarizing" beside the stage or in the footer.
+    """
+    bridge, model, _, screen = reporting
+    _finish(bridge, model)
+    seen = [(bool(_strip(screen)), len(_made(screen)))]
+    bridge.regenerate()
+    texts = _shown_texts(screen)
+    seen.append((bool(_strip(screen)), len(_made(screen))))
+    _finish(bridge, model)
+    seen.append((bool(_strip(screen)), len(_made(screen))))
+    telling = [text for text in texts if re.search(r"summar|generat", text, re.IGNORECASE)]
+    assert seen == [(True, 1), (False, 0), (True, 1)]
+    assert telling == ["Starting the summary", "Regenerate", "Save Summary"]

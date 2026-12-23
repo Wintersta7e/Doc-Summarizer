@@ -286,7 +286,7 @@ def _section_without_a_quote() -> StructuredSummary:
 
 @pytest.mark.usefixtures("qapp")
 def test_a_disabled_click_target_takes_no_tab_stop_and_ignores_keys() -> None:
-    """A section with nothing to trace is shown but cannot be activated.
+    """A point with nothing to trace is shown but cannot be activated.
 
     Catches a disabled click target that still takes a Tab stop, or that runs
     its action from Space.
@@ -296,17 +296,15 @@ def test_a_disabled_click_target_takes_no_tab_stop_and_ignores_keys() -> None:
         assert isinstance(bridge, ConsoleBridge)
         show_summary(bridge, _section_without_a_quote())
         _spin(_SETTLE_MS)
-        section = _named(view, "Method")
-        active = QQmlExpression(
-            QQmlEngine.contextForObject(section), section, "screen.activeSection"
-        )
+        point = _named(view, "Method 1: A point with no quote behind it")
+        active = QQmlExpression(QQmlEngine.contextForObject(point), point, "screen.activePoint")
         order = tab_order(view)
-        section.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+        point.forceActiveFocus(Qt.FocusReason.TabFocusReason)
 
         press(view, Qt.Key.Key_Space)
 
-        assert section.property("enabled") is False
-        assert section not in order
+        assert point.property("enabled") is False
+        assert point not in order
         assert cast("tuple[object, bool]", active.evaluate()) == ("", False)
 
 

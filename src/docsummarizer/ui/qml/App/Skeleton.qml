@@ -3,40 +3,11 @@ import QtQuick
 import QtQuick.Layouts
 import App
 
-// "Summarizing…" loading state: a pulsing accent dot + label over animated
-// placeholder bars with a shimmer sweep.
+// The place of a summary being written: animated placeholder bars with a
+// shimmer sweep. What the app does meanwhile is said above them.
 ColumnLayout {
     id: skel
     spacing: 12
-
-    RowLayout {
-        spacing: 8
-        Rectangle {
-            width: 7
-            height: 7
-            radius: 3.5
-            color: Theme.accent
-            SequentialAnimation on opacity {
-                running: skel.visible
-                loops: Animation.Infinite
-                NumberAnimation {
-                    to: 0.3
-                    duration: 700
-                }
-                NumberAnimation {
-                    to: 1.0
-                    duration: 700
-                }
-            }
-        }
-        Text {
-            text: "SUMMARIZING…"
-            color: Theme.accent
-            font.family: Theme.mono
-            font.pixelSize: 10
-            font.letterSpacing: 1
-        }
-    }
 
     Repeater {
         model: 5

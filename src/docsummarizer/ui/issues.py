@@ -222,7 +222,7 @@ _LOAD_FAILED_BY_STATUS: dict[str, str] = {
     "damaged": "{name} does not match the published model, so it was not used.",
     "unread": (
         "{name} could not be read, or it changed while it was checked. "
-        "Close any program using it, then start DocSummarizer again."
+        "Close any program using it, then try again."
     ),
     "verified": "{name} did not start, though its file is complete. The log file has the details.",
 }

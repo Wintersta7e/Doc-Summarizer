@@ -128,6 +128,8 @@ def test_load_words_fit_the_files_status(status: str) -> None:
     assert ("complete" in detail) is (status == "verified")
     assert ("does not match" in detail) is (status == "damaged")
     assert ("could not be read" in detail) is (status == "unread")
+    # The strip beside it reads the file again on a click, so nothing needs a restart.
+    assert detail.endswith("then try again.") is (status == "unread")
 
 
 def test_an_action_is_offered_only_with_what_it_works_on() -> None:
