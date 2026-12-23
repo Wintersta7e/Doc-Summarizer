@@ -808,7 +808,7 @@ def _case_run_line(case: str, scores: object, calls: int = 0) -> run.CaseRunLine
 
 
 def _m5_calls() -> list[run.CallRecord]:
-    """A good call, an unparseable one, one without ``points`` and a good one cut short."""
+    """A good call, an unparsable one, one without ``points`` and a good one cut short."""
     form = {"type": "json_object", "schema": _detailed_schema()}
     sent = (
         (_GOOD_JSON, "stop"),

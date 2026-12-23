@@ -482,6 +482,21 @@ min_confidence = 80
 # typos: spelling, run by the pre-commit hook. Each word below is correct
 # where it stands and is accepted as written, with its measured hit count.
 # --------------------------------------------------------------------------- #
+[tool.typos.default]
+# Accepted only inside the text around it: alone, each would hide a real slip.
+extend-ignore-re = [
+    # A thinking tag cut in the middle, as a token stream delivers it: 2.
+    '"<thi", "nk>',
+    # A German sentence cut in the middle of a word: 1.
+    'früh, als si\b',
+    # Spanish "aprox." among the abbreviations that end no sentence: 1.
+    '\|aprox\|',
+    # Word stems a search matches in every inflection: 2.
+    '"summar\|generat"',
+    # The width axis in a variable font's file name: 2.
+    '\[wdth,wght\]',
+]
+
 [tool.typos.default.extend-words]
 # PyInstaller's spec keyword (DocSummarizer.spec): 6.
 datas = "datas"
@@ -499,6 +514,8 @@ bord = "bord"
 sur = "sur"
 legt = "legt"
 reste = "reste"
+# French "absolutely" among the chatty openings the eval counts: 1.
+absolument = "absolument"
 # "café" as Latin-1 bytes; the check reads its ASCII prefix: 2.
 caf = "caf"
 
