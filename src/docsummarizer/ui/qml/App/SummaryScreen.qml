@@ -32,37 +32,19 @@ Item {
     readonly property bool traceable: screen.points.concat(...screen.sections.map(section => section.points)).some(point => point.hasCitation)
     // The point traced to the source, as the pane's header names it; "" for none.
     property string activePoint: ""
-    property int hlStart: -1
-    property int hlEnd: -1
+    // What of the source pane's text is highlighted; the two are equal for nothing.
+    readonly property int hlStart: srcText.selectionStart
+    readonly property int hlEnd: srcText.selectionEnd
 
     // A new wording only of a summary that still answers today's request.
     readonly property bool rewords: screen.summary.current === true
     // A button of the waiting pane was pressed; the shell knows where each action leads.
     signal issueAction(string id, string arg)
 
-    function cssRgba(c, a) {
-        return "rgba(" + Math.round(c.r * 255) + "," + Math.round(c.g * 255) + "," + Math.round(c.b * 255) + "," + a + ")";
-    }
-    function escapeHtml(s) {
-        return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    }
     // Markdown model output must never load an image: Qt opens a file URL itself,
     // outside the engine's network access, and a host in it is a network share.
     function escapeImages(s) {
         return String(s).replace(/!\[/g, "!\\[");
-    }
-    function renderSource() {
-        var raw = screen.bridge.extractedText;
-        if (raw === "")
-            return "";
-        if (screen.hlStart >= 0 && screen.hlEnd > screen.hlStart) {
-            const pre = escapeHtml(raw.substring(0, screen.hlStart));
-            const hit = escapeHtml(raw.substring(screen.hlStart, screen.hlEnd));
-            const post = escapeHtml(raw.substring(screen.hlEnd));
-            const style = "background-color:" + cssRgba(Theme.accent, 0.20) + ";color:" + cssRgba(Theme.accent2, 1.0);
-            return pre + "<span style='" + style + "'>" + hit + "</span>" + post;
-        }
-        return escapeHtml(raw);
     }
     // The banner's ways to this screen's dialogs.
     function chooseFile() {
@@ -81,9 +63,7 @@ Item {
     // Highlight where ``point``, called ``label`` in the pane's header, comes from.
     function trace(label: string, point: var) {
         screen.activePoint = label;
-        screen.hlStart = point.start;
-        screen.hlEnd = point.end;
-        srcText.text = screen.renderSource();
+        srcText.select(screen.bridge.sourcePosition(point.start), screen.bridge.sourcePosition(point.end));
         // Scroll the highlighted sentence into view — on a long document it is
         // usually off-screen, so without this the trace looks like it did nothing.
         const r = srcText.positionToRectangle(screen.hlStart);
@@ -92,9 +72,7 @@ Item {
     }
     function resetProvenance() {
         screen.activePoint = "";
-        screen.hlStart = -1;
-        screen.hlEnd = -1;
-        srcText.text = screen.renderSource();
+        srcText.deselect();
     }
 
     // Of what is dragged here, the files on this machine: not text, nor a web address.
@@ -546,12 +524,17 @@ Item {
                             width: parent.width
                             readOnly: true
                             wrapMode: Text.WordWrap
+                            // A selection is the highlight of a traced point; it is
+                            // set by the screen alone and outlasts the keyboard's visit.
                             selectByMouse: false
-                            textFormat: TextEdit.RichText
+                            persistentSelection: true
+                            selectionColor: Qt.alpha(Theme.accent, 0.20)
+                            selectedTextColor: Theme.accent2
+                            textFormat: TextEdit.PlainText
                             color: Theme.text
                             font.family: Theme.body
                             font.pixelSize: 15
-                            text: screen.renderSource()
+                            text: screen.bridge.extractedText
                         }
                     }
                 }

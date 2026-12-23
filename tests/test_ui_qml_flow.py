@@ -26,6 +26,7 @@ from PySide6.QtCore import (
     QMessageLogContext,
     QMimeData,
     QObject,
+    QPoint,
     QPointF,
     QRect,
     QRectF,
@@ -44,6 +45,7 @@ from PySide6.QtGui import (
     QFont,
     QFontMetricsF,
     QGuiApplication,
+    QImage,
     QScreen,
     QTextDocument,
 )
@@ -117,7 +119,7 @@ _EXPECTED_FORMAT = {
     "ROWMARK": _PLAIN,
     "OUTDIRMARK": _PLAIN,
     "TOASTMARK": _PLAIN,
-    "DOCMARK": _RICH,  # escaped before it is rendered
+    "DOCMARK": _RICH,  # escaped before it is rendered; plain in the source pane
     "MODELMARK": _PLAIN,
     "QUANTMARK": _PLAIN,
     "ERRORMARK": _PLAIN,
@@ -385,7 +387,8 @@ def test_content_text_formats_are_explicit(
 ) -> None:
     """Model output renders as Markdown, names and errors as plain text, documents as rich text.
 
-    Document text is escaped first; none of the renderers is left on ``AutoText``.
+    Document text is escaped first, and is plain text in the source pane; none of the
+    renderers is left on ``AutoText``.
 
     Mutation caught: deleting ``textFormat`` from the lead, a point, a section point,
     a file-name line, a Batch row, the Batch output line, the toast or any text
@@ -407,8 +410,10 @@ def test_content_text_formats_are_explicit(
                     continue
                 seen[tag] += 1
                 actual = _text_format(item)
-                if actual != expected or (expected == _RICH and "<img" in text):
-                    wrong.append(f"{tag} in {name}: textFormat {actual}, expected {expected}")
+                source = tag == "DOCMARK" and item.inherits("QQuickTextEdit")
+                due = _PLAIN if source else expected
+                if actual != due or (due == _RICH and "<img" in text):
+                    wrong.append(f"{tag} in {name}: textFormat {actual}, expected {due}")
 
     _render_everything(bridge, window, port, check)
     _LOG.info("renderers checked per payload: %s", seen)
@@ -1772,6 +1777,124 @@ def test_every_cited_point_traces_to_its_own_source(
     assert points
     assert traced == [point.citation.quote for point in points if point.citation is not None]
     assert unseen == []
+
+
+# Repeated before and after the cited sentence: more of it than the pane shows at once.
+_CITED = "The cited sentence stands here."
+_LAYOUTS = {
+    "blank lines": "A paragraph.\n\n",
+    "a break after each line": "A line.\n",
+    "several spaces": "Two  spaces   and  more.\n",
+    "tabs": "a\tb\t\tc\n",
+    "leading spaces": "    An indented line.\n",
+    "emoji": "\N{EAR OF RICE} and \N{EAR OF MAIZE}\n",
+    "Chinese": "磨坊主人在河边磨面粉。\n",
+    "rare Chinese": "\U00020000\U00020001磨坊。\n",
+    "line ends of Windows": "A line.\r\n",
+    "markup": "<b>1 < 2</b> &amp; <i>x</i><br>\n",
+}
+
+
+def _cite(bridge: ConsoleBridge, text: str, quote: str) -> None:
+    """Show ``text`` and a summary whose one point comes from ``quote``."""
+    hold_document(bridge, "report.txt", text)
+    start = text.index(quote)
+    point = SummaryPoint("A point.", SourceSpan(start, start + len(quote), quote, 1.0))
+    show_summary(bridge, model_manager._make_structured("detailed", "Lead.", [point], None))
+
+
+def _source_picture(window: QQuickWindow, area: QRectF) -> QImage:
+    # The scroll bar at the edge fades by itself.
+    return window.grabWindow().copy(area.adjusted(0, 0, -16, 0).toRect())
+
+
+def _apart(one: QImage, other: QImage) -> QRect:
+    """What holds every pixel the two pictures differ in, but for a shade of rounding."""
+    shades = (16, 8, 0)
+    apart = [
+        (x, y)
+        for y in range(one.height())
+        for x in range(one.width())
+        if (a := one.pixel(x, y)) != (b := other.pixel(x, y))
+        and any(abs((a >> shade & 255) - (b >> shade & 255)) > 2 for shade in shades)
+    ]
+    if not apart:
+        return QRect()
+    across, down = [x for x, _ in apart], [y for _, y in apart]
+    return QRect(QPoint(min(across), min(down)), QPoint(max(across), max(down)))
+
+
+def _drawn_apart(window: QQuickWindow, inner: QQuickItem, area: QRectF) -> QRect:
+    """Where the source pane looks different with the highlight than without it."""
+    lit = _source_picture(window, area)
+    top = _evaluate(inner, "srcFlick.contentY")
+    _ = _evaluate(inner, "screen.resetProvenance()")
+    _ = _evaluate(inner, f"srcFlick.contentY = {top}")
+    return _apart(lit, _source_picture(window, area))
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_the_source_pane_shows_the_text_as_it_is_and_finds_the_cited_sentence(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], layout: str
+) -> None:
+    """Breaks and blanks stay, and what a point goes to is lit, whole, alone and in view.
+
+    Mutation caught: line breaks or blanks folded into one; markup in the text
+    obeyed; the highlight moved on by each emoji, or back by each Windows line end.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "summary")
+    screen = _summary_screen(window)
+    inner = screen.childItems()[0]
+    text = _LAYOUTS[layout] * 60 + _CITED + "\r\n" + _LAYOUTS[layout] * 60
+    _cite(bridge, text, _CITED)
+    _ = window.grabWindow()
+    shown = str(_evaluate(inner, "srcText.getText(0, srcText.length)")).replace("\u2029", "\n")
+
+    _ = _evaluate(screen, "trace('POINT 1', points[0])")
+    area = _placed(cast("QQuickItem", _evaluate(inner, "srcFlick")))
+    found = f"srcText.getText(0, srcText.length).indexOf({json.dumps(_CITED)})"
+    first = cast("QRectF", _evaluate(inner, f"srcText.positionToRectangle({found})"))
+    after = f"srcText.positionToRectangle({found} + {len(_CITED)})"
+    last = cast("QRectF", _evaluate(inner, after))
+    top = cast("float", _evaluate(inner, "srcFlick.contentY"))
+    due = QRectF(first.left(), first.top() - top, last.left() - first.left(), first.height())
+    lit = _drawn_apart(window, inner, area)
+
+    _LOG.info("%s: lit %s, the sentence at %s, the pane %s", layout, lit, due, area)
+    assert shown == text.replace("\r\n", "\n")
+    assert due.top() >= 0
+    assert due.bottom() <= area.height()
+    edges = (lit.left(), lit.top(), lit.right() + 1, lit.bottom() + 1)
+    assert edges == pytest.approx((due.left(), due.top(), due.right(), due.bottom()), abs=2)
+
+
+def test_the_highlight_stays_until_there_is_another(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+) -> None:
+    """A click into the text and the keyboard gone elsewhere leave it; a new document ends it.
+
+    Mutation caught: a highlight that lasts only as long as the pane has the keyboard.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "summary")
+    screen = _summary_screen(window)
+    inner = screen.childItems()[0]
+    _cite(bridge, _MILL_TEXT, _MILL[1])
+    _ = window.grabWindow()
+    area = _placed(cast("QQuickItem", _evaluate(inner, "srcFlick")))
+    before = _source_picture(window, area)
+    _ = _evaluate(screen, "trace('POINT 1', points[0])")
+    lit = _source_picture(window, area)
+    QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=area.center().toPoint())
+    clicked = _source_picture(window, area)
+    _button(screen, "Copy").forceActiveFocus(Qt.FocusReason.TabFocusReason)
+    left = _source_picture(window, area)
+    hold_document(bridge, "report.txt", _MILL_TEXT)
+    ended = _source_picture(window, area)
+    changed = [not _apart(*pair).isNull() for pair in ((lit, before), (clicked, lit), (left, lit))]
+    assert changed == [True, False, False]
+    assert _apart(ended, before).isNull()
 
 
 @pytest.mark.parametrize("kind", ["brief", "detailed", "structured", "degraded"])

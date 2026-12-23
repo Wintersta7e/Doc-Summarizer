@@ -1518,6 +1518,17 @@ class ConsoleBridge(QObject):
 
     extractedText: Property = Property(str, _get_extracted_text, notify=docChanged)
 
+    @Slot(int, result=int)
+    def sourcePosition(self, index: int) -> int:
+        """Where the document's character ``index`` stands in a QML text item that shows it.
+
+        QML counts a character outside the basic plane, such as an emoji, as two,
+        and a Windows line end as one.
+        """
+        before = self._extracted_text[:index]
+        astral = sum(char > "\uffff" for char in before)
+        return len(before) + astral - before.count("\r\n")
+
     def _get_summary_type(self) -> str:
         return self._summary_type
 
