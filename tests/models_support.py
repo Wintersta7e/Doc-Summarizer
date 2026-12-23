@@ -124,8 +124,11 @@ class GatedModel(_FakeSummarizer):
         self.let_go: threading.Event = threading.Event()
         self.let_go.set()
         self.closed_in_call: bool = False
-        # The text of every call, in order.
+        # The text of every call, in order, and the type and seed asked for with it.
         self.texts: list[str] = []
+        self.asked: list[tuple[str, int]] = []
+        # How a call told to stop ends: it "stops", it "finishes" in spite of it, or it "breaks".
+        self.ending: str = "stops"
         self._in_call: bool = False
 
     @override
@@ -142,12 +145,15 @@ class GatedModel(_FakeSummarizer):
     ) -> StructuredSummary:
         self._in_call = True
         self.texts.append(text)
+        self.asked.append((summary_type, seed))
         self.started.set()
         assert self.let_go.wait(WAIT_S)
         self._in_call = False
         stopped = should_cancel is not None and should_cancel()
         self.log.append(f"{'stopped' if stopped else 'done'} {self.key}")
-        if stopped:
+        if stopped and self.ending == "breaks":
+            raise RuntimeError(self.ending)
+        if stopped and self.ending == "stops":
             raise SummarizationCancelledError
         return super().summarize_structured(
             text,

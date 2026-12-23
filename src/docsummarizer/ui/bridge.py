@@ -388,6 +388,9 @@ class _SummaryRequest:
     model_id: str
     seed: int = 0
     cancel: threading.Event = field(default_factory=threading.Event)
+    # Stopped for a change the user made elsewhere: once its call returns, the
+    # summary waits again, for whatever model and type are in place by then.
+    again: bool = False
 
 
 @dataclass(frozen=True)
@@ -892,6 +895,8 @@ class ConsoleBridge(QObject):
     # ``queued`` is itself the claim: one summary waits at most, and any other
     # state ends the wait.
     _summary_state: SummaryState = "idle"
+    # The seed the waiting summary starts with; all else is read when it starts.
+    _queued_seed: int = 0
     # The summary request holding the slot, until its worker returns.
     _request: _SummaryRequest | None = None
     # Who may use the model or its file now. One at a time: a second one would
@@ -1937,8 +1942,9 @@ class ConsoleBridge(QObject):
     def selectModel(self, key: str) -> None:
         """Switch to model ``key``; if it cannot load, the model it replaces comes back.
 
-        A running summary is stopped first. Nothing happens for a key with no
-        usable file, or for the model already loaded, loading or waiting to load.
+        A running summary is stopped and starts over on the model that loads.
+        Nothing happens for a key with no usable file, or for the model already
+        loaded, loading or waiting to load.
         """
         record = next((row for row in self._models.rows if row.key == key), None)
         if record is None or not record.present or record.refusal is not None:
@@ -2120,7 +2126,7 @@ class ConsoleBridge(QObject):
         if self._slot_holder is None:
             self._pump()
         elif stop:
-            self._stop_running()
+            self._stop_for_model_change()
 
     def _current_request(self) -> _LoadRequest | None:
         """The load that is waiting, else the one building, else the one loaded."""
@@ -2131,7 +2137,8 @@ class ConsoleBridge(QObject):
         )
 
     def release_model(self) -> None:
-        """Free the loaded model as soon as no call holds it."""
+        """Free the loaded model; a running summary is stopped, and waits for the next one."""
+        self._stop_for_model_change()
         self._enqueue(self._unload)
 
     def run_model_file_op(
@@ -2160,7 +2167,7 @@ class ConsoleBridge(QObject):
             return False
         unload = self._is_loaded(path)
         if unload:
-            self._stop_running()
+            self._stop_for_model_change()
 
         def finished(result: _T) -> None:
             self._release_slot()
@@ -3057,17 +3064,23 @@ class ConsoleBridge(QObject):
 
     @Slot(str)
     def setSummaryType(self, summary_type: str) -> None:
-        """Switch the summary type and re-summarize a loaded document."""
-        # Ignore type changes mid-generation: summarize() asks for nothing while a
-        # summary runs, leaving the label and the shown summary out of sync.
-        if self._slot_holder is not None:
+        """Switch the summary type and summarize a loaded document that way.
+
+        A running summary is stopped and starts over as the new type, one the
+        user had just stopped too: the type was chosen after that.
+        """
+        if summary_type not in SUMMARY_TYPES or summary_type == self._summary_type:
             return
-        if summary_type in SUMMARY_TYPES and summary_type != self._summary_type:
-            self._summary_type = summary_type
-            self.summaryTypeChanged.emit()
-            self.summaryChanged.emit()  # the one on show is of the type chosen
-            if self._extracted_text:
-                self.summarize()
+        self._summary_type = summary_type
+        self.summaryTypeChanged.emit()
+        self.summaryChanged.emit()  # the one on show is of the type chosen
+        if self._summary_state == "queued":
+            self._queued_seed = 0
+        elif self._request is not None and self._summary_state in _ASKED_STATES:
+            self._request.seed = 0
+            self._stop_running(self._request, again=True)
+        else:
+            self.summarize()
 
     @Slot()
     def summarize(self) -> None:
@@ -3078,7 +3091,7 @@ class ConsoleBridge(QObject):
         """
         if self._doc_state != "ready" or self._summary_state in _ASKED_STATES:
             return
-        self._summary_state = "queued"
+        self._summary_state, self._queued_seed = "queued", 0
         self._pump()
         if self._get_summary_state() == "queued":  # told only when it has to wait
             self.summaryChanged.emit()
@@ -3087,7 +3100,9 @@ class ConsoleBridge(QObject):
         """Run the summary that waited, with the type, language and model of this moment."""
         text = self._extracted_text
         language = self._settings.output_language
-        request = _SummaryRequest(self._doc_token, self._summary_type, language, self._active_key())
+        request = _SummaryRequest(
+            self._doc_token, self._summary_type, language, self._active_key(), self._queued_seed
+        )
         on_gpu = self._on_gpu()
 
         def work() -> StructuredSummary | CancelledRun | _GpuFatal | None:
@@ -3124,18 +3139,20 @@ class ConsoleBridge(QObject):
         """Show what ``request`` gave, unless it was stopped or its document is gone.
 
         Of a stopped run only the counts are read, for the log. A fatal
-        graphics-card error fails the request and reloads the model.
+        graphics-card error reloads the model, which stops the summary like any
+        other model change: it runs again on the processor.
         """
         if isinstance(result, _GpuFatal):
+            self._stop_for_model_change()
             self._on_gpu_fatal("summary", result, None)
-            self._fail_summary(request, {"error": result.exc_class, "reason": "gpu"})
-            return
-        if not isinstance(result, StructuredSummary):
+            if self._pending is None:  # no reload comes, and nothing may run on this one again
+                self.release_model()
+        elif not isinstance(result, StructuredSummary):
             total, failed = (
                 (-1, -1) if result is None else (result.parts_total, result.parts_failed)
             )
             log_info(f"summary: cancelled parts_total={total} parts_failed={failed}")
-        if not self._is_stale("summary", request.token):
+        if not self._is_stale("summary", request.token) and not request.again:
             if isinstance(result, StructuredSummary) and not request.cancel.is_set():
                 self._retained[request.summary_type] = _Retained(request, result)
                 self._issue_event("summary-done")
@@ -3145,38 +3162,59 @@ class ConsoleBridge(QObject):
         self._end_request()
 
     def _on_summary_failed(self, request: _SummaryRequest, error_class: str, message: str) -> None:
-        self._fail_summary(request, {"error": error_class, "message": message})
+        """End ``request`` on an error; the user hears of it while its document is on show.
 
-    def _fail_summary(self, request: _SummaryRequest, facts: Mapping[str, object]) -> None:
-        """End ``request`` on an error; the user hears of it while its document is on show."""
-        if not self._is_stale("summary", request.token):
-            self._set_summary_state("failed")
-            self._post_issue("summary-failed", {"op": "summary", **facts})
+        One that runs again says nothing: should the error stay, that run tells it.
+        One the user stopped just stops; the log has its error.
+        """
+        if not self._is_stale("summary", request.token) and not request.again:
+            if request.cancel.is_set():
+                self._set_summary_state("stopped")
+            else:
+                self._set_summary_state("failed")
+                facts = {"op": "summary", "error": error_class, "message": message}
+                self._post_issue("summary-failed", facts)
         self._end_request()
 
     def _end_request(self) -> None:
-        """The summary's worker returned: free the slot, last, for what waits to take it."""
-        self._request = None
+        """The summary's worker returned: free the slot, last, for what waits to take it.
+
+        A summary that runs again waits before that, or the slot would be
+        handed out without it.
+        """
+        request, self._request = self._request, None
+        if request is not None and request.again and request.token == self._doc_token:
+            self._queued_seed = request.seed
+            self._set_summary_state("queued")
         self._release_slot()
 
     @Slot()
     def cancelSummarize(self) -> None:
-        """The user's Stop: the summary that waits is dropped, or the running one ends."""
+        """The user's Stop: the summary that waits is dropped, or the running one ends.
+
+        It is final, also for one that was stopping only to run again.
+        """
         if self._summary_state == "queued":
             self._set_summary_state("stopped")
-        else:
-            self._stop_running()
+        elif self._request is not None:
+            self._stop_running(self._request, again=False)
 
-    def _stop_running(self) -> None:
-        """Stop the running summary: its call aborts and no other of its calls starts.
+    def _stop_for_model_change(self) -> None:
+        """Stop the running summary because its model goes; it runs again on the next one.
 
-        One that waits is left alone; it runs on the model that comes next.
+        One already stopped stays as that left it, so the user's Stop holds. One
+        that waits is left alone: it runs on the next model anyway.
         """
         request = self._request
-        if request is None or request.cancel.is_set():
-            return
-        self._set_summary_state("stopping")
-        request.cancel.set()
+        if request is not None and not request.cancel.is_set():
+            self._stop_running(request, again=True)
+
+    def _stop_running(self, request: _SummaryRequest, *, again: bool) -> None:
+        """Abort ``request``'s call and start no other of its calls; ``again`` = then rerun it."""
+        request.again = again
+        if not request.cancel.is_set():
+            self._set_summary_state("stopping")
+            request.cancel.set()
 
     @Slot()
     def regenerate(self) -> None:
@@ -3304,7 +3342,7 @@ class ConsoleBridge(QObject):
             return
         resolution = resolve_active_model(self._settings.active_model, self._models.rows)
         if not isinstance(resolution, Resolved):
-            self._stop_running()
+            self._stop_for_model_change()
             self._enqueue(functools.partial(self._leave_model, self._models_dir(), listing))
             return
         record, loaded = resolution.record, self._loaded

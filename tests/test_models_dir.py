@@ -196,7 +196,8 @@ def test_set_models_dir_with_the_model(
     let_go.set()
     _settle(bridge)
 
-    assert factory.log == [f"build {_A}", f"stopped {_A}", f"close {_A}", f"build {_A}"]
+    again = [] if fails else [f"done {_A}"]  # the stopped summary, on the copy that loaded
+    assert factory.log == [f"build {_A}", f"stopped {_A}", f"close {_A}", f"build {_A}", *again]
     assert (posts, factory.peak) == ([], 1)
     if fails:
         assert (bridge.property("modelState"), _loaded_path(bridge)) == ("failed", None)
@@ -560,7 +561,8 @@ def test_there_and_back_before_the_slot_frees(
     _settle(bridge)
 
     rebuilt = [f"close {_A}", f"build {_A}"] if graphics else []
-    assert factory.log == [f"build {_A}", f"stopped {_A}", *rebuilt]
+    # The summary the folder in between stopped runs after all, on the model that stays.
+    assert factory.log == [f"build {_A}", f"stopped {_A}", *rebuilt, f"done {_A}"]
     assert switching is graphics
     assert (bridge.property("modelName"), bridge.property("modelState")) == (
         entries[_A].name,

@@ -22,6 +22,7 @@ from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.bridge import ConsoleBridge
 from tests.models_support import WAIT_S, seed_models, wait_until
 from tests.test_load_entry import _GIB, _record, _with_free_ram
+from tests.test_models_bridge import _HeldListings
 from tests.test_ui_bridge import _FakeSummarizer
 from tests.test_ui_startup import _REPORT as _GPU_MACHINE
 
@@ -56,6 +57,8 @@ class _Engine(_FakeSummarizer):
         self.raises: dict[str, BaseException] = dict(raises)
         self.busy: Callable[[], bool] = busy
         self.calls: list[str] = []
+        # The type and seed of each call.
+        self.asked: list[tuple[str, int]] = []
         self.busy_in_call: list[bool] = []
 
     @override
@@ -72,6 +75,7 @@ class _Engine(_FakeSummarizer):
     ) -> StructuredSummary:
         word = text.split(maxsplit=1)[0]
         self.calls.append(word)
+        self.asked.append((summary_type, seed))
         self.busy_in_call.append(self.busy())
         error = self.raises.get(word)
         if error is not None:
@@ -178,48 +182,136 @@ def test_gpu_fatal_decode_reloads_on_cpu(
 
     cpu = factory.plans[1:]
     assert [(plan.device, plan.reason) for plan in cpu] == [(None, "fallback_inference")]
-    assert issues == [
-        ("gpu-fallback", {"reason": "fallback_inference"}),
-        _failed(reason="gpu"),
-    ]
+    assert issues == [("gpu-fallback", {"reason": "fallback_inference"})]
     assert any(
         "RuntimeError" in r.getMessage() and "summary" in r.getMessage() for r in caplog.records
     )
     assert "llama_decode" not in caplog.text
 
 
+def _states(bridge: ConsoleBridge) -> list[object]:
+    """The summary's state now and at every change from now on, repeats collapsed."""
+    seen: list[object] = [bridge.property("summaryState")]
+
+    def record() -> None:
+        state = cast("object", bridge.property("summaryState"))
+        if state != seen[-1]:
+            seen.append(state)
+
+    _ = bridge.summaryChanged.connect(record)
+    return seen
+
+
 @pytest.mark.usefixtures("qapp")
-def test_single_document_gpu_fatal_fails_once_then_reloads(
+@pytest.mark.parametrize("reloads", [True, False])
+def test_single_document_gpu_fatal_requeues_on_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, reloads: bool
+) -> None:
+    """The summary the card failed runs once more, as it was asked for, on the processor.
+
+    With no model to run on it waits. Catches a single-document failure that is
+    reported instead, and a second re-run mechanism beside the summary queue
+    (the batch's continuation is never filled).
+    """
+    factory = _Factory()
+    factory.gpu_raises["Alpha"] = RuntimeError(_FATAL)
+    if not reloads:
+        factory.cpu_build_error = RuntimeError("the CPU build failed")
+    bridge, issues = _loaded(monkeypatch, factory)
+    resumes: list[object] = []
+    factory.on_build = lambda: resumes.append(bridge._resume_after_reload)
+
+    def reseed() -> bool:  # as if the user had asked for another wording
+        assert bridge._request is not None
+        bridge._request.seed = 7
+        return True
+
+    factory.gpu[0].busy = reseed
+    bridge.setSummaryType("brief")
+    states = _states(bridge)
+
+    _open(bridge, tmp_path)
+
+    _LOG.info("states: %s", states)
+    assert states == [
+        "idle",
+        "running",
+        "stopping",
+        "queued",
+        *(["running", "done"] if reloads else []),
+    ]
+    assert issues == [("gpu-fallback", {"reason": "fallback_inference"})]
+    assert factory.events[1:] == ["issue gpu-fallback", "build cpu"]
+    assert [*resumes, bridge._resume_after_reload] == [None, None]
+    assert factory.gpu[0].asked == [("brief", 0)]
+    assert [engine.asked for engine in factory.cpu] == ([[("brief", 7)]] if reloads else [])
+    assert bridge.property("queuedReason") == ("" if reloads else "model-failed")
+
+
+def _hold_call(bridge: ConsoleBridge, engine: _Engine, tmp_path: Path) -> threading.Event:
+    """Open a document; its summary's call fails once the event returned is set."""
+    in_call, call_ends = threading.Event(), threading.Event()
+
+    def hold() -> bool:
+        in_call.set()
+        return call_ends.wait(WAIT_S)
+
+    engine.busy = hold
+    doc = tmp_path / "doc.txt"
+    _ = doc.write_text("Alpha is a document about a river mill.", encoding="utf-8")
+    bridge.loadDocument(str(doc))
+    wait_until(in_call.is_set, "in the call")
+    return call_ends
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_summary_the_user_stopped_stays_stopped_when_the_card_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The failed summary reports its cause once, before the CPU build; the next one runs there.
+    """The model still reloads for the next one. Mutation caught: the reload running it again."""
+    factory = _Factory()
+    factory.gpu_raises["Alpha"] = RuntimeError(_FATAL)
+    bridge, issues = _loaded(monkeypatch, factory)
+    call_ends = _hold_call(bridge, factory.gpu[0], tmp_path)
 
-    Catches a single-document failure that skips the CPU reload, and a second
-    re-run mechanism beside the summary queue (the continuation slot is never
-    filled, and the CPU model never serves the failed request).
+    bridge.cancelSummarize()
+    call_ends.set()
+    _idle(bridge)
+
+    assert [engine.calls for engine in factory.cpu] == [[]]
+    assert bridge.property("summaryState") == "stopped"
+    assert issues == [("gpu-fallback", {"reason": "fallback_inference"})]
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_failed_card_gets_no_second_call_while_another_folder_is_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A model of the folder just left is not reloaded, so it goes and the summary waits.
+
+    Mutation caught: the summary run again, and again, on the model whose card failed.
     """
     factory = _Factory()
     factory.gpu_raises["Alpha"] = RuntimeError(_FATAL)
     bridge, _ = _loaded(monkeypatch, factory)
-    resumes: list[object] = []
-    factory.on_build = lambda: resumes.append(bridge._resume_after_reload)
+    engine = factory.gpu[0]
+    call_ends = _hold_call(bridge, engine, tmp_path)
+    listings = _HeldListings(monkeypatch)
+    other = tmp_path / "other models"
+    other.mkdir()
 
-    _open(bridge, tmp_path)
-
-    events = factory.events[1:]
-    _LOG.info("events after the failure: %s", events)
-    assert events == ["issue gpu-fallback", "issue summary-failed", "build cpu"]
-    assert resumes == [None]
-    assert bridge._resume_after_reload is None
-    assert [engine.calls for engine in factory.cpu] == [[]]
-    assert (bridge.property("summaryState"), bridge.property("summary")) == ("failed", {})
-
-    bridge.summarize()
+    bridge.setModelsDir(str(other))
+    assert listings.read[0].wait(WAIT_S)
+    call_ends.set()
+    wait_until(lambda: not bridge.property("busy") or len(engine.calls) > 1, "ended")
+    during = (list(engine.calls), engine.closed, bridge.property("summaryState"))
+    listings.finish(bridge, 0)
     _idle(bridge)
 
-    assert [engine.calls for engine in factory.cpu] == [["Alpha"]]
-    assert bridge.property("summaryState") == "done"
-    assert len(factory.plans) == 2
+    assert during == (["Alpha"], True, "queued")
+    assert (engine.calls, len(factory.plans)) == (["Alpha"], 1)
+    waiting = (bridge.property("summaryState"), bridge.property("queuedReason"))
+    assert waiting == ("queued", "model-missing")
 
 
 @pytest.mark.usefixtures("qapp")

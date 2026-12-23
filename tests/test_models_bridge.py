@@ -926,7 +926,7 @@ def test_select_model_switch_and_rollback(
 
 @pytest.mark.usefixtures("qapp", "roomy_pool")
 def test_select_model_stops_a_running_summary(models_root: ModelsRoot) -> None:
-    """The summary is told to stop; the new model is built only once it has returned."""
+    """The summary is told to stop; the new model is built once it returned, and summarizes."""
     _ = _three(models_root)
     factory = GatedFactory()
     bridge = _started(factory)
@@ -938,7 +938,13 @@ def test_select_model_stops_a_running_summary(models_root: ModelsRoot) -> None:
     _settle(bridge)
 
     assert held == [_A]
-    assert factory.log == [f"build {_A}", f"stopped {_A}", f"close {_A}", f"build {_B}"]
+    assert factory.log == [
+        f"build {_A}",
+        f"stopped {_A}",
+        f"close {_A}",
+        f"build {_B}",
+        f"done {_B}",
+    ]
     assert (factory.peak, factory.models[0].closed_in_call) == (1, False)
     assert load_settings().active_model == _B
 

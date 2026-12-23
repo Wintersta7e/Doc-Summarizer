@@ -20,10 +20,9 @@ from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QSignalSpy
 from typing_extensions import override
 
-from docsummarizer import document_parser
+from docsummarizer import document_parser, model_manager
 from docsummarizer.acquisition import load_gate
 from docsummarizer.model_manager import (
-    CancelledRun,
     RunStats,
     StructuredSummary,
     SummarizationCancelledError,
@@ -46,6 +45,7 @@ from tests.models_support import (
     stop_asked,
     wait_until,
 )
+from tests.pipeline_fakes import PATHS, PipelinePath, ScriptLLM, make_summarizer
 from tests.test_document_parser import _write_pdf
 from tests.test_models_bridge import (
     _A,
@@ -57,12 +57,13 @@ from tests.test_models_bridge import (
     _state,
     _three,
 )
+from tests.test_pipeline import _failures_before, _path_steps
 from tests.test_ui_bridge import _FakeSummarizer
 from tests.test_ui_qml_flow import _evaluate, _items_under, _shown_texts, _summary_screen
 from tests.test_ui_startup import _REPORT as _GPU_MACHINE
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from PySide6.QtCore import QUrl
@@ -720,9 +721,8 @@ class _Scripted(_FakeSummarizer):
         super().__init__()
         self.calls: int = 0
         self.during: Callable[[], None] = lambda: None
-        # What a stopped call had done; unset, it finishes in spite of the Stop.
+        # Whether a stopped call ends there; unset, it finishes in spite of the Stop.
         self.stops: bool = True
-        self.had_done: CancelledRun | None = None
 
     @override
     def summarize_structured(
@@ -739,7 +739,7 @@ class _Scripted(_FakeSummarizer):
         self.calls += 1
         self.during()
         if self.stops and should_cancel is not None and should_cancel():
-            raise SummarizationCancelledError(self.had_done)
+            raise SummarizationCancelledError
         return StructuredSummary(
             summary_type,
             f"LEAD of {text}",
@@ -840,73 +840,95 @@ def test_document_switch_discards_stale_summary(
     assert _buttons(item)["Copy"] == _buttons(item)["Save Summary"] == (True, True)
 
 
-@pytest.mark.usefixtures("qapp")
-@pytest.mark.parametrize(
-    ("case", "counts"),
-    [("counted", "parts_total=3 parts_failed=1"), ("uncounted", "parts_total=-1 parts_failed=-1")],
-)
-def test_stop_matrix_no_call_after_cancel(
-    case: str, counts: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    """After Stop no call starts, and the last finished summary stays with its own figures.
+def _piped(path: PipelinePath) -> tuple[ConsoleBridge, ScriptLLM, list[int]]:
+    """A bridge whose document takes ``path`` through the real pipeline.
 
-    Mutation caught: the elapsed time taken from the stopped run.
+    The user presses Stop during each call (1-based) listed in the result's
+    last part; clearing the model's calls starts the count again.
     """
+    bridge = ConsoleBridge(synchronous=True)
+    stops: list[int] = []
+
+    def respond(
+        index: int, messages: Sequence[Mapping[str, str]], kwargs: Mapping[str, object]
+    ) -> str:
+        if index + 1 in stops:
+            bridge.cancelSummarize()
+        return path.respond(index, messages, kwargs)
+
+    llm = ScriptLLM(respond)
+    bridge._summarizer = make_summarizer(llm, 4096)
+    bridge.setSummaryType(path.summary_type)
+    hold_document(bridge, text=path.document())
+    return bridge, llm, stops
+
+
+@pytest.mark.usefixtures("qapp")
+def test_stop_matrix_no_call_after_cancel(caplog: pytest.LogCaptureFixture) -> None:
+    """After Stop during any call of any path no call starts, and the last summary stays.
+
+    Its figures stay its own, and only the counts of the stopped run are told,
+    in the log. The paths reach every step the pipeline budgets, the prose
+    fallbacks included. Mutation caught: a nested call that replaces the cancel
+    check with none; the elapsed time taken from the stopped run.
+    """
+    caplog.set_level(logging.INFO)
+    runs = expected = 0
+    covered: set[str] = set()
+    for path in PATHS:
+        bridge, llm, stops = _piped(path)
+        bridge.summarize()
+        kept, calls = _summary(bridge), list(llm.calls)
+        parts = bridge._retained[path.summary_type].result.parts_total
+        covered |= set(_path_steps(path, llm, parts))
+        expected += len(calls)
+        for call in range(1, len(calls) + 1):
+            stops[:] = [call]
+            llm.calls.clear()
+            caplog.clear()
+            bridge.summarize()
+            label = (path.label, call)
+            failed = _failures_before(path, calls, parts, call)
+            counts = f"summary: cancelled parts_total={parts} parts_failed={failed}"
+            assert len(llm.calls) == call, label
+            assert (_read(bridge, "summaryState"), _read(bridge, "busy")) == ("stopped", False)
+            assert (kept != {}, _summary(bridge)) == (True, kept), label
+            assert counts in caplog.messages, label
+            assert _issue(bridge) == {}, label
+            runs += 1
+    _LOG.info("(paths x k) run=%d of %d", runs, expected)
+    assert covered == {step for step, _ in model_manager._STEP_OUTPUT_TOKENS}
+    assert runs == expected
+    assert runs > 0
+
+
+@pytest.mark.usefixtures("qapp")
+def test_stop_between_an_unusable_answer_and_its_fallback_starts_no_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mutation caught: the prose fallback's first call skipping the cancel check."""
+    (path,) = [path for path in PATHS if path.label == "detailed-1-unusable"]
+    bridge, llm, _ = _piped(path)
+    parse = model_manager.parse_structured_json
+
+    def parse_then_stop(raw: str) -> dict[str, object] | None:
+        bridge.cancelSummarize()
+        return parse(raw)
+
+    monkeypatch.setattr(model_manager, "parse_structured_json", parse_then_stop)
+    bridge.summarize()
+    assert (len(llm.calls), _read(bridge, "summaryState"), _summary(bridge)) == (1, "stopped", {})
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_stop_before_any_count_says_so_in_the_log(caplog: pytest.LogCaptureFixture) -> None:
     bridge, model = _scripted()
     hold_document(bridge)
-    bridge.summarize()
-    kept = _summary(bridge)
-    during: list[object] = []
-
-    def stop() -> None:
-        bridge.cancelSummarize()
-        during.append(_read(bridge, "summaryState"))
-
-    model.during = stop
-    model.had_done = CancelledRun("English", 3, 1, _stats(99.0)) if case == "counted" else None
+    model.during = bridge.cancelSummarize
     caplog.set_level(logging.INFO)
     bridge.summarize()
-
-    _LOG.info("(paths x k)=%d", model.calls - 1)
-    assert (model.calls, during) == (2, ["stopping"])
-    assert (bridge.property("summaryState"), bridge.property("busy")) == ("stopped", False)
-    assert kept["elapsedSec"] == pytest.approx(12.5)
-    assert _summary(bridge) == kept
-    assert f"summary: cancelled {counts}" in caplog.messages
-    assert _issue(bridge) == {}
-
-
-@pytest.mark.usefixtures("qapp")
-@pytest.mark.parametrize("stops", [True, False])
-@pytest.mark.parametrize("trigger", ["stop", "unload", "replace"])
-def test_implicit_stops(trigger: str, tmp_path: Path, *, stops: bool) -> None:
-    """Stop, an unload and another document end a request for good, however its call ends.
-
-    Mutation caught: a document change that leaves the call running to its end;
-    a call that finished in spite of the Stop shown as if none was asked for.
-    """
-    first, _ = _documents(tmp_path)
-    bridge, model = _scripted()
-    asked: list[bool] = []
-
-    def act() -> None:
-        match trigger:
-            case "stop":
-                bridge.cancelSummarize()
-            case "unload":
-                bridge.unloadDocument()
-            case _:  # one that cannot be read, so it has no summary of its own
-                bridge.loadDocument(str(tmp_path / "gone.txt"))
-        asked.append(stop_asked(bridge))
-
-    model.during, model.stops = act, stops
-    bridge.loadDocument(str(first))
-
-    outcome = _read(bridge, "summaryState")
-    _LOG.info("%s -> %s", trigger, outcome)
-    assert outcome == ("stopped" if trigger == "stop" else "idle")
-    assert (asked, model.calls, _summary(bridge)) == ([True], 1, {})
-    assert (bridge.property("busy"), bridge._request) == (False, None)
+    assert (model.calls, _read(bridge, "summaryState")) == (1, "stopped")
+    assert "summary: cancelled parts_total=-1 parts_failed=-1" in caplog.messages
 
 
 @pytest.mark.usefixtures("qapp")
@@ -1330,7 +1352,13 @@ def test_what_waited_for_the_old_model_runs_before_the_new_one_loads(
         "unload busy=True",
         "unloaded",
     ]
-    assert factory.log == [f"build {_A}", f"stopped {_A}", f"close {_A}", f"build {_B}"]
+    assert factory.log == [
+        f"build {_A}",
+        f"stopped {_A}",
+        f"close {_A}",
+        f"build {_B}",
+        f"done {_B}",  # the stopped summary, on the model that came
+    ]
     assert _state(bridge)[1] == "ready"
     assert bridge._loaded is not None
     assert bridge._loaded.request.record.key == _B
@@ -1493,6 +1521,225 @@ def test_a_waiting_summary_reads_its_type_and_language_when_it_starts(
     assert _calls(factory) == [(_A, "ALPHA")]
     assert (factory.models[0].language, _summary(bridge)["summaryType"]) == ("French", "brief")
     assert _summary(bridge)["current"] is True
+
+
+def _interrupt(trigger: str, bridge: ConsoleBridge, tmp_path: Path) -> None:
+    """End or interrupt the summary that runs on the first model, as ``trigger`` says."""
+    rows = bridge._models.rows
+    match trigger:
+        case "stop":
+            bridge.cancelSummarize()
+        case "unload":
+            bridge.unloadDocument()
+        case "replace":
+            _open(bridge, _documents(tmp_path)[1])
+        case "type":
+            bridge.setSummaryType("brief")
+        case "switch":
+            bridge.selectModel(_B)
+        case "repair":
+            first = rows[0]
+            assert bridge.run_model_file_op(
+                first.path, lambda: None, on_done=lambda _: bridge.request_load(first, "acquired")
+            )
+        case "release":
+            bridge.release_model()
+            bridge.request_load(rows[1], "graphics")
+        case _:
+            folder = tmp_path / "no models"
+            folder.mkdir()
+            bridge.setModelsDir(str(folder))
+            wait_until(lambda: stop_asked(bridge) or bool(bridge._queued), "listed")
+
+
+# How a summary goes on after each trigger, and what runs after it: the model, the
+# text, the type and the seed. The one that is interrupted has seed 5.
+_RERUN = ["stopping", "queued", "running", "done"]
+_TRIGGERS: dict[str, tuple[list[str], list[tuple[str, str, str, int]]]] = {
+    "stop": (["stopping", "stopped"], []),
+    "unload": (["idle"], []),
+    "replace": (["idle", "queued", "running", "done"], [(_A, "BRAVO", "detailed", 0)]),
+    "type": (_RERUN, [(_A, "text", "brief", 0)]),
+    "switch": (_RERUN, [(_B, "text", "detailed", 5)]),
+    "repair": (_RERUN, [(_A, "text", "detailed", 5)]),
+    "release": (_RERUN, [(_B, "text", "detailed", 5)]),
+    "folder": (["stopping", "queued"], []),
+}
+
+
+def _asked(factory: GatedFactory) -> list[tuple[str, str, str, int]]:
+    """Every summary call: its model, its text, its type and its seed."""
+    return [
+        (model.key, text, *asked)
+        for model in factory.models
+        for text, asked in zip(model.texts, model.asked, strict=True)
+    ]
+
+
+def _states(bridge: ConsoleBridge) -> list[object]:
+    """The summary's state now and at every change from now on, repeats collapsed."""
+    seen = [_read(bridge, "summaryState")]
+
+    def record() -> None:
+        state = _read(bridge, "summaryState")
+        if state != seen[-1]:
+            seen.append(state)
+
+    _ = bridge.summaryChanged.connect(record)
+    return seen
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("ending", ["stops", "finishes", "breaks"])
+@pytest.mark.parametrize("trigger", _TRIGGERS)
+def test_implicit_stops(
+    trigger: str,
+    ending: str,
+    models_root: ModelsRoot,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Only the user's Stop, an unload and another document end a summary for good.
+
+    Any other change stops it and runs it again, on the model and the type then
+    in place. How the stopped call ended makes no difference, and an error it
+    ended with is not told. Mutation caught: a request ended by
+    a model change; the slot freed before the summary waits again; the old
+    model's id or the seed of a type's first run carried over.
+    """
+    bridge, factory, unblock = _blocked("summary", models_root, monkeypatch, tmp_path)
+    assert bridge._request is not None
+    bridge._request.seed = 5
+    factory.models[0].ending = ending
+    states = _states(bridge)
+
+    _interrupt(trigger, bridge, tmp_path)
+    asked = stop_asked(bridge)
+    unblock()
+    _settle(bridge)
+
+    after, runs = _TRIGGERS[trigger]
+    _LOG.info("%s, %s: %s -> %s", trigger, ending, states, _asked(factory)[1:])
+    assert asked
+    assert states == ["running", *after]
+    assert _asked(factory) == [(_A, "text", "detailed", 0), *runs]
+    assert _summary(bridge).get("current") is (True if runs else None)
+    assert _kind(bridge) is None
+    assert _read(bridge, "queuedReason") == ("model-missing" if trigger == "folder" else "")
+    assert not factory.models[0].closed_in_call
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("stop_first", [True, False])
+@pytest.mark.parametrize("change", ["type", "switch", "repair", "release", "folder"])
+def test_the_users_stop_holds_against_a_model_change(
+    change: str,
+    models_root: ModelsRoot,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    stop_first: bool,
+) -> None:
+    """Whichever comes first, the summary stays stopped; only a type chosen later asks anew.
+
+    Mutation caught: a model change that revives a stopped summary; a Stop
+    ignored because the call was already told to end.
+    """
+    bridge, factory, unblock = _blocked("summary", models_root, monkeypatch, tmp_path)
+    states = _states(bridge)
+    for trigger in ("stop", change) if stop_first else (change, "stop"):
+        _interrupt(trigger, bridge, tmp_path)
+    unblock()
+    _settle(bridge)
+
+    asks_anew = stop_first and change == "type"
+    assert states == ["running", *(_RERUN if asks_anew else ["stopping", "stopped"])]
+    assert len(_asked(factory)) == (2 if asks_anew else 1)
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("ends", ["unload", "replace"])
+def test_a_summary_to_run_again_goes_with_its_document(
+    ends: str, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Mutation caught: the summary of a document that is gone waiting for the next model."""
+    bridge, factory, unblock = _blocked("summary", models_root, monkeypatch, tmp_path)
+    for trigger in ("switch", ends):
+        _interrupt(trigger, bridge, tmp_path)
+    unblock()
+    _settle(bridge)
+    after = [] if ends == "unload" else [(_B, "BRAVO")]
+    assert _calls(factory) == [(_A, "text"), *after]
+    assert _read(bridge, "summaryState") == ("idle" if ends == "unload" else "done")
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("none_loads", [False, True])
+def test_a_summary_stopped_for_a_failed_switch_follows_the_model_that_stays(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, none_loads: bool
+) -> None:
+    """It runs on the model that comes back, or waits when that one fails too.
+
+    Mutation caught: the summary started before the model that comes back loads.
+    """
+    bridge, factory, unblock = _blocked("summary", models_root, monkeypatch, tmp_path)
+    factory.failing = {key: RuntimeError("no") for key in ((_A, _B) if none_loads else (_B,))}
+    bridge.selectModel(_B)
+    unblock()
+    _settle(bridge)
+
+    assert factory.builds == [_A, _B, _A]
+    again = [] if none_loads else [(_A, "text")]
+    assert _calls(factory) == [(_A, "text"), *again]
+    waiting = (_read(bridge, "summaryState"), _read(bridge, "queuedReason"))
+    assert waiting == (("queued", "model-failed") if none_loads else ("done", ""))
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_stop_during_a_batch_ends_only_the_waiting_summary(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Mutation caught: a Stop that reaches whatever holds the slot, or nothing at all."""
+    first, _ = _documents(tmp_path)
+    bridge, factory, unblock = _blocked("batch", models_root, monkeypatch, tmp_path)
+    complete = QSignalSpy(bridge.batchComplete)
+    _open(bridge, first)
+    bridge.cancelSummarize()
+    unblock()
+    _settle(bridge)
+
+    rows = cast("list[dict[str, object]]", _read(bridge, "batchRows"))
+    assert ([row["status"] for row in rows], complete.count()) == (["DONE"], 1)
+    assert (_read(bridge, "summaryState"), _calls(factory)) == ("stopped", [(_A, "ITEM")])
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("case", ["loading", "batch"])
+def test_a_type_chosen_while_the_slot_is_held_is_the_one_that_runs(
+    case: str, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Mutation caught: the choice ignored because a load or a batch runs."""
+    first, _ = _documents(tmp_path)
+    bridge, factory, unblock = _blocked(case, models_root, monkeypatch, tmp_path)
+    _open(bridge, first)
+    bridge.setSummaryType("brief")
+    unblock()
+    _settle(bridge)
+    batch = [(_A, "ITEM", "detailed", 0)] if case == "batch" else []
+    assert _asked(factory) == [*batch, (_A, "ALPHA", "brief", 0)]
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_choosing_the_type_that_runs_changes_nothing(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bridge, factory, unblock = _blocked("summary", models_root, monkeypatch, tmp_path)
+    for summary_type in ("detailed", "no such type"):
+        bridge.setSummaryType(summary_type)
+    asked = stop_asked(bridge)
+    unblock()
+    _settle(bridge)
+    assert (asked, _calls(factory)) == (False, [(_A, "text")])
 
 
 def test_the_pane_says_what_a_waiting_summary_waits_for(

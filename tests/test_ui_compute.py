@@ -24,7 +24,7 @@ from eval import run
 from tests.acquisition_support import install_verified
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
 from tests.gguf_writer import write_model_gguf
-from tests.models_support import stop_asked
+from tests.models_support import WAIT_S, stop_asked, wait_until
 from tests.test_hardware import indexed_card
 from tests.test_load_entry import (
     _GIB,
@@ -241,13 +241,13 @@ def test_graphics_change_never_stops_a_job(tmp_path: Path) -> None:
         bridge.summarize()
         assert entered.wait(5)
         bridge.setGpuMode("off")
-        bridge.summarize()  # the slot is held: this one is dropped, not queued
+        bridge.summarize()  # one runs already: this one is dropped, not queued
         assert (_compute(bridge)["pendingSwitch"], stop_asked(bridge)) == (True, False)
         assert (load_settings().gpu_mode, factory.builds) == ("off", 1)
     finally:
         release.set()
     _idle(bridge)
-    _LOG.info("queued summary present: no")
+    _LOG.info("cancels=%d", states.count("stopping"))
     assert states == ["running", "done"]
     assert [plan.request for plan, _ in factory.calls] == ["auto", "off"]
     assert _compute(bridge)["pendingSwitch"] is False
@@ -265,12 +265,57 @@ def test_graphics_change_never_stops_a_job(tmp_path: Path) -> None:
     assert _compute(bridge)["pendingSwitch"] is False
 
 
-@pytest.mark.usefixtures("qapp")
-def test_graphics_change_during_a_load_waits_for_it() -> None:
+def _read_document(bridge: ConsoleBridge, tmp_path: Path) -> None:
+    """Open a document while something else holds the slot; its summary waits."""
+    doc = tmp_path / "late.txt"
+    _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
+    bridge.loadDocument(str(doc))
+    wait_until(lambda: _summary_state(bridge) == "queued", "waiting")
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_graphics_change_during_a_batch_waits_for_it(tmp_path: Path) -> None:
+    """The batch goes on to its last file; then one rebuild, then the summary that waits.
+
+    Mutation caught: the change requested through a stopping trigger; the
+    waiting summary served before the rebuild.
+    """
+    factory = _Factory()
+    bridge = ConsoleBridge(summarizer_factory=factory, synchronous=False)
+    bridge.request_load(_record(), "acquired")
+    _idle(bridge)
+    folder = tmp_path / "in"
+    folder.mkdir()
+    for name in ("a.txt", "b.txt"):
+        _ = (folder / name).write_text("Hello world. More text follows.", encoding="utf-8")
+    spy = QSignalSpy(bridge.batchComplete)
+    entered, release = _hold(factory.models[0])
+    calls: list[int] = []
+    try:
+        bridge.batchProcess(str(folder), str(tmp_path / "out"))
+        assert entered.wait(WAIT_S)
+        bridge.setGpuMode("off")
+        _read_document(bridge, tmp_path)
+        assert (_compute(bridge)["pendingSwitch"], factory.builds) == (True, 1)
+        factory.during_build = lambda: calls.append(spy.count())
+    finally:
+        release.set()
+    _idle(bridge)
+
+    rows = cast("list[dict[str, object]]", bridge.property("batchRows"))
+    assert [row["status"] for row in rows] == ["DONE", "DONE"]
+    assert (spy.count(), len(calls)) == (1, 1)
+    assert [plan.request for plan, _ in factory.calls] == ["auto", "off"]
+    assert (_summary_state(bridge), factory.models[1].language) == ("done", "auto")
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_graphics_change_during_a_load_waits_for_it(tmp_path: Path) -> None:
     """A graphics-mode change while the model builds rebuilds it once that build ends.
 
-    Mutation caught: a re-request that looks only at the waiting and the
-    loaded model, so a change during the first build is dropped.
+    A summary that waits for a model runs on the rebuilt one. Mutation caught: a
+    re-request that looks only at the waiting and the loaded model, so a change
+    during the first build is dropped.
     """
     factory = _Factory()
     building, release = threading.Event(), threading.Event()
@@ -286,10 +331,12 @@ def test_graphics_change_during_a_load_waits_for_it() -> None:
         assert building.wait(5)
         bridge.setGpuMode("off")
         assert _compute(bridge)["pendingSwitch"] is True
+        _read_document(bridge, tmp_path)
     finally:
         release.set()
     _idle(bridge)
     assert [plan.request for plan, _ in factory.calls] == ["auto", "off"]
+    assert [model.language for model in factory.models] == [None, "auto"]
     assert _compute(bridge)["pendingSwitch"] is False
 
 

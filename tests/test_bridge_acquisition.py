@@ -1414,13 +1414,13 @@ def test_repair_keeps_old_file_while_loaded(
     old = _corrupt(path)
     bridge.verifyModel()
     stops: list[str] = []
-    real_stop = bridge._stop_running
+    real_stop = bridge._stop_for_model_change
 
     def stop() -> None:
         stops.append(cast("str", _info(bridge)["state"]))
         real_stop()
 
-    monkeypatch.setattr(bridge, "_stop_running", stop)
+    monkeypatch.setattr(bridge, "_stop_for_model_change", stop)
     doc = tmp_path / "d.txt"
     _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
     bridge.loadDocument(str(doc))
