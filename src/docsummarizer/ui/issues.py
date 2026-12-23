@@ -95,7 +95,8 @@ _ACTION_FACTS: dict[str, str] = {
 }
 
 # The events that end a kind. A failed switch outlives the old model's return:
-# only the model that failed, once it loads, proves it wrong.
+# only the model that failed, once it loads, proves it wrong. A look at the models
+# folder ends some too: a failed download whose file is good, a failed delete whose file is gone.
 ISSUE_CLEARED_BY: dict[str, tuple[str, ...]] = {
     "file-not-found": ("dismissed", "extracted", "unloaded"),
     "file-unsupported": ("dismissed", "extracted", "unloaded"),
@@ -109,7 +110,7 @@ ISSUE_CLEARED_BY: dict[str, tuple[str, ...]] = {
     "model-remove-failed": ("dismissed",),
     "gpu-fallback": ("dismissed",),
     "ram-low": ("dismissed", "unwarned-build"),
-    "download-failed": ("dismissed", "transfer-started"),
+    "download-failed": ("dismissed", "transfer-started", "model-ready"),
     "summary-failed": ("dismissed", "summary-asked", "summary-done", "document-changed"),
     "parts-failed": ("dismissed", "type-changed", "summary-done", "document-changed"),
     "save-failed": ("dismissed", "save-succeeded", "document-changed"),

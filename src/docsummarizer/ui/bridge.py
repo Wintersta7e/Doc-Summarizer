@@ -624,7 +624,7 @@ class _Issue:
     title: str
     detail: str
     actions: tuple[dict[str, str], ...]
-    # The model whose load ends it, for a kind that waits for one.
+    # What it is about, for a kind that ends with it: a model's key, or a file's name.
     key: str = ""
 
     def as_map(self) -> dict[str, object]:
@@ -1432,7 +1432,7 @@ class ConsoleBridge(QObject):
         """Show a problem in place of the one on show; a notice waits behind a failure.
 
         A notice a failure takes the place of is the first to show again. One of
-        each kind waits, the newest. ``key`` is the model whose load ends it.
+        each kind waits, the newest. ``key`` is the model or file it is about.
         """
         issue = _Issue(kind, title, detail, tuple(actions), key)
         waiting = tuple(other for other in self._pending_issues if other.kind != kind)
@@ -1461,10 +1461,24 @@ class ConsoleBridge(QObject):
         self._drop_issues(lambda issue: issue.kind in kinds)
 
     def _issue_event(self, event: str, key: str = "") -> None:
-        """Forget the problems ``event`` ends; one that names a model needs its ``key``."""
+        """Forget the problems ``event`` ends; one with a ``key`` spares other models' problems."""
         self._drop_issues(
-            lambda issue: event in ISSUE_CLEARED_BY[issue.kind] and issue.key in {"", key}
+            lambda issue: (
+                event in ISSUE_CLEARED_BY[issue.kind] and (not key or issue.key in {"", key})
+            )
         )
+
+    def _end_settled_issues(self) -> None:
+        """Forget what was said of a model file that the listing on show proves wrong."""
+        statuses = self._models.statuses
+        files = {row.path.name for row in self._models.rows if row.present}
+
+        def settled(issue: _Issue) -> bool:
+            if issue.kind == "model-remove-failed":
+                return issue.key not in files
+            return issue.kind == "download-failed" and statuses.get(issue.key) in LOADABLE_STATUSES
+
+        self._drop_issues(settled)
 
     def _post_issue(self, kind: str, detail: Mapping[str, object]) -> None:
         """Report a problem in the words and with the actions its kind has.
@@ -1480,7 +1494,8 @@ class ConsoleBridge(QObject):
         log_warning(f"Issue {kind}: {fields}")
         title, text = issue_words(kind, detail)
         actions = [self._action(action_id, arg) for action_id, arg in issue_actions(kind, detail)]
-        self._raise_issue(kind, title, text, actions, key=str(detail.get("key", "")))
+        about = detail.get("file" if kind == "model-remove-failed" else "key", "")
+        self._raise_issue(kind, title, text, actions, key=str(about))
 
     def report_uncaught(self, error_class: str) -> None:
         """Show that an exception nothing caught ended something; the log has it."""
@@ -2214,6 +2229,7 @@ class ConsoleBridge(QObject):
                 return
             if isinstance(listing, _Listing):
                 self._models.keep(number, listing)
+                self._end_settled_issues()
             then(listing)
             self._publish_models()
 
@@ -3625,6 +3641,8 @@ class ConsoleBridge(QObject):
         catalog_id = self._fetchable(entry)
         if catalog_id is not None and what != "import" and reason != "offline":
             facts["download"] = catalog_id
+        if what != "import":  # the file that was not added is no listed model's
+            facts["key"] = entry.id
         self._post_issue("download-failed", facts)
 
     def _relist_after(

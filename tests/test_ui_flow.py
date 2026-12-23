@@ -31,7 +31,7 @@ from docsummarizer.acquisition import (
     sidecar_path,
 )
 from docsummarizer.gguf import IncompatibleModelError
-from docsummarizer.model_files import resolve_models_dir
+from docsummarizer.model_files import remove_model, resolve_models_dir
 from docsummarizer.model_manager import (
     RunStats,
     StructuredSummary,
@@ -3342,6 +3342,72 @@ def test_a_failed_download_is_tried_again_from_its_notice(
 
 
 @pytest.mark.usefixtures("qapp")
+def test_a_failed_download_ends_once_its_file_is_good(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The file got here another way, so nothing is missing; another model in use ends nothing.
+
+    Mutation caught: a notice that only a new transfer ends; one that any
+    listing ends, while its model is still absent.
+    """
+    entry = _entry("test-model-small", seed=2)
+    root = _install(monkeypatch, active=_A, absent=[entry])
+    bridge = make_bridge(FakeFactory())
+    _ = _stub_download(monkeypatch, _fail(AcquisitionError("network")))
+    bridge.beginDownload(entry.id)
+    kinds = [_kind(bridge)]
+    bridge.refreshModels()
+    kinds.append(_kind(bridge))
+    _ = root.write_verified(entry)
+    bridge.refreshModels()
+    assert (kinds, _kind(bridge)) == (["download-failed"] * 2, None)
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("way", ["the file comes back", "another model is chosen"])
+def test_a_failed_download_ends_once_a_model_is_ready(
+    monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    """With a model in use the summaries go on, so the notice has nothing left to ask for.
+
+    Mutation caught: a load that leaves the notice of a named model alone.
+    """
+    root = _install(monkeypatch, active=_A)
+    path = root.file(_entry(_A))
+    aside = path.rename(path.with_suffix(".aside"))
+    bridge = make_bridge(FakeFactory())
+    _ = _stub_download(monkeypatch, _fail(AcquisitionError("network")))
+    bridge.beginDownload(_A)
+    failed = _kind(bridge)
+    if way == "the file comes back":
+        _ = aside.rename(path)
+        bridge.checkModel()
+    else:
+        bridge.selectModel(_B)
+    assert failed == "download-failed"
+    assert (bridge.property("modelState"), _issue(bridge)) == ("ready", {})
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_failed_import_outlives_a_look_at_the_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The files that are there say nothing about the one that could not be added.
+
+    Mutation caught: the notice ended by a good file it is not about.
+    """
+    _ = _install(monkeypatch, active=_A)
+    bridge = make_bridge(FakeFactory())
+    error = AcquisitionError("disk")
+
+    def refused(*_args: object, **_kwargs: object) -> NoReturn:
+        raise error
+
+    monkeypatch.setattr(bridge_mod, "import_file", refused)
+    bridge.importModelFile(_file_url(_source(tmp_path, b"x")))
+    bridge.refreshModels()
+    assert _kind(bridge) == "download-failed"
+
+
+@pytest.mark.usefixtures("qapp")
 def test_a_failed_download_is_of_the_folder_it_was_for(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -3359,6 +3425,33 @@ def test_a_failed_download_is_of_the_folder_it_was_for(
     _ = ModelsRoot(new, monkeypatch).write_verified(_entry(_A))
     bridge.setModelsDir(str(new))
     assert (bridge.property("modelState"), _issue(bridge)) == ("ready", {})
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("way", ["here", "elsewhere"])
+def test_a_failed_remove_ends_once_the_file_is_gone(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    """A second try, or a delete outside the app, does what the notice said could not be done.
+
+    Mutation caught: a notice only Dismiss ends; one that ends while the file is still there.
+    """
+    entries = _three(models_root)
+    bridge = make_bridge(GatedFactory())
+    monkeypatch.setattr(bridge_mod, "remove_model", _unreadable)
+    bridge.removeModel(_B)
+    monkeypatch.setattr(bridge_mod, "remove_model", remove_model)
+    kinds = [_kind(bridge)]
+    bridge.removeModel(_C)
+    kinds.append(_kind(bridge))
+    if way == "here":
+        bridge.removeModel(_B)
+    else:
+        models_root.file(entries[_B]).unlink()
+        bridge.refreshModels()
+    gone = [not models_root.file(entries[key]).exists() for key in (_B, _C)]
+    assert (kinds, gone) == (["model-remove-failed"] * 2, [True, True])
+    assert _issue(bridge) == {}
 
 
 @pytest.mark.usefixtures("qapp", "roomy_pool")
