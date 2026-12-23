@@ -199,6 +199,7 @@ Item {
                 clip: true
                 spacing: 2
                 ScrollBar.vertical: ScrollBar {
+                    id: feedBar
                     policy: ScrollBar.AlwaysOn
                 }
                 model: screen.lines()
@@ -206,7 +207,8 @@ Item {
                     id: line
                     required property var modelData
                     required property int index
-                    width: feed.width
+                    // The bar is drawn over the list, so a line ends before it.
+                    width: feed.width - feedBar.width - 4
                     spacing: 14
                     Text {
                         Layout.preferredWidth: 30

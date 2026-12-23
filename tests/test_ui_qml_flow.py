@@ -809,6 +809,53 @@ def test_headers_are_blank_without_a_document(
     assert warnings == []
 
 
+def _placed(item: QQuickItem) -> QRectF:
+    """Where ``item`` lies in its window."""
+    return item.mapRectToScene(QRectF(0, 0, item.width(), item.height()))
+
+
+# What a window can be: as small as it goes, and as it opens.
+_WINDOW_SIZES = ((1000, 640), (1240, 760))
+# QML's ScrollBar.AlwaysOn.
+_ALWAYS_ON = 2
+
+
+@pytest.mark.parametrize(("width", "height"), _WINDOW_SIZES)
+def test_no_text_runs_under_a_scroll_bar_that_is_always_there(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], width: int, height: int
+) -> None:
+    """Every text of a scroll area ends before the bar drawn over that area.
+
+    Mutation caught: a line as wide as its list, whose last letters lie under the bar.
+    """
+    _, bridge, window = console
+    window.resize(width, height)
+    hold_document(bridge, "mill.txt", "\n".join(["The wheel of the old mill turned. " * 12] * 40))
+    wait_until(lambda: window.contentItem().width() == width, "laid out")
+    checked: dict[str, int] = {}
+    under: list[str] = []
+    for screen in ("summary", "extract", "batch", "config"):
+        _ = window.setProperty("activeScreen", screen)
+        _ = window.grabWindow()
+        for bar in [i for i in _items(window) if i.inherits("QQuickScrollBar") and i.isVisible()]:
+            if _evaluate(bar, "policy") != _ALWAYS_ON:
+                continue
+            texts = [
+                item
+                for item in _items_under(bar.parentItem())
+                if any(item.inherits(name) for name in _TEXT_ITEMS)
+            ]
+            checked[screen] = checked.get(screen, 0) + len(texts)
+            under += [
+                f"{screen}: {_property(item, 'text')[:20]} by {overlap.width():.0f} px"
+                for item in texts
+                if (overlap := _placed(item).intersected(_placed(bar))).isValid()
+            ]
+    _LOG.info("%dx%d: texts beside a bar %s, under it %s", width, height, checked, under)
+    assert checked.get("extract")
+    assert under == []
+
+
 def _button(root: QQuickItem, *labels: str) -> QQuickItem:
     """The one button under ``root`` with one of ``labels``."""
     (button,) = [
