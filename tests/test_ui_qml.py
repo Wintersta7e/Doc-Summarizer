@@ -48,6 +48,7 @@ _COMPONENTS = [
     "SegmentedControl",
     "Hex",
     "ConsoleButton",
+    "ConsoleToggle",
     "SectionLabel",
     "StatusChip",
     "CutPanel",

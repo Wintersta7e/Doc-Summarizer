@@ -5,22 +5,178 @@ import QtQuick.Layouts
 import QtQuick.Dialogs
 import App
 
-// Batch queue: pick a folder + output dir, process all supported docs, and watch
-// per-file status (QUEUED → PROCESSING → DONE / FAILED / STOPPED, or SKIPPED) plus
-// an overall bar.
+// Batch queue: pick a folder, see what a run would do to each file, run it, and
+// watch per-file status (QUEUED → PROCESSING → DONE / FAILED / STOPPED, or SKIPPED)
+// plus an overall bar. The rows are always what Process All would do now: every
+// change of folder or option reads the folder again. The end of a run never does,
+// as the bridge forgets with it which files that run has finished.
 Item {
     id: screen
+    objectName: "batchScreen"
 
     // The ConsoleBridge, passed down from Main.qml.
     required property var bridge
 
     property string folder: ""
     property string outDir: ""
+    // The batch's own type: the open document on Summary keeps the one it has.
+    property string batchType: ""
+    property string batchFormat: "txt"
+    property alias recursive: recursiveToggle.checked
+    property alias overwrite: overwriteToggle.checked
     property int doneCount: 0
     property int totalCount: 0
     property real progress: 0
+    // How the last run ended, until the next one starts or a folder is chosen.
+    property var lastResult: ({})
+    // The folder is being read; the rows on show are from before.
+    property bool scanning: false
+
+    readonly property bool idle: screen.bridge.batchState === "idle"
+    // A single document's summary has the model, or waits for it.
+    readonly property bool summaryAsked: ["queued", "running", "stopping"].includes(screen.bridge.summaryState)
     // Read once per change: each look at the bridge's list copies all of it.
     readonly property var rows: screen.bridge.batchRows
+    // How many rows have each status, and how many of the waiting ones replace a summary.
+    readonly property var tally: {
+        const found = {
+            QUEUED: 0,
+            PROCESSING: 0,
+            SKIPPED: 0,
+            DONE: 0,
+            FAILED: 0,
+            STOPPED: 0,
+            replacing: 0
+        };
+        for (const row of screen.rows) {
+            found[row.status] += 1;
+            // A waiting file has a reason only when its summary is there already.
+            if (row.status === "QUEUED" && row.reason !== "")
+                found.replacing += 1;
+        }
+        return found;
+    }
+    // What a run would take on: what waits, and what the last one did not finish.
+    readonly property int openCount: screen.tally.QUEUED + screen.tally.STOPPED + screen.tally.FAILED
+    readonly property string summaryRuns: "A summary is running. Wait for it to end, or stop it."
+    // Why Process All is off, "" when it is not.
+    readonly property string reason: screen.whyNot()
+
+    Component.onCompleted: screen.batchType = screen.bridge.summaryType
+    onBatchTypeChanged: screen.rescan()
+    onBatchFormatChanged: screen.rescan()
+    onRecursiveChanged: screen.rescan()
+    onOverwriteChanged: screen.rescan()
+
+    function chooseFolder(path: string): void {
+        if (!screen.idle)
+            return;
+        screen.folder = path;
+        screen.outDir = screen.bridge.defaultBatchOutput(path);
+        screen.lastResult = {};
+        list.positionViewAtBeginning();
+        screen.rescan();
+    }
+    function chooseOutput(path: string): void {
+        if (!screen.idle)
+            return;
+        screen.outDir = path;
+        screen.lastResult = {};
+        screen.rescan();
+    }
+    function batchOptions(): var {
+        return {
+            summaryType: screen.batchType,
+            format: screen.batchFormat,
+            recursive: screen.recursive,
+            overwrite: screen.overwrite
+        };
+    }
+    function resetCounts(): void {
+        screen.doneCount = 0;
+        screen.totalCount = 0;
+        screen.progress = 0;
+    }
+    function rescan(): void {
+        if (screen.folder === "" || !screen.idle)
+            return;
+        screen.resetCounts();
+        screen.scanning = true;
+        screen.bridge.batchScan(screen.folder, screen.outDir, screen.batchOptions());
+    }
+    function start(): void {
+        screen.resetCounts();
+        screen.lastResult = {};
+        screen.bridge.batchProcess(screen.folder, screen.outDir, screen.batchOptions());
+    }
+
+    // The first thing that keeps Process All from running, in words.
+    function whyNot(): string {
+        if (screen.folder === "")
+            return "Choose a folder of documents first.";
+        if (screen.scanning)
+            return "Reading the folder…";
+        if (screen.bridge.batchRefusal !== "")
+            return screen.bridge.batchRefusal;
+        if (screen.rows.length === 0)
+            return "The folder could not be read. Choose it again.";
+        if (screen.openCount === 0)
+            return screen.overwrite ? "Every file is done. Choose the folder again to start over." : "Every summary already exists. Turn on Replace existing to write them again.";
+        switch (screen.bridge.modelState) {
+        case "ready":
+            break;
+        case "missing":
+            return "There is no model yet. Get one in Config.";
+        case "downloading":
+            return "Waiting for the model to download.";
+        case "failed":
+            return "The model could not be loaded. Config has the others.";
+        default:
+            return "Waiting for the model to load.";
+        }
+        if (screen.summaryAsked)
+            return screen.summaryRuns;
+        return screen.bridge.busy ? "Waiting for the current step to finish." : "";
+    }
+    // What a run about to start does to summaries that are there already.
+    function replaceText(): string {
+        if (screen.overwrite && screen.tally.STOPPED + screen.tally.FAILED > 0)
+            return "Existing summaries will be replaced, except those this batch has written.";
+        switch (screen.tally.replacing) {
+        case 0:
+            return "";
+        case 1:
+            return "1 existing summary will be replaced.";
+        default:
+            return screen.tally.replacing + " existing summaries will be replaced.";
+        }
+    }
+    function statusText(): string {
+        switch (screen.bridge.batchState) {
+        case "running":
+            return "The folder and the options are locked while the batch runs.";
+        case "stopping":
+            return "Stopping. The summaries already written stay.";
+        default:
+            return screen.reason === "" ? screen.replaceText() : screen.reason;
+        }
+    }
+    // How many rows have ``status``, in ``words``; nothing when none has.
+    function count(status: string, words: string): string {
+        return screen.tally[status] > 0 ? screen.tally[status] + " " + words : "";
+    }
+    // What the rows come to; a run takes on again what failed or was stopped.
+    function countsText(): string {
+        if (screen.rows.length === 0)
+            return "";
+        const unfinished = [screen.count("FAILED", "failed"), screen.count("STOPPED", "stopped")].filter(words => words !== "");
+        const skipped = screen.tally.SKIPPED + " skipped";
+        const done = screen.count("DONE", "done");
+        if (!screen.idle)
+            return [screen.tally.QUEUED + " to run", skipped, done, ...unfinished].filter(words => words !== "").join(" · ");
+        const again = unfinished.length > 0 ? " (" + unfinished.join(", ") + ")" : "";
+        return [screen.openCount + " to run" + again, skipped, done].filter(words => words !== "").join(" · ");
+    }
 
     // What a row says under its file's name.
     function rowLine(entry: var): string {
@@ -38,32 +194,43 @@ Item {
 
     Connections {
         target: screen.bridge
+        function onBatchRowsChanged() {
+            screen.scanning = false;
+        }
+        // A folder that could not be read at all sends no rows, but a problem.
+        function onIssueChanged() {
+            screen.scanning = false;
+        }
         function onBatchProgress(done, total, name) {
             screen.totalCount = total;
             screen.doneCount = done;  // files completed before the in-flight one
             screen.progress = total > 0 ? done / total : 0;
         }
         function onBatchComplete(result) {
-            screen.doneCount = result.written;
-            screen.totalCount = result.total;
-            screen.progress = 1;
+            screen.lastResult = result;
+            // Of the files this run took on: a stopped run is not a full bar.
+            screen.totalCount = result.total - result.skipped;
+            screen.doneCount = screen.totalCount - result.stopped - result.notRun;
+            screen.progress = screen.totalCount > 0 ? screen.doneCount / screen.totalCount : 1;
         }
     }
 
     // Let the bridge convert URLs (cross-platform) rather than hand-rolling it.
     FolderDialog {
         id: folderDialog
-        onAccepted: screen.folder = screen.bridge.urlToPath(selectedFolder.toString())
+        title: "Choose a folder of documents"
+        onAccepted: screen.chooseFolder(screen.bridge.urlToPath(selectedFolder.toString()))
     }
     FolderDialog {
         id: outputDialog
-        onAccepted: screen.outDir = screen.bridge.urlToPath(selectedFolder.toString())
+        title: "Choose the output folder"
+        onAccepted: screen.chooseOutput(screen.bridge.urlToPath(selectedFolder.toString()))
     }
 
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 24
-        spacing: 16
+        spacing: 12
 
         // -- Header -------------------------------------------------------- //
         RowLayout {
@@ -90,44 +257,113 @@ Item {
                     font.weight: Font.DemiBold
                 }
                 Text {
+                    objectName: "batchOutput"
                     Layout.fillWidth: true
                     elide: Text.ElideMiddle
                     Accessible.role: Accessible.StaticText
                     Accessible.name: text
-                    text: screen.bridge.batchRows.length + " DOCUMENTS · OUTPUT → " + (screen.outDir !== "" ? screen.outDir : "—") + " · " + screen.bridge.summaryType.toUpperCase()
+                    text: "OUTPUT → " + (screen.outDir !== "" ? screen.outDir : "—")
                     textFormat: Text.PlainText
                     color: Theme.faint
                     font.family: Theme.mono
-                    font.pixelSize: 9
-                    font.letterSpacing: 1
+                    font.pixelSize: 11
                 }
             }
-            Text {
-                text: screen.doneCount + " / " + (screen.totalCount > 0 ? screen.totalCount : screen.bridge.batchRows.length)
-                color: Theme.accent
-                font.family: Theme.mono
-                font.pixelSize: 11
-                font.letterSpacing: 1
-                Layout.alignment: Qt.AlignVCenter
-            }
             ConsoleButton {
+                objectName: "batchFolderButton"
                 text: "Add Folder"
+                enabled: screen.idle
                 onClicked: folderDialog.open()
             }
             ConsoleButton {
+                objectName: "batchOutputButton"
                 text: "Output…"
+                enabled: screen.idle && screen.folder !== ""
                 onClicked: outputDialog.open()
             }
             ConsoleButton {
-                text: screen.bridge.busy ? "Processing…" : "Process All"
-                primary: true
-                enabled: screen.folder !== "" && screen.outDir !== "" && screen.bridge.modelState === "ready" && !screen.bridge.busy
-                onClicked: screen.bridge.batchProcess(screen.folder, screen.outDir, {
-                    summaryType: screen.bridge.summaryType,
-                    format: "txt",
-                    recursive: false,
-                    overwrite: false
-                })
+                objectName: "batchProcessButton"
+                text: screen.idle ? "Process All" : screen.bridge.batchState === "running" ? "Stop" : "Stopping…"
+                primary: screen.idle
+                enabled: screen.idle ? screen.reason === "" : screen.bridge.batchState === "running"
+                Accessible.description: screen.statusText()
+                onClicked: {
+                    if (screen.idle)
+                        screen.start();
+                    else
+                        screen.bridge.cancelBatch();
+                }
+            }
+        }
+
+        // -- Options ------------------------------------------------------- //
+        Flow {
+            Layout.fillWidth: true
+            spacing: 16
+            // A run keeps the options it was started with, so none moves under it.
+            enabled: screen.idle
+            opacity: enabled ? 1 : 0.5
+            SegmentedControl {
+                objectName: "batchTypeControl"
+                Accessible.name: "Summary type"
+                options: screen.bridge.summaryTypes
+                current: screen.batchType
+                onSelected: value => screen.batchType = value
+            }
+            SegmentedControl {
+                objectName: "batchFormatControl"
+                Accessible.name: "File format"
+                segmentWidth: 60
+                options: screen.bridge.exportFormats.map(format => format.ext)
+                labels: options.map(ext => ext.toUpperCase())
+                current: screen.batchFormat
+                onSelected: value => screen.batchFormat = value
+            }
+            ConsoleToggle {
+                id: recursiveToggle
+                objectName: "batchRecursiveToggle"
+                text: "Subfolders"
+            }
+            ConsoleToggle {
+                id: overwriteToggle
+                objectName: "batchOverwriteToggle"
+                text: "Replace existing"
+            }
+        }
+
+        // -- Why not, what next --------------------------------------------- //
+        RowLayout {
+            Layout.fillWidth: true
+            // As high as its buttons, so that nothing jumps as one comes or goes.
+            Layout.minimumHeight: 34
+            spacing: 12
+            Text {
+                objectName: "batchReasonLine"
+                Layout.fillWidth: true
+                text: screen.statusText()
+                textFormat: Text.PlainText
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+                color: screen.idle && screen.reason === "" ? Theme.statusWarn : Theme.text
+                font.family: Theme.body
+                font.pixelSize: 13
+                wrapMode: Text.Wrap
+                // Room for a path of any usual length and what is wrong with it.
+                maximumLineCount: 5
+                elide: Text.ElideRight
+            }
+            ConsoleButton {
+                objectName: "batchStopSummary"
+                visible: screen.idle && screen.reason === screen.summaryRuns
+                text: screen.bridge.summaryState === "stopping" ? "Stopping…" : "Stop the Summary"
+                enabled: screen.bridge.summaryState !== "stopping"
+                onClicked: screen.bridge.cancelSummarize()
+            }
+            ConsoleButton {
+                objectName: "batchOpenOutputButton"
+                visible: screen.lastResult.outUrl !== undefined
+                text: "Open Output Folder"
+                onClicked: Qt.openUrlExternally(screen.lastResult.outUrl)
             }
         }
 
@@ -170,6 +406,20 @@ Item {
                 }
             }
             Text {
+                objectName: "batchCounts"
+                text: screen.countsText()
+                color: Theme.faint
+                font.family: Theme.mono
+                font.pixelSize: 11
+            }
+            Text {
+                visible: screen.totalCount > 0
+                text: screen.doneCount + " / " + screen.totalCount
+                color: Theme.accent
+                font.family: Theme.mono
+                font.pixelSize: 11
+            }
+            Text {
                 text: Math.round(screen.progress * 100) + "%"
                 color: Theme.accent
                 font.family: Theme.mono
@@ -179,6 +429,8 @@ Item {
 
         // -- Rows ---------------------------------------------------------- //
         ListView {
+            id: list
+            objectName: "batchList"
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
@@ -281,17 +533,17 @@ Item {
                     }
                 }
             }
-        }
-    }
 
-    // Empty hint when nothing queued yet.
-    Text {
-        anchors.centerIn: parent
-        visible: screen.bridge.batchRows.length === 0
-        text: "Add a folder of documents to begin"
-        color: Theme.faint
-        font.family: Theme.mono
-        font.pixelSize: 13
-        font.letterSpacing: 1
+            // Empty hint before the first folder.
+            Text {
+                anchors.centerIn: parent
+                visible: screen.folder === "" && list.count === 0
+                text: "Add a folder of documents to begin"
+                color: Theme.faint
+                font.family: Theme.mono
+                font.pixelSize: 13
+                font.letterSpacing: 1
+            }
+        }
     }
 }

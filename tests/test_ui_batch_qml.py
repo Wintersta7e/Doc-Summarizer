@@ -4,28 +4,32 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
+import threading
 from typing import TYPE_CHECKING, cast
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QObject, QUrl
-from PySide6.QtGui import QColor, QGuiApplication
+from PySide6.QtCore import QObject, Qt, QUrl, Slot
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication
 from PySide6.QtQml import QQmlComponent, QQmlEngine
 from PySide6.QtQuick import QQuickItem, QQuickWindow
+from PySide6.QtTest import QSignalSpy, QTest
+from typing_extensions import override
 
+from docsummarizer.acquisition import idle_download_info
 from docsummarizer.ui.app import create_engine
+from docsummarizer.ui.bridge import ConsoleBridge, _batch_request
 from docsummarizer.ui.issues import failure_text
-from tests.models_support import wait_until
-from tests.test_ui_batch import _make, _ready, _rows
+from tests.models_support import WAIT_S, hold_document, wait_until
+from tests.test_ui_batch import _column, _make, _ready, _rows, _state, _Stoppable
 from tests.test_ui_bridge import _CountingSummarizer
-from tests.test_ui_qml_flow import _APP_QML, _batch_screen, _items_under, _property
+from tests.test_ui_qml_flow import _APP_QML, _batch_screen, _evaluate, _items_under, _property
 
 if TYPE_CHECKING:
     from collections.abc import Generator
     from pathlib import Path
-
-    from docsummarizer.ui.bridge import ConsoleBridge
 
 _LOG = logging.getLogger(__name__)
 
@@ -202,3 +206,307 @@ def test_a_row_that_changes_leaves_the_list_where_it_is() -> None:
         _show_rows(bridge, (*rows[:-1], {**rows[-1], "status": "PROCESSING", "step": "1/4"}))
         _ = window.grabWindow()
         assert view.property("contentY") == 900.0
+
+
+def _part(screen: QQuickItem, name: str) -> QQuickItem:
+    (item,) = [item for item in _items_under(screen) if item.objectName() == name]
+    return item
+
+
+def _click(window: QQuickWindow, item: QQuickItem) -> None:
+    """Click the middle of ``item`` with the mouse."""
+    _ = window.grabWindow()
+    middle = item.mapToScene(item.boundingRect().center()).toPoint()
+    QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, middle)
+
+
+def _choose(screen: QQuickItem, function: str, path: Path) -> None:
+    """Choose a folder as the dialog's OK does."""
+    _ = _evaluate(screen, f"{function}({json.dumps(str(path))})")
+
+
+def _process(screen: QQuickItem) -> tuple[str, bool]:
+    """The label of the Process All button, and whether it can be pressed."""
+    button = _part(screen, "batchProcessButton")
+    return _property(button, "text"), button.isEnabled()
+
+
+def _reason(screen: QQuickItem) -> str:
+    line = _part(screen, "batchReasonLine")
+    return _property(line, "text") if line.isVisible() else ""
+
+
+class _Recording(ConsoleBridge):
+    """A bridge that also writes down what each run was asked for."""
+
+    def __init__(self, *, synchronous: bool = True) -> None:
+        super().__init__(synchronous=synchronous)
+        self.asked: list[tuple[str, str, bool, bool]] = []
+        self.stops: list[str] = []
+
+    @Slot(str, str, "QVariant")
+    @override
+    def batchProcess(self, folder_path: str, out_dir: str, options: object) -> None:
+        run = _batch_request(folder_path, out_dir, options, "none given")
+        self.asked.append((run.summary_type, run.fmt, run.recursive, run.overwrite))
+        super().batchProcess(folder_path, out_dir, options)
+
+    @Slot()
+    @override
+    def cancelBatch(self) -> None:
+        self.stops.append("batch")
+        super().cancelBatch()
+
+    @Slot()
+    @override
+    def cancelSummarize(self) -> None:
+        self.stops.append("summary")
+        super().cancelSummarize()
+
+
+def test_choosing_a_folder_scans_and_prefills_output(tmp_path: Path) -> None:
+    """The files and the output folder show at once; a folder that cannot be run says why.
+
+    Mutation caught: a refusal nobody shows, which looks like a dead button.
+    """
+    src = _make(tmp_path / "in", "zeta.txt", "Mid.txt", "beta.txt", "Alpha.txt")
+    bridge, _ = _ready()
+    busy, toasts = QSignalSpy(bridge.busyChanged), QSignalSpy(bridge.toast)
+    with batch_window(bridge) as (_window, screen):
+        _choose(screen, "chooseFolder", src)
+        assert _column(bridge, "name") == ["Alpha.txt", "beta.txt", "Mid.txt", "zeta.txt"]
+        assert _property(screen, "outDir") == str(src / "summaries")
+        assert _property(_part(screen, "batchCounts"), "text") == "4 to run · 0 skipped"
+        assert (_process(screen), _reason(screen)) == (("Process All", True), "")
+        _choose(screen, "chooseOutput", src)
+        assert _process(screen) == ("Process All", False)
+        assert _reason(screen) == bridge.property("batchRefusal") != ""
+    assert (busy.count(), toasts.count()) == (0, 0)
+
+
+def test_process_all_says_why_it_is_off(tmp_path: Path) -> None:
+    """Off means a reason beside it, and the reason is the true one.
+
+    Mutation caught: "turn on Replace" when Replace is on and every file is done.
+    """
+    src = _make(tmp_path / "in", "a.txt", "b.txt")
+    bridge = ConsoleBridge(synchronous=True)
+    seen: dict[str, tuple[bool, str]] = {}
+    with batch_window(bridge) as (window, screen):
+
+        def look(state: str) -> None:
+            seen[state] = (_process(screen)[1], _reason(screen))
+
+        look("no folder")
+        _choose(screen, "chooseFolder", src)
+        look("loading")
+        info = idle_download_info(state="missing", model_id="", name="", bytes_total=1.0)
+        bridge._set_download_info(info)
+        look("no model")
+        bridge._set_summarizer(_CountingSummarizer())
+        look("ready")
+        bridge._claim_slot("file")
+        look("another step")
+        bridge._release_slot()
+        _click(window, _part(screen, "batchProcessButton"))
+        assert _column(bridge, "status") == ["DONE", "DONE"]
+        look("done")
+        _click(window, _part(screen, "batchOverwriteToggle"))
+        look("Replace")
+        _click(window, _part(screen, "batchProcessButton"))
+        look("replaced")
+    _LOG.info("states: %s", seen)
+    assert seen == {
+        "no folder": (False, "Choose a folder of documents first."),
+        "loading": (False, "Waiting for the model to load."),
+        "no model": (False, "There is no model yet. Get one in Config."),
+        "ready": (True, ""),
+        "another step": (False, "Waiting for the current step to finish."),
+        "done": (
+            False,
+            "Every summary already exists. Turn on Replace existing to write them again.",
+        ),
+        "Replace": (True, "2 existing summaries will be replaced."),
+        "replaced": (False, "Every file is done. Choose the folder again to start over."),
+    }
+
+
+@pytest.mark.usefixtures("roomy_pool")
+def test_a_running_summary_can_be_stopped_from_batch(tmp_path: Path) -> None:
+    """The batch waits for no summary the user can end from here.
+
+    Mutation caught: a button that is off with no way on, or a Stop that stays.
+    """
+    src = _make(tmp_path / "in", "a.txt")
+    running, let_go = threading.Event(), threading.Event()
+
+    def hold(_text: str) -> None:
+        running.set()
+        assert let_go.wait(WAIT_S)
+
+    bridge = _Recording(synchronous=False)
+    bridge._set_summarizer(_Stoppable(hold))
+    try:
+        with batch_window(bridge) as (window, screen):
+            stop = _part(screen, "batchStopSummary")
+            hidden = not stop.isVisible()
+            _choose(screen, "chooseFolder", src)
+            wait_until(lambda: _process(screen)[1], "the folder read")
+            hold_document(bridge)
+            bridge.summarize()
+            assert running.wait(WAIT_S)
+            assert (hidden, stop.isVisible(), _process(screen)[1]) == (True, True, False)
+            assert _reason(screen).startswith("A summary is running.")
+            _click(window, stop)
+            assert (_property(stop, "text"), stop.isEnabled()) == ("Stopping…", False)
+            let_go.set()
+            wait_until(lambda: _process(screen)[1], "the model free")
+            assert (stop.isVisible(), _reason(screen)) == (False, "")
+    finally:
+        let_go.set()
+    assert (bridge.stops, bridge.property("summaryState")) == (["summary"], "stopped")
+
+
+def test_the_options_are_the_batchs_own(tmp_path: Path) -> None:
+    """Each control changes what is listed and what a run is asked for; the document keeps its type.
+
+    Mutation caught: a type that is set on the open document's summary, an
+    option that reaches the run but not the list above it.
+    """
+    src = _make(tmp_path / "in", "a.txt", "b.txt", "sub/c.txt")
+    _ = _make(src / "summaries", "a.txt.brief.md")
+    bridge = _Recording()
+    bridge._set_summarizer(_CountingSummarizer())
+    formats = cast("list[dict[str, str]]", bridge.property("exportFormats"))
+    with batch_window(bridge) as (window, screen):
+        chosen = [_part(screen, f"batchFormatControl_{entry['ext']}") for entry in formats]
+        _choose(screen, "chooseFolder", src)
+        listed = [_column(bridge, "status")]
+        for name in (
+            "batchTypeControl_brief",
+            "batchFormatControl_md",
+            "batchRecursiveToggle",
+            "batchOverwriteToggle",
+        ):
+            _click(window, _part(screen, name))
+            listed.append(_column(bridge, "status"))
+        assert bridge.asked == []
+        _click(window, _part(screen, "batchProcessButton"))
+    _LOG.info("formats: %d, listed: %s", len(chosen), listed)
+    assert listed == [
+        ["QUEUED", "QUEUED"],
+        ["QUEUED", "QUEUED"],
+        ["SKIPPED", "QUEUED"],
+        ["SKIPPED", "QUEUED", "QUEUED"],
+        ["QUEUED", "QUEUED", "QUEUED"],
+    ]
+    assert bridge.asked == [("brief", "md", True, True)]
+    assert bridge.property("summaryType") == "detailed"
+
+
+@pytest.mark.usefixtures("roomy_pool")
+def test_a_batch_is_stopped_by_one_click_and_goes_on(tmp_path: Path) -> None:
+    """Stop shows at once; what is left can run, and nothing claims that all of it is done.
+
+    Mutation caught: a bar that is full after a Stop, options that change under
+    a run, a Process All that stays off with files left.
+    """
+    src = _make(tmp_path / "in", "a.txt", "b.txt", "c.txt")
+    _ = _make(src / "summaries", "b.txt.detailed.txt")
+    second, let_go = threading.Event(), threading.Event()
+
+    def hold(text: str) -> None:
+        if text == "text of b.txt":
+            second.set()
+            assert let_go.wait(WAIT_S)
+
+    bridge = _Recording(synchronous=False)
+    bridge._set_summarizer(_Stoppable(hold))
+    options = (
+        "batchFolderButton",
+        "batchOutputButton",
+        "batchTypeControl_brief",
+        "batchFormatControl_md",
+        "batchRecursiveToggle",
+        "batchOverwriteToggle",
+    )
+
+    def usable() -> set[bool]:
+        return {_part(screen, name).isEnabled() for name in options}
+
+    try:
+        with batch_window(bridge) as (window, screen):
+            _click(window, _part(screen, "batchOverwriteToggle"))
+            _choose(screen, "chooseFolder", src)
+            wait_until(lambda: _process(screen)[1], "the folder read")
+            assert (_reason(screen), usable()) == ("1 existing summary will be replaced.", {True})
+            _click(window, _part(screen, "batchProcessButton"))
+            wait_until(second.is_set, "the second file read")
+            wait_until(lambda: "PROCESSING" in _column(bridge, "status")[1:2], "the second file")
+            assert (_process(screen), usable()) == (("Stop", True), {False})
+            _click(window, _part(screen, "batchProcessButton"))
+            assert _process(screen) == ("Stopping…", False)
+            let_go.set()
+            wait_until(lambda: _state(bridge) == "idle", "the batch ended")
+            assert _column(bridge, "status") == ["DONE", "STOPPED", "QUEUED"]
+            assert screen.property("progress") == pytest.approx(1 / 3)
+            assert (_process(screen), usable()) == (("Process All", True), {True})
+            assert _reason(screen).startswith("Existing summaries will be replaced, except")
+            counts = _property(_part(screen, "batchCounts"), "text")
+            assert counts == "2 to run (1 stopped) · 0 skipped · 1 done"
+            _click(window, _part(screen, "batchProcessButton"))
+            wait_until(lambda: _state(bridge) == "idle" and not bridge._active_workers, "all done")
+            assert _column(bridge, "status") == ["SKIPPED", "DONE", "DONE"]
+            assert screen.property("progress") == 1.0
+    finally:
+        let_go.set()
+    assert bridge.stops == ["batch"]
+
+
+class _Desktop(QObject):
+    """Takes the folders the app opens, so that none opens on this machine."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.opened: list[str] = []
+
+    @Slot(QUrl)
+    def take(self, url: QUrl) -> None:
+        self.opened.append(url.toLocalFile())
+
+
+def test_the_output_folder_opens_after_a_run(tmp_path: Path) -> None:
+    """Where the summaries went is one click away until another folder is chosen."""
+    src, other = _make(tmp_path / "in", "a.txt"), _make(tmp_path / "other", "b.txt")
+    bridge, _ = _ready()
+    desktop = _Desktop()
+    # The stubs promise bytes; the binding takes the slot's name as text alone.
+    QDesktopServices.setUrlHandler("file", desktop, cast("bytes", cast("object", "take")))
+    try:
+        with batch_window(bridge) as (window, screen):
+            button = _part(screen, "batchOpenOutputButton")
+            _choose(screen, "chooseFolder", src)
+            shown = [button.isVisible()]
+            _click(window, _part(screen, "batchProcessButton"))
+            shown.append(button.isVisible())
+            _click(window, button)
+            _choose(screen, "chooseFolder", other)
+            shown.append(button.isVisible())
+    finally:
+        QDesktopServices.unsetUrlHandler("file")
+    assert shown == [False, True, False]
+    assert [path.rstrip("/") for path in desktop.opened] == [(src / "summaries").as_posix()]
+
+
+def test_the_toggles_work_from_the_keyboard(tmp_path: Path) -> None:
+    """Space and Return both turn an option on or off, once each."""
+    bridge, _ = _ready()
+    with batch_window(bridge) as (window, screen):
+        _choose(screen, "chooseFolder", _make(tmp_path / "in", "a.txt", "sub/b.txt"))
+        toggle = _part(screen, "batchRecursiveToggle")
+        toggle.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+        listed: list[int] = []
+        for key in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            QTest.keyClick(window, key)
+            listed.append(len(_rows(bridge)))
+    assert listed == [2, 1, 2]

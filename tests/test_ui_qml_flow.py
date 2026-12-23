@@ -119,6 +119,8 @@ _EXPECTED_FORMAT = {
     "ROWMARK": _PLAIN,
     "WHYMARK": _PLAIN,
     "MESSAGEMARK": _PLAIN,
+    "REFUSALMARK": _PLAIN,
+    "INPUTMARK": _PLAIN,
     "OUTDIRMARK": _PLAIN,
     "TOASTMARK": _PLAIN,
     "DOCMARK": _RICH,  # escaped before it is rendered; plain in the source pane
@@ -242,8 +244,10 @@ def _render_everything(
     for name, tag in (("name", "ROWMARK"), ("reason", "WHYMARK"), ("detail", "MESSAGEMARK")):
         row[name] = _payload(port, tag)
     bridge._batch_rows = [row]
+    bridge._batch_refusal = _payload(port, "REFUSALMARK")
     bridge.batchRowsChanged.emit()
     batch = _batch_screen(window)
+    _ = batch.setProperty("folder", _payload(port, "INPUTMARK"))
     _ = batch.setProperty("outDir", _payload(port, "OUTDIRMARK"))
     _ = window.setProperty("activeScreen", "batch")
     _ = window.grabWindow()
@@ -1361,8 +1365,9 @@ def test_process_all_reads_model_state(
     try:
         _ = window.setProperty("activeScreen", "batch")
         batch = _batch_screen(window)
-        for name in ("folder", "outDir"):
-            assert batch.setProperty(name, str(tmp_path))
+        _ = (tmp_path / "a.txt").write_text("text", encoding="utf-8")
+        _ = _evaluate(batch, f"chooseFolder({json.dumps(str(tmp_path))})")
+        wait_until(lambda: not bridge._active_workers, "the folder read")
         button = _button(batch, "Process All")
         shown = {_property(bridge, "modelState"): button.isEnabled()}
         bridge._set_summarizer(_FakeSummarizer())
@@ -2271,9 +2276,17 @@ def _fit_told(bridge: ConsoleBridge) -> None:
 
 
 def _fit_batch(bridge: ConsoleBridge) -> None:
+    bridge._set_summarizer(_FakeSummarizer())
+    bridge._set_summary_state("running")  # its Stop is on show too
     row = {"status": "QUEUED", "reason": "", "detail": "", "seconds": 0.0, "step": ""}
     bridge._batch_rows = [{"name": f"{number}-{_LONG_NAME}", **row} for number in range(40)]
     bridge.batchRowsChanged.emit()
+
+
+def _fit_batch_told(bridge: ConsoleBridge) -> None:
+    _fit_batch(bridge)
+    actions = [bridge._action("summarize-again"), bridge._action("open-log-folder")]
+    bridge._raise_issue("summary-failed", "A title " * 20, "A detail " * 200, actions)
 
 
 # What each case has on show, and on which screen.
@@ -2285,6 +2298,7 @@ _FIT_CASES: dict[str, tuple[str, Callable[[ConsoleBridge], None] | None]] = {
     "extract": ("extract", _fit_loaded),
     "extract and a problem": ("extract", _fit_told),
     "batch": ("batch", _fit_batch),
+    "batch and a problem": ("batch", _fit_batch_told),
     "config": ("config", None),
 }
 
@@ -2313,6 +2327,7 @@ def test_every_screen_fits_minimum_size(qapp: QGuiApplication) -> None:
                 if "BatchScreen" in item.metaObject().className():
                     assert item.setProperty("folder", f"/{_LONG_NAME}")
                     assert item.setProperty("outDir", f"/{_LONG_NAME}")
+                    assert item.setProperty("lastResult", {"outUrl": "file:///out"})
             wait_until(lambda w=window: w.contentItem().height() == 520, f"{name} laid out")
             _ = window.grabWindow()
             (panel,) = [i for i in _items(window) if i.objectName() == "firstRunOverlay"]

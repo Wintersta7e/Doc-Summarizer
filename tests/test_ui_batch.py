@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import logging
 import os
 import sys
@@ -872,8 +873,8 @@ def test_the_batch_screen_runs_what_it_shows(qapp: QGuiApplication, tmp_path: Pa
         assert isinstance(window, QQuickWindow)
         _ = window.setProperty("activeScreen", "batch")
         (screen,) = [i for i in _items(window) if "BatchScreen" in i.metaObject().className()]
-        assert screen.setProperty("folder", str(src))
-        assert screen.setProperty("outDir", str(out))
+        for function, folder in (("chooseFolder", src), ("chooseOutput", out)):
+            _ = _evaluate(screen, f"{function}({json.dumps(str(folder))})")
         assert QMetaObject.invokeMethod(_button(screen, "Process All"), "click")
         shown = [screen.property(name) for name in ("doneCount", "totalCount")]
         files = [path.name for path in out.iterdir()]

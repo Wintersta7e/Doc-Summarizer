@@ -156,6 +156,7 @@ _SAMPLE_STATS = RunStats(
     generation_seconds=None,
     wall_seconds=24.0,
 )
+_SAMPLE_FOLDER = "Documents/pump-trials"
 # One file for each status a batch can give it, as the Batch screen lists them.
 _SAMPLE_BATCH: tuple[dict[str, object], ...] = (
     {
@@ -421,6 +422,12 @@ def load_preview(screen: str, theme: str, size: tuple[int, int] = DEFAULT_SIZE) 
         bridge.seed_document()
     if screen == "batch":
         bridge.seed_batch_rows([*_SAMPLE_BATCH])
+        batch = root.findChild(QQuickItem, "batchScreen")
+        if batch is None:
+            msg = f"{_PREVIEW.name} shows no Batch screen"
+            raise RuntimeError(msg)
+        _ = batch.setProperty("folder", _SAMPLE_FOLDER)
+        _ = batch.setProperty("outDir", f"{_SAMPLE_FOLDER}/summaries")
     return view
 
 
