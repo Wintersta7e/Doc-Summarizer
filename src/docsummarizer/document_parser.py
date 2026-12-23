@@ -15,15 +15,20 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
+from io import BytesIO
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
+from zipfile import BadZipFile
 
 import chardet
 
 from docsummarizer.logger import get_logger
+
+if TYPE_CHECKING:
+    from docx.table import Table
 
 
 class ExtractFailure(StrEnum):
@@ -81,30 +86,78 @@ def extract_from_pdf(file_path: str) -> str:
     return "\n\n".join(text_parts)
 
 
+def _table_rows(table: "Table") -> Iterator[str]:
+    """Each row with text, its cells joined; a merged cell's text once, where it starts."""
+    written: set[object] = set()
+    for row in table.rows:
+        row_text: list[str] = []
+        # python-docx gives a merged cell again for every column and row it spans.
+        for cell in row.cells:
+            text = cell.text.strip()
+            if not text:
+                continue
+            first = cell.paragraphs[0].paragraph_format.element
+            if first not in written:
+                written.add(first)
+                row_text.append(text)
+        if row_text:
+            yield " | ".join(row_text)
+
+
 def extract_from_docx(file_path: str) -> str:
-    """Extract text from a DOCX file."""
+    """Extract text from a DOCX file, its paragraphs and tables in document order.
+
+    Raises:
+        BadZipFile: The file is empty, or no complete ``.docx`` package.
+    """
     from docx import Document
+    from docx.table import Table
 
-    doc = Document(file_path)
-    text_parts = [p.text for p in doc.paragraphs if p.text.strip()]
+    # Read here: given the path of a file it may not open, python-docx says there is none.
+    data = Path(file_path).read_bytes()
+    if not data:
+        message = "the file is empty"
+        raise BadZipFile(message)
+    try:
+        doc = Document(BytesIO(data))
+    except BadZipFile as e:
+        message = "the file is not a complete .docx document, or it needs a password"
+        raise BadZipFile(message) from e
 
-    for table in doc.tables:
-        for row in table.rows:
-            row_text = [cell.text.strip() for cell in row.cells if cell.text.strip()]
-            if row_text:
-                text_parts.append(" | ".join(row_text))
+    text_parts: list[str] = []
+    for block in doc.iter_inner_content():
+        if isinstance(block, Table):
+            text_parts.extend(_table_rows(block))
+        elif block.text.strip():
+            text_parts.append(block.text)
 
     return "\n\n".join(text_parts)
+
+
+def _rtf_encoding(raw: bytes) -> str:
+    """The encoding an RTF file's unescaped characters are read with.
+
+    UTF-8 when all of it is valid UTF-8, plain ASCII included; else the code
+    page the file names, and Windows-1252 when it names none Python knows.
+    """
+    try:
+        _ = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        named = re.search(rb"\\ansicpg(\d+)", raw)
+        encoding = f"cp{named[1].decode('ascii')}" if named else "cp1252"
+        try:
+            return codecs.lookup(encoding).name
+        except LookupError:
+            return "cp1252"
+    return "utf-8"
 
 
 def extract_from_rtf(file_path: str) -> str:
     """Extract text from an RTF file."""
     from striprtf.striprtf import rtf_to_text
 
-    with Path(file_path).open(encoding="utf-8", errors="ignore") as f:
-        rtf_content = f.read()
-
-    return str(rtf_to_text(rtf_content))
+    raw = Path(file_path).read_bytes()
+    return str(rtf_to_text(raw.decode(_rtf_encoding(raw), errors="replace")))
 
 
 def _text_encoding(raw: bytes) -> str:

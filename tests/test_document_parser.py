@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import errno
 import importlib.util
+import io
 import logging
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, NoReturn, cast
 
 import chardet
 import pytest
@@ -283,6 +284,97 @@ def test_extract_docx_reads_table_rows(tmp_path: Path) -> None:
 
     assert error is None
     assert text == "name | size\n\nreport"
+
+
+def test_extract_docx_keeps_document_order_and_writes_a_merged_cell_once(tmp_path: Path) -> None:
+    """Catches tables moved behind the text, and a merged cell repeated per column or row."""
+    from docx import Document
+
+    target = tmp_path / "order.docx"
+    document = Document()
+    _ = document.add_paragraph("before")
+    table = document.add_table(rows=3, cols=3)
+    table.cell(0, 0).merge(table.cell(0, 2)).text = "wide"
+    table.cell(1, 0).merge(table.cell(2, 0)).text = "tall"
+    for row, column, value in ((1, 1, "same"), (1, 2, "same"), (2, 1, "same"), (2, 2, "last")):
+        table.cell(row, column).text = value
+    _ = document.add_paragraph("after")
+    document.save(str(target))
+
+    text, error = extract_text(str(target))
+
+    assert error is None
+    # The same word in cells that are not merged stands in each.
+    rows = ["wide", "tall | same | same", "same | last"]
+    assert text.split("\n\n") == ["before", *rows, "after"]
+
+
+@pytest.mark.parametrize("suffix", [".docx", ".rtf", ".txt"])
+def test_a_refused_open_is_named_as_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    """The system's own refusal comes out, whichever library would have read the file.
+
+    Catches a locked or forbidden document called damaged or not found: its
+    `stat` succeeds, only opening it fails.
+    """
+    target = tmp_path / f"held{suffix}"
+    _ = target.write_bytes(b"held by another program")
+    denied = PermissionError(errno.EACCES, "denied")
+    real_open = io.open
+
+    def guarded(file: object, *args: object, **kwargs: object) -> object:
+        if str(file) == str(target):
+            raise denied
+        return cast("Callable[..., object]", real_open)(file, *args, **kwargs)
+
+    monkeypatch.setattr("io.open", guarded)
+    monkeypatch.setattr("builtins.open", guarded)
+
+    result = extract(str(target))
+
+    assert (result.failure, result.error_class) == (ExtractFailure.unreadable, "PermissionError")
+    assert result.message == f"Error extracting text: {denied}"
+
+
+@pytest.mark.parametrize(
+    ("content", "words"),
+    [
+        (b"", "the file is empty"),
+        (b"no zip", "the file is not a complete .docx document, or it needs a password"),
+    ],
+)
+def test_a_docx_that_is_no_document_is_not_called_missing(
+    tmp_path: Path, content: bytes, words: str
+) -> None:
+    """Catches the library's "Package not found" about a file that is there, and a leaked handle."""
+    target = tmp_path / "odd.docx"
+    _ = target.write_bytes(content)
+
+    result = extract(str(target))
+
+    assert (result.failure, result.error_class) == (ExtractFailure.unreadable, "BadZipFile")
+    assert result.message == f"Error extracting text: {words}"
+    target.unlink()  # Windows refuses this while the file is still open
+
+
+@pytest.mark.parametrize(
+    ("head", "encoding"),
+    [
+        (r"{\rtf1\ansi ", "cp1252"),
+        (r"{\rtf1\ansi\ansicpg1251 ", "cp1251"),
+        (r"{\rtf1\ansi\ansicpg932 ", "cp932"),
+        (r"{\rtf1\ansi\ansicpg99999 ", "cp1252"),
+        (r"{\rtf1\ansi\ansicpg1252 ", "utf-8"),
+    ],
+)
+def test_extract_rtf_keeps_unescaped_characters(tmp_path: Path, head: str, encoding: str) -> None:
+    """Catches accents, or a whole script, dropped from an RTF written without escapes."""
+    said = {"cp1251": "мельница", "cp932": "製粉所の表"}.get(encoding, "café naïve résumé")
+    target = tmp_path / "raw.rtf"
+    _ = target.write_bytes(f"{head}{said}}}".encode(encoding))
+
+    assert extract_text(str(target)) == (said, None)
 
 
 def test_analyze_document_without_a_readable_file_has_no_encoding(tmp_path: Path) -> None:
