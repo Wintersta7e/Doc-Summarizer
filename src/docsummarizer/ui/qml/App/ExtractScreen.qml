@@ -201,29 +201,29 @@ Item {
             color: Theme.srcPane
             border.width: 1
             border.color: Theme.line
-            ListView {
+            ScrollList {
                 id: feed
+                objectName: "extractList"
+                Accessible.name: "Extracted text"
                 anchors.fill: parent
                 anchors.margins: 16
-                clip: true
                 spacing: 2
                 ScrollBar.vertical: ScrollBar {
                     id: feedBar
                     policy: ScrollBar.AlwaysOn
                 }
                 model: screen.lines()
-                delegate: RowLayout {
+                delegate: Item {
                     id: line
                     required property var modelData
                     required property int index
                     // The bar is drawn over the list, so a line ends before it.
                     width: feed.width - feedBar.width - 4
-                    spacing: 14
+                    height: Math.ceil(Math.max(rowMetrics.height, words.implicitHeight))
                     Text {
-                        Layout.preferredWidth: 30
-                        Layout.preferredHeight: rowMetrics.height
+                        width: 30
                         // Beside the first row of a line that wraps.
-                        Layout.alignment: Qt.AlignTop
+                        height: rowMetrics.height
                         horizontalAlignment: Text.AlignRight
                         verticalAlignment: Text.AlignVCenter
                         text: String(line.index + 1).padStart(3, "0")
@@ -232,7 +232,9 @@ Item {
                         font.pixelSize: 10
                     }
                     Text {
-                        Layout.fillWidth: true
+                        id: words
+                        x: 44
+                        width: line.width - x
                         textFormat: Text.RichText
                         // Rich text folds blanks and tabs unless told not to.
                         text: "<span style='white-space:pre-wrap'>" + screen.highlight(line.modelData) + "</span>"

@@ -11,7 +11,8 @@ Rectangle {
 
     readonly property color hue: status === "DONE" ? Theme.accent : status === "PROCESSING" ? Theme.brass : status === "FAILED" ? Theme.statusError : status === "SKIPPED" ? Theme.label : status === "STOPPED" ? Theme.statusWarn : Theme.dim
 
-    implicitWidth: row.implicitWidth + 22
+    // From the words themselves: the row round them is measured a frame later.
+    implicitWidth: Math.ceil(label.implicitWidth + (meta === "" ? 0 : 8 + step.implicitWidth)) + 22
     implicitHeight: 22
     radius: 2
     color: "transparent"
@@ -19,10 +20,10 @@ Rectangle {
     border.color: Qt.rgba(hue.r, hue.g, hue.b, 0.35)
 
     Row {
-        id: row
         anchors.centerIn: parent
         spacing: 8
         Text {
+            id: label
             anchors.verticalCenter: parent.verticalCenter
             text: chip.status === "PROCESSING" ? "SUMMARIZING…" : chip.status
             color: chip.hue
@@ -43,6 +44,7 @@ Rectangle {
             }
         }
         Text {
+            id: step
             anchors.verticalCenter: parent.verticalCenter
             visible: chip.meta !== ""
             text: chip.meta

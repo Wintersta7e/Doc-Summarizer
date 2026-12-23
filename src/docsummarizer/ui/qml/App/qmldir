@@ -9,6 +9,7 @@ ConsoleButton 1.0 ConsoleButton.qml
 ConsoleToggle 1.0 ConsoleToggle.qml
 ClickArea 1.0 ClickArea.qml
 FocusRing 1.0 FocusRing.qml
+ScrollList 1.0 ScrollList.qml
 SectionLabel 1.0 SectionLabel.qml
 Toast 1.0 Toast.qml
 IssueBanner 1.0 IssueBanner.qml

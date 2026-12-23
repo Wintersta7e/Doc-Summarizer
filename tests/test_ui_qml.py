@@ -49,6 +49,7 @@ _COMPONENTS = [
     "Hex",
     "ConsoleButton",
     "ConsoleToggle",
+    "ScrollList",
     "SectionLabel",
     "StatusChip",
     "CutPanel",

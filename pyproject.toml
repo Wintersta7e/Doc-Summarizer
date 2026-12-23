@@ -205,13 +205,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 489 hits: a test's name states the behaviour it checks; a docstring that
+    # 495 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 312 hits: an assert compares against the literal the behaviour must
+    # 315 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 682 hits: white-box tests of module-private helpers and bridge state;
+    # 693 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -350,7 +350,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 890 hits: white-box tests of module-private helpers and bridge state; making
+# 934 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false

@@ -440,12 +440,12 @@ Item {
         }
 
         // -- Rows ---------------------------------------------------------- //
-        ListView {
+        ScrollList {
             id: list
             objectName: "batchList"
+            Accessible.name: "Files"
             Layout.fillWidth: true
             Layout.fillHeight: true
-            clip: true
             spacing: 8
             // The count alone: with the rows as the model, each step of a running
             // file would build the list anew and throw it back to its top.
@@ -466,7 +466,7 @@ Item {
                 // The error's own message, which can quote the document, comes second.
                 readonly property string full: [row.line, row.entry.status === "FAILED" ? row.entry.detail : ""].filter(words => words !== "").join("\n")
                 width: ListView.view ? ListView.view.width : 0
-                height: Math.max(64, words.implicitHeight + 20)
+                height: Math.max(64, title.height + (row.line === "" ? 0 : 3 + note.height) + 20)
                 Accessible.role: Accessible.ListItem
                 Accessible.name: row.entry.name + ", " + row.entry.status.toLowerCase()
                 Accessible.description: row.full
@@ -502,47 +502,56 @@ Item {
                         border.color: Theme.line2
                     }
                 }
-                RowLayout {
-                    anchors.fill: parent
+                Hex {
+                    id: number
+                    anchors.left: parent.left
                     anchors.leftMargin: 16
+                    anchors.verticalCenter: parent.verticalCenter
+                    size: 22
+                    glyph: String(row.index + 1).padStart(2, "0")
+                    glyphSize: 9
+                }
+                Column {
+                    anchors.left: number.right
+                    anchors.leftMargin: 14
+                    anchors.right: chip.left
+                    anchors.rightMargin: 14
+                    y: Math.round((row.height - height) / 2)
+                    spacing: 3
+                    Text {
+                        id: title
+                        width: parent.width
+                        height: Math.ceil(implicitHeight)
+                        text: row.entry.name
+                        textFormat: Text.PlainText
+                        color: Theme.inkSoft
+                        font.family: Theme.body
+                        font.pixelSize: 13
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        id: note
+                        objectName: "batchRowReason"
+                        width: parent.width
+                        height: Math.ceil(implicitHeight)
+                        visible: text !== ""
+                        text: row.line
+                        textFormat: Text.PlainText
+                        color: Theme.text
+                        font.family: Theme.body
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                        maximumLineCount: 2
+                        elide: Text.ElideRight
+                    }
+                }
+                StatusChip {
+                    id: chip
+                    anchors.right: parent.right
                     anchors.rightMargin: 16
-                    spacing: 14
-                    Hex {
-                        size: 22
-                        glyph: String(row.index + 1).padStart(2, "0")
-                        glyphSize: 9
-                    }
-                    ColumnLayout {
-                        id: words
-                        Layout.fillWidth: true
-                        spacing: 3
-                        Text {
-                            Layout.fillWidth: true
-                            text: row.entry.name
-                            textFormat: Text.PlainText
-                            color: Theme.inkSoft
-                            font.family: Theme.body
-                            font.pixelSize: 13
-                            elide: Text.ElideRight
-                        }
-                        Text {
-                            objectName: "batchRowReason"
-                            Layout.fillWidth: true
-                            visible: text !== ""
-                            text: row.line
-                            textFormat: Text.PlainText
-                            color: Theme.text
-                            font.family: Theme.body
-                            font.pixelSize: 12
-                            wrapMode: Text.Wrap
-                            maximumLineCount: 2
-                            elide: Text.ElideRight
-                        }
-                    }
-                    StatusChip {
-                        status: row.entry.status
-                        meta: row.entry.status === "PROCESSING" ? row.entry.step : ""
-                    }
+                    anchors.verticalCenter: parent.verticalCenter
+                    status: row.entry.status
+                    meta: row.entry.status === "PROCESSING" ? row.entry.step : ""
                 }
             }
 

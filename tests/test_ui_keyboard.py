@@ -32,9 +32,9 @@ from tests.models_support import (
     show_summary,
     wait_until,
 )
-from tests.test_accessibility import press, tab_order
+from tests.test_accessibility import focus_indicator, press, tab_order
 from tests.test_ui_batch import _column, _make, _state
-from tests.test_ui_batch_qml import _choose, _process, _reason, _Recording
+from tests.test_ui_batch_qml import _choose, _process, _reason, _Recording, _row, _show_rows
 from tests.test_ui_qml_flow import _batch_screen
 
 if TYPE_CHECKING:
@@ -445,3 +445,104 @@ def test_batch_controls_reachable_by_tab(tmp_path: Path) -> None:
     assert [name for name, words in names.items() if not words] == []
     assert (bridge.stops, len(bridge.asked)) == (["summary"], 1)
     assert _column(bridge, "status") == ["DONE"]
+
+
+def _fill(bridge: ConsoleBridge, name: str, count: int) -> None:
+    """Give the list called ``name`` that many entries, some higher than the others."""
+    if name == "batchList":
+        long = "The file is damaged. " * 20
+        _show_rows(bridge, tuple(_row("FAILED", long if n % 5 else "") for n in range(count)))
+    else:
+        lines = [f"Line {n}. " + _LONG[: n % 5 * 400] for n in range(count)]
+        hold_document(bridge, "mill.txt", "\n".join(lines))
+
+
+def _in_sight(window: QQuickWindow, area: QQuickItem) -> list[tuple[int, float]]:
+    """The number of each entry ``area`` shows and how far below its top edge it starts."""
+    _ = window.grabWindow()
+    entries = cast("QQuickItem", area.property("contentItem")).childItems()
+    placed = [
+        (cast("int", item.property("index")), item.mapToItem(area, 0, 0).y(), item.height())
+        for item in entries
+        if item.property("index") is not None
+    ]
+    return sorted((n, y) for n, y, height in placed if y + height > 0 and y < area.height())
+
+
+@pytest.mark.parametrize("name", ["batchList", "extractList"])
+def test_a_long_list_scrolls_by_keyboard(name: str) -> None:
+    """A list longer than its pane takes a Tab stop, a name, a ring and the scroll keys.
+
+    Mutation caught: a list only the wheel can scroll; a Tab stop with nothing to
+    scroll; a page that skips entries, as the list took them for lower than they
+    are; an End short of the last one.
+    """
+    bridge, count = ConsoleBridge(), 60
+    with keyboard_window(bridge) as window:
+        _ = window.setProperty("activeScreen", name.removesuffix("List"))
+        _fill(bridge, name, 2)
+        _ = window.grabWindow()
+        short = tab_cycle(window, 100)
+        _fill(bridge, name, count)
+        _ = window.grabWindow()
+        long = tab_cycle(window, 100)
+        assert (name in short, name in long) == (False, True)
+        area = control(window, name)
+        ring = focus_indicator(window, area)
+        said = _read_out(window, name)
+
+        def go(key: Qt.Key) -> list[tuple[int, float]]:
+            press(window, key)
+            return _in_sight(window, area)
+
+        def pages(key: Qt.Key, edge: str) -> list[list[int]]:
+            """The entries in sight after each press of ``key``, until the ``edge`` is reached."""
+            seen = [[n for n, _ in _in_sight(window, area)]]
+            while not area.property(edge) and len(seen) < 100:
+                seen.append([n for n, _ in go(key)])
+            return seen
+
+        top, line = go(Qt.Key.Key_Up)[0], go(Qt.Key.Key_Down)[0]
+        there, back = go(Qt.Key.Key_PageDown)[0], go(Qt.Key.Key_PageUp)[0]
+        last, past = go(Qt.Key.Key_End), go(Qt.Key.Key_PageDown)
+        up = go(Qt.Key.Key_Up)
+        home = go(Qt.Key.Key_Home)[0]
+        down_pages = pages(Qt.Key.Key_PageDown, "atYEnd")
+        up_pages = pages(Qt.Key.Key_PageUp, "atYBeginning")
+        above = go(Qt.Key.Key_PageUp)[0]
+        width, height = area.width(), area.height()
+    _LOG.info("%s: %s", name, (top, line, there, back, last, past, up, home, above))
+    assert ring >= round(2 * (width + height))
+    assert said[0]
+    assert said[1] == QAccessible.Role.List
+    assert (top, home, above) == ((0, 0), (0, 0), (0, 0))
+    assert (there[0], -there[1]) > (line[0], -line[1]) > (0, 0)
+    assert back == (line[0], pytest.approx(line[1], abs=1))
+    assert last[-1][0] == past[-1][0] == count - 1
+    assert past[-1][1] == pytest.approx(last[-1][1], abs=1)
+    assert past[-1][1] < up[-1][1]
+    for seen, near in ((down_pages, count - 1), (up_pages, 0)):
+        assert near in seen[-1]
+        # Something of each page is still in sight on the next.
+        assert [n for n, now in enumerate(seen[1:]) if not set(now) & set(seen[n])] == []
+
+
+def test_a_running_batch_leaves_the_list_where_the_keys_put_it() -> None:
+    """Mutation caught: a list that follows the file under way, or goes back to its top."""
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        _ = window.setProperty("activeScreen", "batch")
+        rows = tuple(_row("QUEUED") for _ in range(60))
+        _show_rows(bridge, rows)
+        _ = window.grabWindow()
+        area = control(window, "batchList")
+        focus(window, "batchList")
+        press(window, Qt.Key.Key_PageDown)
+        places = [cast("float", area.property("contentY"))]
+        for n in (0, 8, 59):  # above the rows on show, among them, below them
+            _show_rows(bridge, (*rows[:n], _row("PROCESSING", step="1/4"), *rows[n + 1 :]))
+            _ = window.grabWindow()
+            places.append(cast("float", area.property("contentY")))
+        assert focus_owner(window) == "batchList"
+    assert places[0] > 0
+    assert places == [places[0]] * 4
