@@ -39,6 +39,7 @@ from PySide6.QtCore import (
     Slot,
 )
 from PySide6.QtGui import QDesktopServices
+from PySide6.QtQml import QJSValue
 from typing_extensions import override
 
 from docsummarizer import __version__, document_parser, hardware, native
@@ -84,6 +85,7 @@ from docsummarizer.hardware import (
     recommend_tier,
 )
 from docsummarizer.io_helpers import (
+    EXPORT_FORMATS,
     SKIPPED_EXISTS,
     FolderRunRefusedError,
     ItemOutcome,
@@ -192,6 +194,7 @@ SummaryState = Literal["idle", "queued", "running", "stopping", "done", "stopped
 # What a summary is once its stopped call has returned.
 StoppedAs = Literal["stopped", "queued", "done"]
 SlotHolder = Literal["summary", "batch", "load", "file"]
+BatchState = Literal["idle", "running", "stopping"]
 
 # A summary was asked for and has not ended yet.
 _ASKED_STATES: frozenset[SummaryState] = frozenset({"queued", "running", "stopping"})
@@ -311,6 +314,10 @@ _STRIP_ACTIONS: frozenset[str] = frozenset({"download-model", "retry-download"})
 _FOLDER_LOCKED = "The models folder cannot change while a model is loading, copied or checked"
 _JOB_RUNNING = "Another model file is being downloaded, copied or checked. Try again after that."
 _NO_SUCH_FOLDER = "That folder does not exist"
+# What the screens call each file format a summary is written in.
+_EXPORT_FORMAT_LABELS = {"txt": "Text", "md": "Markdown", "docx": "Word document"}
+# What a Batch row says of a summary that is there already and will be written anew.
+_REPLACES = "will replace the existing summary"
 # With no model to rebuild, a graphics-mode change is only saved.
 _SAVE_ONLY_STATES: frozenset[ModelState] = frozenset({"missing", "downloading", "failed"})
 
@@ -912,18 +919,72 @@ def summary_to_variant(summary: StructuredSummary) -> dict[str, object]:
     }
 
 
-def _batch_rows(planned: list[PlannedOutput]) -> list[dict[str, object]]:
-    """Each planned input's initial batch row.
+@dataclass(frozen=True)
+class _BatchRequest:
+    """What one Batch run is asked for."""
+
+    folder: Path
+    out: Path
+    summary_type: str
+    fmt: str
+    recursive: bool
+    overwrite: bool
+
+
+def _batch_request(
+    folder_path: str, out_dir: str, options: object, default_type: str
+) -> _BatchRequest:
+    """The run QML asks for; an option it leaves out gets its default."""
+    given = cast("object", options.toVariant()) if isinstance(options, QJSValue) else options
+    chosen = cast("dict[str, object]", given) if isinstance(given, dict) else {}
+    return _BatchRequest(
+        folder=Path(_url_to_path(folder_path)),
+        out=Path(_url_to_path(out_dir)),
+        summary_type=str(chosen.get("summaryType", default_type)),
+        fmt=str(chosen.get("format", "txt")),
+        recursive=bool(chosen.get("recursive", False)),
+        overwrite=bool(chosen.get("overwrite", False)),
+    )
+
+
+def _plan_batch(request: _BatchRequest) -> list[PlannedOutput] | str:
+    """The outputs ``request`` plans, or why it cannot run. It writes nothing."""
+    if request.summary_type not in SUMMARY_TYPES or request.fmt not in EXPORT_FORMATS:
+        return f"There is no {request.summary_type} summary in the format {request.fmt}"
+    try:
+        if not request.folder.is_dir():
+            return f"The folder {request.folder} does not exist"
+        return plan_folder_run(
+            request.folder,
+            request.out,
+            summary_type=request.summary_type,
+            fmt=request.fmt,
+            recursive=request.recursive,
+        )
+    except FolderRunRefusedError as refused:
+        return refused.reason
+    except OSError as error:
+        return f"Can't read {request.folder}: {error.strerror}"
+
+
+def _planned_row(planned: PlannedOutput, *, overwrite: bool) -> dict[str, object]:
+    """The batch row of an input that has not run.
 
     An output that already exists was found by the planner, before any
-    inference: its row starts ``SKIPPED`` and the run leaves the file alone.
+    inference: without ``overwrite`` its row starts ``SKIPPED`` and the run
+    leaves the file alone.
     """
-    return [
-        {"name": p.name, "status": "SKIPPED", "tokens": 0, "reason": SKIPPED_EXISTS, "step": ""}
-        if p.exists
-        else {"name": p.name, "status": "QUEUED", "tokens": 0, "reason": "", "step": ""}
-        for p in planned
-    ]
+    skipped = planned.exists and not overwrite
+    replaces = _REPLACES if planned.exists else ""
+    return {
+        "name": planned.name,
+        "status": "SKIPPED" if skipped else "QUEUED",
+        "reason": SKIPPED_EXISTS if skipped else replaces,
+        "detail": "",
+        "seconds": 0.0,
+        "step": "",
+        "tokens": 0,
+    }
 
 
 def _report_map(request: _SummaryRequest, report: SummaryProgress) -> dict[str, object]:
@@ -975,7 +1036,9 @@ class ConsoleBridge(QObject):
     savedFlash: Signal = Signal()
     batchProgress: Signal = Signal(int, int, str)
     batchComplete: Signal = Signal(int, int, list, str)
+    # The rows, or why there are none.
     batchRowsChanged: Signal = Signal()
+    batchStateChanged: Signal = Signal()
 
     # What the screens were last told about the active model.
     _published_model: _ActiveFacts = _ActiveFacts()
@@ -1001,6 +1064,10 @@ class ConsoleBridge(QObject):
     _request: _SummaryRequest | None = None
     # The batch, from its start to its ``batchComplete``, a reload between two legs included.
     _batch: _BatchRun | None = None
+    # Why the folder last scanned cannot be run; ``""`` when it can.
+    _batch_refusal: str = ""
+    # Goes up with every scan: the rows an older one brings are not shown.
+    _scan_generation: int = 0
     # The clock a summary's reports are timed by, and the one that says when it started.
     _clock: Callable[[], float] = time.monotonic
     _wall_clock: Callable[[], float] = time.time
@@ -1726,7 +1793,27 @@ class ConsoleBridge(QObject):
     def _get_batch_rows(self) -> list[dict[str, object]]:
         return self._batch_rows
 
+    # One map per file, in the order they run: name, status, reason, detail, seconds, step.
+    # ``status`` is QUEUED, SKIPPED, PROCESSING, DONE or FAILED.
     batchRows: Property = Property(list, _get_batch_rows, notify=batchRowsChanged)
+
+    def _get_batch_refusal(self) -> str:
+        return self._batch_refusal
+
+    batchRefusal: Property = Property(str, _get_batch_refusal, notify=batchRowsChanged)
+
+    def _get_batch_state(self) -> BatchState:
+        if self._batch is None:
+            return "idle"
+        return "stopping" if self._batch.cancel.is_set() else "running"
+
+    # A batch runs from its start to its end, a reload between two files included.
+    batchState: Property = Property(str, _get_batch_state, notify=batchStateChanged)
+
+    def _get_export_formats(self) -> list[dict[str, str]]:
+        return [{"label": _EXPORT_FORMAT_LABELS[ext], "ext": ext} for ext in EXPORT_FORMATS]
+
+    exportFormats: Property = Property(list, _get_export_formats, constant=True)
 
     # -- the inference slot -------------------------------------------------- #
     def _claim_slot(self, holder: SlotHolder) -> None:
@@ -3939,6 +4026,50 @@ class ConsoleBridge(QObject):
             self.savedFlash.emit()
 
     # -- batch -------------------------------------------------------------- #
+    @Slot(str, result=str)
+    def defaultBatchOutput(self, folder_path: str) -> str:
+        """The output folder a batch over ``folder_path`` gets unless the user picks one."""
+        return str(Path(_url_to_path(folder_path)) / "summaries") if folder_path else ""
+
+    @Slot(str, str, "QVariant")
+    def batchScan(self, folder_path: str, out_dir: str, options: object) -> None:
+        """List what a batch would do to each file of a folder; nothing runs or is written.
+
+        ``options`` is a map of ``summaryType``, ``format``, ``recursive`` and
+        ``overwrite``. A folder that cannot be run gives no rows and a
+        ``batchRefusal``. The model is not needed, so a scan works during a
+        summary; while a batch runs the rows are its own.
+        """
+        if self._batch is not None:
+            return
+        self._scan_generation += 1
+        request = _batch_request(folder_path, out_dir, options, self._summary_type)
+        self._run(
+            "Batch scan",
+            functools.partial(_plan_batch, request),
+            functools.partial(self._on_batch_scanned, self._scan_generation, request),
+        )
+
+    def _on_batch_scanned(
+        self, generation: int, request: _BatchRequest, plan: list[PlannedOutput] | str
+    ) -> None:
+        """Show what a scan found, unless a newer scan or a batch came after it."""
+        if generation == self._scan_generation and self._batch is None:
+            self._show_batch_plan(request, plan)
+
+    def _show_batch_plan(self, request: _BatchRequest, plan: list[PlannedOutput] | str) -> None:
+        """Show the files ``request`` runs, or why it cannot run."""
+        refused = isinstance(plan, str)
+        self._batch_refusal = plan if refused else ""
+        self._batch_rows = (
+            [] if refused else [_planned_row(item, overwrite=request.overwrite) for item in plan]
+        )
+        self.batchRowsChanged.emit()
+
+    def _set_batch(self, run: _BatchRun | None) -> None:
+        self._batch = run
+        self.batchStateChanged.emit()
+
     @Slot(str, str)
     def batchProcess(self, folder_path: str, out_dir: str) -> None:
         """Summarize every supported document in a folder, writing .txt outputs.
@@ -3975,9 +4106,9 @@ class ConsoleBridge(QObject):
             self.toast.emit("Could not create the output folder")
             return
         run = _BatchRun(planned, out, summary_type, self._settings.output_language)
-        self._batch_rows = _batch_rows(planned)
+        self._batch_rows = [_planned_row(item, overwrite=False) for item in planned]
         self.batchRowsChanged.emit()
-        self._batch = run
+        self._set_batch(run)
         self._claim_slot("batch")
         self._start_batch_leg(run, 0, summarizer)
 
@@ -3994,12 +4125,12 @@ class ConsoleBridge(QObject):
 
     def _on_batch_broken(self, error_class: str, message: str) -> None:
         """End the batch on an error no input explains."""
-        self._batch = None
+        self._set_batch(None)
         self._fail_holder("Batch", error_class, message)
 
     def _end_batch(self, run: _BatchRun) -> None:
         """Nothing of ``run`` runs any more: say what became of it."""
-        self._batch = None
+        self._set_batch(None)
         self.batchComplete.emit(run.done_count, len(run.planned), run.failures, str(run.out))
 
     def _on_batch_leg_done(self, run: _BatchRun, stop: tuple[int, _GpuFatal] | None) -> None:

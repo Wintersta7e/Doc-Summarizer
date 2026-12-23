@@ -183,12 +183,12 @@ notice-rgx = "SPDX-License-Identifier: MIT"
 # Qt overrides and the bridge's QML-facing signals, properties and slots: QML
 # binds these exact camelCase names.
 extend-ignore-names = [
-    "activeModelChanged", "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRows", "batchRowsChanged", "beginDownload",
+    "activeModelChanged", "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRefusal", "batchRows", "batchRowsChanged", "batchScan", "batchState", "batchStateChanged", "beginDownload",
     "busyChanged", "canSummarize", "cancelSummarize", "checkModel", "computeChanged", "computeLabel", "contextSize",
-    "cancelDownload", "cpuCount", "createRequest", "currentFileName", "discardPartialDownload", "dismissFirstRun", "dismissIssue",
+    "cancelDownload", "cpuCount", "createRequest", "currentFileName", "defaultBatchOutput", "discardPartialDownload", "dismissFirstRun", "dismissIssue",
     "appVersion", "engineMissing", "docChanged", "docState", "docStats", "firstRun", "firstRunChanged",
     "downloadAttempts", "downloadChanged", "downloadPercent",
-    "extractedText", "gpuMode", "hasDoc", "importModelFile", "issueChanged", "loadDocument",
+    "exportFormats", "extractedText", "gpuMode", "hasDoc", "importModelFile", "issueChanged", "loadDocument",
     "downloadInfo", "modelDownloadable", "modelDownloaded", "modelName", "modelQuant", "modelReadyChanged",
     "modelSizeGb", "modelState", "modelsChanged", "modelsDir", "modelsDirIsDefault", "networkActive", "networkActiveChanged", "openLogFolder", "outgoingData", "outputLanguage", "outputLanguages",
     "readsFormat", "refreshModels", "removeModel", "resumeGpu",
@@ -205,13 +205,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 483 hits: a test's name states the behaviour it checks; a docstring that
+    # 482 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 305 hits: an assert compares against the literal the behaviour must
+    # 275 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 651 hits: white-box tests of module-private helpers and bridge state;
+    # 635 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -350,7 +350,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 836 hits: white-box tests of module-private helpers and bridge state; making
+# 811 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
