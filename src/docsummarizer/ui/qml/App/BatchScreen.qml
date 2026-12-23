@@ -89,8 +89,10 @@ Item {
     function chooseFolder(path: string): void {
         if (!screen.idle)
             return;
+        // The same folder again starts over, into the output folder it has.
+        if (path !== screen.folder)
+            screen.outDir = screen.bridge.defaultBatchOutput(path);
         screen.folder = path;
-        screen.outDir = screen.bridge.defaultBatchOutput(path);
         screen.lastResult = {};
         list.positionViewAtBeginning();
         screen.rescan();

@@ -725,3 +725,20 @@ def test_the_toggles_work_from_the_keyboard(tmp_path: Path) -> None:
             QTest.keyClick(window, key)
             listed.append(len(_rows(bridge)))
     assert listed == [2, 1, 2]
+
+
+def test_the_same_folder_again_keeps_the_output_folder_picked(tmp_path: Path) -> None:
+    """The screen itself says to choose the folder again; another folder starts afresh.
+
+    Mutation caught: the summaries of the next run put among the documents.
+    """
+    src, other = _make(tmp_path / "in", "a.txt"), _make(tmp_path / "other", "b.txt")
+    bridge, _ = _ready()
+    with batch_window(bridge) as (_window, screen):
+        _choose(screen, "chooseFolder", src)
+        _choose(screen, "chooseOutput", tmp_path / "mine")
+        outs: list[str] = []
+        for folder in (src, other):
+            _choose(screen, "chooseFolder", folder)
+            outs.append(_property(screen, "outDir"))
+    assert outs == [str(tmp_path / "mine"), str(other / "summaries")]
