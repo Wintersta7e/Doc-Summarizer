@@ -605,6 +605,64 @@ def test_a_cut_text_with_no_sure_end_stays_as_it_is() -> None:
     assert _shown_conclusion(text, document(6)) == text
 
 
+def _clauses(head: str, tails: str, length: int) -> str:
+    """``length`` characters of sentences that share ``head`` and differ after it."""
+    return " ".join(f"{head} {tail}." for tail in tails.split(", "))[:length]
+
+
+@pytest.mark.parametrize("length", [DETAILED_LATIN[0], LATIN[0]])
+@pytest.mark.parametrize(
+    ("head", "tails"),
+    [
+        (
+            "The tenant shall not, without the prior written consent of the landlord,",
+            (
+                "sublet the flat, keep animals, alter the walls, run a business, change the locks, "
+                "store fuel, install aerials, remove fixtures, park vehicles, hang signs"
+            ),
+        ),
+        (
+            "Der Mieter darf ohne vorherige schriftliche Zustimmung des Vermieters",
+            (
+                "nicht untervermieten, keine Tiere halten, kein Gewerbe betreiben, keine Wände "
+                "versetzen, keinen Brennstoff lagern, keine Schilder aufhängen, keine Antennen "
+                "anbringen, keine Schlösser tauschen"
+            ),
+        ),
+    ],
+)
+def test_clauses_with_a_common_beginning_are_no_loop(head: str, tails: str, length: int) -> None:
+    """Catches a contract's list of duties losing the whole answer when it ends at its cap.
+
+    Mutation caught: a text called a loop for its short repeats alone.
+    """
+    text = _clauses(head, tails, length)
+    assert len(text) == length
+    if length == DETAILED_LATIN[0]:
+        result = _run(document(6), _conclusion(text, SUMMARY_TYPE_DETAILED), SUMMARY_TYPE_DETAILED)
+        shown: str | None = result.lead
+    else:
+        result = _run(
+            document(6), _point_text(text, SUMMARY_TYPE_STRUCTURED), SUMMARY_TYPE_STRUCTURED
+        )
+        assert result.sections is not None, result.degraded_reason
+        shown = result.sections["PURPOSE"][0].text
+    assert result.degraded_reason is None
+    assert shown == _whole(text)
+
+
+def test_a_long_passage_written_twice_is_a_loop() -> None:
+    """Catches the rarer loop: not a phrase over and over, but one passage begun again.
+
+    Mutation caught: a second sign that asks for more than a quarter of the text.
+    """
+    passage = _numbered_cjk(143)
+    text = _numbered_cjk(1000)[600:707] + passage + _numbered_cjk(1000)[800:907] + passage
+    assert len(text) == CJK[2]
+    result = _run(_cjk_document(8), _conclusion(text), SUMMARY_TYPE_STRUCTURED)
+    assert result.degraded_reason == "parse"
+
+
 @pytest.mark.parametrize("stop", ["。", "\uff01", "\uff1f", "。」", ". "])
 def test_cjk_sentence_ends_count(stop: str) -> None:
     """Chinese and Japanese stops need no space after them; Korean uses a Latin one with a space.

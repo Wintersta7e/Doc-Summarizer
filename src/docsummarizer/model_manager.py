@@ -928,8 +928,12 @@ def _consolidation_schema(summary_type: str, points: int, caps: _FieldCaps) -> d
 
 # A string is compared with itself in windows of this many characters. In a loop
 # most windows occur again; of a real model's strings at their caps, the normal
-# ones repeated at most 12% of theirs and the looping ones 52% or more.
+# ones repeated at most 12% of theirs and the looping ones 52% or more. A list of
+# clauses with a common beginning reaches 67%, so a loop must also repeat one
+# stretch of a quarter of the string: in the looping ones the longest was 28% of
+# it or more, in such lists 20%.
 _LOOP_WINDOW = 20
+_LOOP_STRETCH = 4
 # A full stop after a digit may be a decimal's point, a list's number or a date.
 _NUMBER_STOP = re.compile(r"\d\.$")
 # The word before a sentence's full stop, and the closing marks after it.
@@ -955,11 +959,17 @@ class _LoopedError(Exception):
     """A string ran to its cap repeating itself."""
 
 
+def _repeated(text: str, width: int) -> float:
+    """The share of ``text``'s windows of ``width`` characters that occur more than once."""
+    starts = range(len(text) - width + 1)
+    windows = Counter(text[i : i + width] for i in starts)
+    return sum(count for count in windows.values() if count > 1) / len(starts)
+
+
 def _loops(text: str) -> bool:
-    """Whether ``text`` mostly repeats itself."""
-    starts = range(len(text) - _LOOP_WINDOW + 1)
-    windows = Counter(text[i : i + _LOOP_WINDOW] for i in starts)
-    return 2 * sum(count for count in windows.values() if count > 1) > len(starts)
+    """Whether ``text``, a string at its cap, mostly repeats itself, a long stretch included."""
+    stretch = len(text) // _LOOP_STRETCH
+    return 2 * _repeated(text, _LOOP_WINDOW) > 1 and _repeated(text, stretch) > 0
 
 
 def _whole_sentences(text: str) -> list[tuple[int, int]]:
