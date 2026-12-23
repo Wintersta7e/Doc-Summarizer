@@ -107,3 +107,23 @@ def test_the_screens_ask_for_no_other_weight() -> None:
     _LOG.info("asked for: %s", sorted(asked))
     assert asked <= set(_DRAWN)
     assert {weight for _, weight, _ in asked} == {400, 500, 600}
+
+
+def test_font_licence_names_every_bundled_font() -> None:
+    """The bundled licence text opens with the copyright line each font file carries.
+
+    A family added without its line fails this test, and so does a line no font has.
+    """
+    folder = _QML / "fonts"
+    text = (folder / "OFL.txt").read_text(encoding="utf-8")
+    assert "SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007" in text
+    lines = [line for line in text.splitlines() if line.startswith("Copyright ")]
+    # A font's name table holds its copyright line as UTF-16.
+    owners = {
+        path.name: [line for line in lines if line.encode("utf-16-be") in path.read_bytes()]
+        for path in sorted(folder.glob("*.ttf"))
+    }
+    _LOG.info("%s", owners)
+    assert owners
+    assert [name for name, found in owners.items() if len(found) != 1] == []
+    assert {line for found in owners.values() for line in found} == set(lines)

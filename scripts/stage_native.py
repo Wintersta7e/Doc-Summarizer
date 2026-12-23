@@ -596,9 +596,13 @@ def _licence_texts(dist: importlib.metadata.Distribution) -> list[str]:
 
 
 def write_notices(
-    dists: Sequence[str], llama_license: Path, python_license: Path, out: Path
+    dists: Sequence[str],
+    llama_license: Path,
+    python_license: Path,
+    fonts_license: Path,
+    out: Path,
 ) -> int:
-    """Write the licence notices of ``dists``, llama.cpp and CPython to ``out``.
+    """Write the licence notices of ``dists``, llama.cpp, CPython and the fonts to ``out``.
 
     Returns:
         The number of distributions written.
@@ -606,7 +610,7 @@ def write_notices(
     Raises:
         SystemExit: a licence file is missing, or ``dists`` is empty.
     """
-    for path in (llama_license, python_license):
+    for path in (llama_license, python_license, fonts_license):
         if not path.is_file():
             msg = f"licence file {path} is missing"
             raise SystemExit(msg)
@@ -628,6 +632,8 @@ def write_notices(
         llama_license.read_text(encoding="utf-8").strip(),
         f"== CPython {python_version()} (bundled interpreter) ==",
         python_license.read_text(encoding="utf-8").strip(),
+        "== Bundled fonts (SIL Open Font License 1.1) ==",
+        fonts_license.read_text(encoding="utf-8").strip(),
     ]
     out.parent.mkdir(parents=True, exist_ok=True)
     _ = out.write_text("\n\n".join(sections) + "\n", encoding="utf-8")

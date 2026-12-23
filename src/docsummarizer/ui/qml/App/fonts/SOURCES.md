@@ -2,8 +2,9 @@
 
 All four families are licensed under the SIL Open Font License 1.1
 (https://openfontlicense.org), which permits bundling and redistribution. Each file's name
-table carries its copyright and licence notices. Fetched from the Google Fonts project
-(https://github.com/google/fonts/tree/main/ofl):
+table carries its copyright and licence notices; `OFL.txt` holds the four copyright lines and
+the licence text, which the build copies into `THIRD_PARTY_NOTICES.txt`. Fetched from the
+Google Fonts project (https://github.com/google/fonts/tree/main/ofl):
 
 | Family | Files | Source |
 |--------|-------|--------|

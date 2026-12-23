@@ -386,13 +386,18 @@ def test_g3_archive_counts(
 
 
 def _notices(
-    *dists: str, llama: bool = True, cpython: str | None = "stand-in interpreter licence"
+    *dists: str,
+    llama: bool = True,
+    cpython: str | None = "stand-in interpreter licence",
+    fonts: str | None = "stand-in font licence",
 ) -> bytes:
     sections = [f"== {name} 1.0 ==\nstand-in licence of {name}" for name in dists]
     if llama:
         sections.append("== llama.cpp (bundled native libraries) ==\nstand-in llama.cpp licence")
     if cpython is not None:
         sections.append(f"== CPython 3.12.0 (bundled interpreter) ==\n{cpython}")
+    if fonts is not None:
+        sections.append(f"== Bundled fonts (SIL Open Font License 1.1) ==\n{fonts}")
     return "\n\n".join(sections).encode()
 
 
@@ -445,14 +450,16 @@ def test_g4_lines_owned_elsewhere(tmp_path: Path) -> None:
         (_notices("pytest", "pluggy", llama=False), "no llama.cpp section"),
         (_notices("pytest", "pluggy", cpython=None), "no CPython section"),
         (_notices("pytest", "pluggy", cpython=""), "the CPython section is empty"),
+        (_notices("pytest", "pluggy", fonts=None), "no Bundled fonts section"),
+        (_notices("pytest", "pluggy", fonts=""), "the Bundled fonts section is empty"),
     ],
 )
 def test_g4_notices_count(tmp_path: Path, notices: bytes | None, expected: str) -> None:
-    """AC-P1-2-10: the notices name every bundled distribution, llama.cpp and the interpreter.
+    """AC-P1-2-10: the notices name every distribution, llama.cpp, the interpreter and the fonts.
 
     Mutation: a check that only tests the notices entry exists passes every
-    case here but the missing entry; skipping the CPython-section check passes
-    the notices without one.
+    case here but the missing entry; skipping the check of the CPython or the
+    fonts section passes the notices without it.
     """
     files = {"_pytest/main.pyc": b"", "pluggy/_hooks.pyc": b""}
     pyproject = _pyproject(tmp_path, "huggingface-hub")

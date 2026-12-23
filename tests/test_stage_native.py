@@ -410,16 +410,18 @@ def _sections(text: str) -> list[tuple[str, str]]:
     return pairs
 
 
-def _licences(tmp_path: Path) -> tuple[Path, Path]:
+def _licences(tmp_path: Path) -> tuple[Path, Path, Path]:
     llama = tmp_path / "llama-licence.txt"
     _ = llama.write_text("stand-in llama.cpp licence\n", encoding="utf-8")
     cpython = tmp_path / "cpython-licence.txt"
     _ = cpython.write_text("stand-in interpreter licence\n", encoding="utf-8")
-    return llama, cpython
+    fonts = tmp_path / "fonts-licence.txt"
+    _ = fonts.write_text("stand-in font licence\n", encoding="utf-8")
+    return llama, cpython, fonts
 
 
 def test_third_party_notices(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Catches a bundled distribution, llama.cpp or the interpreter written without its licence."""
+    """Catches a distribution, llama.cpp, the interpreter or the fonts without their licence."""
     found = stage_native.distributions_for(
         ["pytest", "_pytest.main", "pluggy._hooks", "PySide6.QtCore", "libssl.so.3"]
     )
@@ -431,9 +433,9 @@ def test_third_party_notices(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     assert found == sorted(set(found))
     assert stage_native.distributions_for(["libssl.so.3"]) == []
 
-    llama, cpython = _licences(tmp_path)
+    llama, cpython, fonts = _licences(tmp_path)
     out = tmp_path / "build" / "notices.txt"
-    assert stage_native.write_notices(["pytest", "pluggy"], llama, cpython, out) == 2
+    assert stage_native.write_notices(["pytest", "pluggy"], llama, cpython, fonts, out) == 2
     printed = capsys.readouterr().out
     _LOG.info("%s", printed)
     sections = _sections(out.read_text(encoding="utf-8"))
@@ -449,15 +451,17 @@ def test_third_party_notices(tmp_path: Path, capsys: pytest.CaptureFixture[str])
         f"== CPython {platform.python_version()} (bundled interpreter) ==",
         "stand-in interpreter licence",
     )
-    assert len(sections) == 4
+    assert sections[4:] == [
+        ("== Bundled fonts (SIL Open Font License 1.1) ==", "stand-in font licence")
+    ]
     assert "notices: 2 distributions, " in printed
 
     missing = tmp_path / "absent.txt"
-    for args in ((missing, cpython), (llama, missing)):
+    for args in ((missing, cpython, fonts), (llama, missing, fonts), (llama, cpython, missing)):
         with pytest.raises(SystemExit, match=r"absent\.txt"):
             _ = stage_native.write_notices(["pytest"], *args, out)
     with pytest.raises(SystemExit, match="no distributions"):
-        _ = stage_native.write_notices([], llama, cpython, out)
+        _ = stage_native.write_notices([], llama, cpython, fonts, out)
 
 
 def _dist_info(
@@ -505,9 +509,9 @@ def test_notices_read_metadata_and_record(
     )
     _dist_info(site, "standin_bare", {}, license_files=())
     monkeypatch.setattr(sys, "path", [str(site), *sys.path])
-    llama, cpython = _licences(tmp_path)
+    names = ["standin_alpha", "standin_bare"]
     out = tmp_path / "notices.txt"
-    assert stage_native.write_notices(["standin_alpha", "standin_bare"], llama, cpython, out) == 2
+    assert stage_native.write_notices(names, *_licences(tmp_path), out) == 2
     printed = capsys.readouterr().out
     _LOG.info("%s", printed)
     text = out.read_text(encoding="utf-8")

@@ -110,12 +110,13 @@ a = Analysis(
 # root, where the loader would find them before the chosen set's own files.
 a.binaries = drop_foreign_native(a.binaries, staged_names)
 
-# Licence notices of every bundled distribution, llama.cpp and the interpreter,
-# at the archive root.
+# Licence notices of every bundled distribution, llama.cpp, the interpreter and
+# the fonts, at the archive root.
 write_notices(
     distributions_for(name for name, _source, _kind in [*a.pure, *a.binaries, *a.datas]),
     native_root / LLAMA_LICENSE,
     python_license(),
+    qml_root / "App" / "fonts" / "OFL.txt",
     notices,
 )
 a.datas.append(("THIRD_PARTY_NOTICES.txt", str(notices), "DATA"))

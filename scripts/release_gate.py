@@ -16,7 +16,7 @@ failure, and exits 1 when the gate failed or scanned nothing.
   one, mtmd library or Vulkan loader where the loader could find it first.
 - ``g4``: the download stack ``pyproject.toml`` declares is bundled and the one
   it dropped is not; the licence notices name every bundled distribution,
-  llama.cpp and the interpreter.
+  llama.cpp, the interpreter and the fonts.
 - ``g5``: the asset's size, by the binary budget of the OS its magic names.
 - ``g6``: the newest glibc the asset's ELF files need, held to the oldest
   supported build image and, on a tag run, to the floor README states.
@@ -717,11 +717,12 @@ def _section_failures(sections: list[tuple[str, str]]) -> list[str]:
     failures: list[str] = []
     if not any(header.startswith("== llama.cpp ") for header, _body in sections):
         failures.append("no llama.cpp section in the notices")
-    cpython = [body for header, body in sections if header.startswith("== CPython ")]
-    if not cpython:
-        failures.append("no CPython section in the notices")
-    elif not cpython[0]:
-        failures.append("the CPython section is empty")
+    for name in ("CPython", "Bundled fonts"):
+        bodies = [body for header, body in sections if header.startswith(f"== {name} ")]
+        if not bodies:
+            failures.append(f"no {name} section in the notices")
+        elif not bodies[0]:
+            failures.append(f"the {name} section is empty")
     return failures
 
 
