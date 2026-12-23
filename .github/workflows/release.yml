@@ -250,7 +250,8 @@ jobs:
           ls -l staging
 
       # The SBOM lists the Python environment the asset was built from, which
-      # holds every package PyInstaller bundled.
+      # holds every Python package PyInstaller bundled. The system libraries a
+      # Linux asset also carries are named in its licence notices, not here.
       - name: Write the SBOM
         env:
           TAG: ${{ steps.tag.outputs.tag }}

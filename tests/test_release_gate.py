@@ -184,6 +184,18 @@ def test_g1_judges_only_cpu_libraries(tmp_path: Path) -> None:
     assert "lib/libggml-base.so.0: insns=1 ymm=0 zmm=1" in "\n".join(result.lines)
 
 
+def test_g1_library_without_instructions_fails(tmp_path: Path) -> None:
+    """Catches a judged library the tool printed no instruction of: nothing was checked."""
+    (tmp_path / "lib").mkdir()
+    for name in ("libggml-cpu.so.0", "libggml-base.so.0"):
+        _ = (tmp_path / "lib" / name).write_bytes(b"stand-in")
+    header = ["lib: file format elf64-x86-64"]
+    tool = _fake_objdump({"libggml-cpu.so.0": header, "libggml-base.so.0": header})
+    result = release_gate.g1(tmp_path, "linux", "objdump", tool)
+    _LOG.info("%s", result)
+    assert result.failures == ["lib/libggml-cpu.so.0: no instruction read"]
+
+
 def _tree(tmp_path: Path, **change: str) -> dict[str, Path]:
     """A staged root, an installed package, a manifest, a pyproject and a lock that agree.
 
@@ -409,13 +421,13 @@ def test_g3_archive_counts(
 
 def _notices(
     *dists: str,
-    llama: bool = True,
+    llama: str | None = "stand-in llama.cpp licence",
     cpython: str | None = "stand-in interpreter licence",
     fonts: str | None = "stand-in font licence",
 ) -> bytes:
     sections = [f"== {name} 1.0 ==\nstand-in licence of {name}" for name in dists]
-    if llama:
-        sections.append("== llama.cpp (bundled native libraries) ==\nstand-in llama.cpp licence")
+    if llama is not None:
+        sections.append(f"== llama.cpp (bundled native libraries) ==\n{llama}")
     if cpython is not None:
         sections.append(f"== CPython 3.12.0 (bundled interpreter) ==\n{cpython}")
     if fonts is not None:
@@ -469,7 +481,8 @@ def test_g4_lines_owned_elsewhere(tmp_path: Path) -> None:
     [
         (_notices("pytest"), "pluggy is bundled but has no notice"),
         (None, "no THIRD_PARTY_NOTICES.txt"),
-        (_notices("pytest", "pluggy", llama=False), "no llama.cpp section"),
+        (_notices("pytest", "pluggy", llama=None), "no llama.cpp section"),
+        (_notices("pytest", "pluggy", llama=""), "the llama.cpp section is empty"),
         (_notices("pytest", "pluggy", cpython=None), "no CPython section"),
         (_notices("pytest", "pluggy", cpython=""), "the CPython section is empty"),
         (_notices("pytest", "pluggy", fonts=None), "no Bundled fonts section"),
@@ -536,7 +549,10 @@ def test_g4_names_every_system_library(tmp_path: Path, monkeypatch: pytest.Monke
         archive: dict[str, bytes], *system: tuple[str, str], platform: str = "linux"
     ) -> list[str]:
         sections = [
-            f"\n\n== {package} 1.0-1 (system library) ==\n\nBundled files: {names}\nterms"
+            (
+                f"\n\n== {package} 1.0-1 (system library) ==\n\n"
+                f"Bundled files: {names}\nSource: stand-in\n\nterms"
+            )
             for package, names in system
         ]
         notices = _notices("pytest", "pluggy") + "".join(sections).encode()
@@ -560,6 +576,40 @@ def test_g4_names_every_system_library(tmp_path: Path, monkeypatch: pytest.Monke
     ]
     assert failures(others) == ["no system library found in the archive"]
     assert failures(others, platform="windows") == []
+
+
+def test_g4_system_library_needs_its_licence_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches notices that name a system library and its source but hold no licence.
+
+    The licence texts the packages share are sections of their own; an empty one
+    leaves every package that refers to it without its terms.
+    Mutation: judging the whole section passes it, its file list being text too.
+    """
+    monkeypatch.setattr(sys, "base_prefix", str(tmp_path))
+    pyproject = _pyproject(tmp_path, "huggingface-hub")
+
+    def failures(terms: str, shared: str) -> list[str]:
+        system = (
+            "\n\n== libalpha1 1.0-1 (system library) ==\n\n"
+            f"Bundled files: libalpha.so.1\nSource: stand-in\n\n{terms}"
+            f"\n\n== Licence text of LGPL-2.1 ==\n\n{shared}\n"
+        )
+        archive = {
+            "_pytest/main.pyc": b"",
+            "libalpha.so.1": b"alpha",
+            "THIRD_PARTY_NOTICES.txt": _notices("pytest") + system.encode(),
+        }
+        result = release_gate.g4(_entries(archive), set(), pyproject, "linux")
+        _LOG.info("%r %r: %s", terms, shared, result)
+        return result.failures
+
+    assert failures("alpha terms", "lesser terms") == []
+    assert failures("", "lesser terms") == [
+        "the libalpha1 1.0-1 (system library) section holds no licence text"
+    ]
+    assert failures("alpha terms", "") == ["the Licence text of LGPL-2.1 section is empty"]
 
 
 def _sized(path: Path, magic: bytes, size: int) -> Path:
@@ -656,6 +706,21 @@ def test_g6_without_elf_fails(tmp_path: Path) -> None:
     result = release_gate.g6(_entries({"a.dll": b"MZ"}), asset, None, "objdump", _objdump_text)
     assert result.scanned == 0
     assert not result.ok
+
+
+def test_g6_without_any_glibc_version_fails(tmp_path: Path) -> None:
+    """Catches a tool that ran and printed nothing usable: the floor is unknown, not low.
+
+    Every Linux binary needs some glibc, so none read means none was looked at.
+    Mutation: judging only a version that was found passes this asset.
+    """
+    asset = tmp_path / "DocSummarizer"
+    _ = asset.write_bytes(b"\x7fELF")
+    entries = _entries({"libalpha.so.1": b"\x7fELF(GLIBCXX_3.4.30) _ZSt4cout\n"})
+    result = release_gate.g6(entries, asset, None, "objdump", _objdump_text)
+    _LOG.info("%s", result)
+    assert result.scanned == 2
+    assert result.failures == ["no GLIBC version read from any of 2 ELF files"]
 
 
 def test_archive_readers_through_pyinstaller(monkeypatch: pytest.MonkeyPatch) -> None:

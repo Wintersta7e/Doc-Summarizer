@@ -659,6 +659,28 @@ def test_system_library_without_notice_stops_the_build(
     assert not out.exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="only a Linux build bundles system libraries")
+@pytest.mark.parametrize(
+    ("emptied", "expected"),
+    [
+        ("doc/libbeta2/copyright", "no copyright file of libbeta2: .*copyright is empty"),
+        ("common-licenses/LGPL-2.1", "no common licence LGPL-2.1: .*LGPL-2.1 is empty"),
+    ],
+)
+def test_empty_licence_text_stops_the_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, emptied: str, expected: str
+) -> None:
+    """Catches a licence file that is there and says nothing, copied as if it did."""
+    _ = _package_record(monkeypatch, {"/usr/lib/standin/libbeta.so.2": "libbeta2:amd64"})
+    share = _share(tmp_path)
+    _ = (share / emptied).write_text(" \n", encoding="utf-8")
+    out = tmp_path / "notices.txt"
+    entries = [("libbeta.so.2", "/usr/lib/standin/libbeta.so.2", "BINARY")]
+    with pytest.raises(SystemExit, match=expected):
+        _ = stage_native.add_system_notices(entries, tmp_path / "native", out, share)
+    assert not out.exists()
+
+
 def test_distributions_follow_files_then_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

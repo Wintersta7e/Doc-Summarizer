@@ -711,7 +711,11 @@ def _copyright_text(path: Path, what: str) -> str:
     if not path.is_file():
         msg = f"no {what}: {path} is missing"
         raise SystemExit(msg)
-    return path.read_text(encoding="utf-8", errors="replace").strip()
+    text = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+        msg = f"no {what}: {path} is empty"
+        raise SystemExit(msg)
+    return text
 
 
 def add_system_notices(
@@ -730,7 +734,7 @@ def add_system_notices(
 
     Raises:
         SystemExit: there is none, or one has no owning package, copyright file
-            or licence text.
+            or licence text, or an empty one.
     """
     libraries = _system_libraries(entries, native_root)
     if not libraries:

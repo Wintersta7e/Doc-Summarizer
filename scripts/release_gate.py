@@ -259,11 +259,13 @@ def g1_failures(set_name: str, platform: str, counts: IsaCounts) -> list[str]:
 
     The CPU and Vulkan sets fail on AVX-512 registers, opmasks or VNNI. The
     legacy set also fails on FMA, F16C or BMI2, and on Linux on any ymm
-    register or VEX encoding.
+    register or VEX encoding. No instruction at all means the tool read nothing.
 
     Returns:
         One ``<class> <count>`` line per class over its limit.
     """
+    if not counts.insns:
+        return ["no instruction read"]
     if set_name != "legacy":
         rules = _CPU_RULES
     else:
@@ -543,6 +545,7 @@ _DIST_HEADER = re.compile(r"^== (\S+) (\S+) ==$")
 _NO_LICENCE = "(no licence file in its metadata)"
 _SYSTEM_HEADER = re.compile(r"^== \S+ \S+ \(system library\) ==$")
 _SYSTEM_FILES = "Bundled files: "
+_COMMON_LICENCE = "== Licence text of "
 _SHARED_LIB = re.compile(r"\.so(\.\d+)*$")
 _EXTENSION_DIR = re.compile(r"^python3\.\d+/lib-dynload/")
 _GLIBC = re.compile(r"\b(GLIBC|GLIBCXX)_(\d+(?:\.\d+)*)\b")
@@ -750,9 +753,7 @@ def _sections(text: str) -> list[tuple[str, str]]:
 
 def _section_failures(sections: list[tuple[str, str]]) -> list[str]:
     failures: list[str] = []
-    if not any(header.startswith("== llama.cpp ") for header, _body in sections):
-        failures.append("no llama.cpp section in the notices")
-    for name in ("CPython", "Bundled fonts"):
+    for name in ("llama.cpp", "CPython", "Bundled fonts"):
         bodies = [body for header, body in sections if header.startswith(f"== {name} ")]
         if not bodies:
             failures.append(f"no {name} section in the notices")
@@ -807,21 +808,21 @@ def _is_system_library(name: str, entries: Entries) -> bool:
 
 
 def _system_checks(entries: Entries) -> tuple[list[str], list[str]]:
-    """The notices' system libraries against those the archive holds."""
+    """The notices' system libraries against those the archive holds, each with its licence.
+
+    A package's section is its file list and source, an empty line, then its licence.
+    """
     bundled = {name for name in entries if _is_system_library(name, entries)}
     read = entries.get(_NOTICES)
-    bodies = [
-        body
-        for header, body in _sections(read().decode("utf-8") if read else "")
-        if _SYSTEM_HEADER.match(header)
-    ]
+    sections = _sections(read().decode("utf-8") if read else "")
+    packages = [(header, body) for header, body in sections if _SYSTEM_HEADER.match(header)]
     noticed = {
         name
-        for body in bodies
+        for _header, body in packages
         for name in body.split("\n", 1)[0].removeprefix(_SYSTEM_FILES).split(", ")
     }
     lines = [
-        f"system libraries: {len(bundled)} / in notices: {len(noticed)}, {len(bodies)} packages"
+        f"system libraries: {len(bundled)} / in notices: {len(noticed)}, {len(packages)} packages"
     ]
     failures = [
         f"{name} is a bundled system library but no notice names it"
@@ -830,6 +831,16 @@ def _system_checks(entries: Entries) -> tuple[list[str], list[str]]:
     failures += [
         f"{name} has a system library notice but is not bundled"
         for name in sorted(noticed - bundled)
+    ]
+    failures += [
+        f"the {header.strip('= ')} section holds no licence text"
+        for header, body in packages
+        if not body.partition("\n\n")[2].strip()
+    ]
+    failures += [
+        f"the {header.strip('= ')} section is empty"
+        for header, body in sections
+        if header.startswith(_COMMON_LICENCE) and not body
     ]
     if not bundled:
         failures.append("no system library found in the archive")
@@ -940,7 +951,9 @@ def g6(
     lines.append(f"overall: {_format(overall)}")
     failures: list[str] = []
     top = overall.get("GLIBC")
-    if top and top > GLIBC_TARGET:
+    if top is None:
+        failures.append(f"no GLIBC version read from any of {scanned} ELF files")
+    elif top > GLIBC_TARGET:
         holders = [name for name, maxima in sorted(per_set.items()) if maxima.get("GLIBC") == top]
         failures.append(
             f"GLIBC_{_dotted(top)} is above the target {_dotted(GLIBC_TARGET)} "
