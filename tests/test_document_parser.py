@@ -8,6 +8,7 @@ import importlib.util
 import io
 import logging
 import sys
+import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, cast
 from unittest import mock
@@ -371,6 +372,42 @@ def test_a_docx_that_is_no_document_is_not_called_missing(
     target.unlink()  # Windows refuses this while the file is still open
 
 
+_WORD_MAIN = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/vnd.ms-word.document.macroEnabled.main+xml",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        None,
+    ],
+    ids=["docm", "xlsx", "plain-zip"],
+)
+def test_another_file_renamed_to_docx_is_called_one(
+    tmp_path: Path, content_type: str | None
+) -> None:
+    """Catches the library's own words, with a memory object's name where the file's belongs."""
+    from docx import Document
+
+    whole = tmp_path / "whole.docx"
+    Document().save(str(whole))
+    target = tmp_path / "renamed.docx"
+    with zipfile.ZipFile(whole) as source, zipfile.ZipFile(target, "w") as renamed:
+        for name in source.namelist():
+            data = source.read(name)
+            if name == "[Content_Types].xml":
+                if content_type is None:
+                    continue
+                data = data.replace(_WORD_MAIN.encode(), content_type.encode())
+            renamed.writestr(name, data)
+
+    result = extract(str(target))
+
+    assert (result.failure, result.error_class) == (ExtractFailure.unreadable, "ValueError")
+    assert result.message == "Error extracting text: the file is not a Word document (.docx)"
+
+
 @pytest.mark.parametrize(
     ("head", "encoding"),
     [
@@ -388,6 +425,15 @@ def test_extract_rtf_keeps_unescaped_characters(tmp_path: Path, head: str, encod
     _ = target.write_bytes(f"{head}{said}}}".encode(encoding))
 
     assert extract_text(str(target)) == (said, None)
+
+
+@pytest.mark.parametrize("end", ["\r\n", "\r", "\n"], ids=["crlf", "cr", "lf"])
+def test_extract_rtf_reads_every_line_end_alike(tmp_path: Path, end: str) -> None:
+    """Catches a carriage return left in the text by a paragraph break written as a line end."""
+    target = tmp_path / "ends.rtf"
+    _ = target.write_bytes(f"{{\\rtf1\\ansi one\\{end}two\\par{end}three}}".encode())
+
+    assert extract_text(str(target)) == ("one\ntwo\nthree", None)
 
 
 def test_analyze_document_without_a_readable_file_has_no_encoding(tmp_path: Path) -> None:

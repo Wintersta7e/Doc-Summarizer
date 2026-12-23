@@ -132,6 +132,7 @@ def extract_from_docx(file_path: str) -> str:
 
     Raises:
         BadZipFile: The file is empty, or no complete ``.docx`` package.
+        ValueError: The package holds something else, such as a workbook.
     """
     from docx import Document
     from docx.table import Table
@@ -146,6 +147,9 @@ def extract_from_docx(file_path: str) -> str:
     except BadZipFile as e:
         message = "the file is not a complete .docx document, or it needs a password"
         raise BadZipFile(message) from e
+    except (KeyError, ValueError) as e:
+        message = "the file is not a Word document (.docx)"
+        raise ValueError(message) from e
 
     text_parts: list[str] = []
     for block in doc.iter_inner_content():
@@ -180,7 +184,9 @@ def extract_from_rtf(file_path: str) -> str:
     from striprtf.striprtf import rtf_to_text
 
     raw = Path(file_path).read_bytes()
-    return str(rtf_to_text(raw.decode(_rtf_encoding(raw), errors="replace")))
+    text = raw.decode(_rtf_encoding(raw), errors="replace")
+    # An escaped line end is a paragraph break, and comes out as it stands in the file.
+    return str(rtf_to_text(text.replace("\r\n", "\n").replace("\r", "\n")))
 
 
 def _text_encoding(raw: bytes) -> str:

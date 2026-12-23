@@ -453,7 +453,8 @@ def test_the_longest_name_a_folder_takes_can_be_written(tmp_path: Path) -> None:
 def test_a_source_name_that_is_not_utf8_is_written(tmp_path: Path, fmt: str) -> None:
     """Catches a Linux file name with a stray byte failing the write after the summary."""
     target = tmp_path / f"out.{fmt}"
-    name = os.fsdecode(b"caf\xe9.txt")
+    # What Linux gives for that byte, written out: Windows refuses to decode it.
+    name = "caf\udce9.txt"
 
     assert export_summary(target, _brief("body"), source_name=name, fmt=fmt, replace=True)
 
