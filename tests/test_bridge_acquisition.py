@@ -1400,6 +1400,15 @@ def test_cancel_drops_a_repair_waiting_for_the_slot(
     fetched = _stub_download(monkeypatch, lambda _p: models_root.write_partial(entry, 1))
     bridge._claim_slot("summary")  # another model's summary holds the slot
     before = _info(bridge)
+    # The map is read anew at the end; another program's files must not move its figures.
+    usage = shutil.disk_usage(models_root.path)._replace(
+        free=int(cast("float", before["diskFree"]))
+    )
+
+    def same_disk(_path: object) -> object:
+        return usage
+
+    monkeypatch.setattr(shutil, "disk_usage", same_disk)
 
     bridge.beginDownload(entry.id)
     waiting = (_info(bridge)["state"], bridge._acq is not None)
