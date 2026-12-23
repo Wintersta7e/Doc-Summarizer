@@ -20,15 +20,19 @@ from PySide6.QtCore import (
     QEventLoop,
     QMessageLogContext,
     QObject,
+    QRectF,
+    Qt,
     QTimer,
     QtMsgType,
     QUrl,
+    Slot,
     qInstallMessageHandler,
 )
 from PySide6.QtGui import QGuiApplication, QTextDocument
 from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
 from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlEngine, QQmlExpression
 from PySide6.QtQuick import QQuickItem, QQuickWindow
+from PySide6.QtTest import QTest
 from typing_extensions import override
 
 from docsummarizer import hardware, native
@@ -40,6 +44,7 @@ from docsummarizer.model_manager import (
 )
 from docsummarizer.ui.app import LocalOnlyNetworkAccessManagerFactory, create_engine
 from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
+from docsummarizer.ui.issues import ISSUE_ACTION_LABELS
 from tests.models_support import wait_until
 
 _LOG = logging.getLogger(__name__)
@@ -74,7 +79,7 @@ _EXPECTED_FORMAT = {
 
 # How many texts show each fact about the active model.
 _MODEL_TEXTS = {
-    "MODELMARK": 5,  # top bar, Config and its list, model strip, first-run panel
+    "MODELMARK": 6,  # top bar, Config and its list, model strip, first-run panel, banner
     "QUANTMARK": 3,  # Config: the model line, the list and the Advanced line
     "ERRORMARK": 3,  # Config, model strip, first-run panel
     "LICENCEMARK": 1,  # Config's list, as the three below
@@ -237,6 +242,15 @@ def _render_everything(
     )
     info["error"] = _payload(port, "ERRORMARK")
     bridge._set_download_info(info)
+    bridge._post_issue(
+        "model-switch-failed",
+        {
+            "failed": _payload(port, "MODELMARK"),
+            "key": "failed.gguf",
+            "kind": "refused",
+            "kept": "Kept Model",
+        },
+    )
     settle()
 
 
@@ -374,16 +388,17 @@ def test_no_qml_opens_a_link() -> None:
 
 
 def _local_image_payload(tag: str) -> str:
-    """Text carrying an inline and a reference-style image at a file URL with a host."""
+    """Text carrying an inline, a reference-style and a raw HTML image at a file URL with a host."""
     base = f"file://example.invalid/share/{tag}"
     ref = tag.lower()
-    return f"{tag} ![a]({base}-inline.png) ![b][{ref}]\n\n[{ref}]: {base}-ref.png"
+    raw = f'inside <img src="{base}-raw.png"> a sentence'
+    return f"{tag} ![a]({base}-inline.png) ![b][{ref}] {raw}\n\n[{ref}]: {base}-ref.png"
 
 
 def test_summary_text_loads_no_local_file_image(
     console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
 ) -> None:
-    """Model output never makes Qt open a ``file://<host>/`` image, inline or by reference.
+    """Model output never makes Qt open a ``file://<host>/`` image, in Markdown or raw HTML.
 
     Qt opens a Markdown image's file URL itself, outside the engine's network
     access, and a host in that URL is a network share on Windows. The summary
@@ -483,3 +498,180 @@ def test_reason_hint_total(
     assert checks
     assert blank == []
     assert _reason_hint(performance, "", "") == ""
+
+
+def _property(item: QObject, name: str) -> str:
+    return str(cast("object", item.property(name)))
+
+
+def _banner(window: QQuickWindow) -> QQuickItem:
+    (banner,) = [item for item in _items(window) if item.objectName() == "issueBanner"]
+    return banner
+
+
+def _inside(item: QQuickItem, window: QQuickWindow) -> bool:
+    """Whether the whole of ``item`` lies in the window."""
+    placed = item.mapRectToScene(QRectF(0, 0, item.width(), item.height()))
+    return QRectF(0, 0, window.width(), window.height()).contains(placed)
+
+
+def test_issue_banner_on_every_screen(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+) -> None:
+    """A problem shows on every screen, whole and as plain text, until it is dismissed.
+
+    The words are longer than the smallest window is wide. Mutation caught: the
+    banner left out of the shell, or its text squeezing the buttons off the edge.
+    """
+    _, bridge, window = console
+    window.resize(window.minimumWidth(), window.minimumHeight())
+    banner = _banner(window)
+    before = banner.isVisible()
+    bridge._raise_issue(
+        "summary-failed",
+        "<b>A title</b> " + "that goes on " * 20,
+        "<b>A detail</b> " + "that goes on " * 200,
+        [bridge._action("summarize-again"), bridge._action("open-log-folder")],
+    )
+    wait_until(lambda: banner.width() == window.minimumWidth(), "laid out at the smallest size")
+    checked: list[str] = []
+    for screen in ("summary", "extract", "batch", "config"):
+        _ = window.setProperty("activeScreen", screen)
+        _ = window.grabWindow()
+        texts = [i for i in _items_under(banner) if i.metaObject().className() == "QQuickText"]
+        content = [t for t in texts if "<b>" in _property(t, "text")]
+        assert banner.isVisible(), screen
+        assert _inside(banner, window), screen
+        assert [_text_format(text) for text in content] == [_PLAIN, _PLAIN]
+        buttons = [i for i in _items_under(banner) if i.inherits("QQuickAbstractButton")]
+        assert [_property(b, "text") for b in buttons if b.isVisible()] == [
+            "Summarize again",
+            "Open the log folder",
+            "Dismiss",
+        ]
+        assert all(_inside(button, window) for button in buttons), screen
+        assert banner.height() < window.height() / 3, screen
+        checked.append(screen)
+    _LOG.info("screens checked: %d", len(checked))
+    bridge.dismissIssue()
+    assert (before, len(checked), banner.isVisible()) == (False, 4, False)
+
+
+def _items_under(root: QQuickItem) -> Iterator[QQuickItem]:
+    for child in root.childItems():
+        yield child
+        yield from _items_under(child)
+
+
+class _RecordingBridge(ConsoleBridge):
+    """A bridge whose action slots only write down that they were called, and with what."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[tuple[str, ...]] = []
+
+    @Slot(str)
+    @override
+    def beginDownload(self, model_id: str) -> None:
+        self.calls.append(("beginDownload", model_id))
+
+    @Slot(str)
+    @override
+    def selectModel(self, key: str) -> None:
+        self.calls.append(("selectModel", key))
+
+    @Slot(str)
+    @override
+    def setModelsDir(self, url: str) -> None:
+        self.calls.append(("setModelsDir", url))
+
+    @Slot()
+    @override
+    def summarize(self) -> None:
+        self.calls.append(("summarize",))
+
+    @Slot()
+    @override
+    def openLogFolder(self) -> None:
+        self.calls.append(("openLogFolder",))
+
+
+def _evaluate(scope: QObject, expression: str) -> object:
+    evaluated = QQmlExpression(QQmlEngine.contextForObject(scope), scope, expression)
+    value, _undefined = cast("tuple[object, bool]", evaluated.evaluate())
+    assert not evaluated.hasError(), evaluated.error().toString()
+    return value
+
+
+# What each action does: the slot it reaches with "ARG", the screen or the dialog it opens.
+_DISPATCH: dict[str, tuple[str, ...]] = {
+    "choose-file": ("dialog", "summary", "openDialog"),
+    "save-elsewhere": ("dialog", "summary", "saveDialog"),
+    "choose-folder": ("dialog", "batch", "folderDialog"),
+    "choose-model": ("screen", "config"),
+    "open-config": ("screen", "config"),
+    "download-model": ("beginDownload", "ARG"),
+    "retry-download": ("beginDownload", "ARG"),
+    "repair-model": ("beginDownload", "ARG"),
+    "use-model": ("selectModel", "ARG"),
+    "summarize-again": ("summarize",),
+    "open-log-folder": ("openLogFolder",),
+    "use-default-folder": ("setModelsDir", ""),
+    "use-previous-folder": ("setModelsDir", "ARG"),
+}
+
+
+def test_issue_actions_dispatch(qapp: QGuiApplication) -> None:
+    """Every action the table offers reaches its slot, its screen or its dialog.
+
+    Mutation caught: an action id added in Python that ``Main.qml`` does not
+    know, so its button does nothing.
+    """
+    bridge = _RecordingBridge()
+    engine, used = create_engine(qapp, bridge=bridge)
+    assert used is bridge
+    window = engine.rootObjects()[0]
+    assert isinstance(window, QQuickWindow)
+    (summary,) = [item for item in _items(window) if item.objectName() == "summaryScreen"]
+    scopes: dict[str, QObject] = {
+        "openDialog": summary.childItems()[0],
+        "saveDialog": summary.childItems()[0],
+        "folderDialog": window,
+    }
+    dispatched: list[str] = []
+    for action in ISSUE_ACTION_LABELS:
+        bridge.calls.clear()
+        _ = window.setProperty("activeScreen", "batch")
+        assert _evaluate(window, f'runIssueAction("{action}", "ARG")') is True, action
+        screen = _property(window, "activeScreen")
+        match _DISPATCH[action]:
+            case ("dialog", expected, dialog):
+                assert _evaluate(scopes[dialog], f"{dialog}.visible") is True, action
+                assert (screen, bridge.calls) == (expected, [])
+                _ = _evaluate(scopes[dialog], f"{dialog}.close()")
+            case ("screen", expected):
+                assert (screen, bridge.calls) == (expected, [])
+            case call:
+                assert bridge.calls == [call], action
+        dispatched.append(action)
+    _LOG.info("ids dispatched=%d", len(dispatched))
+    assert len(dispatched) == len(_DISPATCH) == 13
+    assert _evaluate(window, 'runIssueAction("no-such-action", "")') is False
+    shiboken6.delete(engine)
+
+
+def test_banner_buttons_run_their_actions(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+) -> None:
+    """A click on the banner's button carries out its action, and Dismiss ends the problem."""
+    _, bridge, window = console
+    bridge._post_issue("gpu-fallback", {"reason": "fallback_load"})
+    _ = window.grabWindow()
+    for name in ("issueAction_open-config", "issueDismiss"):
+        (button,) = [i for i in _items_under(_banner(window)) if i.objectName() == name]
+        center = button.mapToScene(button.boundingRect().center()).toPoint()
+        QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, center)
+        if name != "issueDismiss":
+            assert _property(window, "activeScreen") == "config"
+            assert bridge.property("issue") != {}
+    assert bridge.property("issue") == {}

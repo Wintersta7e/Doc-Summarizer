@@ -249,7 +249,7 @@ def test_benign_decode_codes_do_not_reload(
 
     assert len(factory.plans) == 1
     assert errors == [f"error llama_decode returned {code}"]
-    assert issues == []
+    assert [kind for kind, _ in issues] == ["uncaught"]  # the failure, no graphics notice
 
 
 @pytest.mark.usefixtures("qapp")
@@ -272,7 +272,7 @@ def test_cpu_plan_decode_error_does_not_reload(
 
     assert len(factory.plans) == 1
     assert errors == [f"error {_FATAL}"]
-    assert issues == []
+    assert [kind for kind, _ in issues] == ["uncaught"]  # the failure, no graphics notice
 
 
 def _folder(tmp_path: Path) -> Path:

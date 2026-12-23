@@ -20,12 +20,13 @@ import re
 import shutil
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar, cast
 
 from PySide6.QtCore import Property, QMutex, QObject, QThreadPool, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices
 
 from docsummarizer import __version__, document_parser, hardware, native
 from docsummarizer.acquisition import (
@@ -104,6 +105,7 @@ from docsummarizer.model_manager import (
 from docsummarizer.model_manager import summarizer_factory as _summarizer_factory
 from docsummarizer.native import NativeLoadError
 from docsummarizer.non_thinking import ChatFormatModule, check_render, refusal_message
+from docsummarizer.paths import app_data_dir
 from docsummarizer.settings import (
     GPU_MODE_AUTO,
     GPU_MODES,
@@ -111,7 +113,16 @@ from docsummarizer.settings import (
     load_settings,
     save_settings,
 )
-from docsummarizer.ui.workers import DaemonWorker, Worker
+from docsummarizer.ui.issues import (
+    ISSUE_ACTION_LABELS,
+    ISSUE_ACTIONS,
+    ISSUE_CLEARED_BY,
+    failure_text,
+    is_displaced,
+    issue_words,
+    replaces,
+)
+from docsummarizer.ui.workers import DaemonWorker, Worker, WorkError, attempt
 
 
 class SummaryEngine(ItemSummarizer, Protocol):
@@ -406,6 +417,44 @@ def _load_key(record: ModelRecord, snapshot: _LoadSnapshot) -> tuple[Path, int, 
         session_fallback=snapshot.session_fallback,
     )
     return (record.path.resolve(), n_ctx, identity)
+
+
+# What the log keeps of a problem's facts: codes, counts and file names. Never an
+# error's message, which can quote the document, nor a name read from inside a model file.
+_LOGGED_FACTS = frozenset(
+    {
+        "available_bytes",
+        "error",
+        "field",
+        "file",
+        "key",
+        "kind",
+        "need_bytes",
+        "op",
+        "reason",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _Issue:
+    """One problem as the banner shows it."""
+
+    kind: str
+    title: str
+    detail: str
+    actions: tuple[dict[str, str], ...]
+    # The model whose load ends it, for a kind that waits for one.
+    key: str = ""
+
+    def as_map(self) -> dict[str, object]:
+        """What QML reads."""
+        return {
+            "kind": self.kind,
+            "title": self.title,
+            "detail": self.detail,
+            "actions": list(self.actions),
+        }
 
 
 def _ignore_post(_post: object) -> None:
@@ -733,6 +782,7 @@ class ConsoleBridge(QObject):
     activeModelChanged: Signal = Signal()
     # A model's row changed: its file, its status, or which one is active.
     modelsChanged: Signal = Signal()
+    issueChanged: Signal = Signal()
 
     # One-shot events.
     # "QVariant" so the marshalled dict reaches QML as a property-accessible map.
@@ -750,6 +800,9 @@ class ConsoleBridge(QObject):
     # The models folder before this session's last change, as ``setModelsDir``
     # takes it (``""`` = the default one); ``None`` until one changes it.
     _previous_models_dir: str | None = None
+    # The problem on show, and the notices waiting behind it, the oldest first.
+    _issue: _Issue | None = None
+    _pending_issues: tuple[_Issue, ...] = ()
 
     def __init__(
         self,
@@ -846,40 +899,43 @@ class ConsoleBridge(QObject):
     # -- threading seam ----------------------------------------------------- #
     def _run(
         self,
+        op: str,
         work: Callable[[], _T],
         on_done: Callable[[_T], None],
         *,
-        on_failed: Callable[[str], None] | None = None,
-        op: str = "",
+        on_failed: Callable[[str, str], None] | None = None,
     ) -> None:
         """Run ``work`` off-thread (or inline in synchronous/test mode).
 
-        Logs the operation's start, completion (with duration), and failure —
-        keyed off ``op``, by default the current status text (never document
-        content) — so a silent hang shows up in the log as a "started" with no
-        matching "done". A worker's exception goes to ``on_failed``; without one
-        it ends the running operation and frees the slot, so work that does not
-        hold the slot passes its own.
+        Logs the operation's start, completion (with duration), and failure
+        under the name ``op``, so a silent hang shows up in the log as a
+        "started" with no matching "done". An exception goes to ``on_failed`` as
+        its class and message; by default it is shown as a problem and nothing
+        else. Work that took the slot frees it in its own ``on_failed``.
         """
-        self._run_posting(lambda _post: work(), on_done, _ignore_post, on_failed=on_failed, op=op)
+        self._run_posting(op, lambda _post: work(), on_done, _ignore_post, on_failed=on_failed)
 
     def _run_posting(
         self,
+        op: str,
         work: Callable[[Callable[[object], None]], _T],
         on_done: Callable[[_T], None],
         on_post: Callable[[object], None],
         *,
-        on_failed: Callable[[str], None] | None = None,
-        op: str = "",
+        on_failed: Callable[[str, str], None] | None = None,
     ) -> None:
         """As ``_run``; ``work`` gets a ``post`` whose values reach ``on_post`` on this thread.
 
         Posts arrive in the order made, all before ``on_done``.
         """
+        fail = on_failed or functools.partial(self._report_error, op)
         if self._synchronous:
-            on_done(work(on_post))
+            outcome = attempt(lambda: work(on_post))
+            if isinstance(outcome, WorkError):
+                fail(outcome.error_class, outcome.message)
+            else:
+                on_done(outcome)
             return
-        op = op or self._status_text or "operation"
         started = time.monotonic()
         worker = Worker(lambda: work(worker.signals.post.emit))
         self._active_workers.add(worker)  # keep alive until run() finishes
@@ -890,19 +946,114 @@ class ConsoleBridge(QObject):
             log_info(f"{op}: done in {time.monotonic() - started:.2f}s")
             on_done(cast("_T", result))  # the signal carries work()'s own result
 
-        def on_failure(message: str) -> None:
+        def on_failure(error_class: str, message: str) -> None:
             self._active_workers.discard(worker)
-            log_error(f"{op}: failed after {time.monotonic() - started:.2f}s — {message}")
-            (on_failed or self._on_worker_failed)(message)
+            log_error(f"{op}: failed after {time.monotonic() - started:.2f}s — {error_class}")
+            fail(error_class, message)
 
         _ = worker.signals.post.connect(on_post)
         _ = worker.signals.done.connect(on_success)
         _ = worker.signals.failed.connect(on_failure)
         self._pool.start(worker)
 
-    def _on_worker_failed(self, message: str) -> None:
+    def _report_error(self, op: str, error_class: str, message: str) -> None:
+        """Show an error ``op`` did not foresee; the slot is its holder's to free."""
+        facts = {"op": op, "error": error_class, "message": message}
+        self._post_issue("uncaught", facts)
+
+    def _fail_holder(self, op: str, error_class: str, message: str) -> None:
+        """End ``op``, which holds the slot, on an error it did not foresee."""
+        self._report_error(op, error_class, message)
         self._finish(f"Error: {message}", "error")
-        self.summaryError.emit(message)
+
+    # -- issues -------------------------------------------------------------- #
+    def _get_issue(self) -> dict[str, object]:
+        return {} if self._issue is None else self._issue.as_map()
+
+    # The problem on show: its kind, title, detail and actions; empty when there is none.
+    issue: Property = Property(dict, _get_issue, notify=issueChanged)
+
+    def _action(self, action_id: str, arg: str = "") -> dict[str, str]:
+        """One of a problem's buttons; ``arg`` is what its slot is called with."""
+        return {"id": action_id, "label": ISSUE_ACTION_LABELS[action_id], "arg": arg}
+
+    def _raise_issue(
+        self,
+        kind: str,
+        title: str,
+        detail: str = "",
+        actions: Sequence[dict[str, str]] = (),
+        *,
+        key: str = "",
+    ) -> None:
+        """Show a problem in place of the one on show; a notice waits behind a failure.
+
+        A notice a failure takes the place of is the first to show again. One of
+        each kind waits, the newest. ``key`` is the model whose load ends it.
+        """
+        issue = _Issue(kind, title, detail, tuple(actions), key)
+        waiting = tuple(other for other in self._pending_issues if other.kind != kind)
+        shown = self._issue
+        if replaces(None if shown is None else shown.kind, kind):
+            if shown is not None and is_displaced(shown.kind, kind):
+                waiting = (shown, *waiting)
+            self._pending_issues = waiting
+            self._issue = issue
+            self.issueChanged.emit()
+        else:
+            self._pending_issues = (*waiting, issue)
+
+    def _drop_issues(self, ended: Callable[[_Issue], bool]) -> None:
+        """Forget every problem that ``ended``; the oldest waiting one shows next."""
+        waiting = tuple(issue for issue in self._pending_issues if not ended(issue))
+        if self._issue is not None and ended(self._issue):
+            self._issue, waiting = (waiting[0], waiting[1:]) if waiting else (None, ())
+            self._pending_issues = waiting
+            self.issueChanged.emit()
+        else:
+            self._pending_issues = waiting
+
+    def _clear_issue(self, *kinds: str) -> None:
+        """Forget the problems of ``kinds``, shown or waiting."""
+        self._drop_issues(lambda issue: issue.kind in kinds)
+
+    def _issue_event(self, event: str, key: str = "") -> None:
+        """Forget the problems ``event`` ends; one that names a model needs its ``key``."""
+        self._drop_issues(
+            lambda issue: event in ISSUE_CLEARED_BY[issue.kind] and issue.key in {"", key}
+        )
+
+    def _post_issue(self, kind: str, detail: Mapping[str, object]) -> None:
+        """Report a problem in the words and with the actions its kind has.
+
+        ``detail`` holds the facts the words name. Only codes, counts and file
+        names among them reach the log, a model's ``key`` by its file name.
+        """
+        logged = {name: value for name, value in detail.items() if name in _LOGGED_FACTS}
+        if "key" in logged:
+            logged["key"] = Path(str(logged["key"])).name
+        fields = " ".join(f"{name}={value}" for name, value in sorted(logged.items()))
+        log_warning(f"Issue {kind}: {fields}")
+        title, text = issue_words(kind, detail)
+        actions = [self._action(action_id) for action_id in ISSUE_ACTIONS[kind]]
+        self._raise_issue(kind, title, text, actions, key=str(detail.get("key", "")))
+
+    def report_uncaught(self, error_class: str) -> None:
+        """Show that an exception nothing caught ended something; the log has it."""
+        self._post_issue("uncaught", {"error": error_class})
+
+    @Slot()
+    def dismissIssue(self) -> None:
+        """Forget the problem on show; the oldest one waiting shows next."""
+        shown = self._issue
+        self._drop_issues(lambda issue: issue is shown)
+
+    @Slot()
+    def openLogFolder(self) -> None:
+        """Open the logs folder in the system's file manager, or say where it is."""
+        folder = app_data_dir("logs")
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            self.toast.emit(f"The logs are in {folder}")
 
     # -- read-state properties --------------------------------------------- #
     def _get_busy(self) -> bool:
@@ -1316,7 +1467,7 @@ class ConsoleBridge(QObject):
             else:
                 self._on_hardware_report(result)
 
-        self._run(probe, done)
+        self._run("Reading the hardware", probe, done)
 
     def _on_hardware_report(self, report: HardwareReport) -> None:
         """Keep the start-up report and pick the model this machine fits; then check the model.
@@ -1354,16 +1505,6 @@ class ConsoleBridge(QObject):
         self.settingsChanged.emit()  # the effective thread count reads it
         self.computeChanged.emit()
 
-    def _post_issue(self, kind: str, detail: Mapping[str, object]) -> None:
-        """Report a problem the user should know about; the log records it.
-
-        ``detail`` holds codes, counts and model names only, never document
-        content. A model's ``key`` may be its whole path: the log gets the file name.
-        """
-        logged = {**detail, "key": Path(str(detail["key"])).name} if "key" in detail else detail
-        fields = " ".join(f"{name}={value}" for name, value in sorted(logged.items()))
-        log_warning(f"Issue {kind}: {fields}")
-
     def _models_dir(self) -> Path:
         return resolve_models_dir(self._settings.models_dir)
 
@@ -1379,7 +1520,7 @@ class ConsoleBridge(QObject):
         self,
         then: Callable[[_Listing | OSError], None],
         *,
-        on_failed: Callable[[str], None] | None = None,
+        on_failed: Callable[[str, str], None] | None = None,
     ) -> None:
         """List the models folder off the GUI thread, keep the rows, then call ``then``.
 
@@ -1401,7 +1542,7 @@ class ConsoleBridge(QObject):
             self._publish_models()
 
         work = functools.partial(_list_folder, models_dir)
-        self._run(work, done, on_failed=on_failed, op="Listing the models")
+        self._run("Listing the models", work, done, on_failed=on_failed)
 
     @Slot()
     def refreshModels(self) -> None:
@@ -1411,7 +1552,7 @@ class ConsoleBridge(QObject):
     def _relist(self) -> None:
         """List the folder for the screens only: no load, no status text, and never the slot."""
 
-        def failed(_message: str) -> None:  # the class and message are logged already
+        def failed(_error_class: str, _message: str) -> None:  # the class is logged already
             log_warning("The model list was not refreshed; the last one stays")
 
         self._list_models(self._on_relisted, on_failed=failed)
@@ -1603,8 +1744,7 @@ class ConsoleBridge(QObject):
         if saved == record.key or (saved is not None and not replace):
             return
         self._settings.active_model = record.key
-        if not save_settings(self._settings, "active_model"):
-            self._post_issue("settings-save-failed", {"field": "active_model"})
+        _ = self._save_setting("active_model")
         self._publish_first_run()
 
     @Slot(str)
@@ -1847,7 +1987,8 @@ class ConsoleBridge(QObject):
             if unload:
                 self._unload()
             self._set_busy(busy=True)
-            self._run(op, finished)
+            what = "Model file operation"
+            self._run(what, op, finished, on_failed=functools.partial(self._fail_holder, what))
 
         self._enqueue(run)
         return True
@@ -1922,10 +2063,16 @@ class ConsoleBridge(QObject):
         self._unload()  # two models never coexist (a reload would run out of VRAM)
         self._set_status("Reloading…" if request.trigger == "graphics" else "Loading model…", "ok")
         self._run_posting(
+            "Loading the model",
             lambda post: self._load_job_worker(request.record, snapshot, post),
             self._on_load_job_done,
             self._on_load_post,
+            on_failed=self._on_load_job_crashed,
         )
+
+    def _on_load_job_crashed(self, error_class: str, _message: str) -> None:
+        """An error the load did not foresee is a failed load like any other."""
+        self._on_load_job_done(_JobResult(("load-failed", failure_text(error_class)), None))
 
     def _load_job_worker(
         self, record: ModelRecord, snapshot: _LoadSnapshot, post: Callable[[_LoadPost], None]
@@ -2038,6 +2185,7 @@ class ConsoleBridge(QObject):
         if loaded is not None:
             _ = self._models.last_errors.pop(request.record.key, None)
             self._keep_loaded(job, loaded)
+            self._issue_event("failed-key-loaded", request.record.key)
             if request.on_loaded is not None:
                 request.on_loaded()
             self._publish_active()
@@ -2550,9 +2698,10 @@ class ConsoleBridge(QObject):
         def done(result: object) -> None:
             finish(cast("_T", result))  # the signal carries work()'s own result
 
-        def crashed(message: str) -> None:
+        def crashed(error_class: str, message: str) -> None:
             self._acq = None
             self._set_network_active(active=False)
+            self._report_error(job.kind, error_class, message)
             self._set_status(f"Error: {message}", "error")
             self._refresh_download_info()
             self._relist()
@@ -2691,7 +2840,8 @@ class ConsoleBridge(QObject):
                 self._finish("Text extracted")
             self.docChanged.emit()
 
-        self._run(work, done)
+        op = "Extracting text"
+        self._run(op, work, done, on_failed=functools.partial(self._fail_holder, op))
 
     @Slot()
     def unloadDocument(self) -> None:
@@ -2754,7 +2904,11 @@ class ConsoleBridge(QObject):
             self._finish("Summary complete")
             self.summaryReady.emit(summary_to_variant(summary))
 
-        self._run(work, done)
+        self._run("Summary", work, done, on_failed=self._on_summary_failed)
+
+    def _on_summary_failed(self, error_class: str, message: str) -> None:
+        self._fail_holder("Summary", error_class, message)
+        self.summaryError.emit(message)
 
     def _fail_on_gpu(self, fatal: _GpuFatal) -> None:
         """Fail the summary once, naming the error's class, then free the slot for the reload."""
@@ -2804,9 +2958,18 @@ class ConsoleBridge(QObject):
         def done(_result: None) -> None:
             self.toast.emit(f"Saved: {path.name}")
 
-        self._run(work, done)
+        self._run("Saving the summary", work, done)
 
     # -- settings ----------------------------------------------------------- #
+    def _save_setting(self, field_name: str) -> bool:
+        """Write one setting; a write that fails is a problem on show until one works."""
+        saved = save_settings(self._settings, field_name)
+        if saved:
+            self._clear_issue("settings-save-failed")
+        else:
+            self._post_issue("settings-save-failed", {"field": field_name})
+        return saved
+
     @Slot(str)
     def setGpuMode(self, mode: str) -> None:
         """Set the graphics mode; saved now, the model rebuilt once the slot is free.
@@ -2817,10 +2980,8 @@ class ConsoleBridge(QObject):
         if mode not in GPU_MODES:
             return
         self._settings.gpu_mode = mode
-        if save_settings(self._settings, "gpu_mode"):
+        if self._save_setting("gpu_mode"):
             self.savedFlash.emit()
-        else:
-            self._post_issue("settings-save-failed", {"field": "gpu_mode"})
         self.settingsChanged.emit()
         self._pick_model()
         self._graphics_changed()
@@ -2871,10 +3032,8 @@ class ConsoleBridge(QObject):
             return
         self._previous_models_dir = self._settings.models_dir or ""
         self._settings.models_dir = chosen
-        if save_settings(self._settings, "models_dir"):
+        if self._save_setting("models_dir"):
             self.savedFlash.emit()
-        else:
-            self._post_issue("settings-save-failed", {"field": "models_dir"})
         self.settingsChanged.emit()
         # What is known, waits or failed is about files of the folder just left.
         self._pending = self._failed_key = None
@@ -2885,7 +3044,7 @@ class ConsoleBridge(QObject):
         self._publish_models()
         self._list_models(
             self._on_folder_listed,
-            on_failed=lambda message: self._on_folder_listed(OSError(message)),
+            on_failed=lambda _class, message: self._on_folder_listed(OSError(message)),
         )
 
     def _on_folder_listed(self, listing: _Listing | OSError) -> None:
@@ -2933,10 +3092,8 @@ class ConsoleBridge(QObject):
         self._settings.n_threads = (
             None if n_threads <= 0 else min(n_threads, self._cpu_report.cpu_logical)
         )
-        if save_settings(self._settings, "n_threads"):
+        if self._save_setting("n_threads"):
             self.savedFlash.emit()
-        else:
-            self._post_issue("settings-save-failed", {"field": "n_threads"})
         self.settingsChanged.emit()
         self.computeChanged.emit()
         summarizer = self._get_summarizer()
@@ -2947,7 +3104,7 @@ class ConsoleBridge(QObject):
     def setAppearance(self, mode: str) -> None:
         """Set the System / Light / Dark appearance; persists and applies now."""
         self._settings.appearance = mode
-        saved = save_settings(self._settings, "appearance")  # persists + applies now
+        saved = self._save_setting("appearance")  # persists + applies now
         self.settingsChanged.emit()
         if saved:
             self.savedFlash.emit()
@@ -2963,7 +3120,7 @@ class ConsoleBridge(QObject):
         if chosen == self._settings.output_language:
             return
         self._settings.output_language = chosen
-        saved = save_settings(self._settings, "output_language")  # persists immediately
+        saved = self._save_setting("output_language")  # persists immediately
         self.settingsChanged.emit()
         if saved:
             self.savedFlash.emit()
@@ -3015,8 +3172,10 @@ class ConsoleBridge(QObject):
         """Run the batch from input ``start`` on ``summarizer``; the caller holds the slot."""
         run.on_gpu = self._on_gpu()
         self._run(
+            "Batch",
             lambda: self._run_batch(run, start, summarizer),
             functools.partial(self._on_batch_leg_done, run),
+            on_failed=functools.partial(self._fail_holder, "Batch"),
         )
 
     def _on_batch_leg_done(self, run: _BatchRun, stop: tuple[int, _GpuFatal] | None) -> None:

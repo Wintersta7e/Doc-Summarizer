@@ -49,6 +49,7 @@ _COMPONENTS = [
     "AcquisitionActions",
     "ModelStrip",
     "ModelRow",
+    "IssueBanner",
 ]
 # A row of the model list, as the bridge describes one.
 _ROW = {
@@ -87,6 +88,7 @@ _TAKES_BRIDGE = frozenset(
         "AcquisitionActions",
         "ModelStrip",
         "ModelRow",
+        "IssueBanner",
     }
 )
 

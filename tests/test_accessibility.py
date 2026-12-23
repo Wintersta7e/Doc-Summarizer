@@ -40,6 +40,7 @@ from PySide6.QtQuick import QQuickWindow
 from docsummarizer.model_manager import StructuredSummary, SummaryPoint
 from docsummarizer.ui.app import create_engine
 from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
+from docsummarizer.ui.issues import failure_text
 from render_qml import SCREENS, THEMES, load_preview
 from tests.acquisition_support import fake_report
 
@@ -617,3 +618,32 @@ def test_the_empty_summary_screen_has_one_tab_stop_to_open_a_file(qapp: QGuiAppl
         assert "Select File" in order
         assert "Open a document" not in order
         assert _role(drop_zone) == QAccessible.Role.Button
+
+
+def test_the_issue_banner_is_an_alert_worked_from_the_keyboard(qapp: QGuiApplication) -> None:
+    """A screen reader is told the problem; Tab reaches its buttons and Space dismisses it."""
+    with _main_window(qapp, model=True) as window:
+        bridge = cast("object", window.property("bridge"))
+        assert isinstance(bridge, ConsoleBridge)
+        bridge.report_uncaught("OSError")
+        _ = window.grabWindow()
+        (banner,) = [item for item in _all_items(window) if item.objectName() == "issueBanner"]
+        announced, role = _name(banner), _role(banner)
+        order = [_name(item) for item in tab_order(window)]
+        _named(window, "Dismiss").forceActiveFocus(Qt.FocusReason.TabFocusReason)
+
+        press(window, Qt.Key.Key_Space)
+
+        assert role == QAccessible.Role.AlertMessage
+        assert failure_text("OSError") in announced
+        assert order.index("Dismiss") == order.index("Open the log folder") + 1
+        assert bridge.property("issue") == {}
+        assert banner.isVisible() is False
+
+
+def _all_items(window: QQuickWindow) -> Iterator[QQuickItem]:
+    stack = [window.contentItem()]
+    while stack:
+        item = stack.pop()
+        yield item
+        stack.extend(item.childItems())

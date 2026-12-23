@@ -9,7 +9,6 @@ summarizer stands in for the llama-cpp-backed one.
 from __future__ import annotations
 
 import logging
-import sys
 from typing import TYPE_CHECKING, TypedDict, cast
 
 import pytest
@@ -27,7 +26,6 @@ from docsummarizer.model_manager import (
 )
 from docsummarizer.provenance import SourceSpan
 from docsummarizer.settings import load_settings
-from docsummarizer.ui import app as app_mod
 from docsummarizer.ui.bridge import (
     ConsoleBridge,
     SummaryEngine,
@@ -401,28 +399,6 @@ def test_cancel_summarize_sets_flag_when_busy() -> None:
     bridge._busy = True
     bridge.cancelSummarize()
     assert bridge._cancel_requested is True
-
-
-def _silent_excepthook(*_args: object) -> None:
-    """Stand in for the default hook, which would print the traceback."""
-
-
-@pytest.mark.usefixtures("qapp")
-def test_excepthook_logs_and_toasts(monkeypatch: pytest.MonkeyPatch) -> None:
-    bridge = _bridge()
-    logged: list[str] = []
-    monkeypatch.setattr(app_mod, "log_error", logged.append)
-    monkeypatch.setattr(sys, "__excepthook__", _silent_excepthook)  # keep test output clean
-    spy = QSignalSpy(bridge.toast)
-    original = sys.excepthook
-    try:
-        app_mod._install_excepthook(bridge)
-        exc = ValueError("boom")
-        sys.excepthook(type(exc), exc, exc.__traceback__)
-    finally:
-        sys.excepthook = original
-    assert any("boom" in m for m in logged)
-    assert spy.count() == 1
 
 
 @pytest.mark.usefixtures("qapp")

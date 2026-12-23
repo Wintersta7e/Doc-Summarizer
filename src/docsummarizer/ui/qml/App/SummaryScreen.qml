@@ -50,6 +50,13 @@ Item {
         }
         return escapeHtml(raw);
     }
+    // The banner's ways to this screen's dialogs.
+    function chooseFile() {
+        openDialog.open();
+    }
+    function saveElsewhere() {
+        saveDialog.open();
+    }
     function trace(point) {
         if (point && point.hasCitation) {
             screen.hlStart = point.start;

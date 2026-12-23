@@ -45,6 +45,7 @@ from docsummarizer.paths import redirected_app_data
 from docsummarizer.settings import load_settings, save_settings, settings_path
 from docsummarizer.ui.bridge import ConsoleBridge
 from docsummarizer.ui.fonts import register_fonts, use_bundled_font_dir
+from docsummarizer.ui.workers import error_trace
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -134,16 +135,19 @@ class _LocalOnlyEngine(QQmlApplicationEngine):
         self.setNetworkAccessManagerFactory(self._network_guard)
 
 
-def create_engine(app: QGuiApplication) -> tuple[QQmlApplicationEngine, ConsoleBridge]:
+def create_engine(
+    app: QGuiApplication, *, bridge: ConsoleBridge | None = None
+) -> tuple[QQmlApplicationEngine, ConsoleBridge]:
     """Build the QML engine + bridge and load the root window.
 
-    Returns the engine and bridge (kept alive by the caller). The engine refuses
+    Returns the engine and bridge (kept alive by the caller); ``bridge`` stands in
+    for the one built here. The engine refuses
     every non-local URL; ``engine.networkAccessManagerFactory()`` returns its
     ``LocalOnlyNetworkAccessManagerFactory``. Raises ``RuntimeError`` if the QML
     failed to instantiate.
     """
     engine = _LocalOnlyEngine()
-    bridge = ConsoleBridge()
+    bridge = ConsoleBridge() if bridge is None else bridge
     _ = register_fonts()  # so QML resolves Cormorant/Chakra/Saira/Share Tech Mono
     engine.addImportPath(str(_QML_DIR))
     # Main.qml's `required property var bridge`: a typed hand-off qmllint can
@@ -158,11 +162,12 @@ def create_engine(app: QGuiApplication) -> tuple[QQmlApplicationEngine, ConsoleB
 
 
 def _install_excepthook(bridge: ConsoleBridge) -> None:
-    """Route uncaught exceptions to the log + a best-effort toast.
+    """Route uncaught exceptions to the log and, best-effort, to the banner.
 
     A windowed (no-console) build discards stderr, so without this an uncaught
-    exception in a Qt slot vanishes silently. Logging it makes the next such
-    failure diagnosable from the log file.
+    exception in a Qt slot vanishes silently. Logging its class and frames makes
+    the next such failure diagnosable from the log file; the message stays out,
+    since it can quote the document.
     """
 
     def hook(
@@ -170,12 +175,9 @@ def _install_excepthook(bridge: ConsoleBridge) -> None:
         exc_value: BaseException,
         exc_tb: TracebackType | None,
     ) -> None:
-        log_error(
-            "Uncaught exception:\n"
-            + "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-        )
+        log_error(f"Uncaught exception: {error_trace(exc_value)}")
         with contextlib.suppress(Exception):  # best-effort during a crash
-            bridge.toast.emit("Something went wrong — see the log file")
+            bridge.report_uncaught(exc_type.__name__)
         sys.__excepthook__(exc_type, exc_value, exc_tb)
 
     sys.excepthook = hook

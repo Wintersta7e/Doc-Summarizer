@@ -168,12 +168,17 @@ def test_set_threads_persists_without_model(monkeypatch: pytest.MonkeyPatch) -> 
 @pytest.mark.usefixtures("qapp")
 @pytest.mark.parametrize(
     ("setter", "value", "field", "shown"),
-    [("setThreads", 3, "n_threads", "threads"), ("setGpuMode", "off", "gpu_mode", "gpuMode")],
+    [
+        ("setThreads", 3, "n_threads", "threads"),
+        ("setGpuMode", "off", "gpu_mode", "gpuMode"),
+        ("setAppearance", "Light", "appearance", "appearance"),
+        ("setOutputLanguage", "German", "output_language", "outputLanguage"),
+    ],
 )
-def test_failed_compute_save_posts_an_issue(
+def test_failed_save_posts_an_issue(
     monkeypatch: pytest.MonkeyPatch, setter: str, value: object, field: str, shown: str
 ) -> None:
-    """A thread count or graphics mode that cannot be saved says so once, without the flash.
+    """A setting that cannot be saved says so once, without the flash.
 
     Mutation caught: the failed save dropped silently, or flashed as saved.
     """

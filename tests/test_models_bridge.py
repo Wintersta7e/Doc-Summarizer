@@ -530,7 +530,7 @@ def test_every_job_end_lists_the_folder_again(
 def test_a_crashed_job_lists_the_folder_again(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A transfer that ends on an unforeseen error leaves the list true as well."""
+    """A transfer that ends on an unforeseen error says so, and leaves the list true as well."""
     active, other = _entry("test-model-a"), _entry("test-model-b", seed=1)
     models_root.use_catalog(active, other)
     _ = seed_models(models_root, verified=[active])
@@ -547,6 +547,8 @@ def test_a_crashed_job_lists_the_folder_again(
 
     wait_until(lambda: _column(bridge, "status")[other.id] == "partial", "listed again")
     assert _text(bridge) == "Error: unforeseen"
+    issue = cast("dict[str, object]", bridge.property("issue"))
+    assert (issue["kind"], issue["detail"]) == ("uncaught", "unforeseen")
 
 
 @pytest.mark.usefixtures("qapp", "roomy_pool")
@@ -1520,12 +1522,21 @@ def test_last_error_copy_total() -> None:
 def test_a_reported_model_path_is_logged_by_its_file_name(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A local model's key is its whole path; the log names the file only."""
+    """A local model's key is its whole path; the log names the file only.
+
+    A model's display name comes from inside its file, so it is not logged at all.
+    """
     lines: list[str] = []
     monkeypatch.setattr(bridge_mod, "log_warning", lines.append)
 
     _new_bridge(FakeFactory())._post_issue(
-        "model-switch-failed", {"key": str(tmp_path / "notes.gguf"), "kind": "refused"}
+        "model-switch-failed",
+        {
+            "failed": "Notes Model",
+            "key": str(tmp_path / "notes.gguf"),
+            "kind": "refused",
+            "kept": "Kept Model",
+        },
     )
 
     assert lines == ["Issue model-switch-failed: key=notes.gguf kind=refused"]

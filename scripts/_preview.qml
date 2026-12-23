@@ -92,6 +92,10 @@ Rectangle {
             Layout.fillWidth: true
             bridge: root.bridge
         }
+        IssueBanner {
+            Layout.fillWidth: true
+            bridge: root.bridge
+        }
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true

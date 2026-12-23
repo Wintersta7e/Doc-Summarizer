@@ -184,12 +184,12 @@ notice-rgx = "SPDX-License-Identifier: MIT"
 extend-ignore-names = [
     "activeModelChanged", "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRows", "batchRowsChanged", "beginDownload",
     "busyChanged", "canSummarize", "cancelSummarize", "checkModel", "computeChanged", "computeLabel", "contextSize",
-    "cancelDownload", "cpuCount", "createRequest", "currentFileName", "discardPartialDownload", "dismissFirstRun",
+    "cancelDownload", "cpuCount", "createRequest", "currentFileName", "discardPartialDownload", "dismissFirstRun", "dismissIssue",
     "docChanged", "firstRun", "firstRunChanged",
     "downloadAttempts", "downloadChanged", "downloadPercent",
-    "extractedText", "gpuMode", "hasDoc", "importModelFile", "loadComplete", "loadDocument",
+    "extractedText", "gpuMode", "hasDoc", "importModelFile", "issueChanged", "loadComplete", "loadDocument",
     "downloadInfo", "modelDownloadable", "modelDownloaded", "modelName", "modelQuant", "modelReady", "modelReadyChanged",
-    "modelSizeGb", "modelState", "modelsChanged", "modelsDir", "modelsDirIsDefault", "outgoingData", "outputLanguage", "outputLanguages",
+    "modelSizeGb", "modelState", "modelsChanged", "modelsDir", "modelsDirIsDefault", "openLogFolder", "outgoingData", "outputLanguage", "outputLanguages",
     "refreshModels", "removeModel", "resumeGpu",
     "saveSummary", "savedFlash", "selectModel", "setAppearance", "setGpuMode", "setModelsDir", "setOutputLanguage", "setSummaryType", "setThreads",
     "settingsChanged", "statusChanged", "statusColor", "statusText", "summaryError", "summaryReady",
@@ -204,13 +204,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 475 hits: a test's name states the behaviour it checks; a docstring that
+    # 476 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 288 hits: an assert compares against the literal the behaviour must
+    # 258 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 491 hits: white-box tests of module-private helpers and bridge state;
+    # 500 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -235,6 +235,7 @@ extend-ignore-names = [
 "tests/test_release_claims.py" = ["S603"]  # 2 hits: git ls-files in _tracked_files and in test_shebang_files_are_executable_in_git
 "tests/test_release_workflow.py" = ["S603"]  # 1 hit: _resolve_tag runs the release workflow's own tag step in bash
 "tests/test_smoke.py" = ["S603"]  # 1 hit
+"tests/test_issues.py" = ["S603"]  # 1 hit: the issue table in a child interpreter
 "tests/test_selftest.py" = ["S603"]  # 1 hit: run.py in a child interpreter
 "tests/test_native_crash.py" = ["S603"]  # 1 hit: _launch starts a child script it wrote with sys.executable
 "tests/acquisition_fakes.py" = ["S603"]  # 1 hit: run_child starts this file's child modes with sys.executable
@@ -298,6 +299,10 @@ extend-ignore-names = [
     # class only, as its message or traceback can carry document text.
     "BLE001",
 ]
+# 1 hit: attempt hands any error of the work it calls to the bridge as its class
+# and message, and logs the class and the frames only: a message can carry
+# document text.
+"src/docsummarizer/ui/workers.py" = ["BLE001"]
 "src/docsummarizer/io_helpers.py" = [
     # 1 hit: summarize_item — the spec's contract signature; later plans call
     # it by keyword.
@@ -343,7 +348,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 639 hits: white-box tests of module-private helpers and bridge state; making
+# 650 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false

@@ -10,6 +10,7 @@ ClickArea 1.0 ClickArea.qml
 FocusRing 1.0 FocusRing.qml
 SectionLabel 1.0 SectionLabel.qml
 Toast 1.0 Toast.qml
+IssueBanner 1.0 IssueBanner.qml
 StatusChip 1.0 StatusChip.qml
 CutPanel 1.0 CutPanel.qml
 GlowEffect 1.0 GlowEffect.qml

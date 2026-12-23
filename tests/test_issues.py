@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: MIT
+"""The table behind the banner is complete, and loads without Qt."""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+import sys
+
+import pytest
+
+from docsummarizer.ui import issues
+
+_LOG = logging.getLogger(__name__)
+# What a problem's words may be filled in with.
+_FACTS: dict[str, object] = {
+    "failed": "Failed Model",
+    "kept": "Kept Model",
+    "file": "gone.gguf",
+    "error": "PermissionError",
+    "reason": "import-failed",
+    "need_bytes": 6 * 2**30,
+    "available_bytes": 4 * 2**30,
+    "message": "",
+}
+
+
+def test_issue_table_total() -> None:
+    """Every kind of problem offers a labelled action and has an event that ends it.
+
+    Mutation caught: a kind added to ``ISSUE_KINDS`` with no actions or no
+    clearing event; a failed switch that any loaded model would clear.
+    """
+    broken = [
+        kind
+        for kind in issues.ISSUE_KINDS
+        if not issues.ISSUE_ACTIONS.get(kind)
+        or not set(issues.ISSUE_ACTIONS[kind]) <= set(issues.ISSUE_ACTION_LABELS)
+        or "dismissed" not in issues.ISSUE_CLEARED_BY.get(kind, ())
+    ]
+    _LOG.info("kinds=%d", len(issues.ISSUE_KINDS))
+    assert len(set(issues.ISSUE_KINDS)) == 20
+    assert broken == []
+    assert set(issues.ISSUE_ACTIONS) == set(issues.ISSUE_CLEARED_BY) == set(issues.ISSUE_KINDS)
+    offered = {action for actions in issues.ISSUE_ACTIONS.values() for action in actions}
+    assert offered == set(issues.ISSUE_ACTION_LABELS)
+    assert all(issues.ISSUE_ACTION_LABELS.values())
+    assert set(issues.INFORMATIONAL_KINDS) < set(issues.ISSUE_KINDS)
+    assert issues.ISSUE_CLEARED_BY["model-switch-failed"] == ("dismissed", "failed-key-loaded")
+
+
+def test_issue_table_needs_no_qt() -> None:
+    """A fresh interpreter loads the table with no PySide6 module in it.
+
+    Mutation caught: ``from PySide6.QtCore import QObject`` in the module.
+    """
+    code = (
+        "import sys, docsummarizer.ui.issues as issues;"
+        "print(len(issues.ISSUE_KINDS), any(m.startswith('PySide6') for m in sys.modules))"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert done.stdout.split() == ["20", "False"]
+
+
+def test_failure_text_never_names_a_class() -> None:
+    """Each known error class has plain words, and any other gets the general ones."""
+    known = list(issues._FAILURE_TEXT)
+    texts = [issues.failure_text(name) for name in known]
+    _LOG.info("classes=%d", len(known))
+    assert known
+    assert all(texts)
+    assert [name for name in known for text in texts if name.casefold() in text.casefold()] == []
+    assert issues.failure_text("NoSuchClassError") not in texts
+    assert "NoSuchClassError" not in issues.failure_text("NoSuchClassError")
+
+
+@pytest.mark.parametrize(
+    ("kind", "said"),
+    [
+        ("engine-unavailable", []),
+        ("gpu-fallback", []),
+        ("model-remove-failed", ["gone.gguf", issues.failure_text("PermissionError")]),
+        ("model-switch-failed", ["Failed Model", "Kept Model"]),
+        ("ram-low", ["6.0 GB", "4.0 GB"]),
+        ("settings-save-failed", []),
+        ("uncaught", []),
+    ],
+)
+def test_issue_words_name_the_facts_not_the_codes(kind: str, said: list[str]) -> None:
+    """The words carry names and sizes; a class or reason code never shows."""
+    title, detail = issues.issue_words(kind, _FACTS)
+    assert title
+    assert detail
+    assert [fact for fact in said if fact not in detail] == []
+    assert "PermissionError" not in title + detail
+    assert "import-failed" not in title + detail
+
+
+def test_engine_words_say_when_the_processor_is_the_cause() -> None:
+    """Installing again cannot help a processor that is too old, so nobody is told to."""
+    _, usual = issues.issue_words("engine-unavailable", {"reason": "import-failed"})
+    _, too_old = issues.issue_words("engine-unavailable", {"reason": "cpu-lacks-sse42"})
+    assert "processor" in too_old
+    assert too_old != usual
+
+
+def test_an_error_message_shows_only_in_the_detail() -> None:
+    """An unforeseen error's own message is the detail; the title is plain words."""
+    title, detail = issues.issue_words("uncaught", {"error": "OSError", "message": "disk on fire"})
+    assert (title, detail) == (issues.failure_text("OSError"), "disk on fire")
+
+
+@pytest.mark.parametrize(
+    ("shown", "new", "expected"),
+    [
+        (None, "ram-low", True),
+        ("uncaught", "ram-low", False),
+        ("uncaught", "summary-failed", True),
+        ("ram-low", "uncaught", True),
+        ("ram-low", "gpu-fallback", True),
+    ],
+)
+def test_a_notice_never_replaces_a_failure(shown: str | None, new: str, *, expected: bool) -> None:
+    assert issues.replaces(shown, new) is expected

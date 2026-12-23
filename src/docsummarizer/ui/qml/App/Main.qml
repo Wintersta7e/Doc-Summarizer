@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import QtQuick.Shapes
 import App
@@ -26,6 +27,54 @@ ApplicationWindow {
 
     // Restore the persisted appearance on launch (was previously always dark).
     Component.onCompleted: Theme.applyMode(win.bridge.appearance)
+
+    // Carry out a problem's action; false for an id nothing here knows.
+    function runIssueAction(id: string, arg: string): bool {
+        switch (id) {
+        case "choose-file":
+            win.activeScreen = "summary";
+            summaryScreen.chooseFile();
+            return true;
+        case "save-elsewhere":
+            win.activeScreen = "summary";
+            summaryScreen.saveElsewhere();
+            return true;
+        case "choose-model":
+        case "open-config":
+            win.activeScreen = "config";
+            return true;
+        case "download-model":
+        case "retry-download":
+        case "repair-model":
+            win.bridge.beginDownload(arg);
+            return true;
+        case "use-model":
+            win.bridge.selectModel(arg);
+            return true;
+        case "summarize-again":
+            win.bridge.summarize();
+            return true;
+        case "open-log-folder":
+            win.bridge.openLogFolder();
+            return true;
+        case "choose-folder":
+            folderDialog.open();
+            return true;
+        case "use-default-folder":
+            win.bridge.setModelsDir("");
+            return true;
+        case "use-previous-folder":
+            win.bridge.setModelsDir(arg);
+            return true;
+        }
+        return false;
+    }
+
+    FolderDialog {
+        id: folderDialog
+        title: "Choose the models folder"
+        onAccepted: win.bridge.setModelsDir(selectedFolder.toString())
+    }
 
     // Radial page vignette (lighter at top-center, darkening to the edges).
     Shape {
@@ -112,6 +161,12 @@ ApplicationWindow {
             bridge: win.bridge
         }
 
+        IssueBanner {
+            Layout.fillWidth: true
+            bridge: win.bridge
+            onActionTriggered: (id, arg) => win.runIssueAction(id, arg)
+        }
+
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -143,6 +198,7 @@ ApplicationWindow {
                     }
                 }
                 SummaryScreen {
+                    id: summaryScreen
                     bridge: win.bridge
                 }
                 ExtractScreen {
