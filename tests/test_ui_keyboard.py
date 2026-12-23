@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 import shiboken6
 from PySide6.QtCore import SIGNAL, QCoreApplication, QEvent, QObject, QPoint, QRect, Qt
-from PySide6.QtGui import QAccessible, QGuiApplication, QKeyEvent
+from PySide6.QtGui import QAccessible, QGuiApplication, QKeyEvent, QWindow
 from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QSignalSpy, QTest
 
@@ -827,6 +827,52 @@ def test_a_row_listed_anew_on_return_has_the_ring_it_had(
         after = ringed()
     assert before == ("Select notes-model", hand == "key")
     assert after == before
+
+
+@pytest.mark.parametrize("visit", [False, True])
+@pytest.mark.parametrize("hand", ["key", "mouse", "mouse while the window was away"])
+def test_the_ring_outlasts_another_window(hand: str, *, visit: bool) -> None:
+    """Another program comes to the front and goes: the ring is where it was, for a key only.
+
+    Mutation caught: a control that has the keyboard and does not show it; a ring for
+    who clicked it, though a key had been there before.
+    """
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        hold_document(bridge, "mill.txt", "Hello world.")
+        window.requestActivate()
+        wait_until(window.isActive, "in front")
+        _ = window.grabWindow()
+        select = control(window, "selectFileLoaded")
+
+        def ringed() -> tuple[bool, bool]:
+            inside = items_of(window, select)
+            rings = [item for item in inside if "FocusRing" in item.metaObject().className()]
+            return select.hasActiveFocus(), any(ring.isVisible() for ring in rings)
+
+        focus(window, "selectFileLoaded")
+        if hand != "key":
+            focus(window, "unloadDocument")
+        if hand == "mouse":
+            _hold_by_mouse(window, select)
+        if visit:
+            _visit(window, "config")
+            _visit(window, "summary")
+        before = ringed()
+        for _again in range(2):
+            other = QWindow()
+            other.show()
+            other.requestActivate()
+            wait_until(lambda: not window.isActive(), "away")
+            away = ringed()
+            if hand == "mouse while the window was away":
+                _hold_by_mouse(window, select)
+            window.requestActivate()
+            wait_until(window.isActive, "back")
+            _ = other.close()
+            assert away == (False, False)
+            assert ringed() == (True, hand == "key")
+    assert before == (hand != "mouse while the window was away", hand == "key")
 
 
 def test_a_toast_is_told_and_fits_the_window() -> None:

@@ -10,7 +10,8 @@ Rectangle {
     id: ring
     // The control it is for, where a click gives that the keyboard too: no ring then.
     property T.Control control: null
-    // It had its ring as its screen went out of sight, and gets it again once that is back.
+    // It had its ring as its window or its screen took the keyboard from it, and gets both
+    // again once that is back.
     property bool kept: false
     // Whether the control under the ring is filled with the accent.
     property bool onAccent: false
@@ -25,17 +26,17 @@ Rectangle {
 
     Connections {
         target: ring.control
-        function onVisibleChanged() {
-            if (!ring.control.visible)
+        function onVisualFocusChanged() {
+            if (ring.control.activeFocus)
                 ring.kept = ring.control.visualFocus;
         }
-        // Qt gives the keyboard back for no reason it names, which shows no ring.
+        // Qt takes the keyboard from a window or a screen, and gives it back, for one of these
+        // two reasons, and shows no ring for either.
         function onActiveFocusChanged() {
-            if (!ring.control.activeFocus)
-                return;
-            if (ring.kept && ring.control.focusReason !== Qt.MouseFocusReason)
+            if (![Qt.ActiveWindowFocusReason, Qt.OtherFocusReason].includes(ring.control.focusReason))
+                ring.kept = ring.control.visualFocus;
+            else if (ring.control.activeFocus && ring.kept)
                 ring.control.focusReason = Qt.TabFocusReason;
-            ring.kept = false;
         }
     }
 }
