@@ -216,7 +216,7 @@ def test_batch_contract_members() -> None:
     }
     properties = {str(meta.property(index).name()) for index in range(meta.propertyCount())}
     assert {"exportFormats", "batchState", "batchRefusal", "batchRows"} <= properties
-    assert "batchProcess(QString,QString)" not in methods
+    assert {"batchProcess(QString,QString)", "saveSummary(QString,bool)"} & methods == set()
     assert {
         "batchStateChanged()",
         "batchComplete(QVariantMap)",
@@ -224,6 +224,7 @@ def test_batch_contract_members() -> None:
         "batchScan(QString,QString,QVariant)",
         "cancelBatch()",
         "defaultBatchOutput(QString)",
+        "saveSummary(QString)",
     } <= methods
 
 

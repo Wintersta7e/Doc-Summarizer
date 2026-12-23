@@ -142,7 +142,7 @@ docsummarizer                                     # launch the GUI
 1. **Drop a document** onto the window (or click **Select File**).
 2. Pick a mode: **Brief**, **Detailed** or **Structured**.
 3. The summary starts by itself once the model is ready; **Regenerate** writes a new wording. In Detailed/Structured, click a point to trace it to its source.
-4. **Copy** or **Save Summary** (`.txt` / `.docx`). Use **Batch** for a whole folder.
+4. **Copy** or **Save Summary** (`.txt` / `.md` / `.docx`). Use **Batch** for a whole folder.
 
 ### Command line
 

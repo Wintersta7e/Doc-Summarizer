@@ -261,7 +261,7 @@ def test_save_summary_writes_displayed_summary_without_rerunning(
 
 
 @pytest.mark.usefixtures("qapp")
-def test_save_summary_without_a_summary_is_a_noop_with_toast(tmp_path: Path) -> None:
+def test_save_summary_without_a_summary_raises_issue(tmp_path: Path) -> None:
     bridge = _bridge()  # no model, so the document has no summary yet
     doc = tmp_path / "d.txt"
     _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
@@ -270,7 +270,8 @@ def test_save_summary_without_a_summary_is_a_noop_with_toast(tmp_path: Path) -> 
     out = tmp_path / "out.txt"
     bridge.saveSummary(out.as_uri())
     assert not out.exists()
-    assert spy.count() == 1
+    assert spy.count() == 0
+    assert cast("dict[str, object]", _qt(bridge, "issue"))["kind"] == "save-failed"
 
 
 @pytest.mark.usefixtures("qapp")

@@ -34,6 +34,7 @@ from docsummarizer.io_helpers import (
     FolderRunRefusedError,
     ItemOutcome,
     PlannedOutput,
+    export_endings,
     format_for_path,
     plan_folder_run,
     prepare_output_dir,
@@ -682,10 +683,7 @@ def _output_format(args: CliArgs, *, folder_input: bool) -> str:
         out = Path(args.output)
         named = format_for_path(out)
         if out.suffix and named is None:
-            _refuse(
-                f"{args.output}: a summary is written as "
-                + ", ".join(f".{fmt}" for fmt in EXPORT_FORMATS)
-            )
+            _refuse(f"{args.output}: a summary is written as {export_endings()}")
     if args.format is None:
         return named or "txt"
     if named is not None and named != args.format:

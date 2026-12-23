@@ -183,7 +183,7 @@ notice-rgx = "SPDX-License-Identifier: MIT"
 # Qt overrides and the bridge's QML-facing signals, properties and slots: QML
 # binds these exact camelCase names.
 extend-ignore-names = [
-    "activeModelChanged", "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRefusal", "batchRows", "batchRowsChanged", "batchScan", "batchState", "batchStateChanged", "beginDownload",
+    "activeModelChanged", "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRefusal", "batchRows", "batchRowsChanged", "batchScan", "batchState", "batchStateChanged", "beginDownload", "beginSave",
     "busyChanged", "canSummarize", "cancelBatch", "cancelSummarize", "checkModel", "computeChanged", "computeLabel", "contextSize",
     "cancelDownload", "cpuCount", "createRequest", "currentFileName", "defaultBatchOutput", "discardPartialDownload", "dismissFirstRun", "dismissIssue",
     "appVersion", "engineMissing", "docChanged", "docState", "docStats", "firstRun", "firstRunChanged",

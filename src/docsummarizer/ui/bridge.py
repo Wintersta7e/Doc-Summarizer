@@ -91,13 +91,15 @@ from docsummarizer.io_helpers import (
     ItemOutcome,
     ItemSummarizer,
     PlannedOutput,
+    SaveRefusedError,
     export_summary,
-    format_for_path,
     plan_folder_run,
     prepare_output_dir,
     publish_planned,
+    resolve_save_target,
     step_label,
     summarize_item,
+    summary_filename,
 )
 from docsummarizer.logger import get_logger, log_debug, log_error, log_info, log_warning
 from docsummarizer.model_files import (
@@ -466,6 +468,15 @@ class _Retained:
 
     request: _SummaryRequest
     result: StructuredSummary
+
+
+@dataclass(frozen=True)
+class _SaveOffer:
+    """What a Save writes: a summary, its document's file, and the name proposed for it."""
+
+    result: StructuredSummary
+    source: Path
+    name: str
 
 
 @dataclass
@@ -1142,7 +1153,8 @@ class ConsoleBridge(QObject):
     # The models folder before this session's last change, as ``setModelsDir``
     # takes it (``""`` = the default one); ``None`` until one changes it.
     _previous_models_dir: str | None = None
-    # The document on show, or the one being read: its file name and its text.
+    # The document on show, or the one being read: its path, file name and text.
+    _current_path: str = ""
     _current_file: str = ""
     _extracted_text: str = ""
     _doc_state: DocState = "none"
@@ -1152,6 +1164,8 @@ class ConsoleBridge(QObject):
     # The document that was open when a file was last refused beside it: the end of
     # its reading says nothing about that file, whose problem stays.
     _refused_beside: int | None = None
+    # What the open Save dialog is for, whatever comes on show behind it.
+    _save_offer: _SaveOffer | None = None
     # ``queued`` is itself the claim: one summary waits at most, and any other
     # state ends the wait.
     _summary_state: SummaryState = "idle"
@@ -3600,7 +3614,7 @@ class ConsoleBridge(QObject):
             self._refused_beside = self._doc_token
             self._post_issue("file-unsupported", {"file": Path(path).name})
             return
-        self._replace_document(Path(path).name, "extracting")
+        self._replace_document(path, "extracting")
 
         def work() -> tuple[Extraction, dict[str, object]]:
             extraction = document_parser.extract(path)
@@ -3624,12 +3638,16 @@ class ConsoleBridge(QObject):
         self._issue_event("unloaded")
         self._replace_document("", "none")
 
-    def _replace_document(self, name: str, state: DocState) -> None:
-        """Drop the current document; whatever still runs for it is stale from here on."""
+    def _replace_document(self, path: str, state: DocState) -> None:
+        """Put the one at ``path`` in the current document's place.
+
+        Whatever still runs for the old one is stale from here on.
+        """
         self._doc_token += 1
         if self._request is not None:
             self._request.cancel.set()
-        self._current_file = name
+        self._current_path = path
+        self._current_file = Path(path).name
         self._extracted_text = ""
         self._doc_stats = {}
         self._retained = {}
@@ -3923,31 +3941,67 @@ class ConsoleBridge(QObject):
             self._set_summary_state("stopping")
             request.cancel.set()
 
-    @Slot(str)
-    def saveSummary(self, file_path: str) -> None:
-        """Write the summary on screen to ``file_path`` in the format its extension names.
-
-        ``.txt``, ``.md`` or ``.docx`` in any case; any other extension writes text.
-        """
-        # Write the summary already on screen — never re-run inference (that both
-        # wasted compute and could save text different from what the user saw,
-        # and a second concurrent run is unsafe on the shared llama context).
+    def _offer_save(self, fmt: str) -> _SaveOffer | None:
+        """The summary on show, with the name proposed for it as ``fmt``; ``None`` is told."""
         shown = self._shown()
         if shown is None:
-            self.toast.emit("Generate a summary first")
-            return
+            self._post_issue("save-failed", {"reason": "no-summary"})
+            return None
+        source = Path(self._current_path)
+        return _SaveOffer(
+            shown.result, source, summary_filename(source, shown.result.summary_type, fmt)
+        )
+
+    @Slot(str, result=str)
+    def beginSave(self, fmt: str) -> str:
+        """The file URL the Save dialog opens on, for a file of format ``fmt``.
+
+        The summary on show now is what the dialog saves, whatever is on show when
+        it closes. Empty when there is none, which is told as a problem.
+        """
+        self._save_offer = offer = self._offer_save(fmt)
+        if offer is None:
+            return ""
+        proposed = offer.source.absolute().with_name(offer.name)
+        return QUrl.fromLocalFile(str(proposed)).toString(
+            QUrl.ComponentFormattingOption.FullyEncoded
+        )
+
+    @Slot(str)
+    @Slot(str, str)
+    def saveSummary(self, file_path: str, picked: str = "") -> None:
+        """Write a finished summary to ``file_path`` (a URL or a path); its ending is the format.
+
+        ``picked`` is the format chosen in the Save dialog: that saves what the
+        dialog was opened for. Without it the summary on show is saved. Never asks
+        the model again, and never touches the slot.
+        """
         path = Path(_url_to_path(file_path))
-        fmt = format_for_path(path) or "txt"
-        source = self._current_file
+        offer, self._save_offer = (self._save_offer if picked else None), None
+        offer = offer or self._offer_save(picked or "txt")
+        if offer is None or not path.name:
+            return
 
-        def work() -> None:
-            # The save dialog already confirmed replacing an existing file, so
-            # the "already exists" result cannot occur.
-            _ = export_summary(path, shown.result, source_name=source, fmt=fmt, replace=True)
+        def work() -> tuple[str, str]:
+            """Write; the file's name, and why nothing was written."""
+            try:
+                target, fmt, replaces = resolve_save_target(
+                    path, source=offer.source, proposed=offer.name, picked=picked or "txt"
+                )
+            except SaveRefusedError as refused:
+                return path.name, refused.reason
+            written = export_summary(
+                target, offer.result, source_name=offer.source.name, fmt=fmt, replace=replaces
+            )
+            return target.name, "" if written else f"{target.name} already exists"
 
-        def done(_result: None) -> None:
+        def done(ended: tuple[str, str]) -> None:
+            name, refused = ended
+            if refused:
+                self._post_issue("save-failed", {"file": name, "refused": refused})
+                return
             self._issue_event("save-succeeded")
-            self.toast.emit(f"Saved: {path.name}")
+            self.toast.emit(f"Saved: {name}")
 
         def failed(error_class: str, message: str) -> None:
             facts = {"file": path.name, "error": error_class, "message": message}

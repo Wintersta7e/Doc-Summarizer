@@ -231,6 +231,9 @@ _JOB_COPY: dict[str, tuple[str, str]] = {
     "repair": ("The model file could not be repaired", "{name}: {message}"),
     "import": ("The model file could not be added", "{message}"),
 }
+# A Save that wrote nothing by choice, not on an error.
+_SAVE_REFUSED = "{refused}. Choose another name or folder."
+_NOTHING_TO_SAVE = "There was no summary to save. Summarize the document first."
 _REMOVE_IN_USE = (
     "The app is using {file}, or the file it links to. It can be deleted once nothing uses it."
 )
@@ -282,6 +285,8 @@ def _refused(name: str) -> str:
 def issue_actions(kind: str, facts: Mapping[str, object]) -> list[tuple[str, str]]:
     """The actions a problem of ``kind`` offers with these ``facts``: each id and its argument."""
     offered: list[tuple[str, str]] = []
+    if kind == "save-failed" and facts.get("reason") == "no-summary":
+        return offered  # nothing to save elsewhere either
     for action in ISSUE_ACTIONS[kind]:
         fact = _ACTION_FACTS.get(action)
         if fact is None:
@@ -349,6 +354,10 @@ def _copy(kind: str, facts: Mapping[str, object]) -> tuple[str, str]:
             detail = _LOAD_FAILED_BY_STATUS.get(str(facts["status"]), detail)
         case "model-remove-failed" if facts.get("reason") == "in-use":
             detail = _REMOVE_IN_USE
+        case "save-failed" if facts.get("reason") == "no-summary":
+            detail = _NOTHING_TO_SAVE
+        case "save-failed" if "refused" in facts:
+            detail = _SAVE_REFUSED
         case _:
             pass
     return title, detail
@@ -370,7 +379,7 @@ def issue_words(kind: str, facts: Mapping[str, object]) -> tuple[str, str]:
         return _parts_words(facts)
     title, detail = _copy(kind, facts)
     match kind:
-        case "file-unreadable" | "save-failed":
+        case "file-unreadable" | "save-failed" if "error" in facts:
             cause = failure_text(str(facts["error"]))
             message = facts["message"]
             detail = detail.format(file=facts["file"], cause=cause, message=message).rstrip()

@@ -247,6 +247,49 @@ def format_for_path(path: Path) -> str | None:
     return suffix if suffix in EXPORT_FORMATS else None
 
 
+def export_endings() -> str:
+    """The file endings a summary can have, as a message lists them."""
+    return ", ".join(f".{fmt}" for fmt in EXPORT_FORMATS)
+
+
+class SaveRefusedError(Exception):
+    """A Save that must not write; `reason` is the sentence for the user, without its full stop."""
+
+    def __init__(self, reason: str) -> None:
+        """Refuse with `reason`."""
+        super().__init__(reason)
+        self.reason: str = reason
+
+
+def resolve_save_target(
+    path: Path, *, source: Path, proposed: str, picked: str
+) -> tuple[Path, str, bool]:
+    """Where a Save to the chosen `path` writes, in which format, and whether it may replace.
+
+    A bare name gets the ending of the format `picked` in the dialog, and so
+    does the name the dialog `proposed`; any other name is the user's own, and
+    its ending decides. The dialog asked about `path` only, so a file there
+    under any other name must stay.
+
+    Raises:
+        SaveRefusedError: The ending is no export format, or the file is
+            `source`, the summarized document, under whatever name.
+    """
+    target = path
+    if not path.suffix:
+        target = path.with_name(f"{path.name}.{picked}")
+    elif path.name == proposed:
+        target = path.with_suffix(f".{picked}")
+    fmt = format_for_path(target)
+    if fmt is None:
+        msg = f"{target.name}: a summary is written as {export_endings()}"
+        raise SaveRefusedError(msg)
+    if same_file(target, source):
+        msg = "A summary cannot replace the document it was made from"
+        raise SaveRefusedError(msg)
+    return target, fmt, target == path
+
+
 def _point_blocks(points: list[SummaryPoint]) -> list[_Block]:
     blocks: list[_Block] = []
     for point in points:

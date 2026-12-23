@@ -1704,7 +1704,7 @@ def test_a_summary_finished_after_an_unload_cannot_be_saved(tmp_path: Path) -> N
 
     bridge.saveSummary(str(tmp_path / "out.txt"))
 
-    assert toasts == ["Generate a summary first"]
+    assert (toasts, _kind(bridge)) == ([], "save-failed")
     assert not (tmp_path / "out.txt").exists()
 
 
