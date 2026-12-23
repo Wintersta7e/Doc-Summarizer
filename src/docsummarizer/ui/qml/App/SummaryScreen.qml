@@ -124,9 +124,10 @@ Item {
         openDialog.open();
     }
     // Opens on the document's folder with a name for the summary; the bridge has the
-    // rule for it, and tells the user when there is nothing to save.
-    function openSaveDialog() {
-        const proposed = screen.bridge.beginSave(saveDialog.pickedFormat());
+    // rule for it, and tells the user when there is nothing to save. "failed" is the
+    // summary the last failed save was to write, whatever is on show since.
+    function openSaveDialog(what = "") {
+        const proposed = screen.bridge.beginSave(saveDialog.pickedFormat(), what);
         if (proposed === "")
             return;
         saveDialog.currentFolder = proposed.slice(0, proposed.lastIndexOf("/") + 1);

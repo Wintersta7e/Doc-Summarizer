@@ -151,6 +151,24 @@ def test_save_dialog_saves_the_summary_it_was_opened_for(screen: _Screen) -> Non
     assert ("ALPHA" in written, "BRAVO" in written) == (True, False)
 
 
+def test_save_elsewhere_opens_on_the_summary_whose_save_failed(screen: _Screen) -> None:
+    """The notice's button saves the one it speaks of, with another document on show.
+
+    Mutation caught: the dialog opened for the summary on show.
+    """
+    _ = screen.press_save()
+    screen.bridge.loadDocument(str(screen.folder / "second.txt"))
+    screen.accept(screen.folder / "gone" / "x.txt")
+    assert _kind(screen.bridge) == "save-failed"
+    assert _evaluate(screen.window, 'runIssueAction("save-elsewhere", "")') is True
+    assert screen.qml("saveDialog.visible") is True
+    screen.accept()
+    written = (screen.folder / "first.txt.detailed.txt").read_text(encoding="utf-8")
+    assert ("ALPHA" in written, "BRAVO" in written) == (True, False)
+    assert not (screen.folder / "second.txt.detailed.txt").exists()
+    assert _kind(screen.bridge) is None
+
+
 def test_save_elsewhere_with_nothing_to_save_opens_no_dialog(screen: _Screen) -> None:
     screen.bridge.unloadDocument()
     assert _evaluate(screen.window, 'runIssueAction("save-elsewhere", "")') is True
