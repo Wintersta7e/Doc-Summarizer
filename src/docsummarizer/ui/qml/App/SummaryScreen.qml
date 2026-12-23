@@ -41,6 +41,79 @@ Item {
     // A button of the waiting pane was pressed; the shell knows where each action leads.
     signal issueAction(string id, string arg)
 
+    // What a screen reader is told without asking: why the summary waits, each
+    // stage, and the end. Not the parts and the time left, which change too often;
+    // a failure is the banner's to tell.
+    readonly property string news: {
+        switch (screen.bridge.summaryState) {
+        case "queued":
+            return screen.queuedText();
+        case "running":
+            return screen.stageText(screen.bridge.summaryProgress.stage);
+        case "stopping":
+            return "Stopping the summary";
+        case "stopped":
+            return "The summary was stopped";
+        case "done":
+            return "The summary is ready";
+        default:
+            return "";
+        }
+    }
+    // There is news to tell a screen reader; the shell, always on show, tells it.
+    signal announced(string words)
+
+    function tellNews() {
+        if (screen.news !== "")
+            screen.announced(screen.news);
+    }
+    // Later, so that a state and its stage, which change one after the other, are told once.
+    onNewsChanged: Qt.callLater(screen.tellNews)
+
+    // Text longer than its pane: Tab stops here, and the keys that move through a
+    // document scroll it, from a point inside it too.
+    component ReadingPane: Flickable {
+        id: reading
+        readonly property real end: Math.max(0, reading.contentHeight - reading.height)
+        // Just short of a pane, so the last line read is still in sight.
+        readonly property real page: reading.height * 0.9
+
+        function scrollTo(y: real) {
+            reading.contentY = Math.max(0, Math.min(y, reading.end));
+        }
+
+        clip: true
+        contentWidth: width
+        activeFocusOnTab: reading.end > 0
+        Accessible.role: Accessible.Pane
+        Accessible.focusable: reading.activeFocusOnTab
+        Keys.onPressed: event => {
+            switch (event.key) {
+            case Qt.Key_Down:
+                reading.scrollTo(reading.contentY + 40);
+                break;
+            case Qt.Key_Up:
+                reading.scrollTo(reading.contentY - 40);
+                break;
+            case Qt.Key_PageDown:
+                reading.scrollTo(reading.contentY + reading.page);
+                break;
+            case Qt.Key_PageUp:
+                reading.scrollTo(reading.contentY - reading.page);
+                break;
+            case Qt.Key_Home:
+                reading.scrollTo(0);
+                break;
+            case Qt.Key_End:
+                reading.scrollTo(reading.end);
+                break;
+            default:
+                return;
+            }
+            event.accepted = true;
+        }
+    }
+
     // Markdown model output must never load an image: Qt opens a file URL itself,
     // outside the engine's network access, and a host in it is a network share.
     function escapeImages(s) {
@@ -309,6 +382,7 @@ Item {
                     font.letterSpacing: 1.5
                 }
                 ConsoleButton {
+                    objectName: "selectFileEmpty"
                     Layout.alignment: Qt.AlignHCenter
                     text: "Select File"
                     primary: true
@@ -399,6 +473,7 @@ Item {
                         font.pixelSize: 9
                         font.letterSpacing: 1
                         ClickArea {
+                            objectName: "unloadDocument"
                             anchors.fill: parent
                             name: "Unload the document"
                             onActivated: screen.bridge.unloadDocument()
@@ -431,6 +506,7 @@ Item {
                 onClicked: openDialog.open()
             }
             SegmentedControl {
+                objectName: "summaryType"
                 options: screen.bridge.summaryTypes
                 current: screen.bridge.summaryType
                 onSelected: value => screen.bridge.setSummaryType(value)
@@ -510,18 +586,19 @@ Item {
                 fill: Theme.srcPane
                 stroke: Theme.line
                 ColumnLayout {
+                    id: sourceColumn
                     anchors.fill: parent
                     anchors.margins: 16
                     spacing: 10
                     SectionLabel {
                         text: "SOURCE · FULL TEXT"
                     }
-                    Flickable {
+                    ReadingPane {
                         id: srcFlick
+                        objectName: "sourcePane"
+                        Accessible.name: "Source text"
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        clip: true
-                        contentWidth: width
                         contentHeight: srcText.implicitHeight
                         ScrollBar.vertical: ScrollBar {}
                         TextEdit {
@@ -543,6 +620,12 @@ Item {
                         }
                     }
                 }
+                // Round the pane, not in it: there it would be drawn over the text.
+                FocusRing {
+                    anchors.fill: sourceColumn
+                    anchors.margins: -4
+                    visible: srcFlick.activeFocus
+                }
             }
 
             // Summary pane
@@ -554,6 +637,7 @@ Item {
                 fill: "transparent"
                 stroke: Theme.line
                 ColumnLayout {
+                    id: summaryColumn
                     anchors.fill: parent
                     anchors.margins: 16
                     spacing: 10
@@ -578,13 +662,12 @@ Item {
 
                     // Everything the summary says, in one scroll area: however long it
                     // is, the footer keeps its place.
-                    Flickable {
+                    ReadingPane {
                         id: pane
                         objectName: "summaryPane"
+                        Accessible.name: "Summary"
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        clip: true
-                        contentWidth: width
                         contentHeight: content.implicitHeight
                         ScrollBar.vertical: ScrollBar {
                             id: paneBar
@@ -620,6 +703,8 @@ Item {
 
                             // Lead (Detailed + Brief), or a plain summary
                             Text {
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: screen.summary.lead ?? ""
                                 visible: text !== ""
                                 Layout.fillWidth: true
                                 text: screen.escapeImages(screen.summary.lead ?? "")
@@ -652,6 +737,7 @@ Item {
                                     required property var modelData
                                     required property int index
                                     readonly property string label: "POINT " + (point.index + 1)
+                                    objectName: "keyPoint_" + point.index
                                     readonly property bool active: screen.activePoint === point.label
                                     Layout.fillWidth: true
                                     Layout.preferredHeight: kpRow.implicitHeight + 22
@@ -739,6 +825,7 @@ Item {
                                                 required property var modelData
                                                 required property int index
                                                 readonly property string label: section.modelData.name + " " + (sectionPoint.index + 1)
+                                                objectName: "sectionPoint_" + section.modelData.name + "_" + sectionPoint.index
                                                 readonly property bool active: screen.activePoint === sectionPoint.label
                                                 Layout.fillWidth: true
                                                 Layout.preferredHeight: spCol.implicitHeight + 10
@@ -804,6 +891,12 @@ Item {
                             }
                         }
                     }
+                }
+
+                FocusRing {
+                    anchors.fill: summaryColumn
+                    anchors.margins: -4
+                    visible: pane.activeFocus
                 }
 
                 // In place of the content: why the summary has not started yet, or

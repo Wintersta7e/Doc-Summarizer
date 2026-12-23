@@ -158,6 +158,10 @@ ApplicationWindow {
         enabled: !firstRun.holdsFocus
 
         TopBar {
+            id: topBar
+            // Every announcement is made here: what tells the news may be out of sight.
+            Accessible.role: Accessible.Pane
+            Accessible.name: "Status"
             Layout.fillWidth: true
             bridge: win.bridge
         }
@@ -166,6 +170,7 @@ ApplicationWindow {
             Layout.fillWidth: true
             bridge: win.bridge
             onActionTriggered: (id, arg) => win.runIssueAction(id, arg)
+            onAnnounced: words => topBar.Accessible.announce(words, Accessible.Assertive)
         }
 
         RowLayout {
@@ -202,6 +207,7 @@ ApplicationWindow {
                     id: summaryScreen
                     bridge: win.bridge
                     onIssueAction: (id, arg) => win.runIssueAction(id, arg)
+                    onAnnounced: words => topBar.Accessible.announce(words, Accessible.Polite)
                 }
                 ExtractScreen {
                     bridge: win.bridge

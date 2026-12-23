@@ -72,6 +72,7 @@ Rectangle {
             delegate: Rectangle {
                 id: navItem
                 required property var modelData
+                objectName: "rail_" + navItem.modelData.name
                 Layout.fillWidth: true
                 Layout.preferredHeight: 40
                 radius: 4

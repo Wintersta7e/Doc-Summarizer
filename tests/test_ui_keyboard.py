@@ -1,0 +1,379 @@
+# SPDX-License-Identifier: MIT
+"""The production window worked without a mouse, and what it tells a screen reader unasked.
+
+``test_accessibility.py`` holds every control of every screen to a name, a Tab stop
+and a focus ring. Here the whole shell runs at its opening size: each control is
+reached by its object name, the keys do what a click does, text longer than its
+pane scrolls, and the keyboard has somewhere to go when a problem's banner closes.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+from typing import TYPE_CHECKING, cast
+
+import pytest
+import shiboken6
+from PySide6.QtCore import SIGNAL, QCoreApplication, Qt
+from PySide6.QtGui import QAccessible, QGuiApplication
+from PySide6.QtQuick import QQuickItem, QQuickWindow
+from PySide6.QtTest import QSignalSpy, QTest
+
+from docsummarizer.model_manager import StructuredSummary, SummaryPoint, SummaryProgress
+from docsummarizer.provenance import SourceSpan
+from docsummarizer.ui.app import create_engine
+from docsummarizer.ui.bridge import ConsoleBridge
+from tests.acquisition_support import items_of
+from tests.models_support import (
+    FakeClock,
+    ReportingModel,
+    hold_document,
+    show_summary,
+    wait_until,
+)
+from tests.test_accessibility import press, tab_order
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
+_LOG = logging.getLogger(__name__)
+
+_LONG = "The mill by the river ground corn for the whole valley. " * 120
+_RAIL = {"rail_summary", "rail_extract", "rail_batch", "rail_config"}
+_TYPES = {"summaryType_brief", "summaryType_detailed", "summaryType_structured"}
+_BANNER = {"issueAction_summarize-again", "issueAction_open-log-folder", "issueDismiss"}
+
+
+@pytest.fixture(scope="session", autouse=True)
+def qapp() -> QGuiApplication:
+    app = QGuiApplication.instance() or QGuiApplication([])
+    assert isinstance(app, QGuiApplication)
+    return app
+
+
+@contextlib.contextmanager
+def keyboard_window(bridge: ConsoleBridge) -> Generator[QQuickWindow, None, None]:
+    """The production window around ``bridge`` at its opening size, accessibility on.
+
+    A bridge that was never started shows the shell without the first-run panel.
+
+    Yields:
+        The shown window; its engine goes while the bridge lives.
+    """
+    app = QGuiApplication.instance()
+    assert isinstance(app, QGuiApplication)
+    QAccessible.setActive(True)
+    engine, _ = create_engine(app, bridge=bridge)
+    try:
+        window = engine.rootObjects()[0]
+        assert isinstance(window, QQuickWindow)
+        window.resize(1240, 760)
+        _ = window.grabWindow()
+        yield window
+    finally:
+        shiboken6.delete(engine)
+        QAccessible.setActive(False)
+
+
+def _owner(item: QQuickItem | None) -> str:
+    """The object name of ``item``, or of the nearest item round it that has one."""
+    while item is not None and not item.objectName():
+        item = cast("QQuickItem | None", item.parentItem())
+    return "" if item is None else item.objectName()
+
+
+def focus_owner(window: QQuickWindow) -> str:
+    """The name of the control that has the keyboard, or of what it is a part of."""
+    # The stubs promise an item; a window with nothing focused has none.
+    return _owner(cast("QQuickItem | None", window.activeFocusItem()))
+
+
+def tab_cycle(window: QQuickWindow, n: int) -> list[str]:
+    """The names of the first ``n`` controls Tab visits, in order, as ``focus_owner`` has them."""
+    return [_owner(item) for item in tab_order(window)[:n]]
+
+
+def control(window: QQuickWindow, name: str) -> QQuickItem:
+    """What takes the keyboard for the item called ``name``: itself, or the click area in it."""
+    (item,) = [item for item in items_of(window) if item.objectName() == name]
+    if item.property("activeFocusOnTab") is True:
+        return item
+    (area,) = [c for c in item.childItems() if c.property("activeFocusOnTab") is True]
+    return area
+
+
+def focus(window: QQuickWindow, name: str) -> None:
+    """Give the keyboard to the control called ``name``, as Tab does."""
+    control(window, name).forceActiveFocus(Qt.FocusReason.TabFocusReason)
+
+
+def _cited(text: str) -> SummaryPoint:
+    return SummaryPoint(text, SourceSpan(0, 5, "Hello", 1.0))
+
+
+def _show(
+    bridge: ConsoleBridge, kind: str, lead: str, *points: SummaryPoint, text: str = "Hello world."
+) -> None:
+    """A document of ``text`` and its summary, both on show."""
+    hold_document(bridge, "mill.txt", text)
+    summary = StructuredSummary(
+        kind,
+        lead,
+        list(points),
+        None,
+        "rendered text",
+        parts_total=1,
+        parts_failed=0,
+        cut_short=False,
+        degraded_reason=None,
+    )
+    show_summary(bridge, summary)
+
+
+def _raise_problem(bridge: ConsoleBridge, title: str = "The summary failed") -> None:
+    actions = [bridge._action("summarize-again"), bridge._action("open-log-folder")]
+    bridge._raise_issue("summary-failed", title, "Nothing was lost.", actions)
+
+
+def test_tab_reaches_every_control_of_the_summary_screen() -> None:
+    """With no document, and with a summary on show under a problem's banner.
+
+    Mutation caught: a rail entry, a type or a point that is a bare mouse area.
+    """
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        empty = tab_cycle(window, 100)
+        _show(bridge, "detailed", "The lead.", _cited("A point"))
+        _raise_problem(bridge)
+        _ = window.grabWindow()
+        loaded = tab_cycle(window, 100)
+    _LOG.info("Tab order, empty: %s; loaded: %s", empty, loaded)
+    due = {"themeToggle", *_RAIL}
+    assert sorted((due | {"selectFileEmpty"}) - set(empty)) == []
+    due |= {*_TYPES, *_BANNER, "selectFileLoaded", "unloadDocument", "keyPoint_0"}
+    assert sorted(due - set(loaded)) == []
+    # The banner comes before the screen it stands over.
+    assert loaded.index("issueDismiss") < loaded.index("rail_summary")
+
+
+def test_the_keys_do_what_a_click_does() -> None:
+    """Return and Space work a point, the types, the theme, the rail and the banner."""
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        _show(bridge, "detailed", "The lead.", _cited("A point"))
+        _raise_problem(bridge)
+        _ = window.grabWindow()
+        (screen,) = [i for i in items_of(window) if i.objectName() == "summaryScreen"]
+
+        focus(window, "keyPoint_0")
+        press(window, Qt.Key.Key_Return)
+        assert screen.property("activePoint") == "POINT 1"
+
+        focus(window, "summaryType_brief")
+        press(window, Qt.Key.Key_Space)
+        assert bridge.property("summaryType") == "brief"
+
+        before = cast("object", bridge.property("appearance"))
+        focus(window, "themeToggle")
+        press(window, Qt.Key.Key_Return)
+        assert bridge.property("appearance") != before
+
+        focus(window, "rail_config")
+        press(window, Qt.Key.Key_Return)
+        assert window.property("activeScreen") == "config"
+
+        focus(window, "issueDismiss")
+        press(window, Qt.Key.Key_Space)
+        assert bridge.property("issue") == {}
+        wait_until(lambda: not bridge._active_workers, "at rest")
+
+
+@pytest.mark.parametrize("pane", ["sourcePane", "summaryPane"])
+def test_long_text_scrolls_by_keyboard(pane: str) -> None:
+    """The document's text and a Brief longer than its pane take a Tab stop and the scroll keys.
+
+    Mutation caught: a pane only the wheel can scroll, which hides its end from
+    who has no mouse; one that scrolls past either end.
+    """
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        _show(bridge, "brief", _LONG, text=_LONG)
+        _ = window.grabWindow()
+        area = control(window, pane)
+        assert pane in tab_cycle(window, 100)
+        end = cast("float", area.property("contentHeight")) - area.height()
+        height = area.height()
+        assert end > height
+        focus(window, pane)
+        places: list[float] = []
+        for key in (
+            Qt.Key.Key_Up,
+            Qt.Key.Key_Down,
+            Qt.Key.Key_PageDown,
+            Qt.Key.Key_PageUp,
+            Qt.Key.Key_End,
+            Qt.Key.Key_PageDown,
+            Qt.Key.Key_Home,
+        ):
+            press(window, key)
+            places.append(cast("float", area.property("contentY")))
+    top, line, page, back, last, past, home = places
+    assert (top, home, last, past) == (0, 0, pytest.approx(end), pytest.approx(end))
+    assert back == pytest.approx(line)
+    # A page keeps some of the last one in sight.
+    assert 0 < line < page - line < height
+
+
+def test_short_text_takes_no_tab_stop() -> None:
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        _show(bridge, "brief", "The lead.")
+        _ = window.grabWindow()
+        assert {"sourcePane", "summaryPane"} & set(tab_cycle(window, 100)) == set()
+
+
+def test_the_scroll_keys_work_from_inside_a_pane() -> None:
+    """From a point the keyboard is on, and from source text that was clicked.
+
+    Mutation caught: the keys handled only while the pane itself has the keyboard.
+    """
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        _show(bridge, "detailed", _LONG, _cited("A point"), text=_LONG)
+        _ = window.grabWindow()
+        source, summary = control(window, "sourcePane"), control(window, "summaryPane")
+        focus(window, "keyPoint_0")
+        shown = cast("float", summary.property("contentY"))
+        press(window, Qt.Key.Key_Home)
+        from_point = cast("float", summary.property("contentY"))
+        inside = source.mapToScene(source.boundingRect().center()).toPoint()
+        QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, inside)
+        press(window, Qt.Key.Key_PageDown)
+        from_text = cast("float", source.property("contentY"))
+    assert shown > 0
+    assert from_point == 0
+    assert from_text > 0
+
+
+@pytest.mark.parametrize(
+    ("before", "screen", "after"),
+    [
+        ("selectFileLoaded", "summary", "selectFileLoaded"),
+        # Gone from sight with its screen: the next control in Tab order.
+        ("selectFileLoaded", "config", "rail_summary"),
+        ("", "summary", "rail_summary"),
+    ],
+)
+@pytest.mark.parametrize("ends", ["dismissed", "over"])
+def test_the_keyboard_goes_back_when_the_banner_closes(
+    before: str, screen: str, after: str, ends: str
+) -> None:
+    """To the control it came from, whether the user dismissed the problem or it ended by itself.
+
+    Mutation caught: focus left on a button that is gone, so that the next Tab
+    starts from nowhere.
+    """
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        _show(bridge, "brief", "The lead.")
+        _raise_problem(bridge)
+        _ = window.grabWindow()
+        if before:
+            focus(window, before)
+        if ends == "dismissed":
+            focus(window, "issueDismiss")
+            _ = window.setProperty("activeScreen", screen)
+            press(window, Qt.Key.Key_Space)
+        else:
+            focus(window, "issueAction_open-log-folder")
+            _ = window.setProperty("activeScreen", screen)
+            bridge.dismissIssue()
+        assert bridge.property("issue") == {}
+        assert focus_owner(window) == after
+        wait_until(lambda: not bridge._active_workers, "at rest")
+
+
+def test_a_banner_that_closes_takes_no_keyboard_from_elsewhere() -> None:
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        _raise_problem(bridge)
+        _ = window.grabWindow()
+        focus(window, "issueDismiss")
+        focus(window, "rail_batch")
+        bridge.dismissIssue()
+        assert focus_owner(window) == "rail_batch"
+
+
+def _told(window: QQuickWindow, name: str) -> QSignalSpy:
+    """What the item called ``name`` gives the shell to announce, from now on."""
+    (item,) = [item for item in items_of(window) if item.objectName() == name]
+    # The stubs ask for bytes; PySide takes only what its own SIGNAL() returns, a str.
+    return QSignalSpy(item, cast("bytes", cast("object", SIGNAL("announced(QString)"))))
+
+
+def _words(spy: QSignalSpy) -> list[str]:
+    return [cast("str", spy.at(index)[0]) for index in range(spy.count())]
+
+
+def test_a_problem_is_announced_as_it_appears() -> None:
+    """Each problem once and whole, the same one again after it was dismissed.
+
+    Mutation caught: a banner that only has an alert's role; a problem that
+    takes another's place told as the new title with the old detail.
+    """
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        spy = _told(window, "issueBanner")
+        _raise_problem(bridge)
+        bridge.dismissIssue()
+        _raise_problem(bridge)
+        bridge._raise_issue("save-failed", "The save failed", "The disk is full.", [])
+        told = _words(spy)
+    failed = "The summary failed. Nothing was lost."
+    assert told == [failed, failed, "The save failed. The disk is full."]
+
+
+def test_a_summary_is_announced_by_stage_and_at_its_end() -> None:
+    """A new stage is told, a new part or estimate is not; so is the end.
+
+    Mutation caught: the whole progress line told, which changes with every part.
+    """
+    bridge, model, clock = ConsoleBridge(), ReportingModel(), FakeClock()
+    bridge._clock = clock
+    with keyboard_window(bridge) as window:
+        bridge._set_summarizer(model)
+        hold_document(bridge, "mill.txt", "Hello world.")
+        spy = _told(window, "summaryScreen")
+        bridge.summarize()
+        QCoreApplication.processEvents()
+        for stage, step in (("reading", 0), ("reading", 1), ("reading", 2), ("writing", 0)):
+            clock.now += 1  # reports closer together than this are shown as one
+            model.report(SummaryProgress(stage, step, 3))
+            QCoreApplication.processEvents()
+        model.finish()
+        wait_until(lambda: not bridge.property("busy"), "ended")
+        QCoreApplication.processEvents()
+        told = _words(spy)
+        state = cast("object", bridge.property("summaryState"))
+    _LOG.info("told: %s", told)
+    assert state == "done"
+    assert told == [
+        "Starting the summary",
+        "Reading the document",
+        "Writing the summary",
+        "The summary is ready",
+    ]
+
+
+def test_a_screen_reader_can_read_the_lead() -> None:
+    """The announcement sends the reader to a summary: its text must be there to read."""
+    bridge = ConsoleBridge()
+    with keyboard_window(bridge) as window:
+        _show(bridge, "brief", "The mill closed.")
+        names = [
+            QAccessible.queryAccessibleInterface(item).text(QAccessible.Text.Name)
+            for item in items_of(window)
+            if item.inherits("QQuickText") and item.property("text") == "The mill closed."
+        ]
+    assert names == ["The mill closed."]

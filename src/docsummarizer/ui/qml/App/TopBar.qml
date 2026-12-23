@@ -205,6 +205,7 @@ Rectangle {
                 font.pixelSize: 13
             }
             ClickArea {
+                objectName: "themeToggle"
                 anchors.fill: parent
                 name: Theme.dark ? "Switch to the light theme" : "Switch to the dark theme"
                 onActivated: {

@@ -260,8 +260,7 @@ def _render_everything(
     settle()
     bridge._batch_rows = [{"name": _payload(port, "ROWMARK"), "status": "QUEUED", "tokens": 0}]
     bridge.batchRowsChanged.emit()
-    batch = next(i for i in _items(window) if "BatchScreen" in i.metaObject().className())
-    _ = batch.setProperty("outDir", _payload(port, "OUTDIRMARK"))
+    _ = _batch_screen(window).setProperty("outDir", _payload(port, "OUTDIRMARK"))
     _ = window.setProperty("activeScreen", "batch")
     bridge.toast.emit(_payload(port, "TOASTMARK"))
     settle()
@@ -401,8 +400,8 @@ def test_content_text_formats_are_explicit(
 
     def check() -> None:
         for item in _items(window):
-            name = item.metaObject().className()
-            if not name.startswith("QQuickText") or name.startswith("QQuickTextInput"):
+            # An edit field shows what the user types, and has no format to set.
+            if not (item.inherits("QQuickText") or item.inherits("QQuickTextEdit")):
                 continue
             text = str(item.property("text") or "")
             for tag, expected in _EXPECTED_FORMAT.items():
@@ -413,7 +412,7 @@ def test_content_text_formats_are_explicit(
                 source = tag == "DOCMARK" and item.inherits("QQuickTextEdit")
                 due = _PLAIN if source else expected
                 if actual != due or (due == _RICH and "<img" in text):
-                    wrong.append(f"{tag} in {name}: textFormat {actual}, expected {due}")
+                    wrong.append(f"{tag} in {text[:60]!r}: textFormat {actual}, expected {due}")
 
     _render_everything(bridge, window, port, check)
     _LOG.info("renderers checked per payload: %s", seen)
@@ -501,7 +500,7 @@ def test_summary_text_loads_no_local_file_image(
             _ = window.grabWindow()
             _spin(500)
             for item in _items(window):
-                if not item.metaObject().className().startswith("QQuickText"):
+                if not (item.inherits("QQuickText") or item.inherits("QQuickTextEdit")):
                     continue
                 text = str(item.property("text") or "")
                 for tag in tags:
@@ -593,7 +592,7 @@ def test_issue_banner_on_every_screen(
     for screen in ("summary", "extract", "batch", "config"):
         _ = window.setProperty("activeScreen", screen)
         _ = window.grabWindow()
-        texts = [i for i in _items_under(banner) if i.metaObject().className() == "QQuickText"]
+        texts = [i for i in _items_under(banner) if i.inherits("QQuickText")]
         content = [t for t in texts if "<b>" in _property(t, "text")]
         assert banner.isVisible(), screen
         assert _inside(banner, window), screen
@@ -730,6 +729,11 @@ def test_banner_buttons_run_their_actions(
             assert _property(window, "activeScreen") == "config"
             assert bridge.property("issue") != {}
     assert bridge.property("issue") == {}
+
+
+def _batch_screen(window: QQuickWindow) -> QQuickItem:
+    (screen,) = [item for item in _items(window) if item.property("outDir") is not None]
+    return screen
 
 
 def _summary_screen(window: QQuickWindow) -> QQuickItem:
@@ -1361,11 +1365,7 @@ def test_process_all_reads_model_state(
     previous = qInstallMessageHandler(handler)
     try:
         _ = window.setProperty("activeScreen", "batch")
-        (batch,) = [
-            item
-            for item in _items(window)
-            if item.metaObject().className().startswith("BatchScreen")
-        ]
+        batch = _batch_screen(window)
         for name in ("folder", "outDir"):
             assert batch.setProperty(name, str(tmp_path))
         button = _button(batch, "Process All")

@@ -16,6 +16,7 @@ Row {
         delegate: Rectangle {
             id: segment
             required property var modelData
+            objectName: seg.objectName + "_" + segment.modelData
             width: 96
             height: 38
             radius: 2

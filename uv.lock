@@ -687,7 +687,7 @@ requires-dist = [
     { name = "psutil", specifier = ">=7.2,<8" },
     { name = "py3langid", specifier = ">=0.4,<0.5" },
     { name = "pypdf", specifier = ">=6.14,<8" },
-    { name = "pyside6", marker = "extra == 'gui'", specifier = ">=6.7,<7" },
+    { name = "pyside6", marker = "extra == 'gui'", specifier = ">=6.8,<7" },
     { name = "pytest", marker = "extra == 'dev'", specifier = "==9.2.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = "==7.1.0" },
     { name = "pytest-randomly", marker = "extra == 'dev'", specifier = "==5.1.0" },

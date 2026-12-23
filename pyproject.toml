@@ -91,7 +91,8 @@ gui = [
     # Native Qt/QML desktop UI (the "Abstract Console" redesign). Optional so a
     # CLI-only install stays lean; required to launch the desktop app and to
     # type-check / test the ui package.
-    "PySide6>=6.7,<7",
+    # 6.8 is the first whose QML can announce news to a screen reader.
+    "PySide6>=6.8,<7",
 ]
 
 [project.scripts]
@@ -204,13 +205,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 479 hits: a test's name states the behaviour it checks; a docstring that
+    # 482 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
     # 273 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 634 hits: white-box tests of module-private helpers and bridge state;
+    # 642 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -349,7 +350,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 810 hits: white-box tests of module-private helpers and bridge state; making
+# 818 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false
