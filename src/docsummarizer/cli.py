@@ -463,7 +463,12 @@ class _Processing:
         reason = outcome.reason or outcome.error_class or outcome.status
         if outcome.result is not None and output is not None:  # the summary ran; the write failed
             reason = f"could not write {output.target}: {reason}"
-        _failed(position, reason, outcome.error_class or "extraction")
+        # One word for every input without text, whether or not an exception was behind it.
+        _failed(
+            position,
+            reason,
+            "extraction" if outcome.failure is not None else outcome.error_class,
+        )
         return "failed"
 
 

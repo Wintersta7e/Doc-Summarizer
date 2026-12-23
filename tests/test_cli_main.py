@@ -11,6 +11,7 @@ line goes to stderr: stdout carries only summaries.
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import sys
 from typing import TYPE_CHECKING, NoReturn
@@ -203,6 +204,43 @@ def test_a_run_reports_an_extraction_error(
     err = capsys.readouterr().err
     assert "Done: 0 written · 0 skipped · 1 failed of 1 in " in err
     assert "FAILED: No text could be extracted" in err
+
+
+@pytest.mark.usefixtures("model_ready")
+@pytest.mark.parametrize("kind", ["broken", "blank"])
+def test_an_input_without_text_is_logged_as_an_extraction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    kind: str,
+) -> None:
+    """Catches a log line that names the parser's class or repeats what the parser said.
+
+    The reader gets the parser's message on stderr; the log keeps one word for
+    every input that gave no text, whether or not an exception was behind it.
+    """
+    caplog.set_level(logging.DEBUG, logger="DocSummarizer")
+    sentinel = "sentinel-from-the-document"
+
+    def refuse(_file_path: str) -> NoReturn:
+        raise ValueError(sentinel)
+
+    monkeypatch.setattr("pypdf.PdfReader", refuse)
+    doc = tmp_path / ("broken.pdf" if kind == "broken" else "blank.txt")
+    _ = doc.write_text(f"%PDF-1.4 {sentinel}" if kind == "broken" else " \n", encoding="utf-8")
+
+    assert _run_cli(monkeypatch, str(doc)) == cli.EXIT_FAILED
+
+    shown = {
+        "broken": f"Error extracting text: {sentinel}",
+        "blank": "No text could be extracted from the document",
+    }[kind]
+    assert f"  FAILED: {shown}\n" in capsys.readouterr().err
+    logged = [record.getMessage() for record in caplog.records]
+    failures = [line for line in logged if line.startswith("cli file ")]
+    assert failures == ["cli file 1/1 failed (extraction)"]
+    assert sentinel not in caplog.text
 
 
 def test_a_run_reports_a_failed_summary(

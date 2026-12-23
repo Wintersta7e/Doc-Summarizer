@@ -14,13 +14,14 @@ import logging
 import re
 import sys
 import threading
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, NoReturn, TypedDict, cast
 
 import pytest
 from PySide6.QtGui import QGuiApplication
 from typing_extensions import Unpack, override
 
 from docsummarizer import acquisition, cli, io_helpers, model_manager
+from docsummarizer.document_parser import ExtractFailure
 from docsummarizer.model_manager import (
     LANGUAGE_AUTO,
     SUMMARY_TYPE_BRIEF,
@@ -626,6 +627,59 @@ def test_item_step_publishes_nothing_after_a_stop(
     assert published == ([summary] if ending == "finishes" and not pressed else [])
     # What broke is in the log either way, by its class alone.
     assert logged == (["Summarizing an input failed (RuntimeError)"] if ending == "breaks" else [])
+
+
+@pytest.mark.parametrize("pressed", [False, True], ids=["no stop", "stop pressed"])
+@pytest.mark.parametrize("failure", list(ExtractFailure))
+def test_item_step_says_why_an_input_gave_no_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: ExtractFailure, *, pressed: bool
+) -> None:
+    """Catches an outcome that keeps the message but drops the kind or the exception's class.
+
+    The kind picks the words a row shows. A Stop changes none of it: the
+    input was found broken before anything was there to stop.
+    """
+
+    def refuse(_file_path: str) -> NoReturn:
+        msg = "bad xref"
+        raise ValueError(msg)
+
+    monkeypatch.setattr("pypdf.PdfReader", refuse)
+    name, content, reason, error_class = {
+        ExtractFailure.not_found: ("gone.txt", None, "File not found: ", ""),
+        ExtractFailure.unsupported: ("odd.xyz", "text", "Unsupported file format: .xyz", ""),
+        ExtractFailure.unreadable: (
+            "broken.pdf",
+            "%PDF-1.4",
+            "Error extracting text: bad xref",
+            "ValueError",
+        ),
+        ExtractFailure.no_text: (
+            "blank.txt",
+            " \n",
+            "No text could be extracted from the document",
+            "",
+        ),
+    }[failure]
+    doc = tmp_path / name
+    if content is None:
+        reason += str(doc)
+    else:
+        _ = doc.write_text(content, encoding="utf-8")
+
+    outcome = io_helpers.summarize_item(
+        _Fixed({}, error=AssertionError("an input without text reached the model")),
+        doc,
+        summary_type=SUMMARY_TYPE_DETAILED,
+        language=LANGUAGE_AUTO,
+        publish=lambda _r: True,
+        should_cancel=lambda: pressed,
+    )
+
+    _LOG.info("%s, pressed %s: %s", failure, pressed, outcome)
+    assert (outcome.status, outcome.reason, outcome.result) == ("failed", reason, None)
+    assert outcome.error_class == error_class
+    assert outcome.failure is failure
 
 
 @pytest.mark.parametrize("ending", ["written", "breaks"])

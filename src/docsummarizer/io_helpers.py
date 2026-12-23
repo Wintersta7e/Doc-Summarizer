@@ -22,7 +22,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
-from docsummarizer.document_parser import SUPPORTED_EXTENSION_SET, extract_text, find_documents
+from docsummarizer.document_parser import (
+    SUPPORTED_EXTENSION_SET,
+    ExtractFailure,
+    extract,
+    find_documents,
+)
 from docsummarizer.logger import get_logger
 from docsummarizer.model_manager import (
     StructuredSummary,
@@ -458,6 +463,8 @@ class ItemOutcome:
     `reason` says why an input was skipped or failed, for the user. `notes`
     describe a written result's gaps; they go beside the file, never in it.
     `error_class` names the exception a failure came from, never its message.
+    `failure` is set when the input gave no text, and only then; just one of
+    its kinds, `unreadable`, has an exception to name.
     """
 
     status: ItemStatus
@@ -465,6 +472,7 @@ class ItemOutcome:
     notes: tuple[str, ...]
     result: StructuredSummary | None
     error_class: str = ""
+    failure: ExtractFailure | None = None
 
 
 def step_label(progress: SummaryProgress) -> str:
@@ -501,7 +509,8 @@ def summarize_item(
     `publish` writes or prints the result and returns False when its target
     appeared during the run. Once `should_cancel` says so, the outcome is
     `stopped` however the call ends: a summary that finished anyway is not
-    published, and an error is only logged. Without a stop an error gives
+    published, and an error is only logged. An input that gave no text is
+    `failed` all the same, since no call was made. Without a stop an error gives
     `failed` and leaves the rest of a run going. One that `fatal` accepts is
     raised, stopped or not, for the caller to recover from.
     """
@@ -510,13 +519,20 @@ def summarize_item(
         return should_cancel is not None and should_cancel()
 
     nothing_kept = ItemOutcome("stopped", "", (), None)
-    text, error = extract_text(str(source))
-    if error:
-        return ItemOutcome("failed", error, (), None)
+    extraction = extract(str(source))
+    if extraction.failure is not None:
+        return ItemOutcome(
+            "failed",
+            extraction.message or "",
+            (),
+            None,
+            extraction.error_class,
+            extraction.failure,
+        )
     result: StructuredSummary | None = None
     try:
         result = summarizer.summarize_structured(
-            text,
+            extraction.text,
             summary_type,
             should_cancel=should_cancel,
             language=language,
