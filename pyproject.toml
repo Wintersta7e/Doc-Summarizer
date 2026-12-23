@@ -93,6 +93,10 @@ gui = [
     # type-check / test the ui package.
     # 6.8 is the first whose QML can announce news to a screen reader.
     "PySide6>=6.8,<7",
+    # Python counts references to True and None before 3.12, and 6.12.0 returns
+    # both without taking one: a long session ran out of them and aborted
+    # (PYSIDE-3424, fixed in 6.12.1).
+    "PySide6>=6.12.1,<7; python_version < '3.12'",
 ]
 
 [project.scripts]

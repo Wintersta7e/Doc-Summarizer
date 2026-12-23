@@ -16,8 +16,11 @@ import math
 import re
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
+
+from packaging.markers import Marker
 
 import check_binary
 import stage_native
@@ -340,7 +343,8 @@ def test_readme_says_what_gpu_needs_in_a_source_install() -> None:
     assert _hits(_read("README.md"), (_VULKAN_INSTALL,)) == [_VULKAN_INSTALL]
 
 
-_CI_PIN = re.compile(r'^name = "([^"]+)"\nversion = "([^"]+)"$', re.MULTILINE)
+# The Python the release is built with (release.yml).
+_RELEASE_PYTHON = {"python_version": "3.12", "python_full_version": "3.12.10"}
 _RELEASE_PIN = re.compile(r"^([a-z0-9.-]+)==([^ ;\\]+)", re.MULTILINE)
 
 
@@ -349,10 +353,14 @@ def test_release_lock_ships_what_ci_tests() -> None:
 
     Compiling the release lock without ``uv.lock``'s versions as constraints takes
     the newest ones and fails this test, and so does updating ``uv.lock`` alone.
+    A version ``uv.lock`` holds for another Python only does not count as tested.
     """
     tested: dict[str, set[str]] = {}
-    for name, version in cast("list[tuple[str, str]]", _CI_PIN.findall(_read("uv.lock"))):
-        tested.setdefault(name, set()).add(version)
+    locked = cast("dict[str, list[dict[str, object]]]", tomllib.loads(_read("uv.lock")))
+    for package in locked["package"]:
+        markers = cast("list[str]", package.get("resolution-markers", []))
+        if not markers or any(Marker(marker).evaluate(_RELEASE_PYTHON) for marker in markers):
+            tested.setdefault(str(package["name"]), set()).add(str(package.get("version")))
     shipped = cast("list[tuple[str, str]]", _RELEASE_PIN.findall(_read("release-requirements.txt")))
     shared = [(name, version) for name, version in shipped if name in tested]
     _LOG.info("tested: %s, shipped: %s, both: %s", len(tested), len(shipped), len(shared))

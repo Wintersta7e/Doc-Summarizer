@@ -4,12 +4,17 @@
 from __future__ import annotations
 
 import logging
-from typing import NoReturn
+import sys
+from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 import shiboken6
+from PySide6.QtCore import QObject
 
-from docsummarizer.ui.workers import Worker, WorkError, attempt
+from docsummarizer.ui.workers import Worker, WorkError, WorkerSignals, attempt
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # Stands for document text an exception's message quotes.
 _QUOTED = "SENTINEL sentence"
@@ -164,3 +169,37 @@ def test_a_worker_that_outlives_its_receiver_ends_without_a_word(
     assert [record.message.split(":")[0] for record in caplog.records] == (
         ["Worker failed"] if sends == "error" else []
     )
+
+
+_CALLS = 1000
+# Other threads and caches move the counts by a few; a lost reference per call, by _CALLS.
+_NOISE = _CALLS // 10
+
+
+def _lost(constant: object, call: Callable[[], object]) -> int:
+    """How many references to ``constant`` are gone after ``_CALLS`` times ``call``."""
+    spare = [constant] * _CALLS * 2  # so that a loss fails the test, not the interpreter
+    before = sys.getrefcount(constant)
+    for _ in range(_CALLS):
+        _ = call()
+    lost = before - sys.getrefcount(constant)
+    del spare
+    return lost
+
+
+def test_qt_calls_give_back_no_reference_they_never_took() -> None:
+    """An emit costs no reference to True, a call that returns nothing none to None.
+
+    Python counts both before 3.12 and aborts when either runs out, which
+    PySide6 6.12.0 brought about there. From 3.12 on they are immortal and
+    their counts stand still.
+    """
+    signals = WorkerSignals()
+    plain = QObject()
+
+    lost = {
+        "True": _lost(constant=True, call=lambda: signals.done.emit(1)),
+        "None": _lost(constant=None, call=lambda: plain.setObjectName("x")),
+    }
+
+    assert {name: count for name, count in lost.items() if count > _NOISE} == {}
