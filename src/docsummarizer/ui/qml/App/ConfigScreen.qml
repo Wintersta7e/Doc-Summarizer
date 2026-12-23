@@ -488,7 +488,32 @@ Item {
                         id: languageBox
                         objectName: "languageBox"
                         Layout.preferredWidth: 280
+                        Layout.preferredHeight: 38
                         Accessible.name: "Summary language"
+                        font.family: Theme.ui
+                        font.pixelSize: 12
+                        // The style draws the box, its list and the entry under the
+                        // keyboard or the mouse in these.
+                        palette {
+                            buttonText: Theme.ink
+                            text: Theme.ink
+                            window: Theme.block
+                            dark: Theme.label
+                            mid: Theme.dim
+                            light: Theme.accent
+                            midlight: Theme.accentDeep
+                            highlightedText: Theme.inkOnAccent
+                        }
+                        background: Rectangle {
+                            radius: 2
+                            color: "transparent"
+                            border.width: 1
+                            border.color: Theme.line2
+
+                            FocusRing {
+                                visible: languageBox.visualFocus
+                            }
+                        }
                         // Stored values stay plain names; only labels are dressed up.
                         readonly property var labels: screen.bridge.outputLanguages.map(name => languageBox.labelFor(name))
                         model: labels
