@@ -52,6 +52,8 @@ _LOG = logging.getLogger(__name__)
 _OLD = "test-model-old"
 _ACTIONS = ("modelRowSelect", "modelRowDownload", "modelRowRemove")
 _FOLDER = ("modelsFolderChoose", "modelsFolderDefault")
+# Shows about three model rows, so a control a few rows off is out of sight.
+_SHORT_WINDOW = 300
 
 
 @pytest.fixture(scope="session")
@@ -507,6 +509,70 @@ def test_focus_survives_a_new_list(models_root: ModelsRoot) -> None:
 
     assert kept == ("modelRowSelect", True, True)
     assert gone == "modelsFolderChoose"
+
+
+@pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize(
+    ("start", "end", "focused"),
+    [
+        ((0, 1, 2, 3, 4), (0, 1, 2, 3), "modelRowRemove"),
+        ((0, 1, 2, 3, 4), (0,), "modelsFolderChoose"),
+        ((0, 3), (0, 1, 2, 3, 4), "modelRowRemove"),
+    ],
+    ids=["shorter", "row gone", "longer"],
+)
+def test_a_new_list_keeps_the_focus_in_sight(
+    models_root: ModelsRoot, start: tuple[int, ...], end: tuple[int, ...], focused: str
+) -> None:
+    """The control that gets the keyboard back is inside the window once the new rows are laid out.
+
+    Mutation caught: scrolling at once, by the one height all new rows read
+    until the next frame.
+    """
+    bridge = _five(models_root)
+    rows = bridge._models.rows
+    bridge._models.rows = [rows[index] for index in start]
+    bridge._publish_models()
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        view.resize(view.width(), _SHORT_WINDOW)
+        wait_until(lambda: _screen(view).height() == view.height(), "resized")
+        view.requestActivate()
+        held = _named(_rows(view)["broken.gguf"], "modelRowRemove")
+        held.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+        assert _in_window(held)
+
+        bridge._models.rows = [rows[index] for index in end]
+        bridge._publish_models()
+        assert len(_rows(view)) == len(end)  # laid out: every place read from here on is real
+        assert _focused(view).objectName() == focused
+        wait_until(lambda: _in_window(_focused(view)), f"scrolled to {focused}")
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_new_list_leaves_a_control_in_sight_where_it_is(models_root: ModelsRoot) -> None:
+    """A list that changes below the focused control does not scroll the window.
+
+    Mutation caught: scrolling at once as well as after the layout, which ends
+    with the control in sight but at another height.
+    """
+    bridge = _five(models_root)
+    frames: list[None] = []
+    with screen_view(bridge, "ConfigScreen.qml") as view:
+        view.resize(view.width(), _SHORT_WINDOW)
+        wait_until(lambda: _screen(view).height() == view.height(), "resized")
+        view.requestActivate()
+        for key in ("notes-model.gguf", "broken.gguf"):  # up from below: not at the window's edge
+            _named(_rows(view)[key], "modelRowRemove").forceActiveFocus()
+        before = _focused(view).mapToScene(QPointF(0, 0)).y()
+
+        _ = view.afterAnimating.connect(lambda: frames.append(None))
+        bridge._models.rows = bridge._models.rows[:-1]
+        bridge._publish_models()
+        wait_until(lambda: bool(frames), "drawn")
+        assert list(_rows(view))[-1] == "broken.gguf"
+        after = _focused(view).mapToScene(QPointF(0, 0)).y()
+
+    assert after == before
 
 
 @pytest.mark.usefixtures("qapp")

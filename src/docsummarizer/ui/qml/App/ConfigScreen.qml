@@ -114,8 +114,10 @@ Item {
         const key = held?.rowKey ?? "";
         const reason = (held?.focusedAction as ConsoleButton)?.focusReason ?? Qt.OtherFocusReason;
         screen.rows = screen.bridge.models;
-        if (key !== "")
+        if (key !== "") {
+            scroller.awaitingLayout = true;
             screen.focusRow(key, reason);
+        }
     }
 
     function flashSaved() {
@@ -142,6 +144,16 @@ Item {
         }
     }
 
+    // Sent once a frame's layout is done and before it is drawn.
+    Connections {
+        target: screen.Window.window
+        enabled: scroller.awaitingLayout
+        function onAfterAnimating() {
+            scroller.awaitingLayout = false;
+            scroller.reveal(scroller.focusedItem);
+        }
+    }
+
     Timer {
         id: savedTimer
         interval: 1700
@@ -153,6 +165,9 @@ Item {
         id: scroller
         // A control the keyboard reaches is scrolled into the window.
         readonly property Item focusedItem: screen.Window.activeFocusItem
+        // Rows just rebuilt all read one height until the next frame lays them
+        // out, so scrolling to one of them waits for that frame.
+        property bool awaitingLayout: false
 
         function reveal(item: Item) {
             let above = item;
@@ -169,7 +184,10 @@ Item {
                 scroller.contentY = Math.min(scroller.contentHeight, bottom) - scroller.height;
         }
 
-        onFocusedItemChanged: scroller.reveal(scroller.focusedItem)
+        onFocusedItemChanged: {
+            if (!scroller.awaitingLayout)
+                scroller.reveal(scroller.focusedItem);
+        }
         anchors.fill: parent
         contentWidth: width
         contentHeight: column.implicitHeight + 48
