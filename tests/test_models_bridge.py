@@ -12,7 +12,6 @@ import typing
 from typing import TYPE_CHECKING, cast
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QThreadPool
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QSignalSpy
 
@@ -39,7 +38,7 @@ from tests.models_support import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable
     from pathlib import Path
 
     from docsummarizer.acquisition import FileStatus
@@ -78,18 +77,6 @@ def qapp() -> QGuiApplication:
     app = QGuiApplication.instance() or QGuiApplication([])
     assert isinstance(app, QGuiApplication)
     return app
-
-
-@pytest.fixture
-def roomy_pool() -> Iterator[QThreadPool]:
-    """The bridge's pool with room for two held listings and a third job, whatever the host has."""
-    pool = QThreadPool.globalInstance()
-    threads = pool.maxThreadCount()
-    pool.setMaxThreadCount(max(threads, 3))
-    yield pool
-    assert pool.waitForDone(int(WAIT_S * 1000))
-    pool.setMaxThreadCount(threads)
-    QCoreApplication.processEvents()
 
 
 def _entry(model_id: str, *, seed: int = 0, retired: bool = False) -> ModelConfig:

@@ -624,6 +624,22 @@ def _quant_label(filename: str) -> str:
     return ""
 
 
+def _disk_need(entry: ModelConfig, models_dir: Path) -> tuple[int, int]:
+    """What ``entry``'s download still needs and what is free: nothing where that is unreadable."""
+    try:
+        return disk_need(entry, models_dir)
+    except OSError:
+        return entry.size_bytes + DISK_HEADROOM_BYTES, 0
+
+
+def _is_folder(path: Path) -> bool:
+    """Whether ``path`` is absolute and an existing folder; one that cannot be looked at is not."""
+    try:
+        return path.is_absolute() and path.is_dir()
+    except OSError:
+        return False
+
+
 _DRIVE_LETTER_RE = re.compile(r"^/([A-Za-z]:)")
 
 
@@ -731,6 +747,9 @@ class ConsoleBridge(QObject):
 
     # What the screens were last told about the active model.
     _published_model: _ActiveFacts = _ActiveFacts()
+    # The models folder before this session's last change, as ``setModelsDir``
+    # takes it (``""`` = the default one); ``None`` until one changes it.
+    _previous_models_dir: str | None = None
 
     def __init__(
         self,
@@ -1194,9 +1213,10 @@ class ConsoleBridge(QObject):
         self.statusChanged.emit()
 
     def _finish(self, status: str, color: str = "ok") -> None:
-        """Clear the busy flag and publish a final status (operation done)."""
-        self._set_busy(busy=False)
+        """Publish a final status and clear the busy flag (operation done)."""
+        # Said before the slot is free: what waited for it takes it and says its own.
         self._set_status(status, color)
+        self._set_busy(busy=False)
 
     def _set_download_info(self, info: DownloadInfo) -> None:
         """Store the download map; the model state re-derives when its state moved.
@@ -1327,6 +1347,10 @@ class ConsoleBridge(QObject):
     def _models_dir(self) -> Path:
         return resolve_models_dir(self._settings.models_dir)
 
+    def _in_folder(self, record: ModelRecord) -> bool:
+        """Whether ``record`` lies in the models folder in use, not in one left behind."""
+        return record.path.parent == self._models_dir()
+
     def checkModel(self) -> None:
         """List the models folder off the GUI thread, then load the saved model or say why not."""
         self._list_models(self._on_listing)
@@ -1339,19 +1363,24 @@ class ConsoleBridge(QObject):
     ) -> None:
         """List the models folder off the GUI thread, keep the rows, then call ``then``.
 
-        ``then`` always runs, since it may start a load; only the rows of a
-        listing that a newer one overtook are dropped.
+        ``then`` runs even for a listing that a newer one overtook, since it may
+        start a load; only the rows are dropped. A listing of a folder left
+        behind meanwhile is dropped whole.
         """
         self._models.started += 1
         number = self._models.started
+        models_dir = self._models_dir()
 
         def done(listing: _Listing | OSError) -> None:
+            if models_dir != self._models_dir():
+                log_debug("Listing the models: dropped, the models folder changed")
+                return
             if isinstance(listing, _Listing):
                 self._models.keep(number, listing)
             then(listing)
             self._publish_models()
 
-        work = functools.partial(_list_folder, self._models_dir())
+        work = functools.partial(_list_folder, models_dir)
         self._run(work, done, on_failed=on_failed, op="Listing the models")
 
     @Slot()
@@ -1371,7 +1400,8 @@ class ConsoleBridge(QObject):
         """Find the active model in the rows now shown; an unreadable folder changes nothing.
 
         A model loaded, loading or waiting stays the active one, whatever is
-        saved and even when its file is gone.
+        saved and even when its file is gone. One still loaded from a folder
+        left behind says nothing here: the folder change settles it.
         """
         if isinstance(listing, OSError):
             log_warning(f"models folder unreadable ({type(listing).__name__}); the last list stays")
@@ -1379,6 +1409,8 @@ class ConsoleBridge(QObject):
         current = self._current_request()
         if current is not None:
             record = current.record
+            if not self._in_folder(record):
+                return
             rows = (row for row in self._models.rows if row.key == record.key)
             self._active, self._active_missing = next(rows, record), None
             stale, self._failure = self._failure is not None, None
@@ -1388,6 +1420,8 @@ class ConsoleBridge(QObject):
             resolution = resolve_active_model(self._settings.active_model, self._models.rows)
             found = resolution.record if isinstance(resolution, Resolved) else None
             stale = self._active is not None and found is None
+            if self._failure is not None and self._models_dir().is_dir():
+                stale, self._failure = True, None  # the folder reads again
             self._active = found
             self._active_missing = resolution if isinstance(resolution, Missing) else None
         self._publish_active()
@@ -1495,7 +1529,7 @@ class ConsoleBridge(QObject):
         info["hashedAt"] = "" if sidecar is None else sidecar.hashed_at
         needed = free = done = 0
         if entry is not None and models_dir.is_dir():
-            needed, free = disk_need(entry, models_dir)
+            needed, free = _disk_need(entry, models_dir)
             # The part a download would resume from: what the need leaves out.
             done = entry.size_bytes + DISK_HEADROOM_BYTES - needed
         info["bytesDone"] = float(done)
@@ -1594,7 +1628,10 @@ class ConsoleBridge(QObject):
     def _on_switch_failed(
         self, target: ModelRecord, previous: ModelRecord | None, error: LoadError
     ) -> None:
-        """Bring back the model ``target`` replaced, unless the user already chose another."""
+        """Bring back the model ``target`` replaced, unless the user already chose another.
+
+        One in a models folder left behind never comes back.
+        """
         self._keep_last_error(target, error)
         waiting = self._pending
         if waiting is not None and waiting.record.key != target.key:
@@ -1605,6 +1642,9 @@ class ConsoleBridge(QObject):
             )
             return
         if previous is None or previous.key == target.key:
+            return
+        if not self._in_folder(previous):
+            self._relist()  # finds the saved model again, or that it is not here
             return
         self._follow(previous)
         issue = {
@@ -1653,12 +1693,12 @@ class ConsoleBridge(QObject):
             log_warning(f"Remove refused, the model file is about to load: {record.path.name}")
 
     def _may_remove(self, record: ModelRecord) -> bool:
-        """Whether ``record``'s file is still there and nothing here uses it.
+        """Whether ``record``'s file is still in the models folder and nothing here uses it.
 
         The active model, one loaded, loading or waiting to, and a running
         job's model are in use, by whichever path they reach the file.
         """
-        if not os.path.lexists(record.path):
+        if not self._in_folder(record) or not os.path.lexists(record.path):
             return False
         requests = [self._pending, *(job and job.request for job in (self._inflight, self._loaded))]
         paths = [request.record.path for request in requests if request is not None]
@@ -1704,6 +1744,7 @@ class ConsoleBridge(QObject):
         loading is a no-op, unless it takes back another model's waiting one.
         ``None`` re-requests the waiting target, else the one building, else the
         loaded one; a graphics reload keeps all that was asked of a waiting one.
+        A model loaded from a models folder left behind is never re-requested.
         ``on_loaded`` runs once the model is in place; ``on_failed`` receives the
         failure after ``load_error`` holds it. Both run before the slot is free.
         """
@@ -1715,6 +1756,9 @@ class ConsoleBridge(QObject):
                 log_debug(f"load ({trigger}): nothing to load")
                 return
             target = current.record
+            if not self._in_folder(target):
+                log_debug(f"load ({trigger}): ignored, the models folder changed")
+                return
             if current is self._pending and trigger == "graphics":
                 trigger = current.trigger
                 on_loaded, on_failed = current.on_loaded, current.on_failed
@@ -2249,7 +2293,7 @@ class ConsoleBridge(QObject):
         """
         record = self._active
         entry = None if record is None else record.config
-        if record is None or entry is None:
+        if record is None or entry is None or not self._in_folder(record):
             log_info("verify: no catalog model is active")
             return
         if self._acq is not None:
@@ -2564,7 +2608,7 @@ class ConsoleBridge(QObject):
     def _job_error_text(self, entry: ModelConfig, error: AcquisitionError) -> str:
         """The words ``error`` shows for ``entry``'s file."""
         models_dir = self._models_dir()
-        needed, free = disk_need(entry, models_dir) if models_dir.is_dir() else (0, 0)
+        needed, free = _disk_need(entry, models_dir) if models_dir.is_dir() else (0, 0)
         return self._error_words(error, needed, free)
 
     def _error_words(self, error: AcquisitionError, needed: int, free: int) -> str:
@@ -2783,6 +2827,79 @@ class ConsoleBridge(QObject):
             return
         self.request_load(None, "graphics")
         self._set_pending_switch(pending=self._busy and self._pending is not None)
+
+    @Slot(str)
+    def setModelsDir(self, url: str) -> None:
+        """Use the folder at ``url`` as the models folder; ``""`` is the default one.
+
+        Nothing is moved, copied or deleted. The saved model loads from the new
+        folder; when it is not there the loaded one is released, and none takes
+        its place. Anything but an existing folder is refused with a log line,
+        and so is a change while a job or a load runs: both write into the
+        folder they started in.
+        """
+        if self._acq is not None or self._inflight is not None:
+            log_warning("Models folder not changed: a model job or a load is running")
+            return
+        chosen = str(Path(_url_to_path(url))) if url else None
+        if chosen is not None and not _is_folder(Path(chosen)):
+            log_warning("Models folder not changed: the choice is not an existing folder")
+            return
+        if resolve_models_dir(chosen).resolve() == self._models_dir().resolve():
+            return
+        self._previous_models_dir = self._settings.models_dir or ""
+        self._settings.models_dir = chosen
+        if save_settings(self._settings, "models_dir"):
+            self.savedFlash.emit()
+        else:
+            self._post_issue("settings-save-failed", {"field": "models_dir"})
+        self.settingsChanged.emit()
+        # What is known, waits or failed is about files of the folder just left.
+        self._pending = self._failed_key = None
+        self._failure = self._job_failure = self._gate_failure = None
+        self._set_pending_switch(pending=False)
+        self._set_load_error(None)
+        self._models.rows, self._models.statuses, self._models.last_errors = [], {}, {}
+        self._publish_models()
+        self._list_models(
+            self._on_folder_listed,
+            on_failed=lambda message: self._on_folder_listed(OSError(message)),
+        )
+
+    def _on_folder_listed(self, listing: _Listing | OSError) -> None:
+        """Load the saved model from the folder just chosen, or let the loaded one go."""
+        if self._pending is not None or self._inflight is not None:
+            self._on_relisted(listing)  # the user already chose one here
+            return
+        resolution = resolve_active_model(self._settings.active_model, self._models.rows)
+        if not isinstance(resolution, Resolved):
+            self.cancelSummarize()
+            self._enqueue(functools.partial(self._leave_model, self._models_dir(), listing))
+            return
+        record, loaded = resolution.record, self._loaded
+        self._active, self._active_missing = record, None
+        self._first_run.unset = False
+        if loaded is not None and self._is_loaded(record.path):
+            self._loaded = replace(loaded, request=replace(loaded.request, record=record))
+            # Loads nothing, unless the graphics changed and the change dropped that reload.
+            self.request_load(record, "graphics")
+            self._set_pending_switch(pending=self._busy and self._pending is not None)
+        else:
+            self.request_load(record, "switch")
+        self._publish_active()
+        self._refresh_download_info()
+        self._publish_first_run()
+
+    def _leave_model(self, models_dir: Path, listing: _Listing | OSError) -> None:
+        """With the slot free: unload the old folder's model and check ``models_dir``'s."""
+        if self._pending is not None or models_dir != self._models_dir():
+            return  # a later choice decides
+        self._unload()
+        self._queue_resume(loaded=False)  # a batch waiting for that model's reload ends
+        rows = self._models.rows  # a later listing may have found more
+        self._on_listing(_Listing(rows, self._models.statuses) if rows else listing)
+        if self._failure is not None:
+            self._set_status(self._failure[1], "error")
 
     @Slot(int)
     def setThreads(self, n_threads: int) -> None:

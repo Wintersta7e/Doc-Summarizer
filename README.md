@@ -189,9 +189,10 @@ Settings are saved in the app-data `config/` folder and kept between runs.
 The app turns off a model's reasoning mode where the model's chat template allows it, and checks
 every answer for leaked reasoning. Model files you add yourself are not tested by DocSummarizer.
 
-Model and logs are stored under the platform app-data directory
-(`%LOCALAPPDATA%\DocSummarizer\` on Windows, `~/.local/share/DocSummarizer/` on Linux). Logs
-record startup, timings and errors. They never contain document text.
+Models are stored in the models folder. By default that is `models/` under the platform app-data
+directory (`%LOCALAPPDATA%\DocSummarizer\` on Windows, `~/.local/share/DocSummarizer/` on Linux),
+and Settings can point it at another folder. Logs stay under the app-data directory. They record
+startup, timings and errors, and never contain document text.
 
 ## Building from source
 

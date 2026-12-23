@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QEventLoop, QTimer, QUrl
+from PySide6.QtCore import QCoreApplication, QEventLoop, QThreadPool, QTimer, QUrl
 from PySide6.QtQuick import QQuickItem, QQuickView, QQuickWindow
 
 from docsummarizer import acquisition, hardware
@@ -145,6 +145,22 @@ def models_root(monkeypatch: pytest.MonkeyPatch) -> ModelsRoot:
     root = ModelsRoot(resolve_models_dir(None), monkeypatch)
     root.use_catalog(default_twin())
     return root
+
+
+# How long a held worker may take to end once a test let it go.
+_POOL_WAIT_MS = 60_000
+
+
+@pytest.fixture
+def roomy_pool() -> Iterator[QThreadPool]:
+    """The bridge's pool with room for two held listings and a third job, whatever the host has."""
+    pool = QThreadPool.globalInstance()
+    threads = pool.maxThreadCount()
+    pool.setMaxThreadCount(max(threads, 3))
+    yield pool
+    assert pool.waitForDone(_POOL_WAIT_MS)
+    pool.setMaxThreadCount(threads)
+    QCoreApplication.processEvents()
 
 
 def fake_report(

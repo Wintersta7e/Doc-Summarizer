@@ -811,9 +811,7 @@ def _devices(factory: _Factory) -> list[str]:
 
 @pytest.mark.usefixtures("qapp")
 @pytest.mark.parametrize("stage", ["build", "warm-up"])
-def test_load_fallback_through_bridge(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stage: str
-) -> None:
+def test_load_fallback_through_bridge(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
     """A failed GPU build rebuilds on the CPU once, and the session stays there.
 
     Mutation caught: the CPU built while the GPU failure is being handled;
@@ -831,7 +829,8 @@ def test_load_fallback_through_bridge(
 
     bridge.request_load(record, "switch")
     bridge.request_load(record, "switch")
-    bridge.request_load(build_model_record(write_model_gguf(tmp_path / "o.gguf"), None), "switch")
+    other = write_model_gguf(record.path.with_name("o.gguf"))
+    bridge.request_load(build_model_record(other, None), "switch")
 
     _LOG.info("devices=%s log=%s", _devices(factory), factory.log)
     assert _devices(factory) == ["Test GPU A", "fallback_load", "fallback_load"]
