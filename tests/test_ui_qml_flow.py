@@ -23,6 +23,7 @@ from PySide6.QtCore import (
     QEventLoop,
     QMargins,
     QMessageLogContext,
+    QMetaObject,
     QMimeData,
     QObject,
     QPoint,
@@ -116,6 +117,8 @@ _EXPECTED_FORMAT = {
     "PROSEMARK": _MARKDOWN,
     "FILEMARK": _PLAIN,
     "ROWMARK": _PLAIN,
+    "WHYMARK": _PLAIN,
+    "MESSAGEMARK": _PLAIN,
     "OUTDIRMARK": _PLAIN,
     "TOASTMARK": _PLAIN,
     "DOCMARK": _RICH,  # escaped before it is rendered; plain in the source pane
@@ -235,10 +238,19 @@ def _render_everything(
         settle()
     _ = window.setProperty("activeScreen", "extract")
     settle()
-    bridge._batch_rows = [{"name": _payload(port, "ROWMARK"), "status": "QUEUED", "tokens": 0}]
+    row: dict[str, object] = {"status": "FAILED", "seconds": 0.0, "step": ""}
+    for name, tag in (("name", "ROWMARK"), ("reason", "WHYMARK"), ("detail", "MESSAGEMARK")):
+        row[name] = _payload(port, tag)
+    bridge._batch_rows = [row]
     bridge.batchRowsChanged.emit()
-    _ = _batch_screen(window).setProperty("outDir", _payload(port, "OUTDIRMARK"))
+    batch = _batch_screen(window)
+    _ = batch.setProperty("outDir", _payload(port, "OUTDIRMARK"))
     _ = window.setProperty("activeScreen", "batch")
+    _ = window.grabWindow()
+    (shown,) = [item for item in _items_under(batch) if item.objectName() == "batchRow"]
+    hover = shown.findChild(QObject, "batchRowDetail")
+    assert hover is not None
+    assert QMetaObject.invokeMethod(hover, "open")
     bridge.toast.emit(_payload(port, "TOASTMARK"))
     settle()
     # Config lists the folder as it opens; what is shown from here on stays.
@@ -367,7 +379,7 @@ def test_content_text_formats_are_explicit(
     renderers is left on ``AutoText``.
 
     Mutation caught: deleting ``textFormat`` from the lead, a point, a section point,
-    a file-name line, a Batch row, the Batch output line, the toast or any text
+    a file-name line, a Batch row or its hover text, the Batch output line, the toast or any text
     showing the active model's name, label or error - that ``Text`` reads ``AutoText``.
     """
     _engine, bridge, window = console
@@ -2259,7 +2271,7 @@ def _fit_told(bridge: ConsoleBridge) -> None:
 
 
 def _fit_batch(bridge: ConsoleBridge) -> None:
-    row = {"status": "QUEUED", "tokens": 0, "reason": "", "step": ""}
+    row = {"status": "QUEUED", "reason": "", "detail": "", "seconds": 0.0, "step": ""}
     bridge._batch_rows = [{"name": f"{number}-{_LONG_NAME}", **row} for number in range(40)]
     bridge.batchRowsChanged.emit()
 

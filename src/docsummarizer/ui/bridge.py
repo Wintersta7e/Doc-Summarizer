@@ -1040,7 +1040,6 @@ def _planned_row(request: _BatchRequest, planned: PlannedOutput) -> dict[str, ob
         "detail": "",
         "seconds": 0.0,
         "step": "",
-        "tokens": 0,
     }
 
 
@@ -1077,7 +1076,6 @@ def _ended_row(outcome: ItemOutcome, file: str, seconds: float) -> dict[str, obj
             "reason": " · ".join(outcome.notes),
             "seconds": round(seconds, 1),
             "step": "",
-            "tokens": max(len(outcome.result.text) // 4, 1),
         }
     if outcome.status == "skipped":  # another writer created the file after the plan
         return {"status": "SKIPPED", "reason": outcome.reason, "step": ""}

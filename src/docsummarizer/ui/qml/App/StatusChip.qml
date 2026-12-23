@@ -2,13 +2,14 @@ import QtQuick
 import App
 
 // Batch status pill: DONE (accent) / PROCESSING (brass, pulsing) / QUEUED (dim) /
-// FAILED (error) / SKIPPED (dim). Optional trailing meta (e.g. token count).
+// FAILED (error) / SKIPPED (label) / STOPPED (warn, still). The status is always
+// spelled out; `meta` after it is the step a running file is at.
 Rectangle {
     id: chip
     property string status: "QUEUED"
     property string meta: ""
 
-    readonly property color hue: status === "DONE" ? Theme.accent : status === "PROCESSING" ? Theme.brass : status === "FAILED" ? Theme.statusError : Theme.dim
+    readonly property color hue: status === "DONE" ? Theme.accent : status === "PROCESSING" ? Theme.brass : status === "FAILED" ? Theme.statusError : status === "SKIPPED" ? Theme.label : status === "STOPPED" ? Theme.statusWarn : Theme.dim
 
     implicitWidth: row.implicitWidth + 22
     implicitHeight: 22

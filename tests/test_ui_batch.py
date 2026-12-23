@@ -104,7 +104,6 @@ def test_batch_scan_lists_without_slot_or_busy(tmp_path: Path) -> None:
         "detail": "",
         "seconds": 0.0,
         "step": "",
-        "tokens": 0,
     }
     assert (busy.count(), bridge.property("batchState")) == (0, "idle")
     assert not (src / "summaries").exists()

@@ -156,11 +156,56 @@ _SAMPLE_STATS = RunStats(
     generation_seconds=None,
     wall_seconds=24.0,
 )
-# A folder in the middle of its run, as the Batch screen lists it.
+# One file for each status a batch can give it, as the Batch screen lists them.
 _SAMPLE_BATCH: tuple[dict[str, object], ...] = (
-    {"name": "pump-trial-north.pdf", "status": "DONE", "tokens": 312, "reason": "", "step": ""},
-    {"name": "pump-trial-south.pdf", "status": "PROCESSING", "tokens": 0, "reason": "", "step": ""},
-    {"name": "pump-trial-east.pdf", "status": "QUEUED", "tokens": 0, "reason": "", "step": ""},
+    {
+        "name": "pump-trial-north.pdf",
+        "status": "DONE",
+        "reason": "1 of 4 parts could not be summarized",
+        "detail": "",
+        "seconds": 48.2,
+        "step": "",
+    },
+    {
+        "name": "pump-trial-old.pdf",
+        "status": "SKIPPED",
+        "reason": "summary exists",
+        "detail": "",
+        "seconds": 0.0,
+        "step": "",
+    },
+    {
+        "name": "pump-trial-notes.docx",
+        "status": "FAILED",
+        "reason": "The document file is damaged",
+        "detail": "File is not a zip file",
+        "seconds": 0.0,
+        "step": "",
+    },
+    {
+        "name": "pump-trial-south.pdf",
+        "status": "PROCESSING",
+        "reason": "",
+        "detail": "",
+        "seconds": 0.0,
+        "step": "2/4",
+    },
+    {
+        "name": "pump-trial-west.pdf",
+        "status": "STOPPED",
+        "reason": "",
+        "detail": "",
+        "seconds": 0.0,
+        "step": "",
+    },
+    {
+        "name": "pump-trial-east.pdf",
+        "status": "QUEUED",
+        "reason": "will replace the existing summary",
+        "detail": "",
+        "seconds": 0.0,
+        "step": "",
+    },
 )
 
 

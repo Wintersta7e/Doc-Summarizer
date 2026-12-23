@@ -1,11 +1,13 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import QtQuick.Dialogs
 import App
 
 // Batch queue: pick a folder + output dir, process all supported docs, and watch
-// per-file status (QUEUED → PROCESSING → DONE/FAILED/SKIPPED) plus an overall bar.
+// per-file status (QUEUED → PROCESSING → DONE / FAILED / STOPPED, or SKIPPED) plus
+// an overall bar.
 Item {
     id: screen
 
@@ -17,6 +19,22 @@ Item {
     property int doneCount: 0
     property int totalCount: 0
     property real progress: 0
+    // Read once per change: each look at the bridge's list copies all of it.
+    readonly property var rows: screen.bridge.batchRows
+
+    // What a row says under its file's name.
+    function rowLine(entry: var): string {
+        switch (entry.status) {
+        case "PROCESSING":
+            return entry.step === "" ? "" : "Step " + entry.step;
+        case "DONE":
+            return entry.seconds.toFixed(1) + " s" + (entry.reason === "" ? "" : " · " + entry.reason);
+        case "STOPPED":
+            return "Stopped before it was finished";
+        default:
+            return entry.reason;
+        }
+    }
 
     Connections {
         target: screen.bridge
@@ -165,17 +183,61 @@ Item {
             Layout.fillHeight: true
             clip: true
             spacing: 8
-            model: screen.bridge.batchRows
+            // The count alone: with the rows as the model, each step of a running
+            // file would build the list anew and throw it back to its top.
+            model: screen.rows.length
             delegate: Rectangle {
                 id: row
-                required property var modelData
+                objectName: "batchRow"
                 required property int index
+                readonly property var entry: screen.rows[row.index] ?? {
+                    name: "",
+                    status: "QUEUED",
+                    reason: "",
+                    detail: "",
+                    seconds: 0,
+                    step: ""
+                }
+                readonly property string line: screen.rowLine(row.entry)
+                // The error's own message, which can quote the document, comes second.
+                readonly property string full: [row.line, row.entry.status === "FAILED" ? row.entry.detail : ""].filter(words => words !== "").join("\n")
                 width: ListView.view ? ListView.view.width : 0
-                height: 64
+                height: Math.max(64, words.implicitHeight + 20)
+                Accessible.role: Accessible.ListItem
+                Accessible.name: row.entry.name + ", " + row.entry.status.toLowerCase()
+                Accessible.description: row.full
                 radius: 3
                 color: Theme.kpRest
                 border.width: 1
                 border.color: Theme.line
+                HoverHandler {
+                    id: hover
+                }
+                ToolTip {
+                    id: tip
+                    objectName: "batchRowDetail"
+                    text: row.full
+                    visible: hover.hovered && tip.text !== ""
+                    delay: 400
+                    width: Math.min(tip.implicitWidth, row.width)
+                    contentItem: Text {
+                        text: tip.text
+                        // A message can hold anything, an image's address included.
+                        textFormat: Text.PlainText
+                        color: Theme.ink
+                        font.family: Theme.body
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                        maximumLineCount: 10
+                        elide: Text.ElideRight
+                    }
+                    background: Rectangle {
+                        radius: 3
+                        color: Theme.shellTop
+                        border.width: 1
+                        border.color: Theme.line2
+                    }
+                }
                 RowLayout {
                     anchors.fill: parent
                     anchors.leftMargin: 16
@@ -187,11 +249,12 @@ Item {
                         glyphSize: 9
                     }
                     ColumnLayout {
+                        id: words
                         Layout.fillWidth: true
                         spacing: 3
                         Text {
                             Layout.fillWidth: true
-                            text: row.modelData.name
+                            text: row.entry.name
                             textFormat: Text.PlainText
                             color: Theme.inkSoft
                             font.family: Theme.body
@@ -199,16 +262,22 @@ Item {
                             elide: Text.ElideRight
                         }
                         Text {
-                            text: row.modelData.status === "DONE" ? row.modelData.tokens + " TOK" : row.modelData.status.toLowerCase()
-                            color: Theme.faint
-                            font.family: Theme.mono
-                            font.pixelSize: 9
-                            font.letterSpacing: 0.5
+                            objectName: "batchRowReason"
+                            Layout.fillWidth: true
+                            visible: text !== ""
+                            text: row.line
+                            textFormat: Text.PlainText
+                            color: Theme.text
+                            font.family: Theme.body
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
                         }
                     }
                     StatusChip {
-                        status: row.modelData.status
-                        meta: row.modelData.status === "DONE" ? row.modelData.tokens + " TOK" : ""
+                        status: row.entry.status
+                        meta: row.entry.status === "PROCESSING" ? row.entry.step : ""
                     }
                 }
             }
