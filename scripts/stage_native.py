@@ -954,11 +954,18 @@ def add_system_notices(
             ),
             _copyright_text(share / "doc" / name / "copyright", f"copyright file of {name}"),
         ]
-    common: dict[Path, list[str]] = {}
+    common: dict[Path, set[str]] = {}
     for name in sorted({ref[1] for ref in _COMMON_LICENCE.finditer("\n".join(sections))}):
-        common.setdefault((share / "common-licenses" / name).resolve(), []).append(name)
+        path = share / "common-licenses" / name
+        names = {name}
+        # Some packages name GPL-2.0, which the system keeps as GPL-2. The title gets both.
+        plain = path.with_name(name.removesuffix(".0"))
+        if not path.exists() and plain.exists():
+            path = plain
+            names.add(plain.name)
+        common.setdefault(path.resolve(), set()).update(names)
     for path, names in common.items():
-        title = ", ".join(names)
+        title = ", ".join(sorted(names))
         sections += [
             f"== Licence text of {title} ==",
             _copyright_text(path, f"common licence {title}"),

@@ -804,6 +804,89 @@ def test_empty_licence_text_stops_the_build(
     assert not out.exists()
 
 
+def _share_naming(tmp_path: Path, texts: dict[str, str], **references: str) -> Path:
+    """A stand-in ``/usr/share`` whose packages each name one common licence of ``texts``."""
+    share = tmp_path / "share"
+    (share / "common-licenses").mkdir(parents=True)
+    for name, text in texts.items():
+        _ = (share / "common-licenses" / name).write_text(text, encoding="utf-8")
+    for package, licence in references.items():
+        (share / "doc" / package).mkdir(parents=True)
+        _ = (share / "doc" / package / "copyright").write_text(
+            f"terms: /usr/share/common-licenses/{licence}.\n", encoding="utf-8"
+        )
+    return share
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="only a Linux build bundles system libraries")
+@pytest.mark.parametrize(
+    ("beta_names", "texts", "expected"),
+    [
+        ("GPL-2", {"GPL-2": "second"}, [("GPL-2, GPL-2.0", "second")]),
+        ("GPL-2.0", {"GPL-2": "second"}, [("GPL-2, GPL-2.0", "second")]),
+        (
+            "GPL-2",
+            {"GPL-2": "second", "GPL-2.0": "its own"},
+            [("GPL-2", "second"), ("GPL-2.0", "its own")],
+        ),
+    ],
+)
+def test_licence_named_with_a_trailing_zero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    beta_names: str,
+    texts: dict[str, str],
+    expected: list[tuple[str, str]],
+) -> None:
+    """Catches a build stopped by ``GPL-2.0``, a text the system keeps as ``GPL-2``.
+
+    The one section is titled with the text's own name and the one the packages
+    use. Mutation: dropping the ending from every name loses a ``GPL-2.0`` that
+    is there.
+    """
+    names = {"libalpha.so.1": "libalpha1", "libbeta.so.2": "libbeta2"}
+    _ = _package_record(monkeypatch, {f"/usr/lib/standin/{k}": v for k, v in names.items()})
+    share = _share_naming(tmp_path, texts, libalpha1="GPL-2.0", libbeta2=beta_names)
+    out = tmp_path / "notices.txt"
+    _ = out.write_text("== CPython 3.12.9 (bundled interpreter) ==\n\nterms\n", encoding="utf-8")
+    entries = [(name, f"/usr/lib/standin/{name}", "BINARY") for name in names]
+    _ = stage_native.add_system_notices(entries, tmp_path / "native", out, share)
+    found = _sections(out.read_text(encoding="utf-8"))
+    _LOG.info("%s", found)
+    assert found[3:] == [(f"== Licence text of {title} ==", text) for title, text in expected]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="only a Linux build bundles system libraries")
+@pytest.mark.parametrize(
+    ("named", "texts", "expected"),
+    [
+        ("GPL-2.0", {"GPL-3": "third"}, r"no common licence GPL-2\.0: .*/GPL-2\.0 is missing"),
+        ("GPL-2.0", {"GPL-2": " "}, r"no common licence GPL-2, GPL-2\.0: .*/GPL-2 is empty"),
+        (
+            "GPL-2.0",
+            {"GPL-2": "second", "GPL-2.0": " "},
+            r"no common licence GPL-2\.0: .*/GPL-2\.0 is empty",
+        ),
+        ("GPL-2.1", {"GPL-2": "second"}, r"no common licence GPL-2\.1: .*/GPL-2\.1 is missing"),
+    ],
+)
+def test_trailing_zero_excuses_no_other_licence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    named: str,
+    texts: dict[str, str],
+    expected: str,
+) -> None:
+    """Catches a licence text that is not there, or is empty, replaced by a near namesake's."""
+    _ = _package_record(monkeypatch, {"/usr/lib/standin/libbeta.so.2": "libbeta2:amd64"})
+    share = _share_naming(tmp_path, texts, libbeta2=named)
+    out = tmp_path / "notices.txt"
+    entries = [("libbeta.so.2", "/usr/lib/standin/libbeta.so.2", "BINARY")]
+    with pytest.raises(SystemExit, match=expected):
+        _ = stage_native.add_system_notices(entries, tmp_path / "native", out, share)
+    assert not out.exists()
+
+
 def test_distributions_follow_files_then_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
