@@ -60,6 +60,16 @@ def _plan(
     )
 
 
+def _link_folder(link: Path, folder: Path) -> None:
+    """Make `link` lead to `folder`: a junction on Windows, where a link needs a privilege."""
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(folder), str(link))
+    else:
+        link.symlink_to(folder, target_is_directory=True)
+
+
 def _snapshot(root: Path) -> list[str]:
     return sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
 
@@ -214,6 +224,30 @@ def test_a_link_to_a_locked_folder_is_not_called_a_file(tmp_path: Path) -> None:
         "change its permissions or choose another output folder"
     )
     assert refusals == ["gone in the output folder is not a folder; rename or move it", why]
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize("end", ["deleted", "under a file", "circle"])
+def test_a_link_that_leads_to_no_folder_is_refused_with_words_that_help(
+    tmp_path: Path, end: str
+) -> None:
+    """Catches summaries made for a dead junction, and new permissions advised for a circle."""
+    src = _make(tmp_path / "in", "sub/a.txt", "sub/deep/b.txt")
+    top = tmp_path / "out" / "top"
+    inner = top / "inner"
+    inner.mkdir(parents=True)
+    _link_folder(tmp_path / "out" / "sub", inner)
+    inner.rmdir()
+    if end == "circle":
+        _link_folder(inner, tmp_path / "out" / "sub")
+    elif end == "under a file":
+        top.rmdir()
+        _ = top.write_text("no folder any more", encoding="utf-8")
+
+    refusals = [p.refusal for p in _plan(src, tmp_path / "out", recursive=True)]
+
+    what = "is a link that cannot be opened" if end == "circle" else "is not a folder"
+    assert refusals == [f"sub in the output folder {what}; rename or move it"] * 2
 
 
 @posix_only

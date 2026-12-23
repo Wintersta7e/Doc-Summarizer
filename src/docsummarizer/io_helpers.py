@@ -219,6 +219,17 @@ def _is_summary(path: Path) -> bool:
         return False  # the run says what is wrong with it
 
 
+def _is_link(path: Path) -> bool:
+    """Whether `path` stands for another place: a link, a junction or a link made by WSL."""
+    try:
+        found = path.lstat()
+    except OSError:
+        return False
+    # Windows sets this bit in the tag of each of them, and not in a cloud folder's.
+    tag: int = getattr(found, "st_reparse_tag", 0)
+    return stat.S_ISLNK(found.st_mode) or bool(tag & 0x2000_0000)
+
+
 def _place_refusal(place: Path, folder: Path) -> str:
     """Why no summary can go into `place`, in the output folder `folder` as it is, or `""`."""
     if not _within(place, folder):
@@ -229,10 +240,15 @@ def _place_refusal(place: Path, folder: Path) -> str:
         try:
             is_folder, opens = stat.S_ISDIR(part.stat().st_mode), os.access(part, os.X_OK)
         except OSError as error:
-            if not _finds(part.is_symlink):
+            if not _is_link(part):
                 continue  # not there, or on a lost drive: the start of the run finds out
-            # A link: to nothing, or to a place that cannot be looked at.
-            is_folder, opens = not isinstance(error, FileNotFoundError), False
+            if not isinstance(error, (FileNotFoundError, NotADirectoryError, PermissionError)):
+                # In a circle, made by WSL, or not to be looked at just now.
+                return (
+                    f"{part.name} in the output folder is a link that cannot be opened; "
+                    "rename or move it"
+                )
+            is_folder, opens = isinstance(error, PermissionError), False
         if not is_folder:
             return f"{part.name} in the output folder is not a folder; rename or move it"
         if opens:
