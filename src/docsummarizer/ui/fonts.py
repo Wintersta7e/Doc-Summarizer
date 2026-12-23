@@ -2,7 +2,8 @@
 """Register the bundled UI fonts with Qt so QML can resolve them by family name.
 
 The four design families (Cormorant Garamond, Chakra Petch, Share Tech Mono,
-Saira) ship as ``.ttf`` files under ``qml/App/fonts/``. Calling
+Saira) ship as ``.ttf`` files under ``qml/App/fonts/``, one file for each weight
+in use: Qt on Linux draws a variable font at its default weight only. Calling
 :func:`register_fonts` once at startup (and in the render harness) makes
 ``font.family: "Cormorant Garamond"`` resolve instead of falling back to a
 system sans. Safe to call when the fonts are absent (returns an empty list).
