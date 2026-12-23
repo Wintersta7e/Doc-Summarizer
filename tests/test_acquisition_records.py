@@ -15,10 +15,15 @@ that replaces the key and voids the first one's records;
 ``test_unwritable_app_data_still_loads`` catch a broken key used, replaced or
 turned into a crash; ``test_listing_reads_the_key_once`` catches a key read per
 file; ``test_the_key_follows_app_data`` catches one kept across a redirect.
+
+``test_a_record_that_cannot_be_written_fails_nothing`` catches a good file in
+place reported as a failed repair, download, import or check because the disk
+had no room for its record, and that file called verified by a later session.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
@@ -31,7 +36,17 @@ from typing import TYPE_CHECKING
 import pytest
 
 from docsummarizer import acquisition
-from docsummarizer.acquisition import file_status, load_gate, read_sidecar, sidecar_path, verify
+from docsummarizer.acquisition import (
+    download,
+    file_status,
+    import_file,
+    load_gate,
+    partial_path,
+    read_sidecar,
+    sidecar_path,
+    swap_in,
+    verify,
+)
 from docsummarizer.paths import app_data_dir, redirected_app_data
 from tests.acquisition_fakes import entry_for, payload, release_child, run_child, snapshot
 
@@ -313,6 +328,66 @@ def test_unwritable_app_data_still_loads(
         st = path.stat()
         os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
         assert file_status(models, _ENTRY, path) == "unchecked"
+
+
+def _finish_step(step: str, models: Path, tmp_path: Path) -> None:
+    """Put the pinned bytes in place, or check them there, the way ``step`` does."""
+    if step == "verify":
+        assert verify(_ENTRY, _good(models), models) == "verified"
+        return
+    if step == "import":
+        source = tmp_path / "mine.gguf"
+        _ = source.write_bytes(_DATA)
+        placed, _ = import_file(
+            source,
+            models,
+            (_ENTRY,),
+            inspect=lambda _path: None,
+            on_progress=lambda _p: None,
+            should_cancel=lambda: False,
+        )
+        assert placed == models / _ENTRY.filename
+        return
+    part = partial_path(_ENTRY, models)
+    part.parent.mkdir()
+    _ = part.write_bytes(_DATA)
+    if step == "download":  # a whole part needs no connection
+        _ = download(_ENTRY, models, on_progress=lambda _p: None, should_cancel=lambda: False)
+    else:
+        assert verify(_ENTRY, _good(models, data=_DATA[::-1]), models) == "damaged"
+        _ = swap_in(_ENTRY, models)
+
+
+@pytest.mark.parametrize("step", ["swap", "download", "import", "verify"])
+def test_a_record_that_cannot_be_written_fails_nothing(
+    models: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    path = models / _ENTRY.filename
+    real_replace = os.replace
+    refused: list[str] = []
+
+    def replace(source: Path, target: Path) -> None:
+        # The record of the bytes under test, not that of the damaged file before them.
+        if Path(source).name.startswith(".sidecar-") and path.read_bytes() == _DATA:
+            refused.append(Path(target).name)
+            raise OSError(errno.ENOSPC, "no space left")
+        real_replace(source, target)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "replace", replace)
+        _finish_step(step, models, tmp_path)
+    assert refused == [sidecar_path(path).name]
+    assert path.read_bytes() == _DATA
+    assert list(models.glob(".sidecar-*")) == []
+    # This session hashed the bytes itself; the next one has no word for them.
+    assert file_status(models, _ENTRY, path) == "verified"
+    monkeypatch.setattr(acquisition, "_session_records", {})
+    assert file_status(models, _ENTRY, path) == "unchecked"
+    assert load_gate(_ENTRY, path, models) == "verified"
+    assert sidecar_path(path).exists()
+    monkeypatch.setattr(acquisition, "_session_records", {})
+    assert file_status(models, _ENTRY, path) == "verified"
 
 
 def test_the_key_is_never_shown(models: Path, caplog: pytest.LogCaptureFixture) -> None:

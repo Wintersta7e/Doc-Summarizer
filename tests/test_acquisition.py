@@ -312,7 +312,9 @@ def test_acquisition_never_reads_settings() -> None:
     assert not {"settings", "docsummarizer.settings"} & imported
 
 
-def test_write_sidecar_leaves_no_temp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_refused_record_leaves_no_temp_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     models = tmp_path / "models"
     models.mkdir()
     path = _write(models)
@@ -326,9 +328,9 @@ def test_write_sidecar_leaves_no_temp_file(tmp_path: Path, monkeypatch: pytest.M
         raise OSError(28, "no space left")
 
     monkeypatch.setattr(os, "replace", _fail)
-    with pytest.raises(OSError, match="no space left"):
-        _ = acquisition._write_sidecar(path, sha256=_OTHER_SHA, source="existing")
+    newer = acquisition._write_sidecar(path, sha256=_OTHER_SHA, source="existing")
     assert sidecar_path(path).read_bytes() == prior
+    assert read_sidecar(path) == newer  # the older record on disk does not come back
     assert not list(models.glob(".sidecar-*"))
 
 

@@ -260,8 +260,9 @@ _KEY_BYTES = 32
 _keys: dict[Path, hmac.HMAC] = {}
 # The key files already reported as unusable.
 _key_faults: set[Path] = set()
-# What this process hashed itself while it had no key to sign a sidecar with, by
-# model file: without it, a file just hashed would still read as unchecked.
+# What this process hashed itself and could not leave on disk (no key to sign it
+# with, or a refused write), by model file: without it, a file just hashed would
+# still read as unchecked.
 _session_records: dict[Path, Sidecar] = {}
 
 
@@ -358,8 +359,11 @@ def read_sidecar(path: Path) -> Sidecar | None:
     """Return ``path``'s sidecar, or ``None`` when it is absent, unreadable or invalid.
 
     One this install did not sign is invalid, and so is one naming another
-    file. Unknown keys are tolerated, under the signature like the rest.
+    file. Unknown keys are tolerated, under the signature like the rest. A
+    record this process could not write comes first: the one on disk is older.
     """
+    if path in _session_records:
+        return _session_records[path]
     try:
         data = cast("object", json.loads(sidecar_path(path).read_bytes()))
         if isinstance(data, dict):
@@ -370,7 +374,20 @@ def read_sidecar(path: Path) -> Sidecar | None:
     # A record from elsewhere can be nested deeper than the parser goes.
     except (OSError, ValueError, RecursionError):
         pass
-    return _session_records.get(path)
+    return None
+
+
+def _replace_text(path: Path, text: str) -> None:
+    """Write ``text`` beside ``path``, then rename it over ``path``; no failure leaves a copy."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".sidecar-", suffix=".tmp")
+    os.close(fd)
+    temp = Path(name)
+    try:
+        _ = temp.write_text(text, encoding="utf-8")
+        _ = temp.replace(path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
 
 
 def _write_sidecar(
@@ -381,8 +398,9 @@ def _write_sidecar(
     The record is written to a temporary file beside it and renamed over the
     old one, so a reader never sees half a sidecar; the temporary file is
     removed on any failure. A link's sidecar sits beside the link and is keyed
-    on the target's ``stat``. With no key to sign it, nothing is written: this
-    process alone remembers the record.
+    on the target's ``stat``. With no key to sign it, nothing is written; that,
+    or a refused write, is no failure: this process alone remembers the record,
+    and the next one finds the file unchecked.
     """
     if st is None:
         st = path.stat()
@@ -400,15 +418,18 @@ def _write_sidecar(
         return sidecar
     record = asdict(sidecar)
     text = json.dumps({**record, "mac": _signature(record, key)})
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".sidecar-", suffix=".tmp")
-    os.close(fd)
-    temp = Path(name)
     try:
-        _ = temp.write_text(text, encoding="utf-8")
-        _ = temp.replace(sidecar_path(path))
-    except BaseException:
-        temp.unlink(missing_ok=True)
-        raise
+        _replace_text(sidecar_path(path), text)
+    except OSError as exc:
+        logger = get_logger()
+        logger.warning(
+            "%s was not written (errno %s): the check is remembered for this session only",
+            sidecar_path(path).name,
+            exc.errno,
+        )
+        _session_records[path] = sidecar
+    else:
+        _ = _session_records.pop(path, None)
     return sidecar
 
 
@@ -1237,7 +1258,8 @@ def swap_in(entry: CatalogEntry, models_dir: Path, *, source: SidecarSource = "d
     A link at the destination is replaced itself, never its target. A refused
     replace keeps the part for the next attempt: ``in_use`` when the file is
     held open, ``folder`` for any other refusal; ``hash`` when no complete
-    part is there. No ``OSError`` escapes.
+    part is there. No ``OSError`` escapes. A record that cannot be written is
+    no failure: the good file is in place.
     """
     dest = models_dir / entry.filename
     with _PartLock(models_dir, entry.sha256):
