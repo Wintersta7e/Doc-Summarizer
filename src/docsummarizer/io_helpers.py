@@ -27,6 +27,7 @@ from typing import Literal, Protocol
 from docsummarizer.document_parser import (
     SUPPORTED_EXTENSION_SET,
     ExtractFailure,
+    ScanCancelledError,
     extract,
     find_documents,
 )
@@ -164,6 +165,7 @@ def plan_folder_run(
     summary_type: str,
     fmt: str,
     recursive: bool,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> list[PlannedOutput]:
     """Scan `input_dir` and name every output, before any model step.
 
@@ -177,6 +179,9 @@ def plan_folder_run(
     is one whose name differs from an earlier one's only in capital letters:
     where the output's file system takes both for one name, the second summary
     would replace the first.
+
+    Raises `ScanCancelledError` once `should_cancel` says so: a slow folder can
+    take minutes.
     """
     if output_dir.exists() and not output_dir.is_dir():
         reason = "a folder input needs an output folder"
@@ -185,7 +190,9 @@ def plan_folder_run(
         reason = f"Choose a different output folder (default: {input_dir.resolve() / 'summaries'})"
         raise FolderRunRefusedError(reason, kind="same_folder")
     exclude = output_dir if _within(output_dir, input_dir) else None
-    sources = find_documents(input_dir, recursive=recursive, exclude=exclude)
+    sources = find_documents(
+        input_dir, recursive=recursive, exclude=exclude, should_cancel=should_cancel
+    )
     if not sources:
         supported = ", ".join(sorted(SUPPORTED_EXTENSION_SET))
         reason = f"No supported documents found in: {input_dir} ({supported})"
@@ -195,6 +202,8 @@ def plan_folder_run(
     # Looked at once each: a resolved path is slow to come by, and files are many.
     places: dict[Path, str] = {}
     for source in sources:
+        if should_cancel is not None and should_cancel():
+            raise ScanCancelledError
         relative = source.relative_to(input_dir)
         place = output_dir / relative.parent
         if place not in places:

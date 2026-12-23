@@ -18,6 +18,7 @@ import pytest
 from docsummarizer.document_parser import (
     SUPPORTED_EXTENSION_SET,
     ExtractFailure,
+    ScanCancelledError,
     analyze_document,
     count_words,
     extract,
@@ -174,6 +175,17 @@ def test_find_documents_in_directory_filters_to_supported(tmp_path: Path) -> Non
 
     found = {p.name for p in find_documents(tmp_path)}
     assert found == {"a.pdf", "b.docx"}
+
+
+def test_find_documents_stops_when_told(tmp_path: Path) -> None:
+    """Catches a walk that goes on through a slow folder's tree after a Stop."""
+    for name in ("one", "two", "three"):
+        (tmp_path / name).mkdir()
+        _ = (tmp_path / name / "a.txt").write_text("x", encoding="utf-8")
+    answers = iter([False, False, True])  # the folder, its first entry, its second
+    with pytest.raises(ScanCancelledError):
+        _ = find_documents(tmp_path, recursive=True, should_cancel=lambda: next(answers))
+    assert next(answers, None) is None
 
 
 def test_find_documents_recursive_and_exclude(tmp_path: Path) -> None:

@@ -76,6 +76,7 @@ from docsummarizer.document_parser import (
     DocumentStats,
     ExtractFailure,
     Extraction,
+    ScanCancelledError,
 )
 from docsummarizer.gguf import IncompatibleModelError, inspect_gguf
 from docsummarizer.hardware import (
@@ -1036,8 +1037,13 @@ def _batch_request(
     )
 
 
-def _plan_batch(request: _BatchRequest) -> list[PlannedOutput] | str:
-    """The outputs ``request`` plans, or why it cannot run. It writes nothing."""
+def _plan_batch(
+    request: _BatchRequest, cancelled: Callable[[], bool]
+) -> list[PlannedOutput] | str | None:
+    """The outputs ``request`` plans, or why it cannot run. It writes nothing.
+
+    ``None`` when ``cancelled`` said so before the folder was read.
+    """
     if request.summary_type not in SUMMARY_TYPES or request.fmt not in EXPORT_FORMATS:
         return f"There is no {request.summary_type} summary in the format {request.fmt}"
     try:
@@ -1049,7 +1055,10 @@ def _plan_batch(request: _BatchRequest) -> list[PlannedOutput] | str:
             summary_type=request.summary_type,
             fmt=request.fmt,
             recursive=request.recursive,
+            should_cancel=cancelled,
         )
+    except ScanCancelledError:
+        return None
     except FolderRunRefusedError as refused:
         return refused.reason
     except OSError as error:
@@ -1058,13 +1067,18 @@ def _plan_batch(request: _BatchRequest) -> list[PlannedOutput] | str:
 
 def _prepare_batch(
     request: _BatchRequest, cancelled: Callable[[], bool]
-) -> tuple[list[PlannedOutput] | str, str]:
+) -> tuple[list[PlannedOutput] | str | None, str]:
     """The plan of a run about to start, and why its output folder cannot take it.
 
     The output folder is made here, unless nothing would be written into it.
     """
-    plan = _plan_batch(request)
-    if isinstance(plan, str) or cancelled() or all(request.skips(item) for item in plan):
+    plan = _plan_batch(request, cancelled)
+    if (
+        plan is None
+        or isinstance(plan, str)
+        or cancelled()
+        or all(request.skips(item) for item in plan)
+    ):
         return plan, ""
     return plan, prepare_output_dir(request.out, overwrite=request.overwrite) or ""
 
@@ -1102,15 +1116,16 @@ def _reread_batch(
     request: _BatchRequest,
     shown: Mapping[object, dict[str, object]],
     files: Mapping[Path, _FileStamps],
-) -> _Reread | str:
+    cancelled: Callable[[], bool],
+) -> _Reread | str | None:
     """The rows of a folder read again, or why it cannot be run.
 
     A file that ran keeps the row it has in ``shown``, by name, while it and
     its summary are as they were. An input that changed since is not finished
     any more; a summary that changed is somebody's work, so it still is.
     """
-    plan = _plan_batch(request)
-    if isinstance(plan, str):
+    plan = _plan_batch(request, cancelled)
+    if plan is None or isinstance(plan, str):
         return plan
     same = {
         item.target
@@ -4434,12 +4449,16 @@ class ConsoleBridge(QObject):
         request = _batch_request(folder_path, out_dir, options, self._summary_type)
         self._set_batch_scanning(scanning=True)
         on_failed = functools.partial(self._on_batch_scan_broken, generation, request)
+
+        def outdated() -> bool:
+            return self._quitting or generation != self._scan_generation
+
         if request.again:
             request = replace(request, finished=self._batch_finished)
             shown = {row["name"]: row for row in self._batch_rows}
             self._run(
                 "Batch scan",
-                functools.partial(_reread_batch, request, shown, self._batch_files),
+                functools.partial(_reread_batch, request, shown, self._batch_files, outdated),
                 functools.partial(self._on_batch_reread, generation),
                 on_failed=on_failed,
             )
@@ -4448,7 +4467,7 @@ class ConsoleBridge(QObject):
         self._batch_files = {}
         self._run(
             "Batch scan",
-            functools.partial(_plan_batch, request),
+            functools.partial(_plan_batch, request, outdated),
             functools.partial(self._on_batch_scanned, generation, request),
             on_failed=on_failed,
         )
@@ -4458,16 +4477,16 @@ class ConsoleBridge(QObject):
         self.batchStateChanged.emit()
 
     def _on_batch_scanned(
-        self, generation: int, request: _BatchRequest, plan: list[PlannedOutput] | str
+        self, generation: int, request: _BatchRequest, plan: list[PlannedOutput] | str | None
     ) -> None:
         """Show what a scan found, unless a newer scan or a batch came after it."""
-        if generation == self._scan_generation:
+        if plan is not None and generation == self._scan_generation:
             self._show_batch_plan(request, plan)
             self._set_batch_scanning(scanning=False)
 
-    def _on_batch_reread(self, generation: int, found: _Reread | str) -> None:
+    def _on_batch_reread(self, generation: int, found: _Reread | str | None) -> None:
         """Show what changed in the folder on show; a long list is sent only when it did."""
-        if generation != self._scan_generation:
+        if found is None or generation != self._scan_generation:
             return
         rows, refusal = self._batch_rows, ""
         if isinstance(found, str):
@@ -4546,12 +4565,16 @@ class ConsoleBridge(QObject):
         self,
         run: _BatchRun,
         summarizer: SummaryEngine,
-        prepared: tuple[list[PlannedOutput] | str, str],
+        prepared: tuple[list[PlannedOutput] | str | None, str],
     ) -> None:
-        """Start on the files found; a run that is refused or has none to do never started."""
+        """Start on the files found; a run that is refused or has none to do never started.
+
+        Nor did one stopped before its folder was read: the rows on show stay.
+        """
         plan, refusal = prepared
-        self._show_batch_plan(run.request, plan, refusal)
-        if not isinstance(plan, str) and not refusal:
+        if plan is not None:
+            self._show_batch_plan(run.request, plan, refusal)
+        if isinstance(plan, list) and not refusal:
             run.planned = plan
             run.to_run = [i for i, item in enumerate(plan) if not run.request.skips(item)]
         if run.to_run and not run.cancel.is_set():

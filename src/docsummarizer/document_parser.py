@@ -280,8 +280,21 @@ def _is_reparse_point(entry: os.DirEntry[str]) -> bool:
     return False
 
 
+class ScanCancelledError(Exception):
+    """The caller asked to stop while a folder was read."""
+
+
+def _stop_if(should_cancel: Callable[[], bool] | None) -> None:
+    if should_cancel is not None and should_cancel():
+        raise ScanCancelledError
+
+
 def find_documents(
-    path: Path, *, recursive: bool = False, exclude: Path | None = None
+    path: Path,
+    *,
+    recursive: bool = False,
+    exclude: Path | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> list[Path]:
     """Find all supported documents at `path`.
 
@@ -292,6 +305,10 @@ def find_documents(
     is skipped with its subtree, however it is spelled. The result is sorted
     by relative POSIX path, casefolded, ties broken by the exact string, so
     every filesystem gives one order.
+
+    Raises:
+        ScanCancelledError: `should_cancel`, asked at each folder and each
+            entry of one, said so.
     """
     if not path.is_dir():
         supported = path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSION_SET
@@ -300,8 +317,10 @@ def find_documents(
     found: list[Path] = []
     pending = [path]
     while pending:
+        _stop_if(should_cancel)
         with os.scandir(pending.pop()) as entries:
             for entry in entries:
+                _stop_if(should_cancel)
                 # follow_symlinks=False below drops every symlink as neither.
                 if entry.name.startswith((".", "~$")) or _is_reparse_point(entry):
                     continue

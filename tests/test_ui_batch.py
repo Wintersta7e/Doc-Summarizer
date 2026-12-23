@@ -23,6 +23,7 @@ from PySide6.QtTest import QSignalSpy
 from typing_extensions import override
 
 from docsummarizer import io_helpers
+from docsummarizer.document_parser import find_documents
 from docsummarizer.io_helpers import EXPORT_FORMATS, plan_folder_run
 from docsummarizer.model_manager import SummarizationCancelledError, SummaryProgress
 from docsummarizer.ui import bridge as bridge_mod
@@ -772,7 +773,7 @@ def _plan_held(
     threads: list[int] = []
 
     def plan(
-        folder: Path, out: Path, *, summary_type: str, fmt: str, recursive: bool
+        folder: Path, out: Path, *, summary_type: str, fmt: str, recursive: bool, **_: object
     ) -> list[PlannedOutput]:
         threads.append(threading.get_ident())
         planning.set()
@@ -820,6 +821,58 @@ def test_a_big_folder_is_planned_beside_the_window(
     assert (model.calls, bridge.property("batchRefusal") != "") == (2 * ran, then == "refused")
     # A run that never started has no end to tell of.
     assert (complete.count(), (tmp_path / "out").exists()) == (then != "refused", ran)
+
+
+@pytest.mark.usefixtures("roomy_pool")
+@pytest.mark.parametrize("then", ["stop", "close", "close in a scan", "another folder"])
+def test_a_slow_folder_is_read_no_further(
+    then: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stop, the close of the window and the next folder end a walk that could take minutes.
+
+    Mutation caught: an app that is closed and waits, out of sight, for a network drive.
+    """
+    src, reading = _make(tmp_path / "in", "a.txt"), threading.Event()
+    real, told, slow = find_documents, threading.Event(), False
+
+    def walk(
+        path: Path, *, recursive: bool, exclude: Path | None, should_cancel: Callable[[], bool]
+    ) -> list[Path]:
+        if slow and path == src:
+            reading.set()
+            until = time.monotonic() + WAIT_S
+            while not should_cancel() and time.monotonic() < until:
+                time.sleep(0.005)
+            if should_cancel():
+                told.set()
+        return real(path, recursive=recursive, exclude=exclude, should_cancel=should_cancel)
+
+    monkeypatch.setattr(io_helpers, "find_documents", walk)
+    bridge, model = _ready(synchronous=False)
+    bridge.batchScan(str(src), str(tmp_path / "out"), {})
+    wait_until(lambda: _state(bridge) == "idle", "the folder listed")
+    shown, slow = _rows(bridge), True
+    complete = QSignalSpy(bridge.batchComplete)
+    if then in {"stop", "close"}:
+        bridge.batchProcess(str(src), str(tmp_path / "out"), {})
+    else:
+        bridge.batchScan(str(src), str(tmp_path / "out"), {})
+    assert reading.wait(WAIT_S)
+    if then == "stop":
+        bridge.cancelBatch()
+    elif then == "another folder":
+        bridge.batchScan(str(_make(tmp_path / "next", "b.txt")), str(tmp_path / "out"), {})
+    else:
+        bridge.shutdown()
+    wait_until(lambda: not bridge._active_workers, "the walk ended")
+
+    assert (told.is_set(), model.calls, complete.count()) == (True, 0, 0)
+    if then == "another folder":
+        assert _column(bridge, "name") == ["b.txt"]
+    else:
+        assert _rows(bridge) == shown
+    if then == "stop":
+        assert (_state(bridge), bridge.property("busy")) == ("idle", False)
 
 
 def test_a_plan_that_breaks_frees_the_model(

@@ -786,8 +786,14 @@ def test_folder_run_never_scans_its_outputs(
     scanned: list[int] = []
     real_find = find_documents
 
-    def spy(path: Path, *, recursive: bool = False, exclude: Path | None = None) -> list[Path]:
-        found = real_find(path, recursive=recursive, exclude=exclude)
+    def spy(
+        path: Path,
+        *,
+        recursive: bool,
+        exclude: Path | None,
+        should_cancel: Callable[[], bool] | None,
+    ) -> list[Path]:
+        found = real_find(path, recursive=recursive, exclude=exclude, should_cancel=should_cancel)
         scanned.append(len(found))
         return found
 
