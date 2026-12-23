@@ -782,6 +782,57 @@ def test_a_screen_reader_gets_what_the_summary_screen_waits_for(qapp: QGuiApplic
     assert any(name.startswith("Waiting for the batch") for name in waiting)
 
 
+# Told in other words: by the name of the pane, the button or the point beside it.
+_FOR_THE_EYE = {
+    "SOURCE · FULL TEXT",
+    "DISTILLED · DETAILED",
+    "DISTILLED · STRUCTURED",
+    "✕ UNLOAD",
+    "▸ traces to source",
+    "↓",
+    *(f"0{number}" for number in range(1, 5)),
+}
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_screen_reader_gets_every_text_of_the_summary_screen() -> None:
+    """With a summary, with none, with no document, and with a summary in sections.
+
+    Mutation caught: a text with no accessible role, which no screen reader finds.
+    """
+    untold: dict[str, set[str]] = {}
+    with _loaded("summary", "dark") as view:
+        bridge = cast("object", view.rootObject().property("bridge"))
+        assert isinstance(bridge, ConsoleBridge)
+        (screen,) = [i for i in _items(view.contentItem()) if i.objectName() == "summaryScreen"]
+
+        def look(state: str) -> set[str]:
+            names = "\n".join(_read_out(QAccessible.queryAccessibleInterface(view))).lower()
+            shown = {
+                cast("str", item.property("text"))
+                for item in _items(screen)
+                if item.inherits("QQuickText") and item.isVisible() and item.property("text")
+            }
+            untold[state] = {text for text in shown if text.lower() not in names} - _FOR_THE_EYE
+            return shown
+
+        summed = look("a summary")
+        bridge.unloadDocument()
+        empty = look("no document")
+        hold_document(bridge, "mill.txt", "The mill closed.")
+        waiting = look("no summary")
+        show_summary(bridge, _section_without_a_quote())
+        sections = look("sections")
+
+    _LOG.info("untold: %s", untold)
+    assert "COMPRESSION" in summed
+    assert any(text.startswith("GENERATED LOCALLY") for text in summed)
+    assert "Drop a document to summarize" in empty
+    assert "No summary yet." in waiting
+    assert "METHOD" in sections
+    assert [state for state, texts in untold.items() if texts] == []
+
+
 def test_a_screen_reader_gets_the_extracted_lines(qapp: QGuiApplication) -> None:
     """The lines in sight, as they are, and the last ones once the list is at its end.
 

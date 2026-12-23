@@ -389,6 +389,8 @@ Item {
                     font.pixelSize: 17
                 }
                 Text {
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
                     visible: !dropZone.extracting
                     Layout.alignment: Qt.AlignHCenter
                     text: "Drop a document to summarize"
@@ -398,6 +400,8 @@ Item {
                     font.weight: Font.DemiBold
                 }
                 Text {
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
                     visible: !dropZone.extracting
                     Layout.alignment: Qt.AlignHCenter
                     text: "or click to browse — " + screen.formatNames().join(", ")
@@ -406,6 +410,8 @@ Item {
                     font.pixelSize: 13
                 }
                 Text {
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
                     visible: !dropZone.extracting
                     Layout.alignment: Qt.AlignHCenter
                     text: "SUPPORTED · " + screen.formatNames().join(" · ")
@@ -432,6 +438,8 @@ Item {
                         color: Theme.brassDot
                     }
                     Text {
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
                         text: "Processed entirely on your machine — files never leave this device."
                         color: Theme.faint
                         font.family: Theme.body
@@ -480,6 +488,8 @@ Item {
                         Layout.preferredWidth: tag.implicitWidth + 14
                         Text {
                             id: tag
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
                             anchors.centerIn: parent
                             text: screen.bridge.docStats.format ?? ""
                             color: Theme.inkOnAccent
@@ -527,6 +537,8 @@ Item {
                     font.weight: Font.DemiBold
                 }
                 Text {
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
                     text: screen.sizeLine()
                     color: Theme.faint
                     font.family: Theme.mono
@@ -558,6 +570,8 @@ Item {
             Layout.fillWidth: true
             spacing: 12
             Text {
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
                 text: "COMPRESSION"
                 color: Theme.label2
                 font.family: Theme.ui
@@ -566,6 +580,8 @@ Item {
                 font.weight: Font.Medium
             }
             Text {
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
                 text: (compression.kept < 0 ? "" : compression.docWords.toLocaleString(Qt.locale(), "f", 0) + "  →  ") + screen.compressionLabel()
                 color: Theme.text
                 font.family: Theme.mono
@@ -597,6 +613,8 @@ Item {
                 }
             }
             Text {
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
                 visible: compression.kept >= 0
                 text: screen.compressionFigure()
                 color: Theme.accent
@@ -686,6 +704,8 @@ Item {
                             Layout.fillWidth: true
                         }
                         Text {
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
                             visible: screen.traceable
                             text: (screen.activePoint || "POINT n") + " → SOURCE"
                             color: screen.activePoint !== "" ? Theme.accent : Theme.dim
@@ -729,6 +749,8 @@ Item {
                             spacing: 10
 
                             Text {
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: text
                                 visible: !screen.hasSummary
                                 text: "No summary yet."
                                 color: Theme.faint
@@ -845,6 +867,8 @@ Item {
                                         width: parent.width - 16
                                         spacing: 4
                                         Text {
+                                            Accessible.role: Accessible.StaticText
+                                            Accessible.name: text
                                             Layout.leftMargin: 8
                                             text: section.modelData.name
                                             color: Theme.label2
@@ -915,6 +939,8 @@ Item {
 
                             // Trace hint
                             Text {
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: text
                                 visible: screen.traceable
                                 Layout.fillWidth: true
                                 text: "TRACE — Select a point to follow it back to its source."
@@ -1033,6 +1059,8 @@ Item {
                 }
                 Text {
                     id: madeText
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
                     text: screen.footerText()
                     color: Theme.faint
                     font.family: Theme.mono
