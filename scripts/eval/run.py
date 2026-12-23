@@ -4819,8 +4819,8 @@ def summary_schemas() -> list[tuple[str, dict[str, object]]]:
 
     J1 Detailed and the consolidations ask for one point count per document
     size band. CG and CT share one builder, so their schemas carry both names.
-    A Structured schema is built once per script's string caps: the longest
-    caps make the largest grammar, and the shortest are what CJK text is sent.
+    Each schema is built once per script's string caps: the longest caps make
+    the largest grammar, and the shortest are what CJK text is sent.
     """
     from docsummarizer.model_manager import (
         _FIELD_CAPS,
@@ -4839,35 +4839,38 @@ def summary_schemas() -> list[tuple[str, dict[str, object]]]:
     counts = sorted({detailed_point_count(tokens) for tokens in bands})
     detailed, structured = SUMMARY_TYPE_DETAILED, SUMMARY_TYPE_STRUCTURED
     scripts = sorted(_FIELD_CAPS.items())
-    # A Detailed schema bounds no string, so any script's caps build it.
-    caps = _FIELD_CAPS["other"]
     return [
-        *((f"J1 Detailed N={n}", _json_schema(detailed, n, CONCLUSIONS_MAX, caps)) for n in counts),
         *(
-            (f"J1 Structured {name}", _json_schema(structured, 0, CONCLUSIONS_MAX, each))
-            for name, each in scripts
+            (f"J1 Detailed N={n} {name}", _json_schema(detailed, n, CONCLUSIONS_MAX, caps))
+            for n in counts
+            for name, caps in scripts
         ),
-        (
-            f"JM Detailed N={MAP_POINT_COUNT}",
-            _json_schema(detailed, MAP_POINT_COUNT, MAP_CONCLUSIONS, caps),
+        *(
+            (f"J1 Structured {name}", _json_schema(structured, 0, CONCLUSIONS_MAX, caps))
+            for name, caps in scripts
         ),
         *(
             (
-                f"JM Structured {name}",
-                _json_schema(structured, MAP_POINT_COUNT, MAP_CONCLUSIONS, each),
+                f"JM {label} {name}",
+                _json_schema(kind, MAP_POINT_COUNT, MAP_CONCLUSIONS, caps),
             )
-            for name, each in scripts
+            for label, kind in (
+                (f"Detailed N={MAP_POINT_COUNT}", detailed),
+                ("Structured", structured),
+            )
+            for name, caps in scripts
         ),
         *(
-            (f"CG/CT Detailed N={n}", _consolidation_schema(detailed, n, caps.conclusion))
+            (f"CG/CT Detailed N={n} {name}", _consolidation_schema(detailed, n, caps))
             for n in counts
+            for name, caps in scripts
         ),
         *(
             (
                 f"CG/CT Structured {name}",
-                _consolidation_schema(structured, CONCLUSIONS_MAX, each.conclusion),
+                _consolidation_schema(structured, CONCLUSIONS_MAX, caps),
             )
-            for name, each in scripts
+            for name, caps in scripts
         ),
     ]
 

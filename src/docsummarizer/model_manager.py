@@ -755,28 +755,44 @@ def _fill_counts(template: str, points: int, conclusions: int = CONCLUSIONS_MAX)
 
 
 class _FieldCaps(NamedTuple):
-    """The most characters each string of a Structured answer may hold."""
+    """The most characters each string of a JSON answer may hold, Structured's then Detailed's."""
 
     text: int  # a PURPOSE, METHOD or RESULTS point's text
     quote: int
     conclusion: int  # a CONCLUSIONS point's text
+    lead: int  # a Detailed answer's overview, a consolidation's included
+    detailed_text: int
+    detailed_quote: int
 
 
 # By script. Each cap is at least the 99th percentile its field reached in
-# Structured answers that finished, on a corpus of CJK and other-script
+# answers of its type that finished, on a corpus of CJK and other-script
 # documents. A model looping inside one string otherwise writes it until the
-# step's output budget runs out, and the cut answer no longer parses. A field
-# ended at its cap stops mid-sentence; a capped quote is a verbatim prefix,
-# which still locates its sentence. One cap sits lower: llama-cpp-python writes
+# step's output budget runs out, and the cut answer no longer parses. The caps
+# bound one string each: an answer with every string at its cap can still
+# outgrow that budget. A field ended at its cap stops mid-sentence; a capped
+# quote is a verbatim prefix, which still locates its sentence. Two caps sit
+# lower: llama-cpp-python writes
 # maxLength n as n nested optional groups, and llama.cpp's grammar parser takes
 # at most GRAMMAR_MAX_STRING of them. Above it the parser refuses the grammar and
 # the call segfaults on Linux and dies on an access violation on Windows
 # (measured on llama-cpp-python 0.3.35 at 1,500, 2,000 and 3,000). So an
-# other-script conclusion, whose 99th percentile is about 4,700, stops at it.
+# other-script conclusion, whose 99th percentile is about 4,700, stops at it, and
+# so does an other-script Detailed quote: 1% of them were longer, a map part's
+# 99th percentile being about 1,130.
 GRAMMAR_MAX_STRING = 1000
 _FIELD_CAPS = {
-    "cjk": _FieldCaps(text=200, quote=200, conclusion=500),
-    "other": _FieldCaps(text=650, quote=700, conclusion=GRAMMAR_MAX_STRING),
+    "cjk": _FieldCaps(
+        text=200, quote=200, conclusion=500, lead=350, detailed_text=250, detailed_quote=300
+    ),
+    "other": _FieldCaps(
+        text=650,
+        quote=700,
+        conclusion=GRAMMAR_MAX_STRING,
+        lead=450,
+        detailed_text=400,
+        detailed_quote=GRAMMAR_MAX_STRING,
+    ),
 }
 # Han, kana and Hangul (escaped, so Unicode normalization of this file cannot
 # fold a range endpoint).
@@ -792,38 +808,30 @@ def _script(text: str) -> str:
 
 
 def _field_caps(language: str, text: str) -> _FieldCaps:
-    """A Structured step's caps over ``text``, told to write in ``language``.
+    """A JSON step's caps over ``text``, told to write in ``language``.
 
-    A quote is copied from ``text``, so its cap follows that text's script. Point
-    and conclusion text follow the named language's script, or the document's
-    when no language is named.
+    A quote is copied from ``text``, so its cap follows that text's script.
+    Everything else follows the named language's script, or the document's when
+    no language is named.
     """
     document = _script(text)
     if language == LANGUAGE_AUTO:
         output = document
     else:
         output = "cjk" if language.casefold() in _CJK_LANGUAGES else "other"
-    written = _FIELD_CAPS[output]
-    return written._replace(quote=_FIELD_CAPS[document].quote)
+    copied = _FIELD_CAPS[document]
+    return _FIELD_CAPS[output]._replace(quote=copied.quote, detailed_quote=copied.detailed_quote)
 
 
-def _string(max_chars: int | None) -> dict[str, object]:
-    """A JSON schema string, at most ``max_chars`` characters unless that is ``None``."""
-    if max_chars is None:
-        return {"type": "string"}
+def _string(max_chars: int) -> dict[str, object]:
+    """A JSON schema string, at most ``max_chars`` characters."""
     return {"type": "string", "maxLength": max_chars}
 
 
-def _point_items(
-    *, quoted: bool, text_max: int | None = None, quote_max: int | None = None
-) -> dict[str, object]:
-    """One point object of a JSON schema: its text, and its quote when ``quoted``.
-
-    ``text_max`` and ``quote_max`` bound those strings' characters; ``None``
-    leaves one open.
-    """
+def _point_items(text_max: int, quote_max: int | None = None) -> dict[str, object]:
+    """One point object of a JSON schema: its text, and its quote when that has a cap."""
     properties = {"text": _string(text_max)}
-    if quoted:
+    if quote_max is not None:
         properties["quote"] = _string(quote_max)
     return {"type": "object", "properties": properties, "required": list(properties)}
 
@@ -834,16 +842,20 @@ def _json_schema(
     """A JSON step's ``response_format`` schema: every key required, arrays bounded.
 
     Detailed: at most ``points`` points. Structured: at most ``SECTION_POINT_MAX``
-    per quoted section and ``conclusions`` conclusions, every string within
+    per quoted section and ``conclusions`` conclusions. Every string is within
     ``caps``.
     """
     if summary_type == SUMMARY_TYPE_DETAILED:
         properties: dict[str, object] = {
-            "lead": {"type": "string"},
-            "points": {"type": "array", "maxItems": points, "items": _point_items(quoted=True)},
+            "lead": _string(caps.lead),
+            "points": {
+                "type": "array",
+                "maxItems": points,
+                "items": _point_items(caps.detailed_text, caps.detailed_quote),
+            },
         }
         return {"type": "object", "properties": properties, "required": ["lead", "points"]}
-    point = _point_items(quoted=True, text_max=caps.text, quote_max=caps.quote)
+    point = _point_items(caps.text, caps.quote)
     sections: dict[str, object] = {
         name: {"type": "array", "maxItems": SECTION_POINT_MAX, "items": point}
         for name in _STRUCTURED_SECTIONS[:-1]
@@ -851,7 +863,7 @@ def _json_schema(
     sections["CONCLUSIONS"] = {
         "type": "array",
         "maxItems": conclusions,
-        "items": _point_items(quoted=False, text_max=caps.conclusion),
+        "items": _point_items(caps.conclusion),
     }
     section_object = {
         "type": "object",
@@ -866,22 +878,22 @@ def _id_items(bound: int) -> dict[str, object]:
     return {"type": "array", "maxItems": bound, "items": {"type": "integer"}}
 
 
-def _consolidation_schema(summary_type: str, points: int, conclusion_max: int) -> dict[str, object]:
+def _consolidation_schema(summary_type: str, points: int, caps: _FieldCaps) -> dict[str, object]:
     """A consolidation's ``response_format`` schema: every key required, arrays bounded.
 
     Detailed: a lead and at most ``points`` ids. Structured: at most
     ``SECTION_POINT_MAX`` ids per quoted section and 1 to ``CONCLUSIONS_MAX``
-    conclusions, each at most ``conclusion_max`` characters.
+    conclusions. Every string is within ``caps``.
     """
     if summary_type == SUMMARY_TYPE_DETAILED:
-        properties: dict[str, object] = {"lead": {"type": "string"}, "select": _id_items(points)}
+        properties: dict[str, object] = {"lead": _string(caps.lead), "select": _id_items(points)}
         return {"type": "object", "properties": properties, "required": ["lead", "select"]}
     sections = {name: _id_items(SECTION_POINT_MAX) for name in _STRUCTURED_SECTIONS[:-1]}
     conclusions = {
         "type": "array",
         "minItems": 1,
         "maxItems": CONCLUSIONS_MAX,
-        "items": _string(conclusion_max),
+        "items": _string(caps.conclusion),
     }
     properties = {
         "sections": {"type": "object", "properties": sections, "required": list(sections)},
@@ -2491,12 +2503,11 @@ class Summarizer:
         else:
             instruction = _fill_counts(_STRUCTURED_CONSOLIDATION_INSTRUCTION, n)
         prompt = f"{instruction}\n\nPoints:\n{_render_pool(pool)}"
-        # The conclusions are written from the points, so with no language
+        # The lead or conclusions are written from the points, so with no language
         # named their script is the points' script, not the document's (nor
         # the rendering's Latin section labels).
         points_text = " ".join(entry.point.text for entry in pool.entries)
-        conclusion_max = _field_caps(req.language, points_text).conclusion
-        schema = _consolidation_schema(summary_type, n, conclusion_max)
+        schema = _consolidation_schema(summary_type, n, _field_caps(req.language, points_text))
         answer = self._chat_json(req, step, prompt, summary_type, schema)
         result: StructuredSummary | None = None
         if isinstance(answer, _Unusable):
