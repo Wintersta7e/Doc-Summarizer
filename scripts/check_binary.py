@@ -39,16 +39,20 @@ _DEFAULT_TIMEOUT_S = 120
 _TAIL_LINES = 20
 
 
+def max_bytes(platform: str) -> int:
+    """The largest binary in budget on ``platform``, a key of ``MEASURED_BYTES``."""
+    return int(MEASURED_BYTES[platform] * _GROWTH)
+
+
 def size_problems(size: int, platform: str) -> list[str]:
     """What is wrong with a binary of ``size`` bytes built on ``platform``.
 
     Returns:
         One line per problem; empty when the size is in budget.
     """
-    measured = MEASURED_BYTES.get(platform)
-    if measured is None:
+    if platform not in MEASURED_BYTES:
         return [f"no size measured for {platform}; measure a build and record it"]
-    limit = int(measured * _GROWTH)
+    limit = max_bytes(platform)
     if size < MIN_BYTES:
         return [f"{size / _MB:.1f} MB is under the {MIN_BYTES / _MB:.0f} MB floor: no Qt bundled?"]
     if size > limit:

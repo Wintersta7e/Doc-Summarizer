@@ -116,6 +116,16 @@ def test_the_size_must_lie_between_the_floor_and_the_budget() -> None:
     assert "no size measured for plan9" in unknown
 
 
+@pytest.mark.parametrize("platform", sorted(check_binary.MEASURED_BYTES))
+def test_max_bytes_is_the_last_size_in_budget(platform: str) -> None:
+    limit = check_binary.max_bytes(platform)
+
+    assert check_binary.size_problems(limit, platform) == []
+    (over,) = check_binary.size_problems(limit + 1, platform)
+
+    assert "over the" in over
+
+
 def test_main_reports_every_problem_and_exits_one(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
