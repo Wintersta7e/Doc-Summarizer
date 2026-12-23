@@ -20,7 +20,12 @@ interrupted download fetched again from zero;
 file the app did not download, whatever an unsigned record beside it says,
 moved into the part and appended to;
 ``test_swap_refused_keeps_part_and_completes_without_a_connection`` catches a
-refused replace that loses the verified part.
+refused replace that loses the verified part;
+``test_a_stale_record_that_stays_does_not_stop_repair`` and
+``test_an_os_error_is_named`` catch a bare ``OSError``, which no caller expects;
+``test_a_refused_write_is_denied`` and ``test_a_read_only_folder_is_not_in_use``
+catch a folder without write permission reported as missing, or as a file
+another program holds open.
 
 Import: ``test_import_table`` catches a copy made before the source is
 inspected and a local copy placed without inspecting the copy;
@@ -64,6 +69,7 @@ from docsummarizer.acquisition import (
     Sidecar,
     TransferProgress,
     adopt_interrupted,
+    delete_partial,
     download,
     file_status,
     import_file,
@@ -714,6 +720,163 @@ def test_repair_failures_touch_nothing(
     assert _unlocked_files(models) == before
 
 
+def _refuse_unlink(monkeypatch: pytest.MonkeyPatch, pattern: str, code: int) -> list[str]:
+    """Make deleting any file named like ``pattern`` fail with ``code``; return the names asked."""
+    real_unlink = Path.unlink
+    refused: list[str] = []
+
+    def unlink(path: Path, *, missing_ok: bool = False) -> None:
+        if path.match(pattern):
+            refused.append(path.name)
+            raise OSError(code, "refused")
+        real_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    return refused
+
+
+def test_a_stale_record_that_stays_does_not_stop_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models = tmp_path / "models"
+    models.mkdir()
+    dest = models / _REPAIR_ENTRY.filename
+    _ = dest.write_bytes(_REPAIR[:_PREFIX])
+    _with_sidecar(dest, "download")
+    refused = _refuse_unlink(monkeypatch, "*.verified.json", errno.EACCES)
+    assert adopt_interrupted(_REPAIR_ENTRY, models, dest)
+    assert refused == [sidecar_path(dest).name]
+    assert not dest.exists()
+    part = partial_path(_REPAIR_ENTRY, models)
+    assert part.read_bytes() == _REPAIR[:_PREFIX]
+    # The record left behind vouches for no file that comes to that name.
+    _ = part.write_bytes(_REPAIR)
+    _ = shutil.copyfile(part, dest)
+    assert file_status(models, _REPAIR_ENTRY, dest) == "unchecked"
+
+
+def _no_usage(_path: object) -> NoReturn:
+    raise OSError(errno.EIO, "")
+
+
+def _unreadable(_path: Path) -> NoReturn:
+    raise OSError(errno.EIO, "")
+
+
+def _failing_step(row: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
+    """Run the step ``row`` names while the system refuses one file operation inside it."""
+    models, source = _arrange_import(tmp_path, "my-notes-model.gguf", _LOCAL)
+    part = partial_path(_REPAIR_ENTRY, models)
+    part.parent.mkdir()
+    if row == "adopt-stat":
+        dest = models / _REPAIR_ENTRY.filename
+        real_lstat = Path.lstat
+
+        def lstat(path: Path) -> os.stat_result:
+            return _unreadable(path) if path == dest else real_lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", lstat)
+        return adopt_interrupted(_REPAIR_ENTRY, models, dest)
+    if row in {"download-space", "import-space"}:
+        monkeypatch.setattr(shutil, "disk_usage", _no_usage)
+    if row in {"download-space", "wrong-part", "oversized-part"}:
+        extra = {"download-space": -1, "wrong-part": 0, "oversized-part": 1}[row]
+        _ = part.write_bytes(bytes(len(_REPAIR) + extra))
+        _ = _refuse_unlink(monkeypatch, "*.part", errno.EACCES)
+        return _fetch_repair(models)
+    if row == "delete-part":
+        _ = _refuse_unlink(monkeypatch, "*.part", errno.EACCES)
+        return delete_partial(_REPAIR_ENTRY, models)
+    return _import(source, models, _unreadable if row == "import-read" else lambda _path: None)
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ("adopt-stat", "folder"),
+        ("download-space", "folder"),
+        ("wrong-part", "folder: denied"),
+        ("oversized-part", "folder: denied"),
+        ("delete-part", "folder: denied"),
+        ("import-space", "folder"),
+        ("import-read", "source"),
+    ],
+)
+def test_an_os_error_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str, expected: str
+) -> None:
+    attempts = refuse_connections(monkeypatch)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    with pytest.raises(AcquisitionError) as refused:
+        _ = _failing_step(row, tmp_path, monkeypatch)
+    _LOG.info("%s -> %s", row, refused.value)
+    assert str(refused.value) == expected
+    assert attempts == []
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (errno.EACCES, "denied"),
+        (errno.EPERM, "denied"),
+        (errno.EROFS, "denied"),
+        (errno.EIO, ""),
+    ],
+)
+def test_a_refused_write_is_denied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, reason: str
+) -> None:
+    """A read-only volume refuses the clean-up too; that must not hide the reason."""
+    models, source = _arrange_import(tmp_path, "my-notes-model.gguf", _LOCAL)
+    real_mkdir = Path.mkdir
+
+    def mkdir(
+        path: Path, mode: int = 0o777, *, parents: bool = False, exist_ok: bool = False
+    ) -> None:
+        if path.name == ".partial":
+            raise OSError(code, "refused")
+        real_mkdir(path, mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    refused_deletes = _refuse_unlink(monkeypatch, "import-*", code)
+    with pytest.raises(AcquisitionError) as refused:
+        _ = _import(source, models, lambda _path: None)
+    assert (refused.value.kind, refused.value.reason) == ("folder", reason)
+    assert len(refused_deletes) == 1
+
+
+@pytest.mark.parametrize("step", ["swap", "adopt"])
+def test_a_read_only_folder_is_not_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    models = tmp_path / "models"
+    models.mkdir()
+    dest = models / _REPAIR_ENTRY.filename
+    _ = dest.write_bytes(_REPAIR[:_PREFIX])
+    _with_sidecar(dest, "download")
+    part = partial_path(_REPAIR_ENTRY, models)
+    part.parent.mkdir()
+    if step == "swap":
+        _ = part.write_bytes(_REPAIR)
+    monkeypatch.setattr(os, "replace", _refuse_replace(PermissionError(errno.EACCES, "denied")))
+    move: Callable[[], object] = functools.partial(swap_in, _REPAIR_ENTRY, models)
+    if step == "adopt":
+        move = functools.partial(adopt_interrupted, _REPAIR_ENTRY, models, dest)
+    asked: list[tuple[Path, int]] = []
+
+    def access(path: Path, mode: int) -> bool:
+        asked.append((path, mode))
+        return len(asked) == 1  # writable the first time, read-only the second
+
+    monkeypatch.setattr(os, "access", access)
+    with pytest.raises(AcquisitionError) as held:
+        _ = move()
+    with pytest.raises(AcquisitionError) as refused:
+        _ = move()
+    assert (str(held.value), str(refused.value)) == ("in_use", "folder: denied")
+    assert asked == [(models, os.W_OK)] * 2
+
+
 _IMPORT = payload(3 * _MIB, seed=11)
 _IMPORT_ENTRY = entry_for(_IMPORT)
 _LOCAL = payload(4096, seed=12)
@@ -833,7 +996,7 @@ def _local_exists_row(tmp_path: Path) -> str:
     inspect, calls = _inspector(models, models / source.name)
     with pytest.raises(AcquisitionError) as refused:
         _ = _import(source, models, inspect)
-    assert refused.value.kind == "exists"
+    assert (refused.value.kind, refused.value.reason) == ("exists", "")
     assert snapshot(models) == before
     return f"{refused.value}, inspected {[path.name for path, _, _ in calls]}"
 
@@ -866,6 +1029,18 @@ def test_import_never_takes_a_catalog_name(tmp_path: Path) -> None:
     _LOG.info("again: %s", second.name)
     assert second == models / "test-model-local-2.gguf"
     assert second.read_bytes() == unpinned
+
+
+def test_a_leftover_that_cannot_be_deleted_stops_no_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models, source = _arrange_import(tmp_path, "my-notes-model.gguf", _LOCAL)
+    (models / ".partial").mkdir()
+    _ = (models / ".partial" / "import-a.part").write_bytes(b"left by an import")
+    refused = _refuse_unlink(monkeypatch, "import-a.part", errno.EACCES)
+    assert _import(source, models, lambda _path: None, ()) == (models / source.name, None)
+    assert refused == ["import-a.part"]
+    assert _import_leftovers(models) == ["import-a.part"]
 
 
 def test_import_disk_refusal_copies_nothing(

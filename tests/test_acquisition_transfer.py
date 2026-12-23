@@ -543,7 +543,7 @@ def test_write_failures_name_disk_or_folder(
 ) -> None:
     full = acquisition._write_error(tmp_path, OSError(errno.ENOSPC, "no space left"))
     denied = acquisition._write_error(tmp_path, OSError(errno.EACCES, "denied"))
-    assert (full.kind, denied.kind) == ("disk", "folder")
+    assert (str(full), str(denied)) == ("disk", "folder: denied")
     models = _models(tmp_path)
     part = partial_path(_BIG_ENTRY, models)
     outcomes: dict[str, str] = {}

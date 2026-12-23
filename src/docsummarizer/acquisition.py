@@ -61,7 +61,7 @@ from docsummarizer.logger import get_logger
 from docsummarizer.paths import app_data_path
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
 DownloadState = Literal[
     "missing",
@@ -206,7 +206,8 @@ class AcquisitionError(Exception):
     """A failed acquisition step: ``kind`` names the failure, ``reason`` refines it.
 
     ``reason`` is the incompatibility code for ``incompatible``, a ``TlsReason``
-    for ``tls`` and empty otherwise.
+    for ``tls``, ``denied`` for a ``folder`` the app may not write to, and
+    empty otherwise.
     """
 
     def __init__(self, kind: ErrorKind, reason: str = "") -> None:
@@ -618,10 +619,23 @@ else:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+_DENIED_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+
+
 def _folder_error(path: Path, exc: OSError) -> AcquisitionError:
+    """``folder``, with the reason ``denied`` when the app has no right to write there."""
     logger = get_logger()
     logger.warning("The models folder refused %s: errno %s", path.name, exc.errno)
-    return AcquisitionError("folder")
+    return AcquisitionError("folder", "denied" if exc.errno in _DENIED_ERRNOS else "")
+
+
+def _discard(path: Path) -> None:
+    """Delete a file nothing needs any more; one that cannot be deleted is logged and stays."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger = get_logger()
+        logger.warning("%s could not be deleted: errno %s", path.name, exc.errno)
 
 
 class _PartLock:
@@ -723,10 +737,11 @@ def disk_need(entry: CatalogEntry, models_dir: Path) -> tuple[int, int]:
 def delete_partial(entry: CatalogEntry, models_dir: Path) -> None:
     """Delete ``entry``'s resumable part under its lock; ``locked`` if a transfer holds it.
 
-    The lock file stays.
+    The lock file stays. A part that cannot be deleted is ``folder``.
     """
-    with _PartLock(models_dir, entry.sha256):
-        partial_path(entry, models_dir).unlink(missing_ok=True)
+    part = partial_path(entry, models_dir)
+    with _PartLock(models_dir, entry.sha256), _refusals_named(part):
+        part.unlink(missing_ok=True)
 
 
 _CHUNK_BYTES = 64 * 1024
@@ -761,6 +776,15 @@ def _write_error(path: Path, exc: OSError) -> AcquisitionError:
     if exc.errno == errno.ENOSPC:
         return AcquisitionError("disk")
     return _folder_error(path, exc)
+
+
+@contextlib.contextmanager
+def _refusals_named(path: Path) -> Generator[None]:
+    """Raise an ``OSError`` on the app's own ``path`` as ``disk`` or ``folder``."""
+    try:
+        yield
+    except OSError as exc:
+        raise _write_error(path, exc) from exc
 
 
 class _RetryableError(AcquisitionError):
@@ -1148,9 +1172,9 @@ def _preflight(entry: CatalogEntry, models_dir: Path) -> int:
 def _finish(entry: CatalogEntry, models_dir: Path, part: Path, digest: str) -> Path:
     """Place verified bytes, or keep them as the part when a file already sits there."""
     if digest != entry.sha256:
-        part.unlink(missing_ok=True)
         logger = get_logger()
-        logger.warning("%s: the bytes do not match the pinned hash; part deleted", entry.filename)
+        logger.warning("%s: the bytes do not match the pinned hash", entry.filename)
+        part.unlink(missing_ok=True)
         mismatch: ErrorKind = "hash"
         raise AcquisitionError(mismatch)
     dest = models_dir / entry.filename
@@ -1192,13 +1216,18 @@ def download(
         raise AcquisitionError(refusal)
     logger = get_logger()
     with _PartLock(models_dir, entry.sha256):
-        part_bytes = _preflight(entry, models_dir)
         part = partial_path(entry, models_dir)
+        with _refusals_named(part):
+            part_bytes = _preflight(entry, models_dir)
         logger.info("%s: %d of %d bytes present", entry.filename, part_bytes, entry.size_bytes)
         if part_bytes == entry.size_bytes:
-            digest = _hash_file(part, total=part_bytes, on_progress=on_progress)
+            with _refusals_named(part):
+                digest = _hash_file(part, total=part_bytes, on_progress=on_progress)
         else:
-            transfer = _Transfer(entry, part, on_progress=on_progress, should_cancel=should_cancel)
+            with _refusals_named(part):
+                transfer = _Transfer(
+                    entry, part, on_progress=on_progress, should_cancel=should_cancel
+                )
             started = _now()
             _fetch_part(transfer)
             digest = transfer.finished()
@@ -1208,12 +1237,16 @@ def download(
                 transfer.done - part_bytes,
                 _now() - started,
             )
-        return _finish(entry, models_dir, part, digest)
+        with _refusals_named(part):
+            return _finish(entry, models_dir, part, digest)
 
 
 def _replace_error(path: Path, exc: OSError) -> AcquisitionError:
-    """``in_use`` when the OS refuses to replace a file someone holds open, else ``folder``."""
-    if isinstance(exc, PermissionError):
+    """``in_use`` when the OS refuses to replace a file someone holds open, else ``folder``.
+
+    The same error in a folder the app may not write to says nothing about the file.
+    """
+    if isinstance(exc, PermissionError) and os.access(path.parent, os.W_OK):
         logger = get_logger()
         logger.info("%s is in use; it was not replaced", path.name)
         in_use: ErrorKind = "in_use"
@@ -1226,11 +1259,12 @@ def adopt_interrupted(entry: CatalogEntry, models_dir: Path, path: Path) -> bool
 
     Only a real file (never a link) smaller than the pin, whose sidecar says
     the app downloaded it, with no part already there, is moved; its stale
-    sidecar goes with it. Anything else is left untouched and ``False``
-    returned. Raises ``AcquisitionError`` (``locked``, ``in_use``, ``folder``).
+    sidecar goes with it, or stays where it cannot be deleted: it fits no
+    other file. Anything else is left untouched and ``False`` returned.
+    Raises ``AcquisitionError`` (``locked``, ``in_use``, ``folder``).
     """
-    with _PartLock(models_dir, entry.sha256):
-        part = partial_path(entry, models_dir)
+    part = partial_path(entry, models_dir)
+    with _PartLock(models_dir, entry.sha256), _refusals_named(path):
         st = _stat_or_none(path, follow=False)
         sidecar = read_sidecar(path)
         if (
@@ -1246,7 +1280,7 @@ def adopt_interrupted(entry: CatalogEntry, models_dir: Path, path: Path) -> bool
             _ = path.replace(part)
         except OSError as exc:
             raise _replace_error(path, exc) from exc
-        sidecar_path(path).unlink(missing_ok=True)
+        _discard(sidecar_path(path))
     logger = get_logger()
     logger.info("%s: resuming the interrupted download at %d bytes", entry.filename, st.st_size)
     return True
@@ -1307,25 +1341,34 @@ def _import_size(source: Path, models_dir: Path) -> int:
 
 
 def _inspect(inspect: Callable[[Path], object], path: Path) -> None:
-    """Run the inspector on ``path``; a file the app cannot load is ``incompatible``."""
+    """Run the inspector on ``path``: ``incompatible`` if the app cannot load it.
+
+    One that cannot be read is ``source``.
+    """
     try:
         _ = inspect(path)
+    except OSError as exc:
+        unreadable: ErrorKind = "source"
+        raise AcquisitionError(unreadable) from exc
     except IncompatibleModelError as exc:
         refused: ErrorKind = "incompatible"
         raise AcquisitionError(refused, exc.reason) from exc
 
 
 def _sweep_imports(models_dir: Path) -> None:
-    """Delete the copies earlier imports left behind; one whose lock is held is in use and stays."""
+    """Delete the copies earlier imports left behind.
+
+    One whose lock is held is in use and stays; so does one that cannot be deleted.
+    """
     for part in sorted((models_dir / ".partial").glob("import-*.part")):
         try:
             with _PartLock(models_dir, part.stem):
-                part.unlink(missing_ok=True)
-        except AcquisitionError:
+                _discard(part)
+        except AcquisitionError as exc:
             logger = get_logger()
-            logger.info("%s belongs to an import still running; kept", part.name)
+            logger.info("%s was kept: its lock is refused (%s)", part.name, exc)
         else:
-            part.with_suffix(".lock").unlink(missing_ok=True)
+            _discard(part.with_suffix(".lock"))
 
 
 def _open_for_copy(
@@ -1475,7 +1518,9 @@ def import_file(
     """
     size = _import_size(source, models_dir)
     _inspect(inspect, source)
-    if shutil.disk_usage(models_dir).free < size + DISK_HEADROOM_BYTES:
+    with _refusals_named(models_dir):
+        free = shutil.disk_usage(models_dir).free
+    if free < size + DISK_HEADROOM_BYTES:
         short: ErrorKind = "disk"
         raise AcquisitionError(short)
     _sweep_imports(models_dir)
@@ -1493,9 +1538,9 @@ def import_file(
                 else:
                     placed = _place_pinned(entry, models_dir, copy)
             finally:
-                copy.unlink(missing_ok=True)
+                _discard(copy)
     finally:
-        copy.with_suffix(".lock").unlink(missing_ok=True)
+        _discard(copy.with_suffix(".lock"))
     logger = get_logger()
     logger.info("Imported %d bytes as %s", size, placed.name)
     return placed, entry
