@@ -229,7 +229,7 @@ def test_a_run_reports_an_unwritable_target(
     def disk_full(*_args: object, **_kwargs: object) -> NoReturn:
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(cli, "export_summary", disk_full)
+    monkeypatch.setattr(cli, "publish_planned", disk_full)
 
     assert _run_cli(monkeypatch, str(doc), "-o", str(target)) == cli.EXIT_FAILED
     err = capsys.readouterr().err

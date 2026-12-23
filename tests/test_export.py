@@ -601,6 +601,7 @@ def _run_cli(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str | None:
 def _make_inputs(folder: Path, *names: str) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     for name in names:
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
         _ = (folder / name).write_text(f"content of {name}", encoding="utf-8")
     return folder
 
@@ -734,6 +735,230 @@ def test_folder_run_never_scans_its_outputs(
     assert first_calls == 3
     assert cli_harness.calls == first_calls  # the second run wrote nothing
     assert "Nothing to do: 3 summaries already exist (use --overwrite)" in second
+
+
+def _tree(folder: Path) -> list[str]:
+    """Every file and folder under `folder`, by its path relative to it."""
+    return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*"))
+
+
+def _link_folder(link: Path, folder: Path) -> None:
+    """Make `link` lead to `folder`: a junction on Windows, where a link needs a privilege."""
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(folder), str(link))
+    else:
+        link.symlink_to(folder, target_is_directory=True)
+
+
+@pytest.mark.windows
+def test_folder_run_writes_nested_summaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cli_harness: _CliHarness,
+) -> None:
+    """Catches a recursive run that plans outputs in subfolders nobody creates."""
+    src = _make_inputs(tmp_path / "in", "a.txt", "sub/b.md", "sub/deep/c.txt")
+    out = tmp_path / "out"
+
+    first = _run_cli(monkeypatch, str(src), "-o", str(out), "-r")
+    printed = capsys.readouterr().err
+    written = _snapshot(out)
+    second = _run_cli(monkeypatch, str(src), "-o", str(out), "-r")
+
+    _LOG.info("written: %s", _tree(out))
+    assert (first, second) == (0, 0), printed
+    assert _tree(out) == [
+        "a.txt.detailed.txt",
+        "sub",
+        "sub/b.md.detailed.txt",
+        "sub/deep",
+        "sub/deep/c.txt.detailed.txt",
+    ]
+    assert f"→ {out / 'sub' / 'deep' / 'c.txt.detailed.txt'}" in printed
+    assert "Nothing to do: 3 summaries already exist" in capsys.readouterr().err
+    assert _snapshot(out) == written
+    assert cli_harness.calls == 3
+
+
+@pytest.mark.windows
+def test_a_nested_summary_is_replaced_only_when_asked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cli_harness: _CliHarness,
+) -> None:
+    """Catches a nested output exempt from the skip rule, or from --overwrite.
+
+    One nested summary exists before the run; another appears while its input
+    is being summarized, along with its folder.
+    """
+    src = _make_inputs(tmp_path / "in", "late/b.md", "old/a.txt")
+    out = tmp_path / "out"
+    there = out / "old" / "a.txt.detailed.txt"
+    appearing = out / "late" / "b.md.detailed.txt"
+    there.parent.mkdir(parents=True)
+    _ = there.write_bytes(SENTINEL)
+
+    def other_writer(_text: str) -> None:
+        appearing.parent.mkdir()
+        _ = appearing.write_bytes(SENTINEL)
+
+    cli_harness.hook = other_writer
+    kept = _run_cli(monkeypatch, str(src), "-o", str(out), "-r")
+    printed = capsys.readouterr().err
+    after_skipping = (there.read_bytes(), appearing.read_bytes())
+    cli_harness.hook = None
+    replaced = _run_cli(monkeypatch, str(src), "-o", str(out), "-r", "--overwrite")
+
+    assert (kept, replaced) == (0, 0)
+    assert after_skipping == (SENTINEL, SENTINEL)
+    assert "] b.md\n  skipped (appeared during run)\n" in printed
+    assert "] a.txt\n  skipped: summary exists\n" in printed
+    assert there.read_text(encoding="utf-8").endswith("summary of content of old/a.txt\n")
+    assert appearing.read_text(encoding="utf-8").endswith("summary of content of late/b.md\n")
+    assert _tree(out) == ["late", "late/b.md.detailed.txt", "old", "old/a.txt.detailed.txt"]
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize("obstacle", ["a file of that name", "no permission"])
+@pytest.mark.usefixtures("cli_harness")
+def test_a_subfolder_that_cannot_be_made_fails_only_its_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    obstacle: str,
+) -> None:
+    """Catches a blocked subfolder that ends the run, or whose reason names a temp file."""
+    src = _make_inputs(tmp_path / "in", "a.txt", "sub/b.md", "z.txt")
+    out = tmp_path / "out"
+    out.mkdir()
+    blocked = out / "sub"
+    real_mkdir = Path.mkdir
+
+    def denied(
+        self: Path, mode: int = 0o777, *, parents: bool = False, exist_ok: bool = False
+    ) -> None:
+        if self == blocked:
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        real_mkdir(self, mode, parents=parents, exist_ok=exist_ok)
+
+    if obstacle == "no permission":
+        monkeypatch.setattr(Path, "mkdir", denied)
+    else:
+        _ = blocked.write_bytes(SENTINEL)
+
+    code = _run_cli(monkeypatch, str(src), "-o", str(out), "-r")
+
+    printed = capsys.readouterr().err
+    (failure,) = [line for line in printed.splitlines() if "FAILED" in line]
+    _LOG.info("%s: %s", obstacle, failure)
+    assert code == cli.EXIT_FAILED
+    assert f"could not write {blocked / 'b.md.detailed.txt'}: " in failure
+    assert failure.endswith(repr(str(blocked)))
+    assert "Done: 2 written · 0 skipped · 1 failed of 3 in " in printed
+    if obstacle != "no permission":
+        assert blocked.read_bytes() == SENTINEL
+    assert {p.name for p in out.iterdir()} - {"sub"} == {
+        "a.txt.detailed.txt",
+        "z.txt.detailed.txt",
+    }
+
+
+@pytest.mark.windows
+def test_an_input_without_a_summary_leaves_no_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_harness: _CliHarness
+) -> None:
+    """Catches folders made before the summary, or left behind by a failed write.
+
+    A folder that was there before the run stays, empty or not.
+    """
+    src = _make_inputs(
+        tmp_path / "in",
+        "blank/a.txt",
+        "broken/b.txt",
+        "full/deep/c.txt",
+        "good/d.txt",
+        "there/e.txt",
+    )
+    _ = (src / "blank" / "a.txt").write_text("  ", encoding="utf-8")
+    out = tmp_path / "out"
+    (out / "there").mkdir(parents=True)
+    real_publish = io_helpers.publish
+
+    def break_one(text: str) -> None:
+        if "broken" in text:
+            msg = "model step failed"
+            raise RuntimeError(msg)
+
+    def disk_full(tmp: Path, target: Path, *, replace: bool) -> bool:
+        if target.name.startswith(("c.", "e.")):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_publish(tmp, target, replace=replace)
+
+    cli_harness.hook = break_one
+    monkeypatch.setattr(io_helpers, "publish", disk_full)
+
+    code = _run_cli(monkeypatch, str(src), "-o", str(out), "-r")
+
+    _LOG.info("left: %s", _tree(out))
+    assert code == cli.EXIT_FAILED
+    assert _tree(out) == ["good", "good/d.txt.detailed.txt", "there"]
+
+
+@pytest.mark.windows
+@pytest.mark.usefixtures("cli_harness")
+def test_a_linked_subfolder_never_leads_outside_the_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Catches a summary or a folder made through a link to somewhere else.
+
+    A link that stays inside the output folder is the user's own layout and works.
+    """
+    src = _make_inputs(tmp_path / "in", "inner/a.txt", "sub/b.md", "sub/deep/c.txt")
+    out = tmp_path / "out"
+    elsewhere = tmp_path / "elsewhere"
+    for folder in (out / "real", elsewhere):
+        folder.mkdir(parents=True)
+    _link_folder(out / "inner", out / "real")
+    _link_folder(out / "sub", elsewhere)
+
+    code = _run_cli(monkeypatch, str(src), "-o", str(out), "-r")
+
+    printed = capsys.readouterr().err
+    failures = [line for line in printed.splitlines() if "FAILED" in line]
+    _LOG.info("elsewhere: %s, failures: %s", _tree(elsewhere), failures)
+    assert _tree(elsewhere) == []
+    assert _tree(out / "real") == ["a.txt.detailed.txt"]
+    assert code == cli.EXIT_FAILED
+    assert len(failures) == 2
+    assert all(line.endswith("a link in the output folder leads outside it") for line in failures)
+
+
+def test_a_planned_output_never_brings_its_vanished_folder_back(tmp_path: Path) -> None:
+    """Catches the run's output folder made anew where a drive was unplugged."""
+    src = _make_inputs(tmp_path / "in", "sub/a.txt")
+    out = tmp_path / "out"
+    (planned,) = io_helpers.plan_folder_run(
+        src, out, summary_type=SUMMARY_TYPE_BRIEF, fmt="txt", recursive=True
+    )
+
+    with pytest.raises(FileNotFoundError):
+        _ = io_helpers.publish_planned(planned, _brief("body"), fmt="txt", replace=False)
+
+    assert not out.exists()
+
+
+def test_export_never_creates_a_folder(tmp_path: Path) -> None:
+    """Catches a Save that makes the folder a user mistyped."""
+    target = tmp_path / "gone" / "a.txt"
+
+    with pytest.raises(FileNotFoundError):
+        _ = export_summary(target, _brief("body"), source_name="a.txt", fmt="txt", replace=True)
+
+    assert _tree(tmp_path) == []
 
 
 @pytest.mark.parametrize("case", ["folder", "folder-dot-dot", "file"])

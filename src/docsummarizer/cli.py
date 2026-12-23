@@ -33,10 +33,11 @@ from docsummarizer.io_helpers import (
     SKIPPED_EXISTS,
     FolderRunRefusedError,
     ItemOutcome,
-    export_summary,
+    PlannedOutput,
     format_for_path,
     plan_folder_run,
     prepare_output_dir,
+    publish_planned,
     render_summary,
     same_file,
     step_label,
@@ -304,30 +305,28 @@ class RunOptions:
 
 # One planned input: the source, its output (None = console), and whether its
 # output already exists and is left alone.
-PlannedInput = tuple[Path, Path | None, bool]
+PlannedInput = tuple[Path, PlannedOutput | None, bool]
 
 
 def _publisher(
     source: Path,
-    target: Path | None,
+    output: PlannedOutput | None,
     options: RunOptions,
     *,
     separate: bool,
     stopped: Callable[[], bool],
 ) -> Callable[[StructuredSummary], bool]:
-    """Write a result to `target`, or print it, in the run's format; nothing once `stopped`."""
+    """Write a result to `output`, or print it, in the run's format; nothing once `stopped`."""
 
     def publish(result: StructuredSummary) -> bool:
         if stopped():  # a summary that finished just after Ctrl-C is not kept
             raise SummarizationCancelledError
-        if target is None:
+        if output is None:
             name = _terminal_safe(source.name)
             rendering = render_summary(result, source_name=name, fmt=options.fmt)
             print(("\n" if separate else "") + rendering, end="")
             return True
-        return export_summary(
-            target, result, source_name=source.name, fmt=options.fmt, replace=options.replace
-        )
+        return publish_planned(output, result, fmt=options.fmt, replace=options.replace)
 
     return publish
 
@@ -404,14 +403,14 @@ class _Processing:
 
     def run(self, plan: list[PlannedInput]) -> None:
         """Process each planned input in order; a stop, or a card lost under `--gpu`, ends it."""
-        for number, (source, target, exists) in enumerate(plan, start=1):
+        for number, (source, output, exists) in enumerate(plan, start=1):
             _status(f"[{number}/{len(plan)}] {source.name}")
             if exists:
                 _status(f"  skipped: {SKIPPED_EXISTS}")
                 self.counts["skipped"] += 1
             else:
                 try:
-                    outcome = self._summarize(f"{number}/{len(plan)}", source, target)
+                    outcome = self._summarize(f"{number}/{len(plan)}", source, output)
                 except _DeviceLostError:
                     self.counts["failed"] += 1
                     return
@@ -420,8 +419,8 @@ class _Processing:
                     return
             _status()
 
-    def _summarize(self, position: str, source: Path, target: Path | None) -> Outcome:
-        """Summarize one input into `target`, or to stdout without one; report it on stderr.
+    def _summarize(self, position: str, source: Path, output: PlannedOutput | None) -> Outcome:
+        """Summarize one input into `output`, or to stdout without one; report it on stderr.
 
         A graphics card lost mid-request moves the model onto the processor and
         retries the input once, unless `--gpu` asked for the card.
@@ -430,7 +429,7 @@ class _Processing:
         steps = _StepLine()
         cancelled = self.stop.cancel.is_set
         publish = _publisher(
-            source, target, self.options, separate=self.printed > 0, stopped=cancelled
+            source, output, self.options, separate=self.printed > 0, stopped=cancelled
         )
 
         def attempt() -> ItemOutcome:
@@ -456,8 +455,8 @@ class _Processing:
             outcome = attempt()
         steps.end()
         if outcome.status == "written":
-            self.printed += target is None
-            arrow = "" if target is None else f" → {target}"
+            self.printed += output is None
+            arrow = "" if output is None else f" → {output.target}"
             _status(f"  done in {_duration(time.monotonic() - started)}{arrow}")
             for note in outcome.notes:
                 _status(f"  Note: {note}")
@@ -469,8 +468,8 @@ class _Processing:
             _status("  stopped")
             return "stopped"
         reason = outcome.reason or outcome.error_class or outcome.status
-        if outcome.result is not None and target is not None:  # the summary ran; the write failed
-            reason = f"could not write {target}: {reason}"
+        if outcome.result is not None and output is not None:  # the summary ran; the write failed
+            reason = f"could not write {output.target}: {reason}"
         _failed(position, reason, outcome.error_class or "extraction")
         return "failed"
 
@@ -721,7 +720,7 @@ def _plan_folder_run(
         )
     except FolderRunRefusedError as refused:
         _refuse(refused.reason)
-    return [(p.source, p.target, p.exists and not args.overwrite) for p in planned]
+    return [(p.source, p, p.exists and not args.overwrite) for p in planned]
 
 
 def _check_model_choice(value: str | None) -> None:
@@ -772,9 +771,11 @@ def _check_run(args: CliArgs, input_path: Path, summary_type: str) -> _CheckedRu
         output_dir = Path(args.output)
     else:
         target = _single_file_target(input_path, args.output, summary_type, fmt)
-        plan, output_dir = [(input_path, target, False)], target.parent
+        output_dir = target.parent
+        named = PlannedOutput(input_path, input_path.name, target, exists=False, folder=output_dir)
+        plan = [(input_path, named, False)]
     _check_model_choice(args.model)
-    if folder_run and all(skip for _source, _target, skip in plan):
+    if folder_run and all(skip for _source, _output, skip in plan):
         _status(f"Nothing to do: {len(plan)} summaries already exist (use --overwrite)")
         raise _StopError(EXIT_OK)
     if output_dir is not None:

@@ -65,6 +65,7 @@ def test_targets_keep_the_source_extension_and_type(tmp_path: Path) -> None:
         (src / "sub" / "deep.md", "sub/deep.md", out / "sub" / "deep.md.detailed.txt"),
     ]
     assert not {p.target for p in detailed} & {p.target for p in brief}
+    assert {p.folder for p in detailed} == {out}
     assert len({p.target for p in detailed}) == len(detailed)
     assert not any(p.exists for p in detailed)
 

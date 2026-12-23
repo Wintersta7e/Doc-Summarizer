@@ -474,7 +474,7 @@ def _summarize(
 
 
 def _appeared(*_args: object, **_kwargs: object) -> bool:
-    """An export whose target appeared during the run."""
+    """A publish whose target appeared during the run."""
     return False
 
 
@@ -492,7 +492,7 @@ def test_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     codes["all written"] = _summarize([str(docs), "-o", str(tmp_path / "written")])[0].code
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(cli, "export_summary", _appeared)
+        mp.setattr(cli, "publish_planned", _appeared)
         codes["all skipped"] = _summarize([str(docs), "-o", str(tmp_path / "skipped")])[0].code
     one = FakeFactory(raise_on_call={2: failure})
     codes["one of three fails"] = _summarize([str(docs)], one)[0].code

@@ -96,12 +96,15 @@ class PlannedOutput:
     progress lines show it. `exists` means the target is already there
     (a dangling link or a folder of that name counts); whether that skips
     the input or replaces the target is the caller's overwrite choice.
+    `folder` is the run's output folder; `target` lies in it or in a
+    subfolder that may not exist yet.
     """
 
     source: Path
     name: str
     target: Path
     exists: bool
+    folder: Path
 
 
 FolderRunRefusal = Literal[
@@ -164,7 +167,8 @@ def plan_folder_run(
                 "choose another output folder"
             )
             raise FolderRunRefusedError(reason, kind="output_inside_recursive")
-        planned.append(PlannedOutput(source, relative.as_posix(), target, os.path.lexists(target)))
+        exists = os.path.lexists(target)
+        planned.append(PlannedOutput(source, relative.as_posix(), target, exists, output_dir))
     return planned
 
 
@@ -384,6 +388,47 @@ def export_summary(
         data = render_summary(summary, source_name=source_name, fmt=fmt).encode("utf-8")
         write = functools.partial(_save_bytes, data)
     return _write_and_publish(path, write, replace=replace)
+
+
+def publish_planned(
+    planned: PlannedOutput, summary: StructuredSummary, *, fmt: str, replace: bool
+) -> bool:
+    """`export_summary` to a planned target, making the subfolders it goes in.
+
+    Only folders below `planned.folder` are made, never that folder itself: a
+    run whose output drive went away must not write where the drive was. A
+    folder made here goes again when no summary was written into it.
+
+    Raises:
+        OSError: A link on the way leads outside `planned.folder`, or a
+            subfolder or the file cannot be made.
+    """
+    parent = planned.target.parent
+    if not _within(parent, planned.folder):
+        msg = "a link in the output folder leads outside it"
+        raise OSError(msg)
+    made: list[Path] = []
+    written = False
+    try:
+        subfolder = planned.folder
+        for part in parent.relative_to(planned.folder).parts:
+            subfolder /= part
+            try:
+                subfolder.mkdir()
+            except OSError:
+                if not subfolder.is_dir():
+                    raise
+            else:
+                made.append(subfolder)
+        written = export_summary(
+            planned.target, summary, source_name=planned.source.name, fmt=fmt, replace=replace
+        )
+    finally:
+        if not written:
+            for folder in reversed(made):
+                with contextlib.suppress(OSError):  # another writer's file keeps it
+                    folder.rmdir()
+    return written
 
 
 class ItemSummarizer(Protocol):
