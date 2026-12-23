@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import threading
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -17,7 +18,9 @@ from PySide6.QtGui import QGuiApplication
 from typing_extensions import override
 
 from docsummarizer import hardware
+from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.bridge import ConsoleBridge
+from tests.models_support import WAIT_S, seed_models, wait_until
 from tests.test_load_entry import _GIB, _record, _with_free_ram
 from tests.test_ui_bridge import _FakeSummarizer
 from tests.test_ui_startup import _REPORT as _GPU_MACHINE
@@ -28,6 +31,7 @@ if TYPE_CHECKING:
 
     from docsummarizer.hardware import ComputePlan, GpuDevice, HardwareReport, PlanReason
     from docsummarizer.model_manager import ModelRecord, StructuredSummary, SummaryProgress
+    from tests.acquisition_support import ModelsRoot
 
 # Every load passes the gate: the default model is a verified few-byte twin.
 pytestmark = pytest.mark.usefixtures("models_root")
@@ -362,3 +366,62 @@ def test_batch_gpu_fatal_reloads_on_cpu(
     else:
         assert states == ["DONE", "FAILED", "DONE"]
         assert completions == [(2, 3, [{"name": "b.txt", "error": "the retry failed"}], str(out))]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_batch_goes_on_when_its_reload_is_called_off(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The graphics setting, set back while the reload waits, leaves the model as it was.
+
+    The reload waits behind a file being removed, and by then has nothing left
+    to do: the batch retries its input on the model still loaded and goes on.
+    Mutation caught: a reload that turns out to be needless and tells nobody,
+    which leaves the rows queued for ever.
+    """
+    _ = seed_models(models_root, refused=["broken.gguf"])
+    factory = _Factory()
+    factory.gpu_raises["Bravo"] = RuntimeError(_FATAL)
+    bridge, _ = _loaded(monkeypatch, factory)
+    bridge.refreshModels()
+    _idle(bridge)
+    engine = factory.gpu[0]
+    in_call, call_ends = threading.Event(), threading.Event()
+    removing, removed = threading.Event(), threading.Event()
+
+    def hold() -> bool:
+        in_call.set()
+        return call_ends.wait(WAIT_S)
+
+    def remove(_record: ModelRecord, *, sidecar: Path | None) -> None:
+        assert sidecar is None
+        removing.set()
+        assert removed.wait(WAIT_S)
+
+    engine.busy = hold
+    monkeypatch.setattr(bridge_mod, "remove_model", remove)
+    completions: list[tuple[int, int]] = []
+
+    def complete(done: int, total: int, _failures: list[object], _out: str) -> None:
+        completions.append((done, total))
+
+    _ = bridge.batchComplete.connect(complete)
+
+    bridge.batchProcess(str(_folder(tmp_path)), str(tmp_path / "out"))
+    assert in_call.wait(WAIT_S)
+    bridge.removeModel(str(models_root.path / "broken.gguf"))
+    call_ends.set()
+    wait_until(removing.is_set, "removing")
+    waiting = bridge._pending is not None
+    bridge.setGpuMode("off")
+    bridge.setGpuMode("auto")
+    engine.raises.clear()
+    removed.set()
+    _idle(bridge)
+
+    rows = cast("list[dict[str, object]]", bridge.property("batchRows"))
+    assert waiting
+    assert [row["status"] for row in rows] == ["DONE"] * 3
+    assert completions == [(3, 3)]
+    assert engine.calls == ["Alpha", "Bravo", "Bravo", "Charlie"]
+    assert (len(factory.gpu), factory.cpu) == (1, [])

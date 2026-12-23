@@ -1892,6 +1892,7 @@ class ConsoleBridge(QObject):
         if self._loaded is not None and self._loaded.key == key:
             log_debug(f"load ({request.trigger}): already loaded")
             self._follow(request.record)  # a listing may have named the model given up for it
+            self._queue_resume(loaded=True)  # a batch waiting for this reload goes on
             return
         self._set_busy(busy=True)
         self._inflight = _LoadJob(request, key)
