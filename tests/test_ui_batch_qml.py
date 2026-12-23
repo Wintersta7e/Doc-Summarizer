@@ -798,3 +798,21 @@ def test_a_folder_that_is_not_there_is_not_offered(
         _click(window, _part(screen, "batchProcessButton"))
         shown = _part(screen, "batchOpenOutputButton").isVisible()
     assert (ends.count(), out.exists(), shown) == (1, False, False)
+
+
+def test_an_output_folder_nothing_can_open_is_named(tmp_path: Path) -> None:
+    """A desktop without a file manager: the press says where the summaries are.
+
+    Mutation caught: a button that does nothing one can see.
+    """
+    src = _make(tmp_path / "in", "a.txt")
+    bridge, _ = _ready()
+    with batch_window(bridge) as (window, screen):
+        _choose(screen, "chooseFolder", src)
+        _click(window, _part(screen, "batchProcessButton"))
+        toasts = QSignalSpy(bridge.toast)
+        # An address without a scheme is one that no system opens.
+        _ = _evaluate(screen, "lastResult = Object.assign({}, lastResult, {outUrl: '//'})")
+        _click(window, _part(screen, "batchOpenOutputButton"))
+        said = [toasts.at(index)[0] for index in range(toasts.count())]
+    assert said == [f"The output folder could not be opened: {src / 'summaries'}"]

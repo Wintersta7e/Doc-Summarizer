@@ -639,7 +639,7 @@ def test_batch_refusals_show_the_planner_reason(tmp_path: Path, models_root: Mod
     _ = a_file.write_bytes(_SENTINEL)
     cases = [
         (empty, tmp_path / "out", f"No supported documents found in: {empty}"),
-        (src, a_file, "a folder input needs an output folder"),
+        (src, a_file, f"{a_file} is a file, not a folder; rename or move it, or choose another"),
     ]
 
     for folder, out, reason in cases:

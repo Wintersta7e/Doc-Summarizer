@@ -339,7 +339,7 @@ Item {
             }
             ConsoleButton {
                 objectName: "batchFolderButton"
-                text: "Add Folder"
+                text: "Choose Folder…"
                 enabled: screen.idle
                 onClicked: folderDialog.open()
             }
@@ -434,7 +434,10 @@ Item {
                 objectName: "batchOpenOutputButton"
                 visible: screen.lastResult.outUrl !== undefined
                 text: "Open Output Folder"
-                onClicked: Qt.openUrlExternally(screen.lastResult.outUrl)
+                onClicked: {
+                    if (!Qt.openUrlExternally(screen.lastResult.outUrl))
+                        screen.bridge.toast("The output folder could not be opened: " + screen.lastResult.outFolder);
+                }
             }
         }
 
@@ -637,7 +640,7 @@ Item {
             Text {
                 anchors.centerIn: parent
                 visible: screen.folder === "" && list.count === 0
-                text: "Add a folder of documents to begin"
+                text: "Choose a folder of documents to begin"
                 color: Theme.faint
                 font.family: Theme.mono
                 font.pixelSize: 13

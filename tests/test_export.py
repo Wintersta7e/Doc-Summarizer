@@ -1074,7 +1074,7 @@ def test_folder_input_with_existing_file_output_is_refused(
 
     assert _run_cli(monkeypatch, str(src), "-o", str(existing)) == 2
 
-    assert "a folder input needs an output folder" in capsys.readouterr().err
+    assert f"{existing} is a file, not a folder" in capsys.readouterr().err
     assert existing.read_bytes() == SENTINEL
     assert cli_harness.constructions == 0
 

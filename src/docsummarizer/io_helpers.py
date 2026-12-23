@@ -250,7 +250,10 @@ def plan_folder_run(
     take minutes.
     """
     if output_dir.exists() and not output_dir.is_dir():
-        reason = "a folder input needs an output folder"
+        reason = (
+            f"{output_dir} is a file, not a folder; "
+            "rename or move it, or choose another output folder"
+        )
         raise FolderRunRefusedError(reason, kind="output_is_file")
     if same_file(output_dir, input_dir):
         reason = f"Choose a different output folder (default: {input_dir.resolve() / 'summaries'})"
