@@ -7,18 +7,20 @@ import contextlib
 import json
 import logging
 import threading
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NoReturn, cast
 
 import pytest
 import shiboken6
 from PySide6.QtCore import QObject, Qt, QUrl, Slot
-from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QWindow
 from PySide6.QtQml import QQmlComponent, QQmlEngine
 from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QSignalSpy, QTest
 from typing_extensions import override
 
 from docsummarizer.acquisition import idle_download_info
+from docsummarizer.io_helpers import plan_folder_run
+from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.app import create_engine
 from docsummarizer.ui.bridge import ConsoleBridge, _batch_request
 from docsummarizer.ui.issues import failure_text
@@ -30,6 +32,8 @@ from tests.test_ui_qml_flow import _APP_QML, _batch_screen, _evaluate, _items_un
 if TYPE_CHECKING:
     from collections.abc import Generator
     from pathlib import Path
+
+    from docsummarizer.io_helpers import PlannedOutput
 
 _LOG = logging.getLogger(__name__)
 
@@ -93,6 +97,17 @@ def batch_window(bridge: ConsoleBridge) -> Generator[tuple[QQuickWindow, QQuickI
 def _show_rows(bridge: ConsoleBridge, rows: tuple[dict[str, object], ...]) -> None:
     bridge._batch_rows = [*rows]
     bridge.batchRowsChanged.emit()
+
+
+def _return_to(window: QQuickWindow) -> None:
+    """Go to another window and come back, as after a look at the folder."""
+    other = QWindow()
+    other.show()
+    other.requestActivate()
+    wait_until(lambda: not window.isActive(), "the other window in front")
+    window.requestActivate()
+    wait_until(window.isActive, "back at the app's window")
+    _ = other.close()
 
 
 def _row_items(window: QQuickWindow, screen: QQuickItem) -> list[QQuickItem]:
@@ -206,6 +221,133 @@ def test_a_row_that_changes_leaves_the_list_where_it_is() -> None:
         _show_rows(bridge, (*rows[:-1], {**rows[-1], "status": "PROCESSING", "step": "1/4"}))
         _ = window.grabWindow()
         assert view.property("contentY") == 900.0
+
+
+def test_files_that_come_and_go_leave_the_list_and_the_keyboard_where_they_are(
+    tmp_path: Path,
+) -> None:
+    """A look at the folder shows a new file; the file at the top of the view stays there.
+
+    Mutation caught: a list built anew, which starts at its top, or one that keeps
+    its offset and so shows other files.
+    """
+    src = _make(tmp_path / "in", *(f"b{n:02}.txt" for n in range(40)))
+    bridge, _ = _ready()
+    with batch_window(bridge) as (window, screen):
+        _choose(screen, "chooseFolder", src)
+        _ = window.grabWindow()
+        (view,) = [item for item in _items_under(screen) if item.inherits("QQuickListView")]
+        view.forceActiveFocus()
+        _ = _evaluate(view, "scrollBy(900)")
+
+        def top() -> tuple[object, float]:
+            """The first row whose top is in view, and how far down it is."""
+            y = cast("float", view.property("contentY"))
+            row = next(item for item in _row_items(window, screen) if item.y() >= y)
+            return _evaluate(row, "entry.name"), row.y() - y
+
+        before = top()
+        _ = _make(src, "a.txt", "c.txt")
+        _return_to(window)
+        assert len(_rows(bridge)) == 42
+        assert (top(), view.hasActiveFocus()) == (before, True)
+
+
+@pytest.mark.parametrize("comes_back", ["window", "screen"])
+def test_a_return_to_batch_finds_a_new_file(tmp_path: Path, comes_back: str) -> None:
+    """After a run a new file waits, and what became of the others stays to be read.
+
+    Mutation caught: rows that never change after a run, whose line then advises
+    to replace summaries while a file has none.
+    """
+    src = _make(tmp_path / "in", "a.txt", "b.txt")
+    bridge, model = _ready()
+    with batch_window(bridge) as (window, screen):
+
+        def come_back() -> None:
+            if comes_back == "window":
+                _return_to(window)
+            else:
+                _ = window.setProperty("activeScreen", "summary")
+                _ = window.setProperty("activeScreen", "batch")
+
+        _choose(screen, "chooseFolder", src)
+        _click(window, _part(screen, "batchProcessButton"))
+        ended = _rows(bridge)
+        changes = QSignalSpy(bridge.batchRowsChanged)
+        come_back()
+        assert (_rows(bridge), changes.count()) == (ended, 0)  # nothing new, so nothing is sent
+        assert _property(screen, "doneCount") == "2"
+        _ = _make(src, "new.txt")
+        come_back()
+        assert (_process(screen), _reason(screen)) == (("Process All", True), "")
+        assert _rows(bridge)[:2] == ended
+        assert _column(bridge, "status") == ["DONE", "DONE", "QUEUED"]
+        _click(window, _part(screen, "batchProcessButton"))
+    assert (model.calls, _column(bridge, "status")) == (3, ["SKIPPED", "SKIPPED", "DONE"])
+
+
+@pytest.mark.usefixtures("roomy_pool")
+def test_a_problem_shown_during_a_scan_does_not_end_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Until the folder is read, the rows are another one's and nothing can be run on them.
+
+    A look at the folder on show takes nothing away meanwhile, but advises nothing.
+    Mutation caught: a scan that the screen takes for ended at any change of the banner.
+    """
+    one, two = _make(tmp_path / "one", "a.txt"), _make(tmp_path / "two", "x.txt", "y.txt")
+    let_go = threading.Event()
+    hold = [two]
+
+    def plan(folder: Path, out: Path, **_options: object) -> list[PlannedOutput]:
+        if folder in hold:
+            assert let_go.wait(WAIT_S)
+        return plan_folder_run(folder, out, summary_type="brief", fmt="txt", recursive=False)
+
+    monkeypatch.setattr(bridge_mod, "plan_folder_run", plan)
+    bridge, _ = _ready(synchronous=False)
+    reading = "Reading the folder…"
+    try:
+        with batch_window(bridge) as (window, screen):
+            _choose(screen, "chooseFolder", one)
+            wait_until(lambda: _process(screen)[1], "the first folder read")
+            _choose(screen, "chooseFolder", two)
+            bridge._post_issue("save-failed", {"reason": "no-summary"})
+            assert (_process(screen)[1], _reason(screen)) == (False, reading)
+            let_go.set()
+            wait_until(lambda: _process(screen)[1], "the second folder read")
+            assert _column(bridge, "name") == ["x.txt", "y.txt"]
+            let_go.clear()
+            toggle = _part(screen, "batchRecursiveToggle")
+            toggle.forceActiveFocus()
+            enabled = QSignalSpy(toggle.enabledChanged)
+            _return_to(window)
+            assert (toggle.hasActiveFocus(), enabled.count()) == (True, 0)
+            assert (_state(bridge), _process(screen)[1]) == ("scanning", True)
+            _show_rows(bridge, (_EVERY_STATUS[1],))
+            assert (_process(screen)[1], _reason(screen)) == (False, reading)
+            let_go.set()
+            wait_until(lambda: _state(bridge) == "idle", "read again")
+    finally:
+        let_go.set()
+
+
+def test_a_scan_that_breaks_leaves_no_other_folders_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mutation caught: the rows of the folder before, ready to be run as the new one's."""
+    bridge, _ = _ready()
+    with batch_window(bridge) as (_window, screen):
+        _choose(screen, "chooseFolder", _make(tmp_path / "one", "a.txt"))
+
+        def broken(*_args: object, **_kwargs: object) -> NoReturn:
+            raise ValueError
+
+        monkeypatch.setattr(bridge_mod, "plan_folder_run", broken)
+        _choose(screen, "chooseFolder", _make(tmp_path / "two", "b.txt"))
+        assert (_process(screen)[1], _rows(bridge)) == (False, [])
+        assert _reason(screen) == "The folder could not be read. Choose it again."
 
 
 def _part(screen: QQuickItem, name: str) -> QQuickItem:

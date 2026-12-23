@@ -25,7 +25,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import accumulate
 from pathlib import Path
-from typing import Literal, Protocol, TypeVar, cast
+from types import MappingProxyType
+from typing import Literal, NamedTuple, Protocol, TypeVar, cast
 
 from PySide6.QtCore import (
     Property,
@@ -199,7 +200,9 @@ SummaryState = Literal["idle", "queued", "running", "stopping", "done", "stopped
 # What a summary is once its stopped call has returned.
 StoppedAs = Literal["stopped", "queued", "done"]
 SlotHolder = Literal["summary", "batch", "load", "file"]
-BatchState = Literal["idle", "running", "stopping"]
+BatchState = Literal["idle", "scanning", "running", "stopping"]
+# A file's change time and size; ``None`` for one that is not there.
+_Stamp = tuple[int, int] | None
 
 # A summary was asked for and has not ended yet.
 _ASKED_STATES: frozenset[SummaryState] = frozenset({"queued", "running", "stopping"})
@@ -519,11 +522,27 @@ class _BatchRun:
 
 
 @dataclass(frozen=True)
+class _FileStamps:
+    """An input and its summary as they were when the input's row last changed."""
+
+    source: _Stamp
+    target: _Stamp
+
+
+@dataclass(frozen=True)
 class _RowChange:
     """What a batch's worker says of one file: the values that change in its row."""
 
     index: int
     values: dict[str, object]
+    files: _FileStamps | None = None
+
+
+class _Reread(NamedTuple):
+    """A folder read again: its rows, and the outputs in it that are finished."""
+
+    rows: list[dict[str, object]]
+    finished: frozenset[Path]
 
 
 def _gpu_fatal(exc: BaseException, *, on_gpu: bool) -> bool:
@@ -985,7 +1004,9 @@ class _BatchRequest:
     fmt: str
     recursive: bool
     overwrite: bool
-    # What the runs since the last scan wrote: finished, so not replaced again.
+    # The folder on show is read again: what became of its files stays.
+    again: bool = False
+    # What the runs since the last new scan wrote: finished, so not replaced again.
     finished: frozenset[Path] = frozenset()
 
     def skips(self, item: PlannedOutput) -> bool:
@@ -1006,6 +1027,7 @@ def _batch_request(
         fmt=str(chosen.get("format", "txt")),
         recursive=bool(chosen.get("recursive", False)),
         overwrite=bool(chosen.get("overwrite", False)),
+        again=bool(chosen.get("again", False)),
     )
 
 
@@ -1058,6 +1080,43 @@ def _planned_row(request: _BatchRequest, planned: PlannedOutput) -> dict[str, ob
         "seconds": 0.0,
         "step": "",
     }
+
+
+def _stamp(path: Path) -> _Stamp:
+    """What tells ``path`` from a later version of itself; ``None`` when it is not there."""
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    return found.st_mtime_ns, found.st_size
+
+
+def _reread_batch(
+    request: _BatchRequest,
+    shown: Mapping[object, dict[str, object]],
+    files: Mapping[Path, _FileStamps],
+) -> _Reread | str:
+    """The rows of a folder read again, or why it cannot be run.
+
+    A file that ran keeps the row it has in ``shown``, by name, while it and
+    its summary are as they were. An input that changed since is not finished
+    any more; a summary that changed is somebody's work, so it still is.
+    """
+    plan = _plan_batch(request)
+    if isinstance(plan, str):
+        return plan
+    same = {
+        item.target
+        for item in plan
+        if item.target in files and files[item.target].source == _stamp(item.source)
+    }
+    request = replace(request, finished=request.finished & same)
+    rows: list[dict[str, object]] = []
+    for item in plan:
+        unchanged = item.target in same and files[item.target].target == _stamp(item.target)
+        kept = shown.get(item.name) if unchanged else None
+        rows.append(kept or _planned_row(request, item))
+    return _Reread(rows, request.finished)
 
 
 def _report_map(request: _SummaryRequest, report: SummaryProgress) -> dict[str, object]:
@@ -1202,8 +1261,12 @@ class ConsoleBridge(QObject):
     _batch_refusal: str = ""
     # Goes up with every scan: the rows an older one brings are not shown.
     _scan_generation: int = 0
-    # The outputs written since the last scan: Process All goes on without them.
+    # The newest scan is still reading its folder.
+    _batch_scanning: bool = False
+    # The outputs written since the last new scan: Process All goes on without them.
     _batch_finished: frozenset[Path] = frozenset()
+    # The files that ran since then, by output; never changed in place, as a scan reads it.
+    _batch_files: Mapping[Path, _FileStamps] = MappingProxyType({})
     # The clock a summary's reports are timed by, and the one that says when it started.
     _clock: Callable[[], float] = time.monotonic
     _wall_clock: Callable[[], float] = time.time
@@ -1967,10 +2030,11 @@ class ConsoleBridge(QObject):
 
     def _get_batch_state(self) -> BatchState:
         if self._batch is None:
-            return "idle"
+            return "scanning" if self._batch_scanning else "idle"
         return "stopping" if self._batch.cancel.is_set() else "running"
 
-    # A batch runs from its start to its end, a reload between two files included.
+    # A batch runs from its start to its end, a reload between two files included. While
+    # a folder is read (``scanning``) the rows on show are from before, and one can start.
     batchState: Property = Property(str, _get_batch_state, notify=batchStateChanged)
 
     def _get_export_formats(self) -> list[dict[str, str]]:
@@ -4335,25 +4399,74 @@ class ConsoleBridge(QObject):
         ``options`` is a map of ``summaryType``, ``format``, ``recursive`` and
         ``overwrite``. A folder that cannot be run gives no rows and a
         ``batchRefusal``. The model is not needed, so a scan works during a
-        summary; while a batch runs the rows are its own.
+        summary; while a batch runs the rows are its own. ``batchState`` is
+        ``scanning`` until the newest scan ends.
+
+        ``again`` in ``options`` says that the folder and the options are those
+        on show: a file that ran keeps its row while it and its summary are
+        unchanged, and a folder that cannot be run now keeps every row.
         """
         if self._batch is not None:
             return
         self._scan_generation += 1
-        self._batch_finished = frozenset()
+        generation = self._scan_generation
         request = _batch_request(folder_path, out_dir, options, self._summary_type)
+        self._set_batch_scanning(scanning=True)
+        on_failed = functools.partial(self._on_batch_scan_broken, generation, request)
+        if request.again:
+            request = replace(request, finished=self._batch_finished)
+            shown = {row["name"]: row for row in self._batch_rows}
+            self._run(
+                "Batch scan",
+                functools.partial(_reread_batch, request, shown, self._batch_files),
+                functools.partial(self._on_batch_reread, generation),
+                on_failed=on_failed,
+            )
+            return
+        self._batch_finished = frozenset()
+        self._batch_files = {}
         self._run(
             "Batch scan",
             functools.partial(_plan_batch, request),
-            functools.partial(self._on_batch_scanned, self._scan_generation, request),
+            functools.partial(self._on_batch_scanned, generation, request),
+            on_failed=on_failed,
         )
+
+    def _set_batch_scanning(self, *, scanning: bool) -> None:
+        self._batch_scanning = scanning
+        self.batchStateChanged.emit()
 
     def _on_batch_scanned(
         self, generation: int, request: _BatchRequest, plan: list[PlannedOutput] | str
     ) -> None:
         """Show what a scan found, unless a newer scan or a batch came after it."""
-        if generation == self._scan_generation and self._batch is None:
+        if generation == self._scan_generation:
             self._show_batch_plan(request, plan)
+            self._set_batch_scanning(scanning=False)
+
+    def _on_batch_reread(self, generation: int, found: _Reread | str) -> None:
+        """Show what changed in the folder on show; a long list is sent only when it did."""
+        if generation != self._scan_generation:
+            return
+        rows, refusal = self._batch_rows, ""
+        if isinstance(found, str):
+            refusal = found
+        else:
+            rows, self._batch_finished = found
+        if (rows, refusal) != (self._batch_rows, self._batch_refusal):
+            self._batch_rows, self._batch_refusal = rows, refusal
+            self.batchRowsChanged.emit()
+        self._set_batch_scanning(scanning=False)
+
+    def _on_batch_scan_broken(
+        self, generation: int, request: _BatchRequest, error_class: str, message: str
+    ) -> None:
+        """An error the scan did not foresee: rows of another folder must not pass for its own."""
+        if generation == self._scan_generation:
+            if not request.again:
+                self._show_batch_plan(request, [])
+            self._set_batch_scanning(scanning=False)
+        self._report_error("Batch scan", error_class, message)
 
     def _show_batch_plan(
         self, request: _BatchRequest, plan: list[PlannedOutput] | str, refusal: str = ""
@@ -4376,7 +4489,7 @@ class ConsoleBridge(QObject):
         off the GUI thread, while the batch already holds the slot. An output is
         ``<name>.<type>.<format>``, and one that exists is left alone, its input
         skipped without inference, unless ``overwrite`` is set.
-        What the runs since the last ``batchScan`` wrote is finished and left
+        What the runs since the last new ``batchScan`` wrote is finished and left
         alone in any case, so a run that was stopped goes on where it was.
         ``batchRows`` shows each file as it goes from QUEUED over PROCESSING to
         DONE, FAILED, STOPPED or SKIPPED: ``reason`` says why it was skipped or failed, or
@@ -4394,6 +4507,7 @@ class ConsoleBridge(QObject):
             log_info(f"Batch not started: the model is {self._get_model_state()}")
             return
         self._scan_generation += 1  # a scan still under way must not replace the run's rows
+        self._batch_scanning = False  # told with the start of the batch
         asked = _batch_request(folder_path, out_dir, options, self._summary_type)
         request = replace(asked, finished=self._batch_finished)
         run = _BatchRun(request, [], [], self._settings.output_language)
@@ -4523,6 +4637,9 @@ class ConsoleBridge(QObject):
         rows[change.index] = {**rows[change.index], **change.values}
         self._batch_rows = rows
         self.batchRowsChanged.emit()
+        if change.files is not None:
+            target = run.planned[change.index].target
+            self._batch_files = {**self._batch_files, target: change.files}
         if change.values.get("status") == "DONE":
             self._batch_finished |= {run.planned[change.index].target}
         if change.values.get("status") == "PROCESSING":
@@ -4548,7 +4665,8 @@ class ConsoleBridge(QObject):
                 break
             index = run.to_run[place]
             item = run.planned[index]
-            post(_RowChange(index, {"status": "PROCESSING", "reason": ""}))
+            files = _FileStamps(_stamp(item.source), _stamp(item.target))
+            post(_RowChange(index, {"status": "PROCESSING", "reason": ""}, files))
             retry = index in run.retried
             started = time.monotonic()
             try:
@@ -4576,7 +4694,8 @@ class ConsoleBridge(QObject):
                 extracted = outcome.failure is None
                 _log_batch_failure(run, index, outcome.error_class if extracted else "extraction")
             seconds = time.monotonic() - started
-            post(_RowChange(index, _ended_row(outcome, item.name, seconds)))
+            files = replace(files, target=_stamp(item.target))
+            post(_RowChange(index, _ended_row(outcome, item.name, seconds), files))
         return None
 
     def begin_quit(self) -> None:

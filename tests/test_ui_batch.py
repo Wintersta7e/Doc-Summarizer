@@ -191,6 +191,50 @@ def test_an_older_scan_never_replaces_a_newer_ones_rows(
     assert _column(bridge, "name") == ["new.txt"]
 
 
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_folder_read_again_keeps_what_is_unchanged(tmp_path: Path, *, overwrite: bool) -> None:
+    """Only a file that changed, or whose summary did, gets another row; an edit is safe.
+
+    Mutation caught: a second look that forgets which files are finished, so that
+    Replace writes over them, or one that calls a document changed since finished.
+    """
+    names = ("changed.txt", "deleted.txt", "done.txt", "edited.txt", "empty.txt")
+    src, out = _make(tmp_path / "in", *names), tmp_path / "out"
+    _ = (src / "empty.txt").write_text("", encoding="utf-8")
+    bridge, model = _ready()
+    options: dict[str, object] = {"overwrite": overwrite}
+    again = {**options, "again": True}
+    bridge.batchProcess(str(src), str(out), options)
+    assert _column(bridge, "status") == ["DONE", "DONE", "DONE", "DONE", "FAILED"]
+    ended = _rows(bridge)
+    changes = QSignalSpy(bridge.batchRowsChanged)
+    bridge.batchScan(str(src), str(out), again)
+    assert (_rows(bridge), changes.count()) == (ended, 0)
+
+    _ = (src / "changed.txt").write_text("another text altogether", encoding="utf-8")
+    (out / "deleted.txt.detailed.txt").unlink()
+    mine = out / "edited.txt.detailed.txt"
+    _ = mine.write_text("my own words", encoding="utf-8")
+    bridge.batchScan(str(src), str(out), again)
+    changed = "QUEUED" if overwrite else "SKIPPED"
+    assert _column(bridge, "status") == [changed, "QUEUED", "DONE", "SKIPPED", "FAILED"]
+    assert [_rows(bridge)[index] for index in (2, 4)] == [ended[2], ended[4]]
+
+    _ = src.rename(tmp_path / "away")
+    shown = _rows(bridge)
+    bridge.batchScan(str(src), str(out), again)
+    refusal = cast("str", bridge.property("batchRefusal"))
+    assert (_rows(bridge), refusal) == (shown, f"The folder {src} does not exist")
+    _ = (tmp_path / "away").rename(src)
+    bridge.batchScan(str(src), str(out), again)
+    assert (_rows(bridge), bridge.property("batchRefusal")) == (shown, "")
+
+    calls = model.calls
+    bridge.batchProcess(str(src), str(out), options)
+    assert model.calls - calls == 1 + overwrite
+    assert mine.read_text(encoding="utf-8") == "my own words"
+
+
 def test_default_batch_output_is_summaries_subfolder(tmp_path: Path) -> None:
     bridge = ConsoleBridge(synchronous=True)
     assert bridge.defaultBatchOutput("") == ""

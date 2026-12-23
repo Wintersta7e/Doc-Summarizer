@@ -8,8 +8,9 @@ import App
 // Batch queue: pick a folder, see what a run would do to each file, run it, and
 // watch per-file status (QUEUED → PROCESSING → DONE / FAILED / STOPPED, or SKIPPED)
 // plus an overall bar. The rows are always what Process All would do now: every
-// change of folder or option reads the folder again. The end of a run never does,
-// as the bridge forgets with it which files that run has finished.
+// change of folder or option reads the folder anew. The end of a run does not, so
+// its rows stay to be read; a return to the screen or to the window looks for what
+// changed in the folder, and what became of the other files stays.
 Item {
     id: screen
     objectName: "batchScreen"
@@ -30,15 +31,18 @@ Item {
     // How the last run ended, until the next one starts or a folder is chosen.
     property var lastResult: ({})
     // The folder is being read; the rows on show are from before.
-    property bool scanning: false
+    readonly property bool scanning: screen.bridge.batchState === "scanning"
+    // It is the folder on show that is read again, so its rows still count.
+    property bool lookingAgain: false
     // The last press of the button for both started a run, not a Stop.
     property bool startedByClick: false
 
-    readonly property bool idle: screen.bridge.batchState === "idle"
+    // No batch runs, so the folder and the options can change.
+    readonly property bool idle: ["idle", "scanning"].includes(screen.bridge.batchState)
     // A single document's summary has the model, or waits for it.
     readonly property bool summaryAsked: ["queued", "running", "stopping"].includes(screen.bridge.summaryState)
     // Read once per change: each look at the bridge's list copies all of it.
-    readonly property var rows: screen.bridge.batchRows
+    property var rows: []
     // How many rows have each status, and how many of the waiting ones replace a summary.
     readonly property var tally: {
         const found = {
@@ -64,7 +68,15 @@ Item {
     // Why Process All is off, "" when it is not.
     readonly property string reason: screen.whyNot()
 
-    Component.onCompleted: screen.batchType = screen.bridge.summaryType
+    Component.onCompleted: {
+        screen.rows = screen.bridge.batchRows;
+        screen.batchType = screen.bridge.summaryType;
+    }
+    onVisibleChanged: screen.lookAgain()
+    Window.onActiveChanged: {
+        if (screen.Window.active)
+            screen.lookAgain();
+    }
     onBatchTypeChanged: screen.rescan()
     onBatchFormatChanged: screen.rescan()
     onRecursiveChanged: screen.rescan()
@@ -103,8 +115,34 @@ Item {
         if (screen.folder === "" || !screen.idle)
             return;
         screen.resetCounts();
-        screen.scanning = true;
+        screen.lookingAgain = false;
         screen.bridge.batchScan(screen.folder, screen.outDir, screen.batchOptions());
+    }
+    // Files may have come or gone while the user was elsewhere.
+    function lookAgain(): void {
+        if (!screen.visible || screen.folder === "" || !screen.idle || screen.scanning)
+            return;
+        screen.lookingAgain = true;
+        screen.bridge.batchScan(screen.folder, screen.outDir, Object.assign(screen.batchOptions(), {
+            again: true
+        }));
+    }
+    // Show the bridge's rows. Another number of them builds the list anew, which
+    // throws it back to its top: the file at the top of the view goes there again.
+    function showRows(): void {
+        const next = screen.bridge.batchRows;
+        const y = list.contentY;
+        const stays = next.length === screen.rows.length || list.atYBeginning;
+        // A point between two rows is in neither.
+        const at = stays ? -1 : Math.max(list.indexAt(0, y), list.indexAt(0, y + list.spacing));
+        const name = at < 0 ? "" : screen.rows[at].name;
+        const offset = at < 0 ? 0 : y - list.itemAtIndex(at).y;
+        screen.rows = next;
+        const now = at < 0 ? -1 : next.findIndex(row => row.name === name);
+        if (now < 0)
+            return;
+        list.positionViewAtIndex(now, ListView.Beginning);
+        list.scrollBy(offset);
     }
     function start(): void {
         screen.resetCounts();
@@ -125,12 +163,15 @@ Item {
     function whyNot(): string {
         if (screen.folder === "")
             return "Choose a folder of documents first.";
-        if (screen.scanning)
+        if (screen.scanning && !screen.lookingAgain)
             return "Reading the folder…";
         if (screen.bridge.batchRefusal !== "")
             return screen.bridge.batchRefusal;
         if (screen.rows.length === 0)
             return "The folder could not be read. Choose it again.";
+        // What to do next depends on what is in the folder now.
+        if (screen.openCount === 0 && screen.scanning)
+            return "Reading the folder…";
         if (screen.openCount === 0)
             return screen.overwrite ? "Every file is done. Choose the folder again to start over." : "Every summary already exists. Turn on Replace existing to write them again.";
         switch (screen.bridge.modelState) {
@@ -206,11 +247,7 @@ Item {
     Connections {
         target: screen.bridge
         function onBatchRowsChanged() {
-            screen.scanning = false;
-        }
-        // A folder that could not be read at all sends no rows, but a problem.
-        function onIssueChanged() {
-            screen.scanning = false;
+            screen.showRows();
         }
         function onBatchProgress(done, total, name) {
             screen.totalCount = total;
