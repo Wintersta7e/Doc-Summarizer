@@ -37,7 +37,9 @@ from docsummarizer.io_helpers import (
     ItemOutcome,
     PlannedOutput,
     export_endings,
+    folder_inputs,
     format_for_path,
+    output_lost,
     plan_folder_run,
     prepare_output_dir,
     publish_planned,
@@ -510,22 +512,23 @@ class _Processing:
     stop: _Stop
     counts: Counter[Outcome]
     printed: int = 0  # renderings on stdout so far; a blank line goes between two
+    lost: str = ""  # why the output folder takes no other summary
 
     def run(self, plan: list[PlannedInput]) -> None:
         """Process each planned input in order; a stop, or a card lost under `--gpu`, ends it.
 
-        So does a stdout that takes no more text: no later summary could be
-        printed. `_OutputLostError` gets out when its reader left.
+        So does an output folder or a stdout that takes no more: no later
+        summary could be kept. `_OutputLostError` gets out when its reader left.
         """
         for number, (source, output, exists) in enumerate(plan, start=1):
             _status(f"[{number}/{len(plan)}] {self.options.shown_name(source)}")
-            if exists:
+            refusal = "" if output is None else _unwritable(output)
+            if refusal:
+                _failed(f"{number}/{len(plan)}", refusal, "output")
+                self.counts["failed"] += 1
+            elif exists:
                 _status(f"  skipped: {SKIPPED_EXISTS}")
                 self.counts["skipped"] += 1
-            elif output is not None and _name_too_long(output.target):
-                reason = f"could not write {output.target}: the file name is too long"
-                _failed(f"{number}/{len(plan)}", reason, "name")
-                self.counts["failed"] += 1
             else:
                 try:
                     outcome = self._summarize(f"{number}/{len(plan)}", source, output)
@@ -540,7 +543,7 @@ class _Processing:
                     return
                 if outcome != "written":  # `_summarize` counted that one as it was written
                     self.counts[outcome] += 1
-                if outcome == "stopped":
+                if outcome == "stopped" or self.lost:
                     return
                 if self.stop.cancel.is_set():  # Ctrl-C came while the output was written
                     raise KeyboardInterrupt
@@ -553,14 +556,21 @@ class _Processing:
 
         A first Ctrl-C lets a file being written finish, so the stop line never
         denies one. A print may block for as long as its reader likes: that one
-        it interrupts.
+        it interrupts. A folder run's failed write looks whether the next one
+        could work.
         """
         write = _publisher(source, output, self.options, separate=self.printed > 0)
 
         def publish(result: StructuredSummary) -> bool:
             held = contextlib.nullcontext() if output is None else self.stop.cancellable_section()
             with held:
-                written = write(result)
+                try:
+                    written = write(result)
+                except OSError as error:
+                    if output is not None and self.options.folder is not None:
+                        overwrite = self.options.replace
+                        self.lost = output_lost(output.folder, error, overwrite=overwrite) or ""
+                    raise
                 self.counts["written"] += written
             return written
 
@@ -617,7 +627,7 @@ class _Processing:
             return "stopped"
         reason = outcome.reason or outcome.error_class or outcome.status
         if outcome.result is not None and output is not None:  # the summary ran; the write failed
-            reason = f"could not write {output.target}: {reason}"
+            reason = self.lost or f"could not write {output.target}: {reason}"
         # One word for every input without text, whether or not an exception was behind it.
         _failed(
             position,
@@ -827,6 +837,13 @@ def _name_too_long(target: Path) -> bool:
     return len(target.name.encode("utf-16-le", "surrogatepass")) // 2 > _NAME_MAX
 
 
+def _unwritable(output: PlannedOutput) -> str:
+    """Why no summary can be written to `output`, known before one is made; or `""`."""
+    if output.refusal or not _name_too_long(output.target):
+        return output.refusal
+    return f"could not write {output.target}: the file name is too long"
+
+
 def _names_a_directory(value: str) -> bool:
     """`-o` names a directory: an existing one, or a path ending in a separator."""
     return (
@@ -837,10 +854,19 @@ def _names_a_directory(value: str) -> bool:
 
 
 def _find_inputs(input_path: Path, *, recursive: bool) -> list[Path]:
-    """The documents to summarize; exits 2 when the path is missing or holds none."""
+    """The documents to summarize; exits 2 when the path is missing or holds none.
+
+    A folder gives the same ones as in a run into an output folder; a file is
+    taken whatever it holds.
+    """
     if not input_path.exists():
         _refuse(f"Path does not exist: {input_path}")
-    found = find_documents(input_path, recursive=recursive)
+    if input_path.is_dir():
+        try:
+            return folder_inputs(input_path, recursive=recursive)
+        except FolderRunRefusedError as refused:
+            _refuse(refused.reason)
+    found = find_documents(input_path)
     if not found:
         supported = ", ".join(sorted(SUPPORTED_EXTENSION_SET))
         _refuse(f"No supported documents found in: {input_path} ({supported})")
@@ -900,6 +926,31 @@ def _plan_folder_run(
     return [(p.source, p, p.exists and not args.overwrite) for p in planned]
 
 
+def _stop_without_work(plan: list[PlannedInput]) -> None:
+    """End a folder run that has no summary left to write, before any model step.
+
+    Exits 0 when they all exist, and 1 when one of them cannot be written.
+    """
+    refused: list[tuple[str, str]] = []
+    existing = 0
+    for _source, output, skip in plan:
+        refusal = "" if output is None else _unwritable(output)
+        if output is not None and refusal:
+            refused.append((output.name, refusal))
+        elif skip:
+            existing += 1
+        else:
+            return
+    for name, refusal in refused:
+        _status(name)
+        _status(f"  FAILED: {refusal}")
+    said = [f"{existing} summaries already exist (use --overwrite)"] if existing else []
+    if refused:
+        said.append(f"{len(refused)} cannot be written")
+    _status(f"Nothing to do: {', '.join(said)}")
+    raise _StopError(EXIT_FAILED if refused else EXIT_OK)
+
+
 def _check_model_choice(value: str | None) -> None:
     """`-m` names a catalog id, or a model file whose header the app can load; else exit 2.
 
@@ -935,15 +986,16 @@ class _CheckedRun:
 def _check_run(args: CliArgs, input_path: Path, summary_type: str) -> _CheckedRun:
     """Check the input, the output, the format and `-m` before any model step.
 
-    Exits 2 on a refusal, and 0 when a folder run has nothing left to write.
+    Exits 2 on a refusal, and 0 or 1 when a folder run has nothing left to write.
     Raises `OSError` for a path the user may not open.
     """
     if not args.input:  # an unset variable in a script; Path("") is the current folder
         _refuse("the input is empty; name a file or a folder")
     if args.output is not None and not args.output:
         _refuse("-o is empty; name a file or a folder")
-    sources = _find_inputs(input_path, recursive=args.recursive)
     folder_run = input_path.is_dir() and args.output is not None
+    # A folder run's plan reads the folder itself, leaving the output folder out.
+    sources = [] if folder_run else _find_inputs(input_path, recursive=args.recursive)
     fmt = _output_format(args, folder_input=input_path.is_dir())
     replace = args.overwrite if folder_run else True
     output_dir: Path | None = None
@@ -958,9 +1010,8 @@ def _check_run(args: CliArgs, input_path: Path, summary_type: str) -> _CheckedRu
         named = PlannedOutput(input_path, input_path.name, target, exists=False, folder=output_dir)
         plan = [(input_path, named, False)]
     _check_model_choice(args.model)
-    if folder_run and all(skip for _source, _output, skip in plan):
-        _status(f"Nothing to do: {len(plan)} summaries already exist (use --overwrite)")
-        raise _StopError(EXIT_OK)
+    if folder_run:
+        _stop_without_work(plan)
     if output_dir is not None:
         unusable = prepare_output_dir(output_dir, overwrite=replace)
         if unusable is not None:
@@ -1560,9 +1611,11 @@ def _summarize_all(
 
     if counts["stopped"]:
         return _stopped(counts, len(checked.plan))
+    not_run = len(checked.plan) - counts.total()
+    left_out = f" · {not_run} not run" if not_run else ""
     _status(
         f"Done: {counts['written']} written · {counts['skipped']} skipped · "
-        f"{counts['failed']} failed of {len(checked.plan)} in "
+        f"{counts['failed']} failed{left_out} of {len(checked.plan)} in "
         f"{_duration(time.monotonic() - started)}"
     )
     return EXIT_FAILED if counts["failed"] else EXIT_OK

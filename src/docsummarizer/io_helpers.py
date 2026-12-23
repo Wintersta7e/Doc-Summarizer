@@ -10,7 +10,6 @@ replaced unless the caller asked for that.
 
 import contextlib
 import errno
-import functools
 import html
 import io
 import os
@@ -201,14 +200,17 @@ def _place_refusal(place: Path, folder: Path) -> str:
     return ""
 
 
-def _folder_inputs(
+def folder_inputs(
     input_dir: Path,
-    exclude: Path | None,
     *,
     recursive: bool,
-    should_cancel: Callable[[], bool] | None,
+    exclude: Path | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> list[Path]:
-    """The documents a folder run takes; `FolderRunRefusedError` when there is none."""
+    """The documents a folder gives, without this app's own summaries of them.
+
+    Raises `FolderRunRefusedError` when there is none.
+    """
     found = find_documents(
         input_dir, recursive=recursive, exclude=exclude, should_cancel=should_cancel
     )
@@ -259,7 +261,9 @@ def plan_folder_run(
         reason = f"Choose a different output folder (default: {input_dir.resolve() / 'summaries'})"
         raise FolderRunRefusedError(reason, kind="same_folder")
     exclude = output_dir if _within(output_dir, input_dir) else None
-    sources = _folder_inputs(input_dir, exclude, recursive=recursive, should_cancel=should_cancel)
+    sources = folder_inputs(
+        input_dir, recursive=recursive, exclude=exclude, should_cancel=should_cancel
+    )
     planned: list[PlannedOutput] = []
     names: dict[str, str] = {}
     # Looked at once each: a resolved path is slow to come by, and files are many.

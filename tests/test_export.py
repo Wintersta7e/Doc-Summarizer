@@ -899,14 +899,17 @@ def test_a_nested_summary_is_replaced_only_when_asked(
 
 @pytest.mark.windows
 @pytest.mark.parametrize("obstacle", ["a file of that name", "no permission"])
-@pytest.mark.usefixtures("cli_harness")
 def test_a_subfolder_that_cannot_be_made_fails_only_its_input(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    cli_harness: _CliHarness,
     obstacle: str,
 ) -> None:
-    """Catches a blocked subfolder that ends the run, or whose reason names a temp file."""
+    """Catches a blocked subfolder that ends the run, or whose reason names a temp file.
+
+    One the plan can see is blocked costs its input no summary.
+    """
     src = _make_inputs(tmp_path / "in", "a.txt", "sub/b.md", "z.txt")
     out = tmp_path / "out"
     out.mkdir()
@@ -931,8 +934,12 @@ def test_a_subfolder_that_cannot_be_made_fails_only_its_input(
     (failure,) = [line for line in printed.splitlines() if "FAILED" in line]
     _LOG.info("%s: %s", obstacle, failure)
     assert code == cli.EXIT_FAILED
-    assert f"could not write {blocked / 'b.md.detailed.txt'}: " in failure
-    assert failure.endswith(repr(str(blocked)))
+    if obstacle == "no permission":
+        assert f"could not write {blocked / 'b.md.detailed.txt'}: " in failure
+        assert failure.endswith(repr(str(blocked)))
+    else:
+        assert failure == "  FAILED: sub in the output folder is not a folder; rename or move it"
+    assert cli_harness.calls == (3 if obstacle == "no permission" else 2)
     assert "Done: 2 written · 0 skipped · 1 failed of 3 in " in printed
     if obstacle != "no permission":
         assert blocked.read_bytes() == SENTINEL
@@ -968,13 +975,13 @@ def test_an_input_without_a_summary_leaves_no_folder(
             msg = "model step failed"
             raise RuntimeError(msg)
 
-    def disk_full(tmp: Path, target: Path, *, replace: bool) -> bool:
+    def refused(tmp: Path, target: Path, *, replace: bool) -> bool:
         if target.name.startswith(("c.", "e.")):
-            raise OSError(errno.ENOSPC, "No space left on device")
+            raise OSError(errno.EIO, "a write failed")
         return real_publish(tmp, target, replace=replace)
 
     cli_harness.hook = break_one
-    monkeypatch.setattr(io_helpers, "publish", disk_full)
+    monkeypatch.setattr(io_helpers, "publish", refused)
 
     code = _run_cli(monkeypatch, str(src), "-o", str(out), "-r")
 

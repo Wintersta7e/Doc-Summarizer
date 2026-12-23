@@ -97,7 +97,7 @@ def test_a_full_disk_behind_stdout_fails_the_run(tmp_path: Path) -> None:
     _LOG.info("stderr=%r", stderr)
     assert child.returncode == cli.EXIT_FAILED, stderr
     assert "FAILED: could not write to standard output: No space left on device" in stderr
-    assert "Done: 0 written · 0 skipped · 1 failed of 3" in stderr
+    assert "Done: 0 written · 0 skipped · 1 failed · 2 not run of 3" in stderr
     assert "Exception ignored" not in stderr
     assert (tmp_path / "requests").read_text(encoding="utf-8") == "1"
 

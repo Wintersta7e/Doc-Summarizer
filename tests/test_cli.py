@@ -15,6 +15,8 @@ import json
 import logging
 import os
 import re
+import shutil
+import signal
 import sys
 import tempfile
 from dataclasses import replace
@@ -33,7 +35,7 @@ from docsummarizer.cli import (
     _is_model_path,
     _resolve_language,
 )
-from docsummarizer.io_helpers import render_summary
+from docsummarizer.io_helpers import EXPORT_FORMATS, publish_planned, render_summary
 from docsummarizer.model_manager import SUMMARY_TYPE_DETAILED, StructuredSummary
 from docsummarizer.settings import Settings, load_settings, settings_path
 from tests import render_fakes
@@ -55,6 +57,7 @@ if TYPE_CHECKING:
     from types import ModuleType
 
     from docsummarizer.hardware import HardwareReport
+    from docsummarizer.io_helpers import PlannedOutput
     from tests.cli_support import CliResult
 
 # The README whose command-line examples must match the parser's.
@@ -180,7 +183,7 @@ _REFUSALS: list[tuple[str, list[str], Callable[[Path, pytest.MonkeyPatch], objec
     ("-r into an ancestor of the input", ["o/i", "-o", "o", "-r"], _write("o/i/i/x.txt")),
     ("an empty input", [""], _write("doc.txt")),
     ("an empty -o", ["doc.txt", "-o", ""], _write("doc.txt")),
-    ("a locked subfolder", ["docs", "-r"], _locked(cli, "find_documents")),
+    ("a locked subfolder", ["docs", "-r"], _locked(io_helpers, "find_documents")),
     (
         "a locked subfolder of a folder run",
         ["docs", "-r", "-o", "out"],
@@ -271,21 +274,26 @@ def test_nothing_to_do(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def test_keyboard_interrupt_in_validation_exits_130(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("into_folder", [True, False], ids=["folder run", "printed run"])
+def test_ctrl_c_while_the_folder_is_read_exits_130(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, into_folder: bool
 ) -> None:
-    """Ctrl-C while the inputs are checked exits 130 without a traceback."""
+    """A Ctrl-C between two files of the scan ends it there, without a traceback."""
     source = _two_documents(tmp_path)
+    looked: list[Path] = []
 
-    def interrupted(*_args: object, **_kwargs: object) -> NoReturn:
-        raise KeyboardInterrupt
+    def ctrl_c(path: Path) -> bool:
+        looked.append(path)
+        signal.raise_signal(signal.SIGINT)
+        return False
 
-    monkeypatch.setattr(cli, "plan_folder_run", interrupted)
+    monkeypatch.setattr(io_helpers, "_is_summary", ctrl_c)
 
-    result = run_cli([str(source), "-o", str(tmp_path / "out")])
+    result = run_cli([str(source), *(["-o", str(tmp_path / "out")] if into_folder else [])])
 
     assert result.code == EXIT_INTERRUPTED
-    assert "Traceback" not in result.stderr
+    assert result.stderr == "Stopped.\n"
+    assert len(looked) == 1
 
 
 def _counting(calls: list[str], name: str, real: Callable[..., object]) -> Callable[..., object]:
@@ -668,6 +676,104 @@ def test_a_name_too_long_for_its_summary_costs_no_model_time(
     assert "FAILED: could not write " in result.stderr
     assert "the file name is too long" in result.stderr
     assert "Done: 1 written · 0 skipped · 1 failed of 2" in result.stderr
+
+
+def test_an_output_that_cannot_be_written_costs_no_model_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A document whose summary has no place to go fails alone, with what to do about it.
+
+    Catches a summary made for nothing, one counted as "already exists", and a
+    second run that calls the job done or loads the model for no document.
+    """
+    _model_ready(tmp_path, monkeypatch)
+    docs, out = _documents(tmp_path / "in", "a.txt", "b.txt"), tmp_path / "out"
+    (out / "a.txt.detailed.txt").mkdir(parents=True)
+    why = "  FAILED: a folder has the name of its summary; rename or move that folder\n"
+
+    first, factory = _summarize([str(docs), "-o", str(out)])
+    again, unused = _summarize([str(docs), "-o", str(out)])
+
+    _ = sys.stdout.write(f"first={first.stderr!r} again={again.stderr!r}\n")
+    assert (first.code, again.code) == (cli.EXIT_FAILED, cli.EXIT_FAILED)
+    assert (len(factory.requests), unused.calls) == (1, [])
+    assert f"[1/2] a.txt\n{why}" in first.stderr
+    assert "Done: 1 written · 0 skipped · 1 failed of 2" in first.stderr
+    assert again.stderr == (
+        f"a.txt\n{why}"
+        "Nothing to do: 1 summaries already exist (use --overwrite), 1 cannot be written\n"
+    )
+
+
+@pytest.mark.parametrize("trouble", ["gone", "full", "locked", "one file"])
+def test_a_lost_output_folder_ends_the_run(
+    trouble: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No summary is made that could not be written; one refused file ends nothing.
+
+    Catches every later document summarized for a drive that went away, and a
+    final line that says nothing of the documents left out.
+    """
+    _model_ready(tmp_path, monkeypatch)
+    docs, out = _documents(tmp_path / "in", *(f"{n}.txt" for n in range(4))), tmp_path / "out"
+
+    def write(item: PlannedOutput, summary: StructuredSummary, *, fmt: str, replace: bool) -> bool:
+        if item.name == "1.txt":
+            if trouble == "gone":
+                shutil.rmtree(out)
+            if trouble == "locked":
+                monkeypatch.setattr(tempfile, "mkstemp", _failing(PermissionError("denied")))
+            raise OSError(errno.ENOSPC if trouble == "full" else errno.EIO, "a write failed")
+        return publish_planned(item, summary, fmt=fmt, replace=replace)
+
+    monkeypatch.setattr(cli, "publish_planned", write)
+    result, factory = _summarize([str(docs), "-o", str(out)])
+
+    _ = sys.stdout.write(f"{trouble}: {result.stderr!r}\n")
+    assert result.code == cli.EXIT_FAILED
+    if trouble == "one file":
+        assert len(factory.requests) == 4
+        assert "Done: 3 written · 0 skipped · 1 failed of 4 in " in result.stderr
+        return
+    why = {
+        "gone": f"the output folder {out} is gone; bring it back or choose another one",
+        "full": f"there is no space left in {out}; make room or choose another output folder",
+        "locked": f"nothing can be written to {out} any more; choose another output folder",
+    }[trouble]
+    assert len(factory.requests) == 2
+    assert result.stderr.count(why) == 1
+    assert f"[2/4] 1.txt\n  FAILED: {why}\nDone: " in result.stderr
+    assert "Done: 1 written · 0 skipped · 1 failed · 2 not run of 4 in " in result.stderr
+    assert out.exists() == (trouble != "gone")
+
+
+def test_a_printed_run_leaves_earlier_summaries_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A folder is read without this app's own summaries; a file the user names is always taken.
+
+    Catches a summary of a summary printed beside the document's own.
+    """
+    _model_ready(tmp_path, monkeypatch)
+    docs = _documents(tmp_path / "in", "a.txt")
+    for fmt in EXPORT_FORMATS:
+        written = docs / f"a.txt.detailed.{fmt}"
+        assert _summarize([str(docs / "a.txt"), "-o", str(written)])[0].code == EXIT_OK
+
+    folder, _ = _summarize([str(docs)])
+    named, _ = _summarize([str(docs / "a.txt.detailed.txt")])
+    (docs / "a.txt").unlink()
+    nothing_new, unused = _summarize([str(docs)])
+
+    assert (folder.code, named.code) == (EXIT_OK, EXIT_OK)
+    assert "Done: 1 written · 0 skipped · 0 failed of 1 in " in folder.stderr
+    assert "[1/1] a.txt\n" in folder.stderr
+    assert "[1/1] a.txt.detailed.txt\n" in named.stderr
+    assert nothing_new.code == EXIT_USAGE
+    assert nothing_new.stderr == (
+        f"Error: Every document in {docs} is a summary this app wrote; choose another folder\n"
+    )
+    assert unused.calls == []
 
 
 def test_cli_format_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
