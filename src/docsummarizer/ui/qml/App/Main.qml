@@ -38,7 +38,7 @@ ApplicationWindow {
             return true;
         case "save-elsewhere":
             win.activeScreen = "summary";
-            summaryScreen.saveElsewhere();
+            summaryScreen.openSaveDialog();
             return true;
         case "choose-model":
         case "open-config":

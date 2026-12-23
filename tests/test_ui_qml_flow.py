@@ -626,6 +626,12 @@ class _RecordingBridge(ConsoleBridge):
     def openLogFolder(self) -> None:
         self.calls.append(("openLogFolder",))
 
+    @Slot(str, result=str)
+    @override
+    def beginSave(self, fmt: str) -> str:
+        """As with a summary on show: without one no dialog opens."""
+        return f"file:///summary.{fmt}"
+
 
 def _evaluate(scope: QObject, expression: str) -> object:
     evaluated = QQmlExpression(QQmlEngine.contextForObject(scope), scope, expression)

@@ -330,6 +330,20 @@ def _pick(app: _App, button: str, dialog_id: str, target: Path) -> None:
     _ = _qml(dialog, "accept()")
 
 
+def _type_and_save(app: _App, target: Path) -> None:
+    """Click Save Summary and have its dialog return ``target`` in place of the name it proposes.
+
+    ``accept()`` would return the proposal: only a user can type in the dialog's own view.
+    """
+    dialog = app.qml("saveDialog")
+    assert isinstance(dialog, QObject)
+    _ = _qml(_find(app.screen, "ConsoleButton", "Save Summary"), "clicked()")
+    assert dialog.property("visible") is True, "Save Summary opened no dialog"
+    _ = dialog.setProperty("selectedFile", QUrl.fromLocalFile(str(target)))
+    _ = _qml(dialog, "accepted()")
+    _ = _qml(dialog, "close()")
+
+
 def _summarize(app: _App, start: Callable[[], object]) -> dict[str, object]:
     """Run ``start`` and return the summary the bridge hands the screens.
 
@@ -358,7 +372,7 @@ def _save(app: _App, target: Path) -> None:
         _wait_for(
             app.bridge.toast,
             lambda: f"Saved: {target.name}" in toasts,
-            functools.partial(_pick, app, "Save Summary", "saveDialog", target),
+            functools.partial(_type_and_save, app, target),
             app.bridge,
         )
     finally:

@@ -123,7 +123,14 @@ Item {
     function chooseFile() {
         openDialog.open();
     }
-    function saveElsewhere() {
+    // Opens on the document's folder with a name for the summary; the bridge has the
+    // rule for it, and tells the user when there is nothing to save.
+    function openSaveDialog() {
+        const proposed = screen.bridge.beginSave(saveDialog.pickedFormat());
+        if (proposed === "")
+            return;
+        saveDialog.currentFolder = proposed.slice(0, proposed.lastIndexOf("/") + 1);
+        saveDialog.selectedFile = proposed;
         saveDialog.open();
     }
     // What the footer's button and the banner's Summarize again both do.
@@ -1036,7 +1043,7 @@ Item {
                 text: "Save Summary"
                 primary: screen.summaryShown
                 enabled: screen.summaryShown
-                onClicked: saveDialog.open()
+                onClicked: screen.openSaveDialog()
             }
         }
     }
@@ -1085,9 +1092,15 @@ Item {
         id: saveDialog
         title: "Save summary"
         fileMode: FileDialog.SaveFile
-        defaultSuffix: "txt"  // so a name typed without an extension still saves
-        nameFilters: ["Text (*.txt)", "Word document (*.docx)"]
-        onAccepted: screen.bridge.saveSummary(selectedFile.toString())
+        // No defaultSuffix: Qt adds it after the dialog asked whether to replace the
+        // name without it. The bridge completes a bare name and replaces nothing then.
+        nameFilters: screen.bridge.exportFormats.map(format => format.label + " (*." + format.ext + ")")
+        onAccepted: screen.bridge.saveSummary(selectedFile.toString(), saveDialog.pickedFormat())
+
+        // Before the dialog first opens no filter is selected: the first one will be.
+        function pickedFormat(): string {
+            return screen.bridge.exportFormats[Math.max(0, saveDialog.selectedNameFilter.index)].ext;
+        }
     }
 
     // ====================================================================== //
