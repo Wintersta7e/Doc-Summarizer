@@ -38,6 +38,7 @@ from docsummarizer.acquisition import (
     download_url,
     idle_download_info,
 )
+from docsummarizer.document_parser import count_words
 from docsummarizer.hardware import HardwareReport, recommend_tier
 from docsummarizer.model_manager import (
     CATALOG,
@@ -151,6 +152,15 @@ class _PreviewBridge(ConsoleBridge):
         self._summarizer = _FakeSummarizer(DEFAULT_MODEL.n_ctx)
         self._current_file = name
         self._extracted_text = text
+        self._doc_state = "ready"
+        self._doc_stats = {
+            "format": "PDF",
+            "pages": 1,
+            "words": count_words(text),
+            "chars": len(text),
+            "encoding": "",
+            "parser": "pypdf",
+        }
 
     def seed_batch_rows(self, rows: list[dict[str, object]]) -> None:
         self._batch_rows = rows

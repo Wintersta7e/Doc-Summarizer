@@ -32,6 +32,7 @@ from tests.models_support import (
     WAIT_S,
     FakeFactory,
     GatedFactory,
+    hold_document,
     post_spy,
     seed_models,
     wait_until,
@@ -759,7 +760,7 @@ def test_a_failed_refresh_never_frees_the_slot(
 
     monkeypatch.setattr(model, "summarize_structured", gated)
     errors = QSignalSpy(bridge.summaryError)
-    bridge._extracted_text = "text"
+    hold_document(bridge)
     bridge.summarize()
     assert started.wait(WAIT_S)
     bridge.request_load(waiting, "graphics")
@@ -862,7 +863,7 @@ def _hold_summary(bridge: ConsoleBridge, factory: GatedFactory) -> threading.Eve
     """Start a summary on the loaded model; it runs until the event returned is set."""
     model = factory.models[-1]
     model.let_go.clear()
-    bridge._extracted_text = "text"
+    hold_document(bridge)
     bridge.summarize()
     assert model.started.wait(WAIT_S)
     return model.let_go

@@ -202,17 +202,6 @@ def test_summarize_emits_marshalled_summary(tmp_path: Path, models_root: ModelsR
     assert _qt(bridge, "busy") is False
 
 
-@pytest.mark.usefixtures("qapp")
-def test_load_document_error_blocks_summarize(models_root: ModelsRoot) -> None:
-    _ = models_root.install_verified()
-    bridge = _bridge()
-    bridge.checkModel()
-    bridge.loadDocument("/nonexistent/file.txt")
-    assert _qt(bridge, "hasDoc") is False
-    assert _qt(bridge, "canSummarize") is False
-    assert _qt(bridge, "statusColor") == "error"
-
-
 class _CountingFake(_FakeSummarizer):
     """Fake that records how many times inference is invoked."""
 

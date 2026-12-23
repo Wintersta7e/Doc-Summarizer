@@ -185,7 +185,7 @@ extend-ignore-names = [
     "activeModelChanged", "autoThreads", "batchComplete", "batchProcess", "batchProgress", "batchRows", "batchRowsChanged", "beginDownload",
     "busyChanged", "canSummarize", "cancelSummarize", "checkModel", "computeChanged", "computeLabel", "contextSize",
     "cancelDownload", "cpuCount", "createRequest", "currentFileName", "discardPartialDownload", "dismissFirstRun", "dismissIssue",
-    "docChanged", "firstRun", "firstRunChanged",
+    "docChanged", "docState", "docStats", "firstRun", "firstRunChanged",
     "downloadAttempts", "downloadChanged", "downloadPercent",
     "extractedText", "gpuMode", "hasDoc", "importModelFile", "issueChanged", "loadComplete", "loadDocument",
     "downloadInfo", "modelDownloadable", "modelDownloaded", "modelName", "modelQuant", "modelReady", "modelReadyChanged",
@@ -193,7 +193,7 @@ extend-ignore-names = [
     "refreshModels", "removeModel", "resumeGpu",
     "saveSummary", "savedFlash", "selectModel", "setAppearance", "setGpuMode", "setModelsDir", "setOutputLanguage", "setSummaryType", "setThreads",
     "settingsChanged", "statusChanged", "statusColor", "statusText", "summaryError", "summaryReady",
-    "summaryType", "summaryTypeChanged", "summaryTypes", "threadsAuto", "unloadDocument", "urlToPath",
+    "summaryType", "summaryTypeChanged", "summaryTypes", "supportedExtensions", "threadsAuto", "unloadDocument", "urlToPath",
     "verifyModel",
     # 2 hits: the chat-format protocol's read-only member and its test stand-in
     # carry the library's own attribute name.
@@ -204,13 +204,13 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 476 hits: a test's name states the behaviour it checks; a docstring that
+    # 475 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 258 hits: an assert compares against the literal the behaviour must
+    # 260 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
-    # 500 hits: white-box tests of module-private helpers and bridge state;
+    # 502 hits: white-box tests of module-private helpers and bridge state;
     # making them public would widen the API that later changes rewrite.
     "SLF001",
 ]
@@ -308,7 +308,7 @@ extend-ignore-names = [
     # it by keyword.
     "PLR0913",
 ]
-# 9 hits: sys.path must point at this checkout's src before the PySide6 and
+# 10 hits: sys.path must point at this checkout's src before the PySide6 and
 # first-party imports.
 "scripts/render_qml.py" = ["E402"]
 "tests/test_eval_metrics.py" = [
@@ -348,7 +348,7 @@ root = "tests"
 # The repository root too: pytest imports the tests as the `tests` package, so
 # one test module can share another's fixture builder.
 extraPaths = [".", "src", "scripts"]
-# 650 hits: white-box tests of module-private helpers and bridge state; making
+# 654 hits: white-box tests of module-private helpers and bridge state; making
 # them public would widen the API that later changes rewrite. src, run.py and
 # the other scripts stay fully checked.
 reportPrivateUsage = false

@@ -9,7 +9,10 @@ detail line only, and is never logged, since it can quote the document.
 
 from __future__ import annotations
 
+from pathlib import PurePath
 from typing import TYPE_CHECKING, cast
+
+from docsummarizer.document_parser import SUPPORTED_EXTENSION_SET
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -125,6 +128,19 @@ _ISSUE_COPY: dict[str, tuple[str, str]] = {
         "The summary engine could not start",
         "This copy of the app cannot summarize. Installing it again usually helps.",
     ),
+    "file-no-text": (
+        "No text was found in the file",
+        "{file} may be a scanned image. The app cannot read text inside pictures.",
+    ),
+    "file-not-found": (
+        "The file could not be found",
+        "{file} may have been moved, renamed or deleted.",
+    ),
+    "file-unreadable": ("The file could not be read", "{file}: {cause}. {message}"),
+    "file-unsupported": (
+        "This is not a file the app can read",
+        "{refused}. The app reads {supported} files.",
+    ),
     "gpu-fallback": (
         "The graphics card is not in use",
         (
@@ -177,6 +193,17 @@ def _gigabytes(size: object) -> str:
     return f"{cast('int', size) / 2**30:.1f} GB"
 
 
+def _refused(name: str) -> str:
+    """Why a file or folder ``name`` is not a document the app opens."""
+    extension = PurePath(name).suffix.lower()
+    if not extension:
+        return f"{name} has no file extension"
+    # A file with one of the app's own extensions is never refused; a folder is.
+    if extension in SUPPORTED_EXTENSION_SET:
+        return f"{name} is a folder"
+    return f"{name} ends in {extension}"
+
+
 def issue_words(kind: str, facts: Mapping[str, object]) -> tuple[str, str]:
     """The title and detail a problem of ``kind`` shows, with ``facts`` filled in.
 
@@ -190,6 +217,15 @@ def issue_words(kind: str, facts: Mapping[str, object]) -> tuple[str, str]:
     match kind:
         case "engine-unavailable" if facts["reason"] == "cpu-lacks-sse42":
             detail = _ENGINE_TOO_OLD
+        case "file-no-text" | "file-not-found":
+            detail = detail.format(file=facts["file"])
+        case "file-unreadable":
+            cause = failure_text(str(facts["error"]))
+            message = facts["message"]
+            detail = detail.format(file=facts["file"], cause=cause, message=message).rstrip()
+        case "file-unsupported":
+            supported = ", ".join(sorted(SUPPORTED_EXTENSION_SET))
+            detail = detail.format(refused=_refused(str(facts["file"])), supported=supported)
         case "model-remove-failed":
             cause = failure_text(str(facts["error"]))
             detail = detail.format(file=facts["file"], cause=cause)

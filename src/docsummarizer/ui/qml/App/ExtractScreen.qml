@@ -18,8 +18,14 @@ Item {
     function lines() {
         return screen.bridge.extractedText.split("\n");
     }
-    function wordCount() {
-        return screen.bridge.extractedText.split(/\s+/).filter(Boolean).length;
+    // How much text the document gave, its encoding where one was detected, and
+    // what read it.
+    function statsLine() {
+        const stats = screen.bridge.docStats;
+        if (stats.words === undefined)
+            return "";
+        const encoding = stats.encoding === "" ? "" : stats.encoding.toUpperCase() + " · ";
+        return stats.words.toLocaleString(Qt.locale(), "f", 0) + " WORDS · " + stats.chars.toLocaleString(Qt.locale(), "f", 0) + " CHARS · " + encoding + stats.parser;
     }
 
     // [{line, count}] and total matches, recomputed when query/text changes.
@@ -107,7 +113,7 @@ Item {
                     font.weight: Font.DemiBold
                 }
                 Text {
-                    text: screen.wordCount().toLocaleString(Qt.locale(), "f", 0) + " WORDS · " + screen.bridge.extractedText.length.toLocaleString(Qt.locale(), "f", 0) + " CHARS · UTF-8 · pypdf"
+                    text: screen.statsLine()
                     color: Theme.faint
                     font.family: Theme.mono
                     font.pixelSize: 9

@@ -82,6 +82,19 @@ Item {
         srcText.text = screen.renderSource();
     }
 
+    // The formats the app reads, as the drop zone names them.
+    function formatNames() {
+        return screen.bridge.supportedExtensions.map(ext => ext.slice(1).toUpperCase());
+    }
+    // How much text the document gave, and from how many pages where it has any.
+    function sizeLine() {
+        const stats = screen.bridge.docStats;
+        if (stats.words === undefined)
+            return "";
+        const pages = stats.pages < 0 ? "" : stats.pages.toLocaleString(Qt.locale(), "f", 0) + (stats.pages === 1 ? " PAGE · " : " PAGES · ");
+        return pages + stats.words.toLocaleString(Qt.locale(), "f", 0) + " WORDS · " + stats.chars.toLocaleString(Qt.locale(), "f", 0) + " CHARS";
+    }
+
     // Per-summary-type compression label (matches the prototype's strip).
     function compressionLabel() {
         switch (screen.summary.summaryType) {
@@ -108,7 +121,7 @@ Item {
     FileDialog {
         id: openDialog
         title: "Select a document"
-        nameFilters: ["Documents (*.pdf *.docx *.rtf *.txt *.md)", "All files (*)"]
+        nameFilters: ["Documents (" + screen.bridge.supportedExtensions.map(ext => "*" + ext).join(" ") + ")", "All files (*)"]
         onAccepted: screen.bridge.loadDocument(selectedFile.toString())
     }
 
@@ -162,14 +175,14 @@ Item {
                 }
                 Text {
                     Layout.alignment: Qt.AlignHCenter
-                    text: "or click to browse — PDF, DOCX, RTF, TXT, MD"
+                    text: "or click to browse — " + screen.formatNames().join(", ")
                     color: Theme.faint
                     font.family: Theme.body
                     font.pixelSize: 13
                 }
                 Text {
                     Layout.alignment: Qt.AlignHCenter
-                    text: "SUPPORTED · PDF · DOCX · RTF · TXT · MD"
+                    text: "SUPPORTED · " + screen.formatNames().join(" · ")
                     color: Theme.dim
                     font.family: Theme.mono
                     font.pixelSize: 9
@@ -236,7 +249,7 @@ Item {
                         Text {
                             id: tag
                             anchors.centerIn: parent
-                            text: "PDF"
+                            text: screen.bridge.docStats.format ?? ""
                             color: Theme.inkOnAccent
                             font.family: Theme.ui
                             font.pixelSize: 9
@@ -245,7 +258,7 @@ Item {
                         }
                     }
                     Text {
-                        text: "FILE 0x7F · " + screen.bridge.currentFileName.toUpperCase()
+                        text: screen.bridge.currentFileName.toUpperCase()
                         textFormat: Text.PlainText
                         color: Theme.faint
                         font.family: Theme.mono
@@ -274,7 +287,7 @@ Item {
                     font.weight: Font.DemiBold
                 }
                 Text {
-                    text: screen.bridge.extractedText.split(/\s+/).filter(Boolean).length.toLocaleString(Qt.locale(), "f", 0) + " WORDS · " + screen.bridge.extractedText.length.toLocaleString(Qt.locale(), "f", 0) + " CHARS · NOMINAL"
+                    text: screen.sizeLine()
                     color: Theme.faint
                     font.family: Theme.mono
                     font.pixelSize: 9
@@ -304,7 +317,7 @@ Item {
                 font.weight: Font.Medium
             }
             Text {
-                text: screen.bridge.extractedText.split(/\s+/).filter(Boolean).length.toLocaleString(Qt.locale(), "f", 0) + "  →  " + screen.compressionLabel()
+                text: (screen.bridge.docStats.words ?? 0).toLocaleString(Qt.locale(), "f", 0) + "  →  " + screen.compressionLabel()
                 color: Theme.text
                 font.family: Theme.mono
                 font.pixelSize: 9
@@ -360,7 +373,7 @@ Item {
                     anchors.margins: 16
                     spacing: 10
                     SectionLabel {
-                        text: "SOURCE · ABSTRACT"
+                        text: "SOURCE · FULL TEXT"
                     }
                     Flickable {
                         id: srcFlick

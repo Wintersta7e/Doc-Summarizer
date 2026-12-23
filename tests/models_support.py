@@ -43,6 +43,14 @@ def wait_until(done: Callable[[], bool], what: str) -> None:
         time.sleep(0.002)
 
 
+def hold_document(bridge: ConsoleBridge, name: str = "", text: str = "text") -> None:
+    """Give ``bridge`` a document whose text is ``text``, as if it had read one."""
+    bridge._current_file = name
+    bridge._extracted_text = text
+    bridge._doc_state = "ready"
+    bridge.docChanged.emit()
+
+
 class FakeFactory:
     """Builds models whose window is ``n_ctx``, whatever was asked for, or raises ``error``."""
 

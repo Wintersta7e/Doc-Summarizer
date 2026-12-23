@@ -56,6 +56,12 @@ from docsummarizer.acquisition import (
     swap_in,
     verify,
 )
+from docsummarizer.document_parser import (
+    SUPPORTED_EXTENSION_SET,
+    DocumentStats,
+    ExtractFailure,
+    Extraction,
+)
 from docsummarizer.gguf import IncompatibleModelError, inspect_gguf
 from docsummarizer.hardware import (
     ComputePlan,
@@ -151,6 +157,7 @@ LoadPhase = Literal["idle", "building", "warming"]
 LoadErrorKind = Literal["load-failed", "out-of-memory", "refused"]
 LoadError = tuple[LoadErrorKind, str]
 ModelState = Literal["missing", "downloading", "loading", "preparing", "ready", "failed"]
+DocState = Literal["none", "extracting", "ready", "failed"]
 
 # Download states that decide the model state ahead of a load error...
 _ACTIVE_DOWNLOAD_STATES: dict[DownloadState, ModelState] = {
@@ -418,6 +425,14 @@ def _load_key(record: ModelRecord, snapshot: _LoadSnapshot) -> tuple[Path, int, 
     )
     return (record.path.resolve(), n_ctx, identity)
 
+
+# The problem each reason for a document without text is shown as.
+_FILE_ISSUES: dict[ExtractFailure, str] = {
+    ExtractFailure.not_found: "file-not-found",
+    ExtractFailure.unsupported: "file-unsupported",
+    ExtractFailure.unreadable: "file-unreadable",
+    ExtractFailure.no_text: "file-no-text",
+}
 
 # What the log keeps of a problem's facts: codes, counts and file names. Never an
 # error's message, which can quote the document, nor a name read from inside a model file.
@@ -705,6 +720,18 @@ def _url_to_path(url: str) -> str:
     return url
 
 
+def _stats_map(stats: DocumentStats) -> dict[str, object]:
+    """``stats`` as QML reads them: no pages is -1, no encoding an empty string."""
+    return {
+        "format": stats["format"],
+        "pages": -1 if stats["pages"] is None else stats["pages"],
+        "words": stats["words"],
+        "chars": stats["chars"],
+        "encoding": stats["encoding"] or "",
+        "parser": stats["parser"],
+    }
+
+
 def _point_to_variant(point: SummaryPoint) -> dict[str, object]:
     """Marshal a SummaryPoint (+ optional citation) to a QML-friendly dict."""
     citation = point.citation
@@ -800,6 +827,13 @@ class ConsoleBridge(QObject):
     # The models folder before this session's last change, as ``setModelsDir``
     # takes it (``""`` = the default one); ``None`` until one changes it.
     _previous_models_dir: str | None = None
+    # The document on show, or the one being read: its file name and its text.
+    _current_file: str = ""
+    _extracted_text: str = ""
+    _doc_state: DocState = "none"
+    # Goes up with every load and unload: a result that started under another
+    # number is about a document that is gone.
+    _doc_token: int = 0
     # The problem on show, and the notices waiting behind it, the oldest first.
     _issue: _Issue | None = None
     _pending_issues: tuple[_Issue, ...] = ()
@@ -844,8 +878,8 @@ class ConsoleBridge(QObject):
         self._busy: bool = False
         self._status_text: str = ""
         self._status_color: str = "ok"  # ok | warn | error
-        self._current_file: str = ""
-        self._extracted_text: str = ""
+        # What the headers say about the document; empty until it is read.
+        self._doc_stats: dict[str, object] = {}
         self._summary_type: str = SUMMARY_TYPE_DETAILED
         # The one acquisition job (download, import, hash) running, if any.
         self._acq: _AcquisitionJob | _ImportJob | None = None
@@ -1277,8 +1311,26 @@ class ConsoleBridge(QObject):
 
     hasDoc: Property = Property(bool, _get_has_doc, notify=docChanged)
 
+    def _get_doc_state(self) -> str:
+        return self._doc_state
+
+    # none · extracting · ready · failed
+    docState: Property = Property(str, _get_doc_state, notify=docChanged)
+
+    def _get_doc_stats(self) -> dict[str, object]:
+        return self._doc_stats
+
+    # format, pages (-1 without any), words, chars, encoding ("" when none) and
+    # parser of the document on show; empty unless ``docState`` is ``ready``.
+    docStats: Property = Property(dict, _get_doc_stats, notify=docChanged)
+
+    def _get_supported_extensions(self) -> list[str]:
+        return sorted(SUPPORTED_EXTENSION_SET)
+
+    supportedExtensions: Property = Property(list, _get_supported_extensions, constant=True)
+
     def _get_can_summarize(self) -> bool:
-        return self._get_model_ready() and bool(self._extracted_text)
+        return self._get_model_ready() and self._doc_state == "ready"
 
     canSummarize: Property = Property(bool, _get_can_summarize, notify=docChanged)
 
@@ -2820,36 +2872,75 @@ class ConsoleBridge(QObject):
         if self._busy:
             return
         path = _url_to_path(file_path)
-        self._current_file = Path(path).name
-        self._extracted_text = ""
-        self._last_summary = None
-        self._set_busy(busy=True)
-        self._set_status("Extracting text…", "ok")
-        self.docChanged.emit()
+        self._set_status("")  # what is said of the last document ends with it
+        self._replace_document(Path(path).name, "extracting")
 
-        def work() -> tuple[str, str | None]:
-            return document_parser.extract_text(path)
+        def work() -> tuple[Extraction, dict[str, object]]:
+            extraction = document_parser.extract(path)
+            if extraction.failure is not None:
+                return extraction, {}
+            stats = document_parser.analyze_document(path, text=extraction.text)
+            return extraction, _stats_map(stats)
 
-        def done(result: tuple[str, str | None]) -> None:
-            text, error = result
-            if error:
-                self._extracted_text = ""
-                self._finish(error, "error")
-            else:
-                self._extracted_text = text
-                self._finish("Text extracted")
-            self.docChanged.emit()
-
-        op = "Extracting text"
-        self._run(op, work, done, on_failed=functools.partial(self._fail_holder, op))
+        # Reading never takes the slot, so it can end during another's call.
+        token = self._doc_token
+        self._run(
+            "extract",
+            work,
+            lambda result: self._on_extracted(token, *result),
+            on_failed=functools.partial(self._on_extract_crashed, token),
+        )
 
     @Slot()
     def unloadDocument(self) -> None:
         """Forget the current document, its text and its summary."""
-        self._current_file = ""
+        self._issue_event("unloaded")
+        self._replace_document("", "none")
+
+    def _replace_document(self, name: str, state: DocState) -> None:
+        """Drop the current document; whatever still runs for it is stale from here on."""
+        self._doc_token += 1
+        self._current_file = name
         self._extracted_text = ""
+        self._doc_stats = {}
         self._last_summary = None
+        self._set_doc_state(state)
+
+    def _set_doc_state(self, state: DocState) -> None:
+        self._doc_state = state
         self.docChanged.emit()
+
+    def _is_stale(self, op: str, token: int) -> bool:
+        """Whether the document ``op`` started with is gone; its result is then dropped."""
+        if token == self._doc_token:
+            return False
+        log_info(f"{op}: stale result discarded (token {token}, current {self._doc_token})")
+        return True
+
+    def _on_extracted(self, token: int, extraction: Extraction, stats: dict[str, object]) -> None:
+        """Show the document that was read, or say why it gave no text."""
+        if self._is_stale("extract", token):
+            return
+        if extraction.failure is not None:
+            self._set_doc_state("failed")
+            facts = {
+                "file": self._current_file,
+                "error": extraction.error_class,
+                "message": extraction.message or "",
+            }
+            self._post_issue(_FILE_ISSUES[extraction.failure], facts)
+            return
+        self._extracted_text = extraction.text
+        self._doc_stats = stats
+        self._issue_event("extracted")
+        self._set_doc_state("ready")
+
+    def _on_extract_crashed(self, token: int, error_class: str, message: str) -> None:
+        """Fail the document on an error reading it did not foresee."""
+        if self._is_stale("extract", token):
+            return
+        self._set_doc_state("failed")
+        self._report_error("extract", error_class, message)
 
     @Slot(str)
     def setSummaryType(self, summary_type: str) -> None:
@@ -2868,7 +2959,7 @@ class ConsoleBridge(QObject):
     def summarize(self) -> None:
         """Summarize the extracted text off-thread with the current settings."""
         summarizer = self._get_summarizer()
-        if summarizer is None or not self._extracted_text or self._busy:
+        if summarizer is None or self._doc_state != "ready" or self._busy:
             return
         text = self._extracted_text
         summary_type = self._summary_type

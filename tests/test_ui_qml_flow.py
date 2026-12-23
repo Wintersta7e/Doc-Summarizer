@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import http.server
 import logging
+import re
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -35,7 +36,7 @@ from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QTest
 from typing_extensions import override
 
-from docsummarizer import hardware, native
+from docsummarizer import document_parser, hardware, native
 from docsummarizer.acquisition import idle_download_info
 from docsummarizer.model_manager import (
     StructuredSummary,
@@ -45,7 +46,8 @@ from docsummarizer.model_manager import (
 from docsummarizer.ui.app import LocalOnlyNetworkAccessManagerFactory, create_engine
 from docsummarizer.ui.bridge import ConsoleBridge, summary_to_variant
 from docsummarizer.ui.issues import ISSUE_ACTION_LABELS
-from tests.models_support import wait_until
+from tests.models_support import hold_document, wait_until
+from tests.test_e2e_flow import _WRITERS
 
 _LOG = logging.getLogger(__name__)
 
@@ -165,9 +167,7 @@ def _render_everything(
         _spin(500)  # loader threads issue image requests after layout
         after_each()
 
-    bridge._current_file = _payload(port, "FILEMARK")
-    bridge._extracted_text = f"{_payload(port, 'DOCMARK')}\nsecond line"
-    bridge.docChanged.emit()
+    hold_document(bridge, _payload(port, "FILEMARK"), f"{_payload(port, 'DOCMARK')}\nsecond line")
     _ = window.setProperty("activeScreen", "summary")
     for summary in (
         StructuredSummary(
@@ -416,9 +416,7 @@ def test_summary_text_loads_no_local_file_image(
         messages.append(message)
 
     shown: dict[str, list[str]] = {tag: [] for tag in tags}
-    bridge._current_file = "local.txt"
-    bridge._extracted_text = "document text"
-    bridge.docChanged.emit()
+    hold_document(bridge, "local.txt", "document text")
     _ = window.setProperty("activeScreen", "summary")
     previous = qInstallMessageHandler(handler)
     try:
@@ -632,7 +630,7 @@ def test_issue_actions_dispatch(qapp: QGuiApplication) -> None:
     assert used is bridge
     window = engine.rootObjects()[0]
     assert isinstance(window, QQuickWindow)
-    (summary,) = [item for item in _items(window) if item.objectName() == "summaryScreen"]
+    summary = _summary_screen(window)
     scopes: dict[str, QObject] = {
         "openDialog": summary.childItems()[0],
         "saveDialog": summary.childItems()[0],
@@ -675,3 +673,113 @@ def test_banner_buttons_run_their_actions(
             assert _property(window, "activeScreen") == "config"
             assert bridge.property("issue") != {}
     assert bridge.property("issue") == {}
+
+
+def _summary_screen(window: QQuickWindow) -> QQuickItem:
+    (screen,) = [item for item in _items(window) if item.objectName() == "summaryScreen"]
+    return screen
+
+
+def _shown_texts(root: QQuickItem) -> list[str]:
+    """Every text under ``root`` that is on show."""
+    return [
+        _property(item, "text")
+        for item in _items_under(root)
+        if item.metaObject().className().startswith("QQuickText")
+        and item.isVisible()
+        and _property(item, "text")
+    ]
+
+
+def test_file_filters_derive_from_registry(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+) -> None:
+    """The open dialog and both lines of the drop zone name every format the app reads.
+
+    Mutation caught: a hard-coded filter or line without ``.text``.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "summary")
+    screen = _summary_screen(window)
+    extensions = sorted(document_parser.SUPPORTED_EXTENSION_SET)
+    filters = str(_evaluate(screen.childItems()[0], "openDialog.nameFilters.join('|')"))
+    lines = [text for text in _shown_texts(screen) if "DOCX" in text]
+    _LOG.info("extensions=%d filters=%s lines=%s", len(extensions), filters, lines)
+    assert extensions
+    assert bridge.property("supportedExtensions") == extensions
+    assert set(document_parser._PARSER_LABELS) == set(extensions)
+    documents, everything = filters.split("|")
+    assert re.findall(r"\*(\.\w+)", documents) == extensions
+    assert everything == "All files (*)"
+    assert len(lines) == 2
+    names = [extension.removeprefix(".").upper() for extension in extensions]
+    assert [re.findall(r"\b(?:DOCX|MD|PDF|RTF|TEXT|TXT)\b", line) for line in lines] == [names] * 2
+
+
+# What the headers once showed for every document, whatever it was.
+_FAKE_METADATA = ("0x7F", "NOMINAL", "SOURCE · ABSTRACT", "UTF-8 · pypdf")
+
+
+def test_no_fake_metadata_on_screen(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], tmp_path: Path
+) -> None:
+    """Both screens say what each format's document really is, and nothing made up.
+
+    Mutation caught: a literal back in a header; a chip that says PDF for every
+    file; one format's parser or encoding shown for another.
+    """
+    _, bridge, window = console
+    scanned = 0
+    hits = dict.fromkeys(_FAKE_METADATA, 0)
+    encoded = {".txt", ".md", ".text"}
+    for suffix, write in _WRITERS.items():
+        source = tmp_path / f"notes{suffix}"
+        write(source)
+        bridge.loadDocument(str(source))
+        wait_until(lambda: _property(bridge, "docState") == "ready", f"{suffix} read")
+        text = _property(bridge, "extractedText")
+        size = f"{document_parser.count_words(text)} WORDS · {len(text)} CHARS"
+        shown: dict[str, list[str]] = {}
+        for screen in ("summary", "extract"):
+            _ = window.setProperty("activeScreen", screen)
+            _ = window.grabWindow()
+            shown[screen] = _shown_texts(window.contentItem())
+            scanned += len(shown[screen])
+            for literal in _FAKE_METADATA:
+                hits[literal] += sum(literal in line for line in shown[screen])
+        assert suffix.removeprefix(".").upper() in shown["summary"], suffix
+        assert ("1 PAGE · " if suffix == ".pdf" else "") + size in shown["summary"], suffix
+        encoding = " · UTF-8" if suffix in encoded else ""
+        parser = document_parser._PARSER_LABELS[suffix]
+        assert f"{size}{encoding} · {parser}" in shown["extract"], suffix
+    _LOG.info("texts scanned=%d hits=%s", scanned, hits)
+    assert set(_WRITERS) == document_parser.SUPPORTED_EXTENSION_SET
+    assert scanned
+    assert hits == dict.fromkeys(_FAKE_METADATA, 0)
+
+
+def test_headers_are_blank_without_a_document(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], tmp_path: Path
+) -> None:
+    """With nothing read, no screen counts words, and no binding fails on the empty map."""
+    _, bridge, window = console
+    warnings: list[str] = []
+
+    def handler(_mode: QtMsgType, _context: QMessageLogContext, message: str) -> None:
+        warnings.append(message)
+
+    previous = qInstallMessageHandler(handler)
+    try:
+        bridge.loadDocument(str(tmp_path / "gone.txt"))
+        wait_until(lambda: _property(bridge, "docState") == "failed", "looked for")
+        texts: list[str] = []
+        for screen in ("summary", "extract"):
+            _ = window.setProperty("activeScreen", screen)
+            _ = window.grabWindow()
+            texts += _shown_texts(window.contentItem())
+        bridge.unloadDocument()
+    finally:
+        _ = qInstallMessageHandler(previous)
+    assert texts
+    assert [text for text in texts if "WORDS" in text] == []
+    assert warnings == []

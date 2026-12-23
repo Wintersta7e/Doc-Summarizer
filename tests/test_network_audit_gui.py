@@ -111,7 +111,11 @@ def test_gui_no_click_flows_open_no_socket(
             lambda: None,
             lambda: _state(bridge) == "ready" or _first_run(bridge)["visible"] is True,
         )
-        flow("open a document", lambda: bridge.loadDocument(str(doc)), lambda: True)
+        flow(
+            "open a document",
+            lambda: bridge.loadDocument(str(doc)),
+            lambda: bridge.property("hasDoc") is True,
+        )
         if start != "missing":
             flow("summarize", bridge.summarize, lambda: bool(summaries))
             flow("verify", bridge.verifyModel, lambda: _info(bridge)["state"] == "verified")

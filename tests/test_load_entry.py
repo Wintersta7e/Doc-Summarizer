@@ -38,6 +38,7 @@ from tests.acquisition_support import (
 )
 from tests.fake_llama import LOAD_WAIT_MS, make_facts, make_record
 from tests.gguf_writer import write_model_gguf
+from tests.models_support import hold_document
 from tests.test_ui_bridge import _FakeSummarizer
 from tests.test_ui_startup import _REPORT as _GPU_MACHINE
 
@@ -1013,7 +1014,7 @@ def test_entry_point_through_callers(
         bridge.importModelFile(str(source))
     else:
         factory.models[0].during_call = during_call
-        bridge._extracted_text = "text"
+        hold_document(bridge)
         bridge.summarize()
 
     _LOG.info("%s: %s, phases %s", case, factory.log, phases)

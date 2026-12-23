@@ -9,6 +9,7 @@ import sys
 
 import pytest
 
+from docsummarizer.document_parser import SUPPORTED_EXTENSION_SET
 from docsummarizer.ui import issues
 
 _LOG = logging.getLogger(__name__)
@@ -78,6 +79,10 @@ def test_failure_text_never_names_a_class() -> None:
     ("kind", "said"),
     [
         ("engine-unavailable", []),
+        ("file-no-text", ["gone.gguf"]),
+        ("file-not-found", ["gone.gguf"]),
+        ("file-unreadable", ["gone.gguf", issues.failure_text("PermissionError")]),
+        ("file-unsupported", [".gguf", *sorted(SUPPORTED_EXTENSION_SET)]),
         ("gpu-fallback", []),
         ("model-remove-failed", ["gone.gguf", issues.failure_text("PermissionError")]),
         ("model-switch-failed", ["Failed Model", "Kept Model"]),
@@ -94,6 +99,20 @@ def test_issue_words_name_the_facts_not_the_codes(kind: str, said: list[str]) ->
     assert [fact for fact in said if fact not in detail] == []
     assert "PermissionError" not in title + detail
     assert "import-failed" not in title + detail
+
+
+@pytest.mark.parametrize(
+    ("file", "said"),
+    [
+        ("report.pdf", "report.pdf is a folder"),
+        ("notes.ODT", "notes.ODT ends in .odt"),
+        ("notes", "notes has no file extension"),
+    ],
+)
+def test_unsupported_words_fit_the_choice(file: str, said: str) -> None:
+    """A folder is called one: only a folder is turned away under an extension the app reads."""
+    _, detail = issues.issue_words("file-unsupported", {"file": file})
+    assert said in detail
 
 
 def test_engine_words_say_when_the_processor_is_the_cause() -> None:
