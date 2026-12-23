@@ -40,6 +40,25 @@ _LOG = logging.getLogger(__name__)
 _PIN = "0.3.35"
 _LIB = b"\x7fELF stand-in llama library"
 _GOMP = "libgomp-0a1b2c3d.so.1.0.0"
+_X11_LIBS = (
+    "libX11.so.6",
+    "libX11-xcb.so.1",
+    "libxcb-cursor.so.0",
+    "libxcb-icccm.so.4",
+    "libxcb-image.so.0",
+    "libxcb-keysyms.so.1",
+    "libxcb-randr.so.0",
+    "libxcb-render-util.so.0",
+    "libxcb-render.so.0",
+    "libxcb-shape.so.0",
+    "libxcb-shm.so.0",
+    "libxcb-sync.so.1",
+    "libxcb-util.so.1",
+    "libxcb-xfixes.so.0",
+    "libxcb-xkb.so.1",
+    "libxkbcommon-x11.so.0",
+    "libxkbcommon.so.0",
+)
 _ZMM_MOVE = "  4a1f:\tvmovups %zmm0,(%rax)"
 _YMM_MOVE = "  4a1f:\tvmovups %ymm0,(%rax)"
 _OPMASK_ADD = "  4a23:\tvaddps %ymm1,%ymm2,%ymm0{%k1}"
@@ -335,6 +354,8 @@ def _staged(tmp_path: Path, platform: str) -> tuple[Path, Path, dict[str, bytes]
     sets = {**names, "lib_legacy": names["lib"]}
     root = tmp_path / "native"
     archive: dict[str, bytes] = {"PySide6/QtCore.abi3.so": b"qt", "base_library.zip": b"zip"}
+    if platform == "linux":
+        archive |= {name: name.encode() for name in _X11_LIBS}
     for dir_name, files in sets.items():
         (root / dir_name).mkdir(parents=True)
         for name in files:
@@ -358,6 +379,7 @@ def _staged(tmp_path: Path, platform: str) -> tuple[Path, Path, dict[str, bytes]
         ("linux", {"llama_cpp/lib/libllama.so.0": b"lib/libllama.so"}, "", "duplicates: 1"),
         ("linux", {"other/libggml.so.0": b"copy"}, "", "duplicates: 1"),
         ("linux", {}, "lib_legacy", "no legacy set"),
+        ("linux", {}, "libxcb-cursor.so.0", "X11 libraries not bundled: libxcb-cursor.so.0"),
         (
             "linux",
             {"llama_cpp/lib_vulkan/libllama.so": b"lib_vulkan/libllama.so"},

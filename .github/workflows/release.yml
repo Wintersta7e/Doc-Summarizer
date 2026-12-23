@@ -151,14 +151,20 @@ jobs:
       - name: G2 versions and lock
         run: python scripts/release_gate.py g2 --lock release-requirements.txt
 
-      - name: Build with PyInstaller
-        run: pyinstaller --noconfirm DocSummarizer.spec
-
+      # Before the build: PyInstaller bundles a system library only when this
+      # machine has it, and without the xcb ones Qt aborts on X11 desktops that
+      # lack them. G3 holds the asset to the full list.
       - name: Install Qt system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 \
+            libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
+            libxcb-util1 libxcb-xkb1
+
+      - name: Build with PyInstaller
+        run: pyinstaller --noconfirm DocSummarizer.spec
 
       - name: Install Intel SDE
         if: runner.os == 'Linux'

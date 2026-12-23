@@ -53,6 +53,7 @@ _BUILD_ORDER = (
     "--no-deps -e .",
     "release_gate.py g1",
     "release_gate.py g2",
+    "libxcb-cursor0",
     "pyinstaller --noconfirm DocSummarizer.spec",
     "release_gate.py g3",
     "release_gate.py g4",
@@ -272,7 +273,8 @@ def test_release_workflow_contract() -> None:
 
     Checked: versioned images; one release upload, in ``publish``, which needs
     ``build`` and ``pins`` and runs only for a tag; the build order stage, locked
-    install, wheel and package without dependencies, G1/G2, PyInstaller, G3-G8,
+    install, wheel and package without dependencies, G1/G2, the X11 libraries,
+    PyInstaller (it bundles only what the build machine has), G3-G8,
     the binary check, then the artifact; no write permission but ``publish``'s;
     hashed or dependency-free installs only; a full 3.12 version without a
     cache; checkouts that drop their credentials; every action pinned to a

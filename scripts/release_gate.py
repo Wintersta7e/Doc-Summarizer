@@ -510,6 +510,28 @@ _PYZ_TYPE = "z"
 _SET_DIR = re.compile(r"^llama_cpp/(lib[^/]*)/[^/]+$")
 _NATIVE_PREFIXES = ("ggml", "llama", "libggml", "libllama")
 _MTMD_PREFIXES = ("mtmd", "libmtmd")
+# What Qt's xcb platform plugin links (DT_NEEDED of libqxcb.so and libQt6XcbQpa.so.6)
+# and PyInstaller bundles if the build machine has it. It never bundles libxcb.so.1,
+# which every X11 desktop has; any other one missing there aborts the app at start.
+_X11_LIBS = (
+    "libX11.so.6",
+    "libX11-xcb.so.1",
+    "libxcb-cursor.so.0",
+    "libxcb-icccm.so.4",
+    "libxcb-image.so.0",
+    "libxcb-keysyms.so.1",
+    "libxcb-randr.so.0",
+    "libxcb-render-util.so.0",
+    "libxcb-render.so.0",
+    "libxcb-shape.so.0",
+    "libxcb-shm.so.0",
+    "libxcb-sync.so.1",
+    "libxcb-util.so.1",
+    "libxcb-xfixes.so.0",
+    "libxcb-xkb.so.1",
+    "libxkbcommon-x11.so.0",
+    "libxkbcommon.so.0",
+)
 _EXAMPLES = 5
 _DOWNLOAD_STACK = ("huggingface_hub", "hf_xet", "tqdm")
 _LANGID_DATA = "py3langid/data/"
@@ -642,6 +664,9 @@ def _archive_counts(entries: Entries, staged: set[str], platform: str) -> dict[s
 def g3(entries: Entries, native_root: Path, manifest: Path, platform: str) -> GateResult:
     """G3: the archive ships each staged set as staged, and nothing the loader could find first.
 
+    On Linux it also ships the libraries Qt needs to start on X11: the boots run
+    offscreen and cannot miss them.
+
     Returns:
         The gate's result; ``scanned`` counts the archive's entries.
     """
@@ -664,6 +689,11 @@ def g3(entries: Entries, native_root: Path, manifest: Path, platform: str) -> Ga
             f"lib_vulkan in the archive: {SET_DIRS['vulkan'] in present}, "
             f"the manifest's linux_vulkan: {linux_vulkan}"
         )
+    if platform == "linux":
+        missing = [name for name in _X11_LIBS if name not in entries]
+        lines.append(f"X11 libraries: {len(_X11_LIBS) - len(missing)} of {len(_X11_LIBS)}")
+        if missing:
+            failures.append(f"X11 libraries not bundled: {', '.join(missing)}")
     return GateResult("g3", len(entries), lines, failures)
 
 
