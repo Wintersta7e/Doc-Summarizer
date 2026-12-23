@@ -438,6 +438,19 @@ class _Subject:
 
 
 @dataclass(frozen=True)
+class _JobFailure:
+    """The last acquisition job failed: the map's model then, the error's kind and words.
+
+    ``chosen_file`` marks a failed import: its words are about the file the user
+    chose, so no listed model's row shows them.
+    """
+
+    model_id: str
+    error: tuple[str, str]
+    chosen_file: bool = False
+
+
+@dataclass(frozen=True)
 class _ActiveFacts:
     """What the screens show of the active model and the loaded context size."""
 
@@ -1373,8 +1386,7 @@ class ConsoleBridge(QObject):
         # The catalog model this machine fits, once the start-up report is read.
         self._tier: TierRecommendation | None = None
         self._first_run: _FirstRun = _FirstRun()
-        # The last acquisition job failed: its model's id, error kind and words.
-        self._job_failure: tuple[str, tuple[str, str]] | None = None
+        self._job_failure: _JobFailure | None = None
         # Whether the map's subject is a catalog model a download may fetch.
         self._downloadable: bool = False
         # Nothing is known until the start-up listing publishes the real state;
@@ -1702,8 +1714,9 @@ class ConsoleBridge(QObject):
 
     def _last_error(self, key: str) -> str:
         """Why the last job for model ``key`` failed, else its last load; empty if neither did."""
-        if self._job_failure is not None and self._job_failure[0] == key:
-            return self._job_failure[1][1]
+        failure = self._job_failure
+        if failure is not None and failure.model_id == key and not failure.chosen_file:
+            return failure.error[1]
         return self._models.last_errors.get(key, "")
 
     models: Property = Property(list, _get_models, notify=modelsChanged)
@@ -2575,9 +2588,9 @@ class ConsoleBridge(QObject):
 
     def _job_failure_of(self, subject: _Subject) -> tuple[str, str] | None:
         """How the last acquisition job for ``subject`` failed, if it did."""
-        if self._job_failure is None or self._job_failure[0] != subject.model_id:
+        if self._job_failure is None or self._job_failure.model_id != subject.model_id:
             return None
-        return self._job_failure[1]
+        return self._job_failure.error
 
     def _post_file_missing(self, facts: dict[str, object], config: ModelConfig | None) -> None:
         """The saved model has no file here: name both, and offer the ways to get one."""
@@ -3361,7 +3374,7 @@ class ConsoleBridge(QObject):
         self._acq = None
         text = _error_text("busy", "import" if job.kind == "import" else "")
         log_warning(f"{job.kind} {job.entry.id}: refused, the file is about to load")
-        self._job_failure = (job.entry.id, ("busy", text))
+        self._job_failure = _JobFailure(job.entry.id, ("busy", text))
         self._publish_job_end(job.entry)
         self._publish_models()
         self._post_job_failure(job.kind, job.entry, "busy", text)
@@ -3478,7 +3491,7 @@ class ConsoleBridge(QObject):
         elif isinstance(result, OSError) or result == "unchecked":
             # Unreadable, or changed while it was hashed: nothing was recorded.
             text = _error_text("source", "gate")
-            self._job_failure = (entry.id, ("source", text))
+            self._job_failure = _JobFailure(entry.id, ("source", text))
         self._publish_job_end(entry)
         self._relist()
 
@@ -3580,7 +3593,8 @@ class ConsoleBridge(QObject):
             text = self._error_words(error, job.subject.size_bytes + DISK_HEADROOM_BYTES, free)
         log_warning(f"import: failed ({error.kind})")
         if self._current_request() is None:  # one in use has nothing to do with the chosen file
-            self._job_failure = (self._subject().model_id, (error.kind, text))
+            shown = self._subject().model_id
+            self._job_failure = _JobFailure(shown, (error.kind, text), chosen_file=True)
         self._refresh_download_info()
         self._relist()
         facts = {"op": "import", "reason": error.kind, "message": text}
@@ -3632,7 +3646,7 @@ class ConsoleBridge(QObject):
         except AcquisitionError as exc:
             text = self._job_error_text(entry, exc)
             log_warning(f"discard partial {entry.id}: failed ({exc.kind})")
-            self._job_failure = (entry.id, (exc.kind, text))
+            self._job_failure = _JobFailure(entry.id, (exc.kind, text))
         else:
             log_info(f"discard partial {entry.id}: deleted")
             self._job_failure = None
@@ -3720,7 +3734,7 @@ class ConsoleBridge(QObject):
         """Show why ``what`` (a download, repair or import) failed until the next job starts."""
         text = self._job_error_text(entry, error)
         log_warning(f"{what} {entry.id}: failed ({error.kind})")
-        self._job_failure = (entry.id, (error.kind, text))
+        self._job_failure = _JobFailure(entry.id, (error.kind, text))
         self._publish_job_end(entry)
         self._relist()
         self._post_job_failure(what, entry, error.kind, text)

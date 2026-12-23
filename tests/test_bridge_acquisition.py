@@ -1860,6 +1860,42 @@ def test_a_refused_import_shows_the_words_of_its_cause(
 
 
 @pytest.mark.usefixtures("qapp")
+@pytest.mark.parametrize("active", [False, True], ids=["no model", "a damaged model"])
+def test_a_failed_import_is_on_no_models_row(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, active: bool
+) -> None:
+    """With no model in use the card says why the chosen file was refused; no listed model does.
+
+    Mutation caught: the refusal read as the fault of the model the card would
+    otherwise be about.
+    """
+    entry = model_entry("new-model")
+    models_root.use_catalog(entry)
+    if active:
+        _ = models_root.write_damaged(entry, smaller=False)
+        _write_settings({"active_model": entry.id})
+    bridge = make_bridge(_Factory())
+
+    def errors() -> list[object]:
+        rows = cast("list[dict[str, object]]", bridge.property("models"))
+        return [row["lastError"] for row in rows]
+
+    def refused(*_args: object, **_kwargs: object) -> NoReturn:
+        kind = "exists"
+        raise AcquisitionError(kind)
+
+    before = errors()
+    monkeypatch.setattr(bridge_mod, "import_file", refused)
+    bridge.importModelFile(_file_url(_source(tmp_path, model_bytes(seed=1))))
+    bridge.refreshModels()
+
+    info = _info(bridge)
+    _LOG.info("map %r, rows %s", info, errors())
+    assert "already in the models folder" in str(info["error"])
+    assert errors() == before
+
+
+@pytest.mark.usefixtures("qapp")
 def test_import_through_slot_swaps_over_a_damaged_file(
     models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
