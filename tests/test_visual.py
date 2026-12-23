@@ -2,7 +2,7 @@
 """Each screen in each theme still looks the way its committed baseline does.
 
 Every screen renders through ``scripts/render_qml.py``'s path (offscreen, the
-software backend, the bundled fonts, 1240x820) and is compared with
+software backend, the bundled fonts, 1240x760) and is compared with
 ``tests/visual/baselines/linux/<screen>-<theme>.png``. A pixel differs when any
 channel is off by more than 8; a screen fails when more than 0.1 % of its
 pixels differ. On failure the render and a diff image (differing pixels in red)

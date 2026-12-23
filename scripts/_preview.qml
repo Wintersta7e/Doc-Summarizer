@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 // Item-rooted mirror of Main.qml's shell, for offscreen rendering via QQuickView
-// (an ApplicationWindow can't be grabbed the same way). Used only by render_qml.py.
+// (an ApplicationWindow can't be grabbed the same way). Used only by render_qml.py,
+// whose view decides the size. A still shows one screen, so a Loader makes only that.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Shapes
@@ -8,15 +9,12 @@ import App
 
 Rectangle {
     id: root
-    width: 1240
-    height: 820
     color: Theme.pageBg
 
     // The ConsoleBridge, handed in by render_qml.py; the screens get it from here.
     required property var bridge
 
-    property string screen: "summary"
-    property bool firstRun: false
+    property string activeScreen: "summary"
     property bool darkTheme: true
     onDarkThemeChanged: Theme.dark = darkTheme
     Component.onCompleted: Theme.dark = root.darkTheme
@@ -102,13 +100,13 @@ Rectangle {
             spacing: 0
             Rail {
                 Layout.fillHeight: true
-                currentScreen: root.screen
+                currentScreen: root.activeScreen
             }
             Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 sourceComponent: {
-                    switch (root.screen) {
+                    switch (root.activeScreen) {
                     case "extract":
                         return extractC;
                     case "batch":
@@ -148,9 +146,10 @@ Rectangle {
     }
     FirstRunOverlay {
         id: firstRun
+        objectName: "firstRunOverlay"
         anchors.fill: parent
         bridge: root.bridge
-        shown: root.firstRun
+        shown: root.bridge.firstRun.visible
         visible: shown
     }
 

@@ -6,9 +6,13 @@ Lets us *see* the Qt/QML UI (and compare it to the design screenshots) without a
 real display, so the redesign can be iterated visually instead of blind.
 
 Usage:
-    python scripts/render_qml.py [screen] [theme] [out.png]
+    python scripts/render_qml.py [screen] [theme] [out.png] [--size WxH]
       screen : summary | extract | batch | config | firstrun   (default: summary)
       theme  : dark | light                                     (default: dark)
+      size   : the still's width and height                     (default: 1240x760)
+
+A still shows invented text on a machine that is always the same, so it changes
+only when the UI does. A run reads and writes nothing of the user's settings.
 """
 
 from __future__ import annotations
@@ -16,7 +20,9 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import os
+import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, final
 
@@ -28,26 +34,23 @@ _ = os.environ.setdefault("QT_QUICK_BACKEND", "software")
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from PySide6.QtCore import Property, QEventLoop, QTimer, QUrl
+from PySide6.QtCore import Property, QEventLoop, QMetaObject, QTimer, QUrl
 from PySide6.QtGui import QGuiApplication, QImage
-from PySide6.QtQuick import QQuickView
+from PySide6.QtQuick import QQuickItem, QQuickView
 
-from docsummarizer.acquisition import (
-    DISK_HEADROOM_BYTES,
-    download_host,
-    download_url,
-    idle_download_info,
-)
-from docsummarizer.document_parser import count_words
+from docsummarizer.acquisition import idle_download_info
 from docsummarizer.hardware import HardwareReport, recommend_tier
+from docsummarizer.logger import get_logger
 from docsummarizer.model_manager import (
     CATALOG,
     DEFAULT_MODEL,
     ModelRecord,
+    RunStats,
     StructuredSummary,
     SummaryPoint,
     build_model_record,
 )
+from docsummarizer.paths import redirected_app_data
 from docsummarizer.provenance import SourceSpan
 from docsummarizer.ui.bridge import ConsoleBridge
 from docsummarizer.ui.fonts import register_fonts
@@ -60,6 +63,8 @@ _PREVIEW = REPO / "scripts" / "_preview.qml"
 # Every screen _preview.qml shows, and every theme.
 SCREENS = ("summary", "extract", "batch", "config", "firstrun")
 THEMES = ("dark", "light")
+# What a still measures unless asked otherwise: the size the app's window opens at.
+DEFAULT_SIZE = (1240, 760)
 # How long a screen runs before it is grabbed: its fades have finished.
 SETTLE_MS = 600
 # The version every still shows; a release's own number would change them all.
@@ -82,42 +87,100 @@ _PREVIEW_MACHINE = HardwareReport(
     gpus=(),
 )
 
-SAMPLE_SOURCE = (
-    "Most small farm wells today rely on piston pumps that need a skilled mechanic, "
-    "spare seals and a steady supply of grease to keep them running. We describe a "
-    "new simple pump design, the spiral-vane pump, based solely on a turning vane, "
-    "dispensing with pistons and valves entirely. Trials at two village wells show "
-    "these pumps to be superior in output while being easier to repair and requiring "
-    "significantly less time to assemble."
+# The document the stills show, its summary, and the sentence each point came from.
+SAMPLE_NAME = "well-pump-trial.txt"
+SAMPLE_SOURCE = """\
+Well pump trial: report to the water committee
+
+Most of our wells still use piston pumps. They draw well when they are new, but their \
+leather seals wear out within a year, and each repair needs a mechanic who comes only once \
+a month. Last dry season a broken pump left the lower village without its own water for \
+nineteen days.
+
+This spring the workshop built two spiral-vane pumps. A single turning vane lifts the water, \
+so there are no pistons, no valves and no seals to replace. One pump was set up at the \
+school well and the other at the market well. Both stood beside the old piston pumps, so \
+that the same people could use either one.
+
+From April to September the wardens wrote down the water drawn each day, every fault and \
+the time each repair took. The spiral-vane pumps delivered 22 litres a minute on average, \
+against 15 for the piston pumps. They stopped four times in six months; the piston pumps \
+stopped eleven times. A warden with a spanner had each new pump running again within half \
+an hour, while the old ones waited nine days on average for the mechanic.
+
+Not everything went well. The vane is cast in one piece and costs more than a whole set of \
+seals. In August fine sand scratched the vane at the market well, and its output fell by a \
+fifth until a strainer was fitted to the intake pipe. Several older users also found the \
+handle heavy in the first turns.
+
+The committee is asked to decide three things at its October meeting. First, whether to fit \
+spiral-vane pumps at the six wells that need a new pump next year. Second, whether to pay \
+for strainers at every sandy well before the rains. Third, whether to train two wardens in \
+each village, so that no repair waits for the mechanic again.
+
+The workshop can build one pump a week from November. With the money already set aside, four \
+pumps and their strainers can be paid for this year; the other two would have to wait until \
+the spring budget.
+"""
+_SAMPLE_LEAD = (
+    "Two spiral-vane pumps tried at village wells for six months gave more water and stopped "
+    "less often than the piston pumps beside them. The committee is asked to fit them at six "
+    "more wells and to protect them from sand."
+)
+_SAMPLE_POINTS = {
+    "The new pumps gave 22 litres a minute, the piston pumps 15.": (
+        "The spiral-vane pumps delivered 22 litres a minute on average, against 15 for the "
+        "piston pumps."
+    ),
+    "A warden repairs one in half an hour, without waiting for the mechanic.": (
+        "A warden with a spanner had each new pump running again within half an hour, while the "
+        "old ones waited nine days on average for the mechanic."
+    ),
+    "Sand cut the output of one pump by a fifth until it got a strainer.": (
+        "In August fine sand scratched the vane at the market well, and its output fell by a "
+        "fifth until a strainer was fitted to the intake pipe."
+    ),
+    "The money set aside pays for four of the six pumps this year.": (
+        "With the money already set aside, four pumps and their strainers can be paid for this "
+        "year; the other two would have to wait until the spring budget."
+    ),
+}
+# What the sample summary cost: a fixed time, or every still would tell its own.
+_SAMPLE_STATS = RunStats(
+    calls=1,
+    truncated_calls=0,
+    prompt_tokens=None,
+    prompt_evaluated=None,
+    prompt_seconds=None,
+    generated_tokens=128,
+    generation_seconds=None,
+    wall_seconds=24.0,
+)
+# A folder in the middle of its run, as the Batch screen lists it.
+_SAMPLE_BATCH: tuple[dict[str, object], ...] = (
+    {"name": "pump-trial-north.pdf", "status": "DONE", "tokens": 312, "reason": "", "step": ""},
+    {"name": "pump-trial-south.pdf", "status": "PROCESSING", "tokens": 0, "reason": "", "step": ""},
+    {"name": "pump-trial-east.pdf", "status": "QUEUED", "tokens": 0, "reason": "", "step": ""},
 )
 
 
-def _sample_summary() -> StructuredSummary:
-    src = SAMPLE_SOURCE
-    q1 = (
-        "We describe a new simple pump design, the spiral-vane pump, based solely on a "
-        "turning vane, dispensing with pistons and valves entirely."
-    )
-    q2 = (
-        "Trials at two village wells show these pumps to be superior in output while being "
-        "easier to repair and requiring significantly less time to assemble."
-    )
-    s1, s2 = src.find(q1), src.find(q2)
+def _sample_summary(source: str) -> StructuredSummary:
+    """The sample's summary, each point cited where ``source`` holds its quote."""
+    points: list[SummaryPoint] = []
+    for point, quote in _SAMPLE_POINTS.items():
+        start = source.index(quote)
+        points.append(SummaryPoint(point, SourceSpan(start, start + len(quote), quote, 1.0)))
     return StructuredSummary(
         "detailed",
-        "The authors introduce the spiral-vane pump — a vane-only design that removes "
-        "pistons and valves, assembles faster, and sets a new output record.",
-        [
-            SummaryPoint("A piston-free pump design", SourceSpan(s1, s1 + len(q1), q1, 1.0)),
-            SummaryPoint("Faster, simpler repair", SourceSpan(s2, s2 + len(q2), q2, 1.0)),
-            SummaryPoint("Record output at village wells", None),
-        ],
+        _SAMPLE_LEAD,
+        points,
         None,
-        "rendered",
+        "\n".join([_SAMPLE_LEAD, "", *(f"- {point.text}" for point in points)]),
         parts_total=1,
         parts_failed=0,
         cut_short=False,
         degraded_reason=None,
+        run_stats=_SAMPLE_STATS,
     )
 
 
@@ -126,9 +189,9 @@ class _FakeSummarizer:
         self.n_ctx: int = n_ctx
 
     def summarize_structured(
-        self, _text: str, _summary_type: str, /, **_options: object
+        self, text: str, _summary_type: str, /, **_options: object
     ) -> StructuredSummary:
-        return _sample_summary()
+        return _sample_summary(text)
 
     def warm_up(self) -> None:
         pass
@@ -153,21 +216,17 @@ class _PreviewBridge(ConsoleBridge):
 
     appVersion: Property = Property(str, _get_preview_version, constant=True)
 
-    def seed_document(self, name: str, text: str) -> None:
-        # The default model, loaded; its record needs only the file's name.
+    def seed_model(self) -> None:
+        """Load the default model; its record needs only the file's name."""
         self._active = build_model_record(Path(DEFAULT_MODEL.filename), DEFAULT_MODEL)
         self._summarizer = _FakeSummarizer(DEFAULT_MODEL.n_ctx)
-        self._current_file = name
-        self._extracted_text = text
-        self._doc_state = "ready"
-        self._doc_stats = {
-            "format": "PDF",
-            "pages": 1,
-            "words": count_words(text),
-            "chars": len(text),
-            "encoding": "",
-            "parser": "pypdf",
-        }
+
+    def seed_document(self) -> None:
+        """Open the sample as a user opens a file, which also summarizes it."""
+        with tempfile.TemporaryDirectory(prefix="DocSummarizer-preview-") as folder:
+            path = Path(folder) / SAMPLE_NAME
+            _ = path.write_text(SAMPLE_SOURCE, encoding="utf-8")
+            self.loadDocument(str(path))
 
     def seed_batch_rows(self, rows: list[dict[str, object]]) -> None:
         self._batch_rows = rows
@@ -181,21 +240,9 @@ class _PreviewBridge(ConsoleBridge):
         self.firstRunChanged.emit()
 
     def seed_first_run(self) -> None:
-        """Show the picked model as a first launch finds it: not downloaded, the space free."""
-        tier = self._tier
-        if tier is None:
-            msg = "seed_machine picks the model; call it first"
-            raise RuntimeError(msg)
-        entry = next(entry for entry in CATALOG if entry.id == tier.entry_id)
-        info = idle_download_info(
-            state="missing", model_id=entry.id, name=entry.name, bytes_total=entry.size_bytes
-        )
-        info["host"] = download_host()
-        info["url"] = download_url(entry)
-        info["sha256"] = entry.sha256
-        info["diskNeeded"] = float(entry.size_bytes + DISK_HEADROOM_BYTES)
-        info["diskFree"] = _PREVIEW_DISK_FREE
-        self._download_info = info
+        """Start up as on a first launch, with no model yet; only the free space is made up."""
+        self.start_up()
+        self._download_info = {**self._download_info, "diskFree": _PREVIEW_DISK_FREE}
         self.downloadChanged.emit()
 
     def seed_model_file(self) -> None:
@@ -249,6 +296,20 @@ class _Args(argparse.Namespace):
     screen: str = "summary"
     theme: str = "dark"
     out: str | None = None
+    size: tuple[int, int] = DEFAULT_SIZE
+
+
+def parse_size(text: str) -> tuple[int, int]:
+    """The width and height ``text`` names, as in ``1000x520``.
+
+    Raises:
+        argparse.ArgumentTypeError: It names none, or one with no pixels in it.
+    """
+    named = re.fullmatch(r"([1-9][0-9]{0,4})x([1-9][0-9]{0,4})", text)
+    if named is None:
+        msg = f"{text!r} is not a width and a height, as in 1000x520"
+        raise argparse.ArgumentTypeError(msg)
+    return int(named[1]), int(named[2])
 
 
 def _parse_args() -> _Args:
@@ -258,10 +319,17 @@ def _parse_args() -> _Args:
     _ = parser.add_argument(
         "out", nargs="?", help="default: render-<screen>-<theme>.png in the repo"
     )
+    _ = parser.add_argument(
+        "--size",
+        type=parse_size,
+        default=_Args.size,
+        metavar="WxH",
+        help="the still's width and height (default: {}x{})".format(*DEFAULT_SIZE),
+    )
     return parser.parse_args(namespace=_Args())
 
 
-def load_preview(screen: str, theme: str) -> QQuickView:
+def load_preview(screen: str, theme: str, size: tuple[int, int] = DEFAULT_SIZE) -> QQuickView:
     """Show screen in theme, seeded with sample state; the caller keeps the returned view.
 
     Raises ``RuntimeError`` when the QML does not load or the preview shell lacks
@@ -277,17 +345,16 @@ def load_preview(screen: str, theme: str) -> QQuickView:
         hardware_probe=lambda: _PREVIEW_MACHINE,
         parent=view,
     )
-    bridge.seed_machine(_PREVIEW_MACHINE)
-    bridge.seed_document("spiral-vane-pump.pdf", SAMPLE_SOURCE)
-    if screen == "firstrun":
-        bridge.seed_first_run()
+    if screen != "firstrun":
+        bridge.seed_machine(_PREVIEW_MACHINE)
+        bridge.seed_model()
     if screen == "config":
         bridge.seed_model_file()
         bridge.seed_models()
     view.engine().addImportPath(str(_QML_DIR))
     view.setInitialProperties({"bridge": bridge})
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
-    view.resize(1240, 820)
+    view.resize(*size)
     view.setSource(QUrl.fromLocalFile(str(_PREVIEW)))
     if view.status() != QQuickView.Status.Ready:
         raise RuntimeError("\n".join(err.toString() for err in view.errors()))
@@ -295,41 +362,62 @@ def load_preview(screen: str, theme: str) -> QQuickView:
     root = view.rootObject()
     seeded = (
         root.setProperty("darkTheme", theme == "dark"),
-        root.setProperty("screen", screen),
-        root.setProperty("firstRun", screen == "firstrun"),
+        root.setProperty("activeScreen", "summary" if screen == "firstrun" else screen),
     )
     if not all(seeded):
-        msg = f"{_PREVIEW.name} lacks a darkTheme, screen or firstRun property"
+        msg = f"{_PREVIEW.name} lacks a darkTheme or activeScreen property"
         raise RuntimeError(msg)
     view.show()
 
-    bridge.modelReadyChanged.emit()
-    bridge.docChanged.emit()
-    if screen == "summary":
-        bridge.summarize()
+    # As in the app, these come to a window on show: the first-run panel takes the focus then.
+    if screen == "firstrun":
+        bridge.seed_first_run()
+    if screen in {"summary", "extract"}:
+        bridge.seed_document()
     if screen == "batch":
-        bridge.seed_batch_rows(
-            [
-                {"name": "pump-trial-north.pdf", "status": "DONE", "tokens": 312},
-                {"name": "pump-trial-south.pdf", "status": "PROCESSING", "tokens": 0},
-                {"name": "pump-trial-east.pdf", "status": "QUEUED", "tokens": 0},
-            ]
-        )
+        bridge.seed_batch_rows([*_SAMPLE_BATCH])
     return view
 
 
-def render(screen: str, theme: str) -> QImage:
+def _hold_still(item: QQuickItem) -> None:
+    """Stop what still pulses under ``item``, at its brightest, wherever the clock had it."""
+    for child in item.children():
+        if child.inherits("QQuickSequentialAnimation") and child.property("running") is True:
+            _ = QMetaObject.invokeMethod(child, "stop")
+            item.setOpacity(1.0)
+    for below in item.childItems():
+        _hold_still(below)
+
+
+def render(screen: str, theme: str, size: tuple[int, int] = DEFAULT_SIZE) -> QImage:
     """Show screen in theme, let it settle, and grab it.
 
     Raises ``RuntimeError`` as ``load_preview`` does.
     """
-    view = load_preview(screen, theme)
+    view = load_preview(screen, theme, size)
     loop = QEventLoop()
     QTimer.singleShot(SETTLE_MS, loop.quit)
     _ = loop.exec()
+    _hold_still(view.contentItem())
     image = view.grabWindow()
     _ = view.close()
     return image
+
+
+def _render_apart(args: _Args) -> QImage:
+    """Render with app data of its own, thrown away after, and leave the user's alone."""
+    with (
+        tempfile.TemporaryDirectory(prefix="DocSummarizer-preview-") as app_data,
+        redirected_app_data(Path(app_data)),
+    ):
+        try:
+            return render(args.screen, args.theme, args.size)
+        finally:
+            # Windows deletes no open file, and the log is one.
+            logger = get_logger()
+            for handler in list(logger.handlers):
+                logger.removeHandler(handler)
+                handler.close()
 
 
 def main() -> int:
@@ -339,7 +427,7 @@ def main() -> int:
 
     _app = QGuiApplication(sys.argv)  # kept alive for the view
     try:
-        image = render(args.screen, args.theme)
+        image = _render_apart(args)
     except RuntimeError as exc:
         print(f"FAILED: {exc}")
         return 1

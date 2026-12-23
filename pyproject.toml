@@ -204,10 +204,10 @@ extend-ignore-names = [
 "tests/**" = [
     # pytest's assert is the test mechanism.
     "S101",
-    # 476 hits: a test's name states the behaviour it checks; a docstring that
+    # 479 hits: a test's name states the behaviour it checks; a docstring that
     # repeats it adds nothing.
     "D103",
-    # 269 hits: an assert compares against the literal the behaviour must
+    # 272 hits: an assert compares against the literal the behaviour must
     # produce; a named constant would only restate the expected value.
     "PLR2004",
     # 630 hits: white-box tests of module-private helpers and bridge state;
@@ -234,6 +234,7 @@ extend-ignore-names = [
 "tests/test_mutation_script.py" = ["S603"]  # 1 hit: git in a throwaway repository
 "tests/test_release_claims.py" = ["S603"]  # 2 hits: git ls-files in _tracked_files and in test_shebang_files_are_executable_in_git
 "tests/test_release_workflow.py" = ["S603"]  # 1 hit: _resolve_tag runs the release workflow's own tag step in bash
+"tests/test_render_qml.py" = ["S603"]  # 1 hit: scripts/render_qml.py as a user runs it
 "tests/test_smoke.py" = ["S603"]  # 1 hit
 "tests/test_issues.py" = ["S603"]  # 1 hit: the issue table in a child interpreter
 "tests/test_selftest.py" = ["S603"]  # 1 hit: run.py in a child interpreter
