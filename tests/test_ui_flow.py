@@ -1072,6 +1072,26 @@ def test_a_saved_setting_ends_the_save_failure(*, waiting: bool) -> None:
     assert left == (["uncaught", None] if waiting else [None, None])
 
 
+@pytest.mark.usefixtures("qapp")
+def test_a_lost_setting_is_written_with_the_next_one() -> None:
+    """The notice goes only once every choice on screen is on disk.
+
+    Mutation caught: a write that works for one setting taken as the end of all.
+    """
+    bridge = ConsoleBridge(synchronous=True)
+    settings_path().mkdir()
+    bridge.setOutputLanguage("French")
+    bridge.setAppearance("Light")
+    lost = _kind(bridge)
+    settings_path().rmdir()
+    save_settings(load_settings())
+    bridge.setSummaryType("brief")
+    saved = load_settings()
+    assert (lost, _kind(bridge)) == ("settings-save-failed", None)
+    assert (saved.output_language, saved.appearance) == ("French", "Light")
+    assert saved.summary_type == "brief"
+
+
 @pytest.mark.usefixtures("qapp", "roomy_pool")
 def test_a_failed_switch_is_told_until_that_model_loads(models_root: ModelsRoot) -> None:
     """The notice outlives the old model's return and another model's load.

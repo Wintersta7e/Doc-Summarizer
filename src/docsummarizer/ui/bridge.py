@@ -1215,6 +1215,8 @@ class ConsoleBridge(QObject):
     # The problem on show, and the notices waiting behind it, the oldest first.
     _issue: _Issue | None = None
     _pending_issues: tuple[_Issue, ...] = ()
+    # The settings that changed and are not on disk, for want of a write that worked.
+    _unsaved_settings: frozenset[str] = frozenset()
     # Why no library set loads, a stable code; the answer holds for the whole process.
     _engine_error: str | None = None
     # The last build's memory shortfall, until a build that has room.
@@ -4115,9 +4117,14 @@ class ConsoleBridge(QObject):
 
     # -- settings ----------------------------------------------------------- #
     def _save_setting(self, field_name: str) -> bool:
-        """Write one setting; a write that fails is a problem on show until one works."""
-        saved = save_settings(self._settings, field_name)
+        """Write one setting, with those an earlier write lost.
+
+        A write that fails is a problem on show until none is left to write.
+        """
+        self._unsaved_settings |= {field_name}
+        saved = save_settings(self._settings, *sorted(self._unsaved_settings))
         if saved:
+            self._unsaved_settings = frozenset()
             self._clear_issue("settings-save-failed")
         else:
             self._post_issue("settings-save-failed", {"field": field_name})
