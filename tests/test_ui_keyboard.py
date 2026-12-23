@@ -617,6 +617,44 @@ def test_only_who_works_by_keyboard_is_taken_to_stop(tmp_path: Path, start: str,
     assert (place == "Stop", stopped) == ((hand == "key"),) * 2
 
 
+@pytest.mark.parametrize("how", ["click", "click beside it, then key", "not at all"])
+def test_nothing_is_unloaded_or_stopped_by_a_key_after_a_drop(tmp_path: Path, how: str) -> None:
+    """Unload has the keyboard, the mouse is used, another file is dropped: Space leaves it alone.
+
+    Mutation caught: the keyboard left on Unload while that is out of sight, which
+    comes back with the next document and throws it out.
+    """
+    path = tmp_path / "next.txt"
+    _ = path.write_text("Hello world.", encoding="utf-8")
+    bridge, model = ConsoleBridge(), ReportingModel()
+    with keyboard_window(bridge) as window:
+        bridge._set_summarizer(model)
+        hold_document(bridge, "mill.txt", "Hello world.")
+        _ = window.grabWindow()
+        focus(window, "unloadDocument")
+        if how == "click":
+            _click(window, control(window, "unloadDocument"))
+        elif how.startswith("click beside"):
+            _hold_by_mouse(window, _button(window, "Copy"))
+            press(window, Qt.Key.Key_Space)
+        after = _focused(window)
+        ring = window.activeFocusItem().property("visualFocus") is True
+        _ = window.grabWindow()
+        drag = _Drag(window, path)
+        assert drag.enter()
+        assert drag.drop() is not None
+        wait_until(lambda: bridge._request is not None, "running")
+        _ = _focused(window)
+        press(window, Qt.Key.Key_Space)
+        QCoreApplication.processEvents()
+        left = (bridge.property("hasDoc"), stop_asked(bridge))
+        model.finish()
+        wait_until(lambda: not bridge.property("busy"), "ended")
+    if how != "not at all":
+        assert (after, ring) == ("Select File", True)
+    assert left == (True, False)
+
+
 def _hold(window: QQuickWindow, key: Qt.Key, *, releases: bool, repeats: int = 5) -> None:
     """Hold ``key`` until it has repeated; X11 sends a release with each repeat, Windows none."""
     none, up, down = Qt.KeyboardModifier.NoModifier, QEvent.Type.KeyRelease, QEvent.Type.KeyPress

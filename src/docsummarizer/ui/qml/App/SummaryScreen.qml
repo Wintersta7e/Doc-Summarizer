@@ -157,16 +157,17 @@ Item {
         return false;
     }
     // Where the keyboard goes on when its control went away or off: to the next useful step.
-    // Not after a click or a drop, where Space would stop a summary nobody meant to stop.
+    // Not after a click, where Space would stop a summary nobody meant to stop; once the
+    // document is gone there is none to stop.
     function keepKeyboard() {
         // Stop is off until the run has ended; what comes after it is known then.
         if (!screen.visible || screen.held === null || (screen.held.visible && screen.held.enabled) || screen.bridge.summaryState === "stopping")
             return;
         const button = screen.held as ConsoleButton;
-        if (button !== null && !button.keyed) {
+        if (!(button?.keyed ?? !screen.bridge.hasDoc)) {
             // Out of sight it would still work the keys, and it may come back as Stop.
-            if (!button.visible)
-                button.focus = false;
+            if (!screen.held.visible)
+                screen.held.focus = false;
             return;
         }
         const steps = screen.bridge.hasDoc ? [stopButton, summarizeButton, selectLoaded] : [selectEmpty];
@@ -174,16 +175,10 @@ Item {
         if (next === undefined)
             return;
         next.forceActiveFocus(Qt.TabFocusReason);
-        next.keyed = true;
+        // Any other control does not tell a key from a click.
+        next.keyed = button !== null;
     }
     // The mouse is at work: what it starts takes the keyboard nowhere.
-    function noteMouse() {
-        const button = screen.held as ConsoleButton;
-        if (button === null)
-            screen.held = null;
-        else
-            button.keyed = false;
-    }
     // Over everything, as a control that takes a click keeps it from what is under it;
     // the handler only watches, so each click goes on to its control.
     Item {
@@ -192,8 +187,9 @@ Item {
         PointHandler {
             acceptedButtons: Qt.AllButtons
             onActiveChanged: {
-                if (active)
-                    screen.noteMouse();
+                const button = screen.held as ConsoleButton;
+                if (active && button !== null)
+                    button.keyed = false;
             }
         }
     }
@@ -379,7 +375,10 @@ Item {
         onDropped: drop => {
             const files = screen.localFiles(drop.urls);
             drop.accept(Qt.CopyAction);
-            screen.noteMouse();
+            // A key after a drop would work a control that is now the new document's.
+            if (screen.held !== null)
+                screen.held.focus = false;
+            screen.held = null;
             screen.bridge.loadDocument(files[0]);
             if (files.length > 1)
                 screen.bridge.toast("Only the first of " + files.length + " files is read here; use Batch for a whole folder");
