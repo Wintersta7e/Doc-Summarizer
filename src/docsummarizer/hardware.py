@@ -1356,6 +1356,10 @@ class Loaded(Generic[S]):
     fallback_reason: str | None
 
 
+class LoadCancelledError(Exception):
+    """The caller called the load off between two steps: not a failure, so nothing falls back."""
+
+
 class LoadFailedError(RuntimeError):
     """A build on the CPU failed; nothing is left to fall back to.
 
@@ -1392,8 +1396,8 @@ def _build_cpu(
     available = _ram_available()
     try:
         summarizer = factory(record, plan, n_ctx)
-    except IncompatibleModelError:
-        raise  # a refused file is not a failed build
+    except (IncompatibleModelError, LoadCancelledError):
+        raise  # a refused file is not a failed build, and neither is a load called off
     except Exception as exc:
         out_of_memory = isinstance(exc, MemoryError) or plan.ram_need > available
         kind: LoadFailureKind = "out-of-memory" if out_of_memory else "load-failed"
@@ -1426,6 +1430,9 @@ def build_summarizer(
     after the failure is no longer being handled: the failed load's memory
     stays allocated while its exception is alive.
 
+    Any of the three callables may raise ``LoadCancelledError`` to end the load
+    there: a model already built is closed, and no other build starts.
+
     Args:
         factory: Constructs a summarizer for a model record and a plan.
         record: The model to build.
@@ -1442,6 +1449,7 @@ def build_summarizer(
 
     Raises:
         LoadFailedError: The CPU build failed.
+        LoadCancelledError: A callable called the load off.
         IncompatibleModelError: The factory refused the file, on either plan;
             it is raised as it is, with no fallback.
     """
@@ -1457,7 +1465,7 @@ def build_summarizer(
     except IncompatibleModelError:
         raise  # refused before any weight loaded: the CPU would refuse it too
     except Exception as exc:
-        if not allow_fallback:
+        if not allow_fallback or isinstance(exc, LoadCancelledError):
             if half_built is not None:
                 half_built.close()
             raise
@@ -1467,8 +1475,8 @@ def build_summarizer(
         return Loaded(summarizer=half_built, plan=plan, fallback_reason=None)
     if half_built is not None:
         half_built.close()
+    cpu_plan = plan_cpu()  # may call the load off, and then no build on the CPU follows
     log_warning(f"GPU build on {plan.device.name} failed ({failure}); building on the CPU")
-    cpu_plan = plan_cpu()
     summarizer = _build_cpu(factory, record, n_ctx, cpu_plan, ceiling)
     return Loaded(summarizer=summarizer, plan=cpu_plan, fallback_reason=failure)
 

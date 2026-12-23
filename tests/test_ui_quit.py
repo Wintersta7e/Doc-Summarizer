@@ -3,17 +3,37 @@
 
 A child process runs the app's window and its real event loop: only there does
 the quit come from the loop's own end, with nothing left to deliver a result.
+What a load does once the app is closing is held step by step in this process.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import threading
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
+from PySide6.QtGui import QGuiApplication
 
+from docsummarizer import acquisition, hardware
+from docsummarizer.paths import app_data_dir
+from docsummarizer.settings import settings_path
+from docsummarizer.ui import bridge as bridge_mod
+from tests.acquisition_support import make_bridge
+from tests.models_support import WAIT_S, GatedFactory, GatedModel, post_spy, wait_until
+from tests.test_models_bridge import _A, _B, _three
 from tests.test_native_crash import _launch
+from tests.test_ui_flow import _shut_down
+from tests.test_ui_startup import _REPORT as _GPU_MACHINE
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from docsummarizer.acquisition import FileStatus, TransferProgress
+    from docsummarizer.model_manager import ModelConfig
+    from tests.acquisition_support import ModelsRoot
 
 _LOG = logging.getLogger(__name__)
 _ROOT = Path(__file__).resolve().parents[1]
@@ -146,3 +166,111 @@ def test_closing_the_window_ends_the_process(
 
     _LOG.info("%s: %s", case, " -> ".join(out.splitlines()))
     assert out.splitlines() == lines
+
+
+@pytest.fixture(scope="module")
+def qapp() -> QGuiApplication:
+    app = QGuiApplication.instance() or QGuiApplication([])
+    assert isinstance(app, QGuiApplication)
+    return app
+
+
+def _hold_step(
+    step: str, monkeypatch: pytest.MonkeyPatch, factory: GatedFactory, awaited: threading.Event
+) -> Callable[[], bool]:
+    """Hold model A's load inside ``step`` until ``awaited``; the result tells when it is there."""
+    reached = threading.Event()
+
+    def hold(at: str) -> None:
+        if step == at:
+            reached.set()
+            assert awaited.wait(WAIT_S)
+
+    def gate(
+        entry: ModelConfig | None,
+        path: Path,
+        models_dir: Path,
+        *,
+        on_verifying: Callable[[], None],
+        on_progress: Callable[[TransferProgress], None],
+    ) -> FileStatus:
+        def held(progress: TransferProgress) -> None:
+            hold("hash")
+            on_progress(progress)
+
+        status = acquisition.load_gate(
+            entry, path, models_dir, on_verifying=on_verifying, on_progress=held
+        )
+        hold("hashed")
+        return status
+
+    def ram_is_low(_plan: hardware.ComputePlan, _report: hardware.HardwareReport) -> bool:
+        hold("planned")
+        return False
+
+    def warm_up(model: GatedModel) -> None:
+        model.log.append(f"warming {model.key}")
+        hold("warm-up breaks")
+        if step == "warm-up breaks":
+            raise RuntimeError(step)
+
+    monkeypatch.setattr(bridge_mod, "load_gate", gate)
+    monkeypatch.setattr(hardware, "ram_is_low", ram_is_low)
+    monkeypatch.setattr(GatedModel, "warm_up", warm_up)
+    if step in {"built", "build breaks"}:
+        factory.gates[_A] = awaited
+    if step == "build breaks":
+        factory.failing[_A] = RuntimeError(step)
+    return lambda: reached.is_set() or (_A in factory.gates and bool(factory.builds))
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize(
+    ("step", "log"),
+    [
+        ("hash", []),
+        ("hashed", []),
+        ("planned", []),
+        ("built", [f"build {_A}", f"close {_A}"]),
+        ("build breaks", [f"build {_A}"]),
+        ("warm-up breaks", [f"build {_A}", f"warming {_A}", f"close {_A}"]),
+    ],
+)
+def test_a_closing_app_starts_no_further_step_of_a_load(
+    models_root: ModelsRoot,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    step: str,
+    log: list[str],
+) -> None:
+    """The step under way is the last one, whether it works or breaks, and nobody hears of it.
+
+    Mutation caught: a build begun after the hash, a warm-up after the build, a
+    second build on the processor after the card failed; a hash read to its end.
+    """
+    entries = _three(models_root, unchecked=_A)
+    factory, awaited = GatedFactory(), threading.Event()
+    reached = _hold_step(step, monkeypatch, factory, awaited)
+    caplog.set_level(logging.DEBUG, logger="DocSummarizer")
+    bridge = make_bridge(factory, synchronous=False, report=_GPU_MACHINE)
+    try:
+        wait_until(reached, step)
+        bridge.selectModel(_B)  # waits for the slot, and for good
+        waited = bridge._pending is not None
+        posts, saved = post_spy(bridge, monkeypatch), settings_path().read_bytes()
+        caplog.clear()
+        _shut_down(bridge, awaited)
+    finally:
+        awaited.set()
+
+    _LOG.info("%s: %s", step, " -> ".join(factory.log))
+    assert waited
+    assert factory.log == log
+    recorded = acquisition.sidecar_path(models_root.file(entries[_A])).exists()
+    assert recorded == (step != "hash")
+    assert list(app_data_dir("config").glob("gpu-inflight-*.json")) == []
+    assert (bridge.load_phase, bridge.load_error, bridge._session_fallback) == ("idle", None, None)
+    assert (posts, bridge._models.last_errors) == ([], {})
+    assert settings_path().read_bytes() == saved
+    told = [record for record in caplog.records if record.name == "DocSummarizer"]
+    assert [r.getMessage() for r in told if r.levelno > logging.INFO or r.exc_info] == []

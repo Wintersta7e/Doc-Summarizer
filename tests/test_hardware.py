@@ -1509,13 +1509,17 @@ def test_require_propagates() -> None:
 
 
 @pytest.mark.parametrize("plan", [_GPU_PLAN, _OFF_PLAN], ids=["gpu", "cpu"])
-def test_refusal_is_not_a_gpu_failure(plan: hardware.ComputePlan) -> None:
-    """Mutation caught: a refused file wrapped as a failed build, or retried on the CPU."""
-    refusal = IncompatibleModelError("no_chat_template")
-    factory = _BuildFactory(construct_error=refusal)
-    with pytest.raises(IncompatibleModelError) as caught:
+@pytest.mark.parametrize(
+    "end",
+    [IncompatibleModelError("no_chat_template"), hardware.LoadCancelledError()],
+    ids=["refused", "cancelled"],
+)
+def test_refusal_is_not_a_gpu_failure(plan: hardware.ComputePlan, end: Exception) -> None:
+    """Mutation caught: a refusal, or a load called off, wrapped as a failure or retried."""
+    factory = _BuildFactory(construct_error=end)
+    with pytest.raises(type(end)) as caught:
         _ = _build(factory, plan)
-    assert caught.value is refusal
+    assert caught.value is end
     assert factory.calls == ["factory"]
     assert list(app_data_dir("config").glob("gpu-inflight-*.json")) == []
 

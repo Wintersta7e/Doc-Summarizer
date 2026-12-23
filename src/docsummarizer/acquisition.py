@@ -451,6 +451,7 @@ class _ProgressThrottle:
     """Pass a consumer at most one report per ``_PROGRESS_INTERVAL``, plus the last one.
 
     A consumer that raises is logged and ignored: progress never fails the work.
+    Only ``AcquisitionCancelledError`` passes: a consumer may call the work off.
     """
 
     def __init__(
@@ -481,9 +482,11 @@ class _ProgressThrottle:
 
 
 def _deliver(consumer: Callable[[TransferProgress], None], progress: TransferProgress) -> None:
-    """Hand ``progress`` to ``consumer``; one that raises is logged and ignored."""
+    """Hand ``progress`` to ``consumer``; it may cancel, any other error is logged and ignored."""
     try:
         consumer(progress)
+    except AcquisitionCancelledError:
+        raise
     except Exception:
         logger = get_logger()
         logger.debug("A progress consumer raised; the work goes on", exc_info=True)
@@ -516,8 +519,9 @@ def verify(
 
     A file of the wrong size is ``damaged`` without a hash. A file that changes
     while it is hashed gets no sidecar and stays ``unchecked``; so does one
-    whose hash is interrupted. A link is only read: its sidecar goes beside it.
-    Opens no connection and builds nothing.
+    whose hash is interrupted, which ``on_progress`` can do by raising
+    ``AcquisitionCancelledError``. A link is only read: its sidecar goes beside
+    it. Opens no connection and builds nothing.
     """
     before = _stat_or_none(path, follow=True)
     if before is None:
@@ -525,7 +529,10 @@ def verify(
     if before.st_size != entry.size_bytes:
         return "damaged"
     prior = read_sidecar(path)
-    measured = _hash_file(path, total=before.st_size, on_progress=on_progress)
+    try:
+        measured = _hash_file(path, total=before.st_size, on_progress=on_progress)
+    except AcquisitionCancelledError:
+        return "unchecked"
     after = path.stat()
     if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
         logger = get_logger()

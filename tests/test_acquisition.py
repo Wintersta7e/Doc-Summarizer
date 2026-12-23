@@ -475,6 +475,15 @@ def test_interrupted_hash_writes_no_sidecar(tmp_path: Path) -> None:
     _LOG.info("interrupted after reports at %s bytes", calls)
     assert not sidecar_path(path).exists()
 
+    def _cancel(progress: TransferProgress) -> None:
+        calls.append(progress.bytes_done)
+        raise AcquisitionCancelledError
+
+    calls.clear()
+    assert verify(entry, path, models, on_progress=_cancel) == "unchecked"
+    assert calls == [_MIB]
+    assert [p.name for p in models.iterdir()] == [path.name]
+
     def _touch(_progress: TransferProgress) -> None:
         st = path.stat()
         os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))

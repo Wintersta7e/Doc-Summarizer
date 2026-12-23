@@ -395,6 +395,10 @@ class _GateHash:
 _LoadPost = LoadPhase | _RamLow | _GateHash
 
 
+class _QuitDuringLoadError(AcquisitionCancelledError, hardware.LoadCancelledError):
+    """The app is closing: the gate's hash and the build both end at it as called off."""
+
+
 @dataclass(frozen=True)
 class _JobResult:
     """A finished load, and the machine it read when the bridge had no report yet."""
@@ -2804,15 +2808,21 @@ class ConsoleBridge(QObject):
         back as its ``LoadError``. Each plan built, the CPU fallback's too,
         posts ``building`` and checks the free memory first. A machine report
         the job had to read itself comes back with the result, so the bridge
-        shows the counts the plan was made from.
+        shows the counts the plan was made from. Once the app is closing, the
+        load ends before its next step; what it returns then is never shown.
         """
+
+        def step(post_next: _LoadPost) -> None:
+            self._end_load_at_quit()
+            post(post_next)
+
         try:
             status = load_gate(
                 record.config,
                 record.path,
                 snapshot.models_dir,
                 on_verifying=lambda: post(_GateHash()),
-                on_progress=lambda progress: post(_GateHash(progress)),
+                on_progress=lambda progress: step(_GateHash(progress)),
             )
         except OSError as exc:  # no sidecar was written; the file stays unchecked
             return _JobResult(("load-failed", str(exc)), None, unhashed=True)
@@ -2832,6 +2842,7 @@ class ConsoleBridge(QObject):
             )
 
             def plan(session_fallback: PlanReason | None) -> ComputePlan:
+                self._end_load_at_quit()  # after the hash, and before a fallback build
                 return hardware.plan_compute(
                     report,
                     facts,
@@ -2847,6 +2858,7 @@ class ConsoleBridge(QObject):
                 now = hardware.refresh(report)
                 if hardware.ram_is_low(job_plan, now):
                     post(_RamLow(need_bytes=job_plan.ram_need, available_bytes=now.ram_available))
+                self._end_load_at_quit()
                 return self._factory(job, job_plan, job_ctx)
 
             loaded = hardware.build_summarizer(
@@ -2855,15 +2867,26 @@ class ConsoleBridge(QObject):
                 n_ctx=n_ctx,
                 plan=plan(snapshot.session_fallback),
                 allow_fallback=snapshot.request == GPU_MODE_AUTO,
-                on_preparing=lambda: post("warming"),
+                on_preparing=lambda: step("warming"),
                 plan_cpu=lambda: plan(hardware.REASON_FALLBACK_LOAD),
                 ceiling=ceiling,
             )
+        except hardware.LoadCancelledError:
+            return _JobResult(("load-failed", "the app is closing"), read)
         except Exception as exc:  # the native loader's errors have no common base
             logger = get_logger()
             logger.debug("Loading the model failed", exc_info=True)
             return _JobResult(_load_failure(exc, record), read)
         return _JobResult(loaded, read)
+
+    def _end_load_at_quit(self) -> None:
+        """Raise when the app is closing; the load's worker asks before each step.
+
+        The flag needs no lock: the GUI thread sets it once and never takes it
+        back, and a step that just missed it is the last one.
+        """
+        if self._quitting:
+            raise _QuitDuringLoadError
 
     def _on_load_post(self, post: object) -> None:
         """Show a phase the running load reached, its gate's hash, or its memory warning."""
