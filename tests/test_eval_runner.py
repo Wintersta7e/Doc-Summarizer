@@ -1133,6 +1133,23 @@ def test_score_case_run_scores_every_call() -> None:
     assert scored["cell"] == ["de", "json", "single"]
 
 
+def test_m2_reads_the_conclusions_a_consolidation_writes() -> None:
+    """A consolidation's conclusions are plain strings, and in the wrong language they count.
+
+    Catches a reader that knows only the shapes holding points.
+    """
+    case = cases.Case("en-lit-l", "structured", "auto")
+    asked = run.ScoringInput(case, _EN_UNITS, metrics.Target("en", None), 3)
+    answer = {"sections": {"PURPOSE": [0]}, "conclusions": [_DE_UNITS, 7]}
+    wrong = run.score_case_run(asked, None, [_call(0, json.dumps(answer), json_call=True)])["M2"]
+    _LOG.info("%s", wrong)
+    assert not wrong["passed"]
+    assert wrong["scored"] == len(metrics.split_units(_DE_UNITS))
+    answer["conclusions"] = [_EN_UNITS]
+    call = _call(0, json.dumps(answer), json_call=True)
+    assert run.score_case_run(asked, None, [call])["M2"]["passed"]
+
+
 def test_m12a_rerun_compares_with_the_first_run(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(run, "snapshot_now", _empty_snapshot)
     first = cases.Case("zh-lit-s", SUMMARY_TYPE_BRIEF, "auto")
@@ -1742,15 +1759,15 @@ def test_repeat_scopes_to_cold_auto_runs(
 
 
 def _one_case_file(
-    tmp_path: Path, name: str, capsys: pytest.CaptureFixture[str], *flags: str
+    tmp_path: Path, name: str, capsys: pytest.CaptureFixture[str], *flags: str, code: int = 0
 ) -> tuple[Path, list[run.CaseRunLine]]:
     """One smoke case run into its own eval dir; the results file and its case runs."""
     eval_dir = _corpus(tmp_path / name, ("en-lit-s",))
     argv = ["--eval-dir", str(eval_dir), "--model", str(_gguf(tmp_path)), "--tier", "smoke"]
-    code = run.main([*argv, "--case", _M11_CASE, "--seeds", "0", *flags])
+    got = run.main([*argv, "--case", _M11_CASE, "--seeds", "0", *flags])
     out = capsys.readouterr().out
-    _LOG.info("%s %s -> %s\n%s", name, flags, code, out)
-    assert code == 0
+    _LOG.info("%s %s -> %s\n%s", name, flags, got, out)
+    assert got == code
     [path] = (eval_dir / "results").iterdir()
     return path, _case_runs(_results(eval_dir))
 
@@ -2296,7 +2313,7 @@ def test_a_missing_pipeline_record_is_the_case_runs_error(
 ) -> None:
     """A case run whose pipeline logs no summary line records that as its error, never a blank."""
     monkeypatch.setattr(model_manager, "log_info", _unlogged)
-    path, [line] = _one_case_file(tmp_path, "unlogged", capsys)
+    path, [line] = _one_case_file(tmp_path, "unlogged", capsys, code=1)
     _LOG.info("%s: %s", path.name, line["error"])
     assert line["pipeline"] is None
     assert line["error"] == "pipeline record: 0 lines, expected 1"
@@ -2731,7 +2748,15 @@ def test_runner_logs_stay_in_the_eval_dir(tmp_path: Path) -> None:
 # Compare
 # --------------------------------------------------------------------------- #
 
-_COMPARE_FIELDS = ("machine_id", "backend", "metric_version", "corpus_hash", "seeds", "cases")
+_COMPARE_FIELDS = (
+    "machine_id",
+    "backend",
+    "metric_version",
+    "corpus_hash",
+    "seeds",
+    "cases",
+    "detect",
+)
 _COMPARE_CASES = tuple(f"doc{i}/detailed/auto" for i in range(17))
 _DIFFERENT: dict[str, object] = {
     "machine_id": "another machine",
@@ -2740,6 +2765,7 @@ _DIFFERENT: dict[str, object] = {
     "corpus_hash": "d" * 64,
     "seeds": [0, 1],
     "cases": list(_COMPARE_CASES[:3]),
+    "detect": "none",
 }
 
 
@@ -2760,6 +2786,8 @@ def _scored_line(
         "case": case,
         "seed": seed,
         "repetition": repetition,
+        "error": None,
+        "result": {},
     }
     return {**line, "metrics": scores}
 
@@ -2776,10 +2804,11 @@ def _compare_file(
         "kind": "header",
         "machine_id": "a machine",
         "backend": "cpu",
-        "metric_version": 1,
+        "metric_version": metrics.METRIC_VERSION,
         "corpus_hash": "c" * 64,
         "seeds": [0],
         "cases": list(_COMPARE_CASES),
+        "detect": "on",
         "repeat": repeat,
         **(fields or {}),
     }
@@ -2961,6 +2990,95 @@ def test_compare_refuses_incomparable_arms(
     code, out = _compared(tmp_path, b, c, capsys)
     assert code == 2
     assert f"differ in {name}" in out
+
+
+def test_compare_refuses_scores_of_another_metric_version(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Two files of one older version agree with each other and not with this runner.
+
+    Catches arms accepted because they are equally out of date.
+    """
+    older = {"metric_version": metrics.METRIC_VERSION - 1}
+    b = _compare_file(tmp_path / "b.jsonl", fields=older)
+    code, out = _compared(tmp_path, b, b, capsys)
+    assert code == 2
+    assert f"arm B: scored at metric version {metrics.METRIC_VERSION - 1}" in out
+    assert "run --rescore on it" in out
+
+
+@pytest.mark.parametrize("repetition", [0, 2])
+@pytest.mark.parametrize(
+    ("ended", "why"),
+    [
+        ({"error": "RuntimeError: x", "result": None}, "RuntimeError: x"),
+        ({"error": "pipeline record: 0 lines, expected 1"}, "pipeline record"),
+        ({"result": None}, "no summary"),
+        ({"error": ...}, "the line does not say how the run ended"),
+    ],
+    ids=["raised", "unlogged", "empty", "unrecorded"],
+)
+def test_compare_fails_a_candidate_run_without_a_summary(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    ended: dict[str, object],
+    why: str,
+    repetition: int,
+) -> None:
+    """A run that gave no summary fails the comparison by itself, in any repetition.
+
+    Its other scores count no violation, or are absent. Catches those read as
+    passes, and a crash excused because the baseline crashed there too.
+    """
+    case = _COMPARE_CASES[3]
+    b = _compare_file(tmp_path / "b.jsonl", repeat=3)
+    c = tmp_path / "c.jsonl"
+    with c.open("w", encoding="utf-8") as fh:
+        for line in _json_lines(b):
+            hit = (line.get("case"), line.get("repetition")) == (case, repetition)
+            changed = {**line, **ended} if hit else line
+            run.write_line(fh, {k: v for k, v in changed.items() if v is not ...})
+    code, out = _compared(tmp_path, b, c, capsys)
+    assert code == 1
+    assert f"regression: {case} seed 0 M0" in out
+    assert f"failed run: C {case} seed 0 rep {repetition}: {why}" in out
+    code, out = _compared(tmp_path, c, c, capsys)
+    assert code == 1
+    assert "regression:" not in out
+    assert f"failed run: B {case}" in out
+    code, out = _compared(tmp_path, c, b, capsys)
+    assert code == 0
+
+
+def test_a_crash_after_every_answer_fails_tier_rescore_and_compare(
+    eval_llm: _EvalLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The model answers well and the app loses every summary: no exit code says it is fine.
+
+    Catches a run counted as unmeasured because only its calls are scored.
+    """
+    good, _ = _one_case_file(tmp_path, "good", capsys)
+
+    run_steps = cast("Callable[..., object]", model_manager.Summarizer._run_steps)
+
+    def lose(*args: object) -> NoReturn:
+        _ = run_steps(*args)
+        msg = "the summary was lost"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(model_manager.Summarizer, "_run_steps", lose)
+    bad, [line] = _one_case_file(tmp_path, "bad", capsys, code=1)
+    assert eval_llm.completions
+    assert (line["result"], line["calls"], line["metrics"]["M1"]["violations"]) == (None, 1, 0)
+    code, out = _compared(tmp_path, good, bad, capsys)
+    assert code == 1
+    assert f"regression: {_M11_CASE} seed 0 M0" in out
+    code, out = _rescore(tmp_path / "good", good, capsys)
+    assert code == 1
+    assert f"failed run: {_M11_CASE} seed 0 rep 0: RuntimeError: the summary was lost" in out
 
 
 def test_compare_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

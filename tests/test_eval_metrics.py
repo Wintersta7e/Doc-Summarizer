@@ -802,7 +802,8 @@ def _detailed_schema() -> dict[str, object]:
 
 
 def _case_run_line(case: str, scores: object, calls: int = 0) -> run.CaseRunLine:
-    line = {"case": case, "seed": 0, "repetition": 0, "calls": calls, "metrics": scores}
+    where = {"case": case, "seed": 0, "repetition": 0, "calls": calls}
+    line: dict[str, object] = {**where, "error": None, "result": {}, "metrics": scores}
     return cast("run.CaseRunLine", cast("object", line))
 
 
@@ -1036,7 +1037,7 @@ def test_m10_reads_the_production_constants(monkeypatch: pytest.MonkeyPatch) -> 
     unknown = run.ScoringInput(case, _LEAD, metrics.Target("en", None), 1)
     assert run.score_case_run(unknown, result, [])["M10"] is None
     scores = run._case_scores([_case_run_line(case.id, {"cell": list(_CELL), "M10": m10})])
-    assert scores[0].hard == {"M10": 1}
+    assert scores[0].hard == {"M0": 0, "M10": 1}
     assert scores[0].proportion == {"M10target": (0, 1)}
 
 

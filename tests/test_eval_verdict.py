@@ -75,6 +75,7 @@ def _ev(label: str, role: verdict.Role, **overrides: object) -> verdict.ModelEvi
         run_pins_match=True,
         m1=(200, 0, 0),
         m3a=(70, 0),
+        failed_runs=0,
         e8=dict.fromkeys(_LEGS, True),
         peak_rss_mib=4000 if role == "t-l" else 5700,
         vram_full_mib=7000 if role == "t-g" else None,
@@ -160,6 +161,7 @@ def test_e4_and_e5_have_zero_tolerance() -> None:
     assert _gates(_ev("new", "t-s", m1=(200, 0, 1))) == ["E4"]
     assert _gates(_ev("new", "t-s", m1=(200, 1, 0))) == ["E4"]
     assert _gates(_ev("new", "t-s", m1=(0, 0, 0))) == ["E4"]
+    assert _gates(_ev("new", "t-s", failed_runs=1)) == ["E4"]
     assert _gates(_ev("new", "t-s", m3a=(70, 1))) == ["E5"]
     assert _gates(_ev("new", "t-s", m3a=(0, 0))) == ["E5"]
 
@@ -594,6 +596,8 @@ def _line(
         "parts": 2,
         "document_chars": 9000,
         "document_tokens": 2400,
+        "error": None,
+        "result": {},
         "run_stats": {
             "calls": 2,
             "prompt_evaluated": 400,
@@ -653,7 +657,8 @@ def _file(label: str, lines: list[dict[str, object]], **header: object) -> _File
         "kind": "header",
         "machine_id": "a machine",
         "backend": "cpu",
-        "metric_version": 1,
+        "metric_version": metrics.METRIC_VERSION,
+        "detect": "on",
         "commit": _P1_SHA,
         "gated_hash": _PIPELINE,
         "corpus_hash": "c" * 64,
@@ -969,7 +974,7 @@ def test_cell_missing_in_candidate_is_a_regression(campaign: _Campaign, tmp_path
     models, _ = campaign.read(tmp_path)
     new = models["new"]
     worse = {row.metric for row in new.compare["inc"] if row.outcome == "regression"}
-    assert worse == {"M1", "M2", "M3a", "M4", "M5", "M7", "M8"}
+    assert worse == {"M0", "M1", "M2", "M3a", "M4", "M5", "M7", "M8"}
     assert _rows(new, "M2", f"{lost} seed 0")[0].cand == (0, 0)
     assert _rows(new, "case run", f"{extra} seed 0")[0].outcome == "advisory"
     assert _outcomes(new)["M2"] == "tie"  # the corpus row reads paired runs only
@@ -977,6 +982,55 @@ def test_cell_missing_in_candidate_is_a_regression(campaign: _Campaign, tmp_path
         verdict.gates(new, models["inc"], envelope_mib=8192, required_legs=["windows-legacy"])
     )
     assert failed == ["E6", "E7"]
+
+
+@pytest.mark.parametrize("name", ["new-full", "new-cpu4", "new-peak", "new-legacy"])
+def test_a_run_without_a_summary_fails_its_model(
+    campaign: _Campaign, tmp_path: Path, name: str
+) -> None:
+    """A crash in any file a model is judged by fails it, also where the incumbent crashed too.
+
+    Catches a crash read as an absent score, a peak taken from a run that never
+    finished, and a reader's note excusing one.
+    """
+    case = str(campaign.files[name].lines[0]["case"])
+    for label in ("inc", "new"):
+        file = campaign.files[name.replace("new", label)]
+        file.lines[0]["error"] = "RuntimeError: x"
+    models, _ = campaign.read(tmp_path)
+    failed = _failed(
+        verdict.gates(
+            models["new"], models["inc"], envelope_mib=8192, required_legs=["windows-legacy"]
+        )
+    )
+    assert failed == ["E8" if name == "new-legacy" else "E4"]
+    campaign.clear(case, "M0", "windows-legacy" if name == "new-legacy" else "gpu_full")
+    with pytest.raises(verdict.VoidEvidenceError, match="no metric's mistake"):
+        _ = campaign.read(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["inc-full", "new-peak", "new-legacy"])
+@pytest.mark.parametrize("detect", ["none", None])
+def test_a_run_without_language_detection_is_void(
+    campaign: _Campaign, tmp_path: Path, name: str, detect: str | None
+) -> None:
+    """The app always detects the language, so a run without it measured something else."""
+    for file in campaign.files.values() if name == "inc-full" else [campaign.files[name]]:
+        file.header["detect"] = detect
+    with pytest.raises(verdict.VoidEvidenceError, match=f"language detection {detect}, not on"):
+        _ = campaign.read(tmp_path)
+
+
+def test_verdict_command_refuses_scores_of_another_metric_version(
+    campaign: _Campaign, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Files of one older version agree with each other; catches a verdict on old scores."""
+    for file in campaign.files.values():
+        file.header["metric_version"] = metrics.METRIC_VERSION - 1
+    code, out = campaign.command(tmp_path, capsys)
+    assert code == 2
+    assert f"inc-full: scored at metric version {metrics.METRIC_VERSION - 1}" in out
+    assert _records(tmp_path) == []
 
 
 def test_spurious_flip_needs_a_note(campaign: _Campaign, tmp_path: Path) -> None:

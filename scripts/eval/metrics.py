@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: MIT
 """Scoring for evaluation runs: pure functions over stored text, no model and no I/O.
 
-M1 output presence, M2 language compliance (per call and on the result), M3a
-conversational framing, M3b task-echo titles, M4 truncation, M5 JSON-call
-success, M6 degradation, M7 citation hit rate, M8 coverage across parts, M9
-faithfulness from a judge's verdicts, M10 length against target, M11 speed and
-resources, M12a reproducibility, M12b Regenerate difference and M12c Stop, plus the
-verdict between two runs and the speed rule between their cold repetitions. Every
-metric keeps what it counted, so a report can print numerator, denominator and each
-failing unit.
+M0 whether a run ended with a summary, M1 output presence, M2 language compliance
+(per call and on the result), M3a conversational framing, M3b task-echo titles, M4
+truncation, M5 JSON-call success, M6 degradation, M7 citation hit rate, M8 coverage
+across parts, M9 faithfulness from a judge's verdicts, M10 length against target, M11
+speed and resources, M12a reproducibility, M12b Regenerate difference and M12c Stop,
+plus the verdict between two runs and the speed rule between their cold repetitions.
+Every metric keeps what it counted, so a report can print numerator, denominator and
+each failing unit.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
     from py3langid.langid import LanguageIdentifier
 
-METRIC_VERSION: int = 10
+METRIC_VERSION: int = 11
 
 # A judge pair's calibration bars, exact: a float kappa can land at 0.5999...
 KAPPA_BAR = Fraction(3, 5)
@@ -298,6 +298,19 @@ def unit_script(unit: str) -> str | None:
     if traditional > simplified:
         return "Traditional"
     return None
+
+
+def m0(case_run: Mapping[str, object]) -> str | None:
+    """Why a stored case run gave no usable summary; ``None`` when it did.
+
+    A line that does not say how its run ended is no proof that it ended well.
+    """
+    if "error" not in case_run or "result" not in case_run:
+        return "the line does not say how the run ended"
+    error = case_run["error"]
+    if error is not None:
+        return str(error)
+    return "no summary" if case_run["result"] is None else None
 
 
 @dataclass(frozen=True)
@@ -1258,7 +1271,7 @@ CELL_FLOOR = 0.10
 # Below this many units in either arm, a cell's proportions are not compared.
 MIN_CELL_N = 20
 
-HARD_METRICS = ("M1", "M2", "M3a", "M4", "M8", "M10", "M12a", "M12b", "M12c")
+HARD_METRICS = ("M0", "M1", "M2", "M3a", "M4", "M8", "M10", "M12a", "M12b", "M12c")
 # M10range: Brief inside its sentence range; M10target: Detailed at exactly its count.
 PROPORTION_METRICS = ("M5", "M6", "M7", "M10range", "M10target")
 # Printed beside the others in every verdict, never gating. M9 is not here: it

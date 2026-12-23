@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 from abc import ABC, abstractmethod
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -1502,14 +1503,23 @@ class CaseRun:
 
 
 def _json_units(content: str) -> list[str] | None:
-    """The lead and point texts the app's parser reads from one JSON call."""
+    """The lead, point and conclusion texts the app's parser reads from one JSON call.
+
+    A consolidation writes its conclusions as plain strings, beside no point.
+    """
     from docsummarizer.model_manager import parse_structured_json
     from eval import metrics
 
     parsed = parse_structured_json(content)
     if parsed is None:
         return None
-    texts = [str(parsed.get("lead") or ""), *(text for text, _ in _json_points(parsed))]
+    listed = parsed.get("conclusions")
+    written = cast("list[object]", listed) if isinstance(listed, list) else []
+    texts = [
+        str(parsed.get("lead") or ""),
+        *(text for text, _ in _json_points(parsed)),
+        *(text for text in written if isinstance(text, str)),
+    ]
     return [unit for text in texts for unit in metrics.split_units(text)]
 
 
@@ -2794,8 +2804,6 @@ def print_table(case_runs: Sequence[CaseRunLine]) -> None:
         m12a = metrics.get("M12a")
         if m12a is not None and not m12a["identical"]:
             print(f"M12a first difference: {run['case']} at char {m12a['first_diff']}")
-        if run.get("error"):
-            print(f"error: {run['case']}: {run['error']}")
     _print_m11(case_runs)
     calls = sum(run["calls"] for run in case_runs)
     scored = sum(run["metrics"]["M2"]["scored"] for run in case_runs)
@@ -2990,6 +2998,17 @@ def _peak_rss_bytes() -> int | None:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
 
 
+def _print_failed_runs(case_runs: Sequence[CaseRunLine], arm: str = "") -> int:
+    """Name every case run without a usable summary, repetitions included; how many there are."""
+    from eval import metrics
+
+    failed = [(run, why) for run in case_runs if (why := metrics.m0(run)) is not None]
+    for run, why in failed:
+        where = f"{run['case']} seed {run['seed']} rep {run.get('repetition', 0)}"
+        print(f"failed run: {arm}{where}: {why}")
+    return len(failed)
+
+
 def _call_lines(index: int, case_run: CaseRun) -> list[CallLine]:
     return [
         {
@@ -3093,15 +3112,18 @@ def _tier_exit(
 ) -> int:
     """2 when the tier measured nothing: no call, or no pair where the seeds ask for one.
 
-    A Stop is no Regenerate, so a run of the Stop case alone asks for no pair.
+    1 when a case run gave no summary, or a request around a Stop ended in an
+    error. A Stop is no Regenerate, so a run of the Stop case alone asks for no pair.
     """
+    failed = _print_failed_runs(lines) + sum(bool(stop["errors"]) for stop in stops)
     if sum(line["calls"] for line in (*lines, *stops)) == 0:
         return 2
-    if not lines or all(seed != before + 1 for before, seed in pairwise(seeds)):
-        return 0
-    scored = sum(line["metrics"]["M12b"] is not None for line in lines)
-    print(f"m12b pairs={scored}")
-    return 0 if scored else 2
+    if lines and any(seed == before + 1 for before, seed in pairwise(seeds)):
+        scored = sum(line["metrics"]["M12b"] is not None for line in lines)
+        print(f"m12b pairs={scored}")
+        if not scored:
+            return 2
+    return 1 if failed else 0
 
 
 def _run_tier(args: EvalArgs) -> int:
@@ -3575,11 +3597,16 @@ def _scored_by(git: GitState) -> dict[str, object]:
 
 
 def _rescore_header(source: Path, header: Mapping[str, object], git: GitState) -> dict[str, object]:
-    """The generating run's header, plus the tree (``git``) that scored it again."""
+    """The generating run's header, plus the tree (``git``) that scored it again.
+
+    A judged file's verdicts are not replayed, so the new file does not claim them.
+    A file written before ``--detect`` ran with detection on, and is replayed so.
+    """
     from eval import metrics
 
     return {
-        **header,
+        "detect": "on",
+        **{name: value for name, value in header.items() if name != "judged"},
         "metric_version": metrics.METRIC_VERSION,
         "scored_by": _scored_by(git),
         "rescored_from": str(source),
@@ -3611,7 +3638,8 @@ def rescore(eval_dir: Path, source: Path) -> int:
 
     The production arm's scores become each line's ``metrics``; the
     coverage-only arm's M7 is kept beside them as ``m7_coverage_only``. A Stop's
-    verdict is taken again from its stored measurement.
+    verdict is taken again from its stored measurement. 1 when a citation fails its
+    audit or a case run gives no summary, 2 when the runs cannot be replayed.
     """
     try:
         results = read_results(source)
@@ -3669,14 +3697,22 @@ def rescore(eval_dir: Path, source: Path) -> int:
     for failure in failures:
         print(f"audit: {failure}")
     print(f"audit: {citations} citations, {len(failures)} failed")
-    return 1 if failures else 0
+    return 1 if _print_failed_runs(lines) or failures else 0
 
 
 # --------------------------------------------------------------------------- #
 # Compare: a candidate against a baseline, only when both measured the same thing
 # --------------------------------------------------------------------------- #
 
-COMPARE_FIELDS = ("machine_id", "backend", "metric_version", "corpus_hash", "seeds", "cases")
+COMPARE_FIELDS = (
+    "machine_id",
+    "backend",
+    "metric_version",
+    "corpus_hash",
+    "seeds",
+    "cases",
+    "detect",
+)
 # Each metric that reads a raw field older results files lack: (line kind, field).
 METRIC_FIELDS: dict[str, tuple[str, str]] = {
     "M5": ("call", "kwargs"),
@@ -3684,6 +3720,19 @@ METRIC_FIELDS: dict[str, tuple[str, str]] = {
     "M10": ("case_run", "document_tokens"),
     "M10target": ("case_run", "document_tokens"),
 }
+
+
+def _refuse_old_scores(name: str, results: Results) -> None:
+    """Refuse a file scored by another version of the metrics than this runner reads."""
+    from eval import metrics
+
+    version = results.header.get("metric_version")
+    if version != metrics.METRIC_VERSION:
+        msg = (
+            f"{name}: scored at metric version {version}, this runner reads "
+            f"{metrics.METRIC_VERSION}: run --rescore on it, or run it again"
+        )
+        raise _RefusedError(msg)
 
 
 def _unscored(base: Results, candidate: Results) -> set[str]:
@@ -3728,12 +3777,16 @@ def _case_scores(
     """A verdict's view of each repetition-0 case run; repetitions exist for timing only.
 
     Only repetition-0 runs are judged, so M9 (from a judged file's ``m9`` lines)
-    joins exactly those.
+    joins exactly those. M0 counts the failed ones among all repetitions: a
+    summary that comes back two times in three is no summary.
     """
     from docsummarizer.model_manager import SUMMARY_TYPE_BRIEF
     from eval import metrics
 
     m9 = _m9_by_run(m9_lines)
+    failed = Counter(
+        (line["case"], line["seed"]) for line in case_runs if metrics.m0(line) is not None
+    )
     scores: list[CaseScore] = []
     for line in case_runs:
         if line.get("repetition", 0) != 0:
@@ -3741,6 +3794,7 @@ def _case_scores(
         scored = line["metrics"]
         # Every hard metric by name; a name missing here is a KeyError, never a skip.
         by_name = {
+            "M0": {"violations": failed[line["case"], line["seed"]]},
             "M1": scored.get("M1"),
             "M2": scored.get("M2"),
             "M3a": scored.get("M3a"),
@@ -3931,7 +3985,8 @@ def _m9_gating(eval_dir: Path | None, base: Results, candidate: Results) -> dict
 def compare(eval_dir: Path | None, b: Path, c: Path) -> int:
     """Compare candidate ``c`` with baseline ``b``: 2 when not comparable, 1 on a regression.
 
-    A regression is a quality verdict's or M11's speed rule's.
+    A regression is a quality verdict's or M11's speed rule's. A candidate run
+    without a summary is one too, whatever the baseline did there.
 
     A bare file name that does not exist as given is read from ``<eval-dir>/results/``.
     """
@@ -3959,6 +4014,8 @@ def compare(eval_dir: Path | None, b: Path, c: Path) -> int:
     if differ:
         msg = f"the arms differ in {', '.join(differ)}"
         raise _RefusedError(msg)
+    for arm, results in (("B", base), ("C", candidate)):
+        _refuse_old_scores(f"arm {arm}", results)
     unscored = _unscored(base, candidate)
     b_scores, c_scores = (
         [
@@ -3996,7 +4053,9 @@ def compare(eval_dir: Path | None, b: Path, c: Path) -> int:
         print(f"improvement: {flip.case} {flip.metric} (every seed)")
     print("A hard flip blocks a merge unless a recorded reader marks it spurious.")
     slower = _speed(base, candidate)
-    return 1 if outcome.regressed or slower else 0
+    _ = _print_failed_runs(base.case_runs, "B ")
+    failed = _print_failed_runs(candidate.case_runs, "C ")
+    return 1 if outcome.regressed or slower or failed else 0
 
 
 # --------------------------------------------------------------------------- #
@@ -4084,8 +4143,12 @@ def _named_files(manifest: Mapping[str, object]) -> list[_NamedFile]:
 
 
 def _refuse_unscored(results: Mapping[str, Results]) -> None:
-    """Refuse a file without a raw field some metric reads: the rules would miss that metric."""
+    """Refuse a file scored by other metrics, or without a raw field some metric reads.
+
+    The rules would miss that metric.
+    """
     for name, stored in results.items():
+        _refuse_old_scores(name, stored)
         for metric, (kind, wanted) in METRIC_FIELDS.items():
             lines = stored.calls if kind == "call" else stored.case_runs
             if any(wanted not in line for line in lines):
@@ -4267,6 +4330,8 @@ def _print_verdict(decision: _Decision) -> None:
     """The tables, the checks, the figures behind them, the catalog values and the decision."""
     outcome = decision.outcome
     _print_sources(decision)
+    for name, stored in decision.results.items():
+        _ = _print_failed_runs(stored.case_runs, f"{name} ")
     for base in dict.fromkeys((decision.incumbent, outcome.default)):
         _print_against(decision, base)
     for label, checks in outcome.checks.items():

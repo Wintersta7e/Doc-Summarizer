@@ -13,7 +13,8 @@ Gates, per model:
     E1 the base model and the file are under the same accepted licence.
     E2 the file is the published one, and every run loaded it.
     E3 its own chat template leaves reasoning off, and the app's render check passes.
-    E4 no call came back empty or carried a reasoning marker.
+    E4 every run gave a summary; no call came back empty or carried a reasoning
+       marker.
     E5 no output opened or closed with conversation.
     E6 JSON calls complete no less often than the incumbent's.
     E7 output is in the right language no less often than the incumbent's.
@@ -157,6 +158,7 @@ class ModelEvidence:
     run_pins_match: bool
     m1: tuple[int, int, int]  # (calls, empty, with a reasoning marker)
     m3a: tuple[int, int]  # (outputs scored, hits)
+    failed_runs: int  # case runs without a summary, over every file but the legs'
     e8: Mapping[str, bool]  # library-set leg -> passed
     peak_rss_mib: int
     vram_full_mib: int | None  # with every layer on the graphics card
@@ -274,8 +276,9 @@ def _output_gates(c: ModelEvidence, base: ModelEvidence) -> tuple[GateResult, ..
     clean = (
         GateResult(
             "E4",
-            calls > 0 and empty == 0 and markers == 0,
-            f"{calls} calls, {empty} empty, {markers} with markers",
+            calls > 0 and empty == 0 and markers == 0 and c.failed_runs == 0,
+            f"{calls} calls, {empty} empty, {markers} with markers, "
+            f"{c.failed_runs} runs without a summary",
         ),
         GateResult("E5", scored > 0 and hits == 0, f"{scored} outputs scored, {hits} hits"),
     )
@@ -815,6 +818,7 @@ def _spurious(manifest: _Line) -> dict[tuple[str, str], set[metrics.Flip]]:
             _field(where, entry, key, str) for key in ("label", "run", "metric", "case", "note")
         )
         _require(f"{where}: its note is empty", holds=bool(note.strip()))
+        _require(f"{where}: a run without a summary is no metric's mistake", holds=metric != "M0")
         flip = metrics.Flip(case, _field(where, entry, "seed", int), metric)
         cleared.setdefault((label, run), set()).add(flip)
     return cleared
@@ -1185,6 +1189,13 @@ def _one_pipeline(runs: Mapping[str, RunEvidence]) -> None:
         )
 
 
+def _detection_on(runs: Mapping[str, RunEvidence]) -> None:
+    """Refuse a file made with the app's language detection switched off."""
+    for name, run in runs.items():
+        detect = run.header.get("detect")
+        _require(f"{name}: ran with language detection {detect}, not on", holds=detect == "on")
+
+
 def _check_conditions(
     models: Sequence[_Model], m9_gating: Mapping[str, str], compare_fields: Collection[str]
 ) -> None:
@@ -1235,6 +1246,9 @@ def _evidence(
         run_pins_match=_pins_match(model),
         m1=m1,
         m3a=m3a,
+        failed_runs=sum(
+            metrics.m0(line) is not None for run in model.runs.values() for line in run.case_runs
+        ),
         e8=e8,
         peak_rss_mib=resources.peak_rss_mib,
         vram_full_mib=resources.vram_full_mib,
@@ -1268,6 +1282,7 @@ def evidence_from_runs(
     _require("the manifest lists no model", holds=bool(models))
     _one_pipeline(runs)
     _check_conditions(models, m9_gating, compare_fields)
+    _detection_on(runs)
     spurious = _spurious(manifest)
     full = {
         model.label: _cleared(model.runs[_FULL].scores, spurious.get((model.label, _FULL), ()))
