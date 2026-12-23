@@ -338,6 +338,75 @@ def test_a_problem_is_announced_as_it_appears() -> None:
     assert told == [failed, failed, "The save failed. The disk is full."]
 
 
+def _button(window: QQuickWindow, name: str) -> QQuickItem:
+    """The button on show that a screen reader calls ``name``."""
+    (button,) = [
+        item
+        for item in items_of(window)
+        if item.inherits("QQuickAbstractButton") and item.isVisible() and _name(item) == name
+    ]
+    return button
+
+
+def _press_button(window: QQuickWindow, name: str) -> str:
+    """Work the button called ``name`` by keyboard; the name of what has the keyboard then."""
+    _button(window, name).forceActiveFocus(Qt.FocusReason.TabFocusReason)
+    press(window, Qt.Key.Key_Space)
+    return _focused(window)
+
+
+def _focused(window: QQuickWindow) -> str:
+    """What a screen reader calls the item with the keyboard, once the window is at rest."""
+    QCoreApplication.processEvents()
+    focused = window.activeFocusItem()
+    return _name(focused) if focused.isVisible() else "out of sight"
+
+
+def test_the_keyboard_goes_on_when_its_control_goes_away() -> None:
+    """From Summarize to Stop, back when the run ends, and from Unload to Select File.
+
+    Mutation caught: focus left on a control that is hidden or off, so that the
+    next Tab starts at the top of the window again.
+    """
+    bridge, model = ConsoleBridge(), ReportingModel()
+    with keyboard_window(bridge) as window:
+        bridge._set_summarizer(model)
+        hold_document(bridge, "mill.txt", "Hello world.")
+        _ = window.grabWindow()
+        places = [_press_button(window, "Summarize")]
+        _ = _press_button(window, "Stop")
+        model.finish()
+        wait_until(lambda: not bridge.property("busy"), "stopped")
+        places.append(_focused(window))
+        stopped = cast("object", bridge.property("summaryState"))
+        places.append(_press_button(window, "Summarize"))
+        model.finish()
+        wait_until(lambda: not bridge.property("busy"), "ended")
+        places.append(_focused(window))
+        focus(window, "unloadDocument")
+        press(window, Qt.Key.Key_Space)
+        places.append(_focused(window))
+    assert stopped == "stopped"
+    assert places == ["Stop", "Summarize", "Stop", "Regenerate", "Select File"]
+
+
+def test_a_summary_that_ends_takes_no_keyboard_from_elsewhere() -> None:
+    """Neither from the rail, nor from a control of the screen that is still there."""
+    bridge, model = ConsoleBridge(), ReportingModel()
+    kept: list[str] = []
+    with keyboard_window(bridge) as window:
+        bridge._set_summarizer(model)
+        hold_document(bridge, "mill.txt", "Hello world.")
+        for button, place in (("Summarize", "rail_summary"), ("Regenerate", "selectFileLoaded")):
+            _ = _press_button(window, button)
+            focus(window, place)
+            model.finish()
+            wait_until(lambda: not bridge.property("busy"), "ended")
+            QCoreApplication.processEvents()
+            kept.append(focus_owner(window))
+    assert kept == ["rail_summary", "selectFileLoaded"]
+
+
 def test_a_toast_is_told_and_fits_the_window() -> None:
     """Each message once, also the same one again, whole for a screen reader however long.
 

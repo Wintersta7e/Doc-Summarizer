@@ -140,6 +140,30 @@ Item {
         else
             screen.bridge.summarize();
     }
+    readonly property Item focused: Window.activeFocusItem
+    // The last control of this screen that had the keyboard; null once it went elsewhere.
+    property Item held: null
+    onFocusedChanged: {
+        // A control that is turned off leaves the focus on no control.
+        if (screen.focused?.activeFocusOnTab)
+            screen.held = screen.holds(screen.focused) ? screen.focused : null;
+    }
+    function holds(item: Item): bool {
+        for (let at = item; at; at = at.parent) {
+            if (at === screen)
+                return true;
+        }
+        return false;
+    }
+    // Where the keyboard goes on when its control went away or off: to the next useful step.
+    function keepKeyboard() {
+        // Stop is off until the run has ended; what comes after it is known then.
+        if (screen.held === null || (screen.held.visible && screen.held.enabled) || screen.bridge.summaryState === "stopping")
+            return;
+        const steps = screen.bridge.hasDoc ? [stopButton, summarizeButton, selectLoaded] : [selectEmpty];
+        steps.find(step => step.visible && step.enabled)?.forceActiveFocus(Qt.TabFocusReason);
+    }
+
     // Highlight where ``point``, called ``label`` in the pane's header, comes from.
     function trace(label: string, point: var) {
         screen.activePoint = label;
@@ -279,9 +303,11 @@ Item {
         function onSummaryChanged() {
             screen.resetProvenance();
             pane.contentY = 0;
+            Qt.callLater(screen.keepKeyboard);
         }
         function onDocChanged() {
             screen.resetProvenance();
+            Qt.callLater(screen.keepKeyboard);
         }
     }
 
@@ -389,6 +415,7 @@ Item {
                     font.letterSpacing: 1.5
                 }
                 ConsoleButton {
+                    id: selectEmpty
                     objectName: "selectFileEmpty"
                     Layout.alignment: Qt.AlignHCenter
                     text: "Select File"
@@ -508,6 +535,7 @@ Item {
                 }
             }
             ConsoleButton {
+                id: selectLoaded
                 objectName: "selectFileLoaded"
                 text: "Select File"
                 onClicked: openDialog.open()
@@ -1016,6 +1044,7 @@ Item {
                 Layout.fillWidth: true
             }
             ConsoleButton {
+                id: stopButton
                 text: screen.bridge.summaryState === "stopping" ? "Stopping…" : "Stop"
                 // A load, a warm-up or a download is not this button's to end.
                 visible: screen.generating && !["loading", "preparing", "downloading"].includes(screen.bridge.modelState)
@@ -1033,6 +1062,7 @@ Item {
                 }
             }
             ConsoleButton {
+                id: summarizeButton
                 text: screen.rewords ? "Regenerate" : "Summarize"
                 // The accent marks the next useful step, so never a button that is off.
                 primary: screen.bridge.canSummarize && !screen.summaryShown
