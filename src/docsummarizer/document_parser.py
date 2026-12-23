@@ -22,7 +22,7 @@ from enum import StrEnum
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
-from zipfile import BadZipFile
+from zipfile import BadZipFile, ZipFile
 
 import chardet
 
@@ -132,7 +132,8 @@ def extract_from_docx(file_path: str) -> str:
 
     Raises:
         BadZipFile: The file is empty, or no complete ``.docx`` package.
-        ValueError: The package holds something else, such as a workbook.
+        ValueError: The package holds something else, such as a workbook, or
+            lacks a part that the document names.
     """
     from docx import Document
     from docx.table import Table
@@ -149,6 +150,11 @@ def extract_from_docx(file_path: str) -> str:
         raise BadZipFile(message) from e
     except (KeyError, ValueError) as e:
         message = "the file is not a Word document (.docx)"
+        # A missing part is a KeyError, be it the text itself or a picture nobody needs.
+        if isinstance(e, KeyError) and "word/document.xml" in ZipFile(BytesIO(data)).namelist():
+            message = (
+                "a part of the document is missing; opening it in Word and saving it again may help"
+            )
         raise ValueError(message) from e
 
     text_parts: list[str] = []

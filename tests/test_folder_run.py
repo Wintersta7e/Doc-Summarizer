@@ -125,6 +125,10 @@ def test_names_that_differ_only_in_case_give_one_output(
         (("\xc9.txt", "\xe9.txt"), True),
         # Both small letters have the one capital: a folder that ignores case takes them for one.
         (("\N{GREEK CAPITAL LETTER SIGMA}.txt", "\N{GREEK SMALL LETTER FINAL SIGMA}.txt"), True),
+        # Capitals of two characters in Python, of one in a file system.
+        (("\u1fb3.txt", "\u1fbc.txt"), True),
+        (("\u1f80.txt", "\u1f88.txt"), True),
+        (("\xdf.txt", "ss.txt"), False),
     ],
 )
 def test_only_capital_letters_make_two_names_one(

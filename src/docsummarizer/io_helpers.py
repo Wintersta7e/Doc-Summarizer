@@ -235,13 +235,19 @@ def _case_key(name: str) -> tuple[str, str]:
     Not `casefold`, which also takes a sharp s for "ss": no file system does.
     A dotless i has the capital of "i", yet is another letter, so both ways count.
     """
+
+    def capital(char: str) -> str:
+        # An iota written below its letter becomes a second capital; the title form keeps one.
+        upper = char.upper()
+        return upper if len(upper) == 1 else char.title()
+
     # The two small forms of the Greek sigma are one letter to a file system.
     letters = name.replace("\N{GREEK SMALL LETTER FINAL SIGMA}", "\N{GREEK SMALL LETTER SIGMA}")
 
     def each(change: Callable[[str], str]) -> str:
         return "".join(new if len(new := change(char)) == 1 else char for char in letters)
 
-    return each(str.upper), each(str.lower)
+    return each(capital), each(str.lower)
 
 
 def folder_inputs(

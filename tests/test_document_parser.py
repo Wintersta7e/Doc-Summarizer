@@ -400,12 +400,43 @@ def test_another_file_renamed_to_docx_is_called_one(
                 if content_type is None:
                     continue
                 data = data.replace(_WORD_MAIN.encode(), content_type.encode())
-            renamed.writestr(name, data)
+            is_text = name == "word/document.xml"
+            renamed.writestr("notes.xml" if is_text and content_type is None else name, data)
 
     result = extract(str(target))
 
     assert (result.failure, result.error_class) == (ExtractFailure.unreadable, "ValueError")
     assert result.message == "Error extracting text: the file is not a Word document (.docx)"
+
+
+@pytest.mark.parametrize("missing", ["a linked picture", "[Content_Types].xml"])
+def test_a_word_document_that_lost_a_part_is_still_called_one(tmp_path: Path, missing: str) -> None:
+    """Catches a real document disowned for one link inside it that leads nowhere."""
+    from docx import Document
+
+    whole = tmp_path / "whole.docx"
+    Document().save(str(whole))
+    target = tmp_path / "holed.docx"
+    link = (
+        '<Relationship Id="rId99" Target="NULL" Type="http://schemas.openxmlformats.org/'
+        'officeDocument/2006/relationships/image"/></Relationships>'
+    )
+    with zipfile.ZipFile(whole) as source, zipfile.ZipFile(target, "w") as holed:
+        for name in source.namelist():
+            data = source.read(name)
+            if name == missing:
+                continue
+            if name == "word/_rels/document.xml.rels" and missing == "a linked picture":
+                data = data.replace(b"</Relationships>", link.encode())
+            holed.writestr(name, data)
+
+    result = extract(str(target))
+
+    assert (result.failure, result.error_class) == (ExtractFailure.unreadable, "ValueError")
+    assert result.message == (
+        "Error extracting text: a part of the document is missing; "
+        "opening it in Word and saving it again may help"
+    )
 
 
 @pytest.mark.parametrize(
