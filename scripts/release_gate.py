@@ -15,7 +15,8 @@ failure, and exits 1 when the gate failed or scanned nothing.
 - ``g3``: every staged library in the built archive as staged, and no copy of
   one, mtmd library or Vulkan loader where the loader could find it first.
 - ``g4``: the download stack ``pyproject.toml`` declares is bundled and the one
-  it dropped is not; the licence notices hold the licence of every bundled
+  it dropped is not; of Qt the archive holds the parts ``stage_native`` lists and
+  no library, plugin or module besides; the licence notices hold the licence of every bundled
   distribution, Qt, llama.cpp, the interpreter and the fonts, and on Linux
   of every library bundled from the build machine's packages.
 - ``g5``: the asset's size, by the binary budget of the OS its magic names.
@@ -535,6 +536,51 @@ _X11_LIBS = (
     "libxkbcommon-x11.so.0",
     "libxkbcommon.so.0",
 )
+# Qt's parts in the archive, and every library it may hold for them: what the listed
+# QML modules, plugins and Python modules link, on either system.
+_QT_HOME = "PySide6/"
+_QT_PLACE = re.compile(r"^PySide6/(?:Qt/)?(qml|plugins)/(.+)/[^/]+$")
+_QT_LIBRARY = re.compile(
+    r"^(?:PySide6/(?:Qt/lib/)?)?(?:lib)?([^/.]+)(?:\.abi3)?\.(?:so|dll|pyd)\b", re.IGNORECASE
+)
+_QT_LIBRARIES = frozenset(
+    {
+        "MSVCP140",
+        "MSVCP140_1",
+        "MSVCP140_2",
+        "Qt6Core",
+        "Qt6DBus",
+        "Qt6Gui",
+        "Qt6LabsFolderListModel",
+        "Qt6Network",
+        "Qt6OpenGL",
+        "Qt6Qml",
+        "Qt6QmlMeta",
+        "Qt6QmlModels",
+        "Qt6QmlWorkerScript",
+        "Qt6Quick",
+        "Qt6QuickControls2",
+        "Qt6QuickControls2Basic",
+        "Qt6QuickControls2BasicStyleImpl",
+        "Qt6QuickControls2Impl",
+        "Qt6QuickDialogs2",
+        "Qt6QuickDialogs2QuickImpl",
+        "Qt6QuickDialogs2Utils",
+        "Qt6QuickLayouts",
+        "Qt6QuickShapes",
+        "Qt6QuickTemplates2",
+        "Qt6Svg",
+        "Qt6WaylandClient",
+        "Qt6XcbQpa",
+        "VCRUNTIME140",
+        "VCRUNTIME140_1",
+        "icudata",
+        "icui18n",
+        "icuuc",
+        "pyside6",
+        "pyside6qml",
+    }
+)
 _EXAMPLES = 5
 _DOWNLOAD_STACK = ("huggingface_hub", "hf_xet", "tqdm")
 _LANGID_DATA = "py3langid/data/"
@@ -752,6 +798,47 @@ def _stack_checks(
     return lines, failures
 
 
+def _qt_part(name: str, qml_folders: set[str]) -> str | None:
+    """The part of Qt the archive's file ``name`` belongs to, or None for a file not Qt's.
+
+    A QML file belongs to the nearest folder above it that is a module's.
+    """
+    place = _QT_PLACE.match(name)
+    if place and place[1] == "plugins":
+        stem = name.rsplit("/", 1)[-1].split(".", 1)[0]
+        return f"plugin {place[2]}/{stem.removeprefix('lib')}"
+    if place:
+        folder = place[2]
+        while folder not in qml_folders and "/" in folder:
+            folder = folder.rpartition("/")[0]
+        return f"QML module {folder if folder in qml_folders else place[2]}"
+    library = _QT_LIBRARY.match(name)
+    if library and (name.startswith(_QT_HOME) or library[1].startswith("Qt6")):
+        return f"library {library[1]}"
+    return f"file {name}" if name.startswith(_QT_HOME) else None
+
+
+def _qt_checks(entries: Entries, platform: str) -> tuple[list[str], list[str]]:
+    """Qt's parts in the archive against those the app uses: none besides, and none missing.
+
+    A missing QML module or plugin shows only when the app reaches for it.
+    """
+    wanted = {f"QML module {name}" for name in stage_native.QT_QML_MODULES}
+    wanted |= {f"plugin {name}" for name in stage_native.QT_PLUGINS[platform]}
+    wanted |= {f"library {name}" for name in stage_native.QT_PYTHON_MODULES}
+    folders = {
+        place[2]
+        for name in entries
+        if name.endswith("/qmldir") and (place := _QT_PLACE.match(name)) and place[1] == "qml"
+    }
+    parts = {part for name in entries if (part := _qt_part(name, folders))}
+    other = parts - wanted - {f"library {name}" for name in _QT_LIBRARIES}
+    failures = [f"Qt {part} is bundled but not on the list of what the app uses" for part in other]
+    if parts:
+        failures += [f"Qt {part} is on the list but not bundled" for part in wanted - parts]
+    return [f"Qt parts: {len(parts)}, {len(other)} outside the list"], sorted(failures)
+
+
 def _sections(text: str) -> list[tuple[str, str]]:
     """``(header, body)`` of each ``== … ==`` section of a notices file."""
     sections: list[tuple[str, list[str]]] = []
@@ -876,6 +963,8 @@ def _system_checks(entries: Entries) -> tuple[list[str], list[str]]:
 def g4(entries: Entries, pyz: set[str], pyproject: Path, platform: str) -> GateResult:
     """G4: what other changes own is bundled as they left it, and the notices cover the bundle.
 
+    Of Qt it holds the parts the app uses and no other.
+
     A Linux build bundles libraries of the build machine's packages; one without
     any was misread, so it fails.
 
@@ -883,13 +972,14 @@ def g4(entries: Entries, pyz: set[str], pyproject: Path, platform: str) -> GateR
         The gate's result; ``scanned`` counts archive entries and PYZ modules.
     """
     stack_lines, stack_failures = _stack_checks(entries, pyz, _declared(pyproject))
+    qt_lines, qt_failures = _qt_checks(entries, platform)
     notice_lines, notice_failures = _notice_checks(entries, pyz)
     system_lines, system_failures = _system_checks(entries) if platform == "linux" else ([], [])
     return GateResult(
         "g4",
         len(entries) + len(pyz),
-        [*stack_lines, *notice_lines, *system_lines],
-        [*stack_failures, *notice_failures, *system_failures],
+        [*stack_lines, *qt_lines, *notice_lines, *system_lines],
+        [*stack_failures, *qt_failures, *notice_failures, *system_failures],
     )
 
 

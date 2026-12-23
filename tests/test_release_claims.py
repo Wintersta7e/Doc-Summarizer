@@ -402,6 +402,16 @@ def test_spec_adds_the_system_notices_to_a_linux_build() -> None:
     assert f"if HOST_PLATFORM == 'linux':\n    {call}" in statements[writes[0] + 1 :]
 
 
+def test_spec_leaves_unused_qt_out_before_the_notices() -> None:
+    """Catches a spec that bundles all of Qt, or writes notices for the parts it left out."""
+    tree = ast.parse(_read("DocSummarizer.spec"))
+    statements = [ast.unparse(node) for node in tree.body]
+    writes = [i for i, text in enumerate(statements) if text.startswith("write_notices(")]
+    _LOG.info("%d statements; write_notices at %s", len(statements), writes)
+    before = statements[: writes[0]]
+    assert any(text.endswith("= keep_used_qt(a.binaries, a.datas)") for text in before)
+
+
 def test_pre_commit_type_check_hook_uses_the_dev_environment() -> None:
     """The pre-commit type-check hook runs against the installed dependencies.
 

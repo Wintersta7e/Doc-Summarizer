@@ -32,6 +32,7 @@ from stage_native import (
     bundle_binaries,
     distributions_for,
     drop_foreign_native,
+    keep_used_qt,
     python_license,
     write_notices,
 )
@@ -65,15 +66,13 @@ a = Analysis(
     # PyInstaller's static analysis cannot see.
     hiddenimports=collect_submodules("docsummarizer")
     + [
-        # Qt modules the QML UI uses. PySide6's bundled PyInstaller hooks collect
-        # the matching QML plugins (QtQuick, QtQuick.Controls.Basic, QtQuick.Layouts)
-        # for exactly these — no need for a blanket collect_all (which drags in
-        # unused modules like QtMultimediaWidgets and their broken hooks).
+        # Qt modules the UI uses. PyInstaller's hooks for them collect every QML
+        # module and plugin of Qt; keep_used_qt below leaves out what the app
+        # does not use.
         "PySide6.QtCore",
         "PySide6.QtGui",
         "PySide6.QtQml",
         "PySide6.QtQuick",
-        "PySide6.QtQuickControls2",
         # Third-party.
         "llama_cpp",
         "pypdf",
@@ -110,6 +109,10 @@ a = Analysis(
 # Dependency analysis copies the staged libraries' dependencies to the bundle
 # root, where the loader would find them before the chosen set's own files.
 a.binaries = drop_foreign_native(a.binaries, staged_names)
+
+# Only the parts of Qt the app uses, listed in stage_native.py, and the libraries
+# they need. Before the notices, which name what is left.
+a.binaries, a.datas = keep_used_qt(a.binaries, a.datas)
 
 # Licence notices of every bundled distribution, llama.cpp, the interpreter and
 # the fonts, at the archive root.

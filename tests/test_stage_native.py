@@ -398,6 +398,67 @@ def test_drop_foreign_native(capsys: pytest.CaptureFixture[str]) -> None:
     assert "dropped: 5" in printed
 
 
+def test_keep_used_qt(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Catches an unused part of Qt left in the bundle, or a library a kept part needs left out.
+
+    Mutations: following only a kept file's own links loses ``libdeep``, needed by
+    a library it needs; judging every library, not only those a dropped part
+    brought in, loses ``libbyname``, which is loaded by name alone.
+    """
+    needs = {
+        "PySide6/QtQuick.abi3.so": ["libQt6Quick.so.6"],
+        "PySide6/QtCharts.abi3.so": ["libQt6Charts.so.6"],
+        "PySide6/Qt/lib/libQt6Quick.so.6": ["libdeep.so.1"],
+        "PySide6/Qt/lib/libQt6Charts.so.6": ["libQt6Quick.so.6", "libchartsonly.so.1"],
+        "PySide6/Qt/plugins/platforms/libqxcb.so": ["libX11.so.6"],
+        "PySide6/Qt/plugins/platforms/libqvnc.so": ["libX11.so.6", "libvnconly.so.1"],
+        "PySide6/Qt/qml/QtQuick/libqtquick2plugin.so": ["libQt6Quick.so.6"],
+        "PySide6/Qt/qml/QtQuick/Timeline/libtimelineplugin.so": ["libQt6Timeline.so.6"],
+        "PySide6/Qt/lib/libQt6Timeline.so.6": [],
+        "libdeep.so.1": [],
+        "libchartsonly.so.1": [],
+        "libvnconly.so.1": [],
+        "libX11.so.6": [],
+        "libbyname.so.1": [],
+    }
+    binaries: list[tuple[str, str, str]] = []
+    for number, (dest, needed) in enumerate(needs.items()):
+        source = tmp_path / f"{number}.so"
+        _ = source.write_bytes(_elf(needed, _ORIGIN_RUNPATH))
+        binaries.append((dest, str(source), "BINARY"))
+    binaries += [
+        (f"libQt6{name}.so.6", f"PySide6/Qt/lib/libQt6{name}.so.6", "SYMLINK")
+        for name in ("Quick", "Charts")
+    ]
+    datas = [
+        (name, str(tmp_path / "none"), "DATA")
+        for name in (
+            "PySide6/Qt/qml/QtQuick/qmldir",
+            "PySide6\\Qt\\qml\\QtQuick\\Dialogs\\quickimpl\\qmldir",
+            "PySide6/Qt/qml/QtQuick/Dialogs/quickimpl/qml/FileDialog.qml",
+            "PySide6/Qt/qml/QtQuick/Timeline/qmldir",
+            "PySide6/Qt/qml/QtQuick/Timeline/Key.qml",
+            "PySide6/Qt/translations/qt_de.qm",
+            "docsummarizer/ui/qml/App/qmldir",
+        )
+    ]
+    kept, kept_datas = stage_native.keep_used_qt(binaries, datas)
+    printed = capsys.readouterr().out
+    _LOG.info("%s%s\n%s", printed, kept, kept_datas)
+    assert [entry[0] for entry in kept] == [
+        "PySide6/QtQuick.abi3.so",
+        "PySide6/Qt/lib/libQt6Quick.so.6",
+        "PySide6/Qt/plugins/platforms/libqxcb.so",
+        "PySide6/Qt/qml/QtQuick/libqtquick2plugin.so",
+        "libdeep.so.1",
+        "libX11.so.6",
+        "libbyname.so.1",
+        "libQt6Quick.so.6",
+    ]
+    assert kept_datas == [datas[0], datas[1], datas[2], datas[6]]
+    assert "unused Qt files dropped: 11" in printed
+
+
 def _sections(text: str) -> list[tuple[str, str]]:
     """``(header, body)`` pairs of a notices file."""
     pairs: list[tuple[str, str]] = []
@@ -569,6 +630,7 @@ def test_qt_distributions_share_one_licence_section(
         "shiboken6 6.12.0.1\n"
     )
     assert "(LGPL-3.0)" in qt
+    assert "any of those" not in qt  # no module of the bundle is under the GPL alone
     assert "pyside-setup.git/tag/?h=v6.12.0.1\n" in qt
     assert "qt5.git/tag/?h=v6.12.0\n" in qt
     assert "builds with another Qt" in qt

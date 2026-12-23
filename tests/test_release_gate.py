@@ -671,6 +671,54 @@ def test_g4_system_library_needs_its_licence_text(
     assert failures("alpha terms", "") == ["the Licence text of LGPL-2.1 section is empty"]
 
 
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_g4_holds_qt_to_the_list(tmp_path: Path, platform: str) -> None:
+    """Catches a part of Qt the app does not use, named, and a listed one that is gone.
+
+    A new Qt release may add a library to a kept one, or rename a plugin.
+    Mutations: looking only below ``PySide6/`` misses the copy at the archive's
+    root; crediting a module's folder to the one above it passes the Timeline.
+    """
+    qt = "PySide6/Qt" if platform == "linux" else "PySide6"
+    module = "abi3.so" if platform == "linux" else "pyd"
+    listed = [
+        *(f"{qt}/qml/{name}/qmldir" for name in stage_native.QT_QML_MODULES),
+        *(f"{qt}/plugins/{name}.dll" for name in stage_native.QT_PLUGINS[platform]),
+        *(f"PySide6/{name}.{module}" for name in stage_native.QT_PYTHON_MODULES),
+    ]
+    pyproject = _pyproject(tmp_path, "huggingface-hub")
+
+    def failures(*names: str) -> list[str]:
+        entries = _entries(dict.fromkeys(names, b"qt"))
+        result = release_gate.g4(entries, set(), pyproject, platform)
+        _LOG.info("%s", result)
+        return [failure for failure in result.failures if failure.startswith("Qt ")]
+
+    used = [
+        "PySide6/Qt/lib/libQt6Core.so.6",
+        "libQt6Core.so.6",
+        "PySide6/Qt6Core.dll",
+        "PySide6/MSVCP140_1.dll",
+        "PySide6/libpyside6.abi3.so.6.12",
+        f"{qt}/qml/QtQuick/Dialogs/quickimpl/qml/+Fusion/FileDialog.qml",
+    ]
+    assert failures(*listed, *used) == []
+    unused = {
+        "library Qt6Charts": "PySide6/Qt6Charts.dll",
+        "library Qt63DCore": "libQt63DCore.so.6",
+        "library opengl32sw": "PySide6/opengl32sw.dll",
+        "QML module QtQuick/Timeline": f"{qt}/qml/QtQuick/Timeline/qmldir",
+        "plugin platforms/qvnc": f"{qt}/plugins/platforms/libqvnc.so",
+        "file PySide6/Qt/translations/qt_de.qm": "PySide6/Qt/translations/qt_de.qm",
+    }
+    assert failures(*listed, *used, *unused.values()) == sorted(
+        f"Qt {part} is bundled but not on the list of what the app uses" for part in unused
+    )
+    assert failures(*listed[1:]) == [
+        "Qt QML module Qt/labs/folderlistmodel is on the list but not bundled"
+    ]
+
+
 def _sized(path: Path, magic: bytes, size: int) -> Path:
     with path.open("wb") as sink:
         _ = sink.write(magic)

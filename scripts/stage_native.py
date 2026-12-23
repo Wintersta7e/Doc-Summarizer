@@ -12,10 +12,11 @@ into ``<out>/lib_legacy``. It records the pinned version in
 ``native-version.txt`` and copies llama.cpp's LICENSE out of the sdist.
 
 ``DocSummarizer.spec`` imports its bundle helpers: the staged files to ship,
-the filter for the copies dependency analysis hoists to the bundle root, and
-the licence notices of everything bundled: Qt's from ``assets/licences``, since
-its wheels bring none, and on Linux those of the build machine's own libraries
-too.
+the filter for the copies dependency analysis hoists to the bundle root, the
+list of the parts of Qt the app uses and the filter that leaves the others out,
+and the licence notices of everything bundled: Qt's from ``assets/licences``,
+since its wheels bring none, and on Linux those of the build machine's own
+libraries too.
 
 Standard library only: it runs before the package is installed.
 
@@ -78,6 +79,51 @@ _QT_COMMERCIAL = "licenseref-qt-commercial"
 _QT_NOTICE = "(its licence is in the section on Qt for Python and Qt)"
 QT_LICENCES = Path(__file__).resolve().parents[1] / "assets" / "licences"
 # A package's version and the source package it was built from, as dpkg-query prints them.
+# The parts of Qt for Python the app uses. PyInstaller's hooks collect every QML module
+# and plugin of Qt; a build ships these and G4 fails on any other, so a new Qt release
+# brings no part unseen. QML modules by folder: what the app's QML imports and what
+# those import in turn. The folder list model is for the file dialog Qt draws itself
+# on a Linux desktop that offers none.
+QT_QML_MODULES = (
+    "Qt/labs/folderlistmodel",
+    "QtQml",
+    "QtQml/Models",
+    "QtQml/WorkerScript",
+    "QtQuick",
+    "QtQuick/Controls",
+    "QtQuick/Controls/Basic",
+    "QtQuick/Controls/Basic/impl",
+    "QtQuick/Controls/impl",
+    "QtQuick/Dialogs",
+    "QtQuick/Dialogs/quickimpl",
+    "QtQuick/Layouts",
+    "QtQuick/Shapes",
+    "QtQuick/Templates",
+)
+# Plugins by folder and name: the windows, Linux's typing and native file dialogs.
+QT_PLUGINS = {
+    "linux": (
+        "platforminputcontexts/composeplatforminputcontextplugin",
+        "platforminputcontexts/ibusplatforminputcontextplugin",
+        "platforms/qoffscreen",
+        "platforms/qwayland",
+        "platforms/qxcb",
+        "platformthemes/qgtk3",
+        "platformthemes/qxdgdesktopportal",
+        "wayland-decoration-client/adwaita",
+        "wayland-decoration-client/bradient",
+        "wayland-graphics-integration-client/qt-plugin-wayland-egl",
+        "wayland-shell-integration/xdg-shell",
+        "xcbglintegrations/qxcb-egl-integration",
+        "xcbglintegrations/qxcb-glx-integration",
+    ),
+    "windows": ("platforms/qoffscreen", "platforms/qwindows"),
+}
+# QtQuick's own import of QtOpenGL is the only one of these the app does not make.
+QT_PYTHON_MODULES = ("QtCore", "QtGui", "QtNetwork", "QtOpenGL", "QtQml", "QtQuick")
+_QT_FILE = re.compile(r"^PySide6/(?:Qt/)?(?:(qml|plugins)/)?(?:(.+)/)?([^/]+)$")
+_LIBRARY_FILE = re.compile(r"^PySide6/(?:Qt/lib/)?[^/]+\.(?:dll|so)(?:\.|$)", re.IGNORECASE)
+
 _PACKAGE_FIELDS = "${Package}\t${Version}\t${source:Package}\t${source:Version}\n"
 _SHARE = Path("/usr/share")
 _COMMON_LICENCE = re.compile(r"/usr/share/common-licenses/([A-Za-z0-9.+-]*[A-Za-z0-9])")
@@ -496,6 +542,93 @@ def drop_foreign_native(
     return kept
 
 
+def _qt_listed(path: str, qml_folders: set[str]) -> bool:
+    """Whether the file ``path`` under ``PySide6/`` belongs to a part the app uses.
+
+    A QML file belongs to the nearest folder above it that is a module's.
+    """
+    match = _QT_FILE.match(path)
+    if match is None:
+        return False
+    kind, folder, stem = match[1], match[2] or "", _stem(match[3])
+    if kind == "plugins":
+        return any(f"{folder}/{stem}" in names for names in QT_PLUGINS.values())
+    if kind == "qml":
+        while folder and folder not in qml_folders:
+            folder = folder.rpartition("/")[0]
+        return folder in QT_QML_MODULES
+    return not folder and stem in QT_PYTHON_MODULES
+
+
+def _links(entries: Iterable[tuple[str, str, str]]) -> dict[str, set[str]]:
+    """The libraries each bundled file asks the loader for, both by lower-case file name."""
+    links: dict[str, set[str]] = {}
+    for dest, source, kind in entries:
+        if kind == "SYMLINK":
+            needed = [source]
+        else:
+            data = Path(source).read_bytes()
+            needed = (
+                elf_dynamic(data)[0]
+                if data.startswith(b"\x7fELF")
+                else pe_imports(data)
+                if data.startswith(b"MZ")
+                else []
+            )
+        links.setdefault(_file_name(dest), set()).update(_file_name(name) for name in needed)
+    return links
+
+
+def _file_name(path: str) -> str:
+    return path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _reached(links: Mapping[str, set[str]], names: Iterable[str]) -> set[str]:
+    """``names`` and every bundled library they need, directly or through another."""
+    found: set[str] = set()
+    queue = list(names)
+    while queue:
+        name = queue.pop()
+        if name in links and name not in found:
+            found.add(name)
+            queue.extend(links[name])
+    return found
+
+
+def keep_used_qt(
+    binaries: list[tuple[str, str, str]], datas: list[tuple[str, str, str]]
+) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+    """``binaries`` and ``datas`` without the parts of Qt the app does not use.
+
+    Of Qt's QML modules, plugins and Python modules the listed ones stay. A library
+    stays if a kept file needs it. Only the libraries a dropped part brought in are
+    judged, so one that is loaded by name alone, as the interpreter's is, stays too.
+    """
+    paths = [dest.replace("\\", "/") for dest, _source, _kind in (*binaries, *datas)]
+    qml_folders = {
+        match[2]
+        for match in map(_QT_FILE.match, paths)
+        if match and match[1] == "qml" and match[3] == "qmldir"
+    }
+    unlisted = {
+        path for path in paths if path.startswith("PySide6/") and not _qt_listed(path, qml_folders)
+    }
+    links = _links(binaries)
+    judged = _reached(links, map(_file_name, unlisted))
+    others = {_file_name(path) for path in paths if path not in unlisted} - judged
+    unused = judged - _reached(links, others)
+
+    def stays(entry: tuple[str, str, str]) -> bool:
+        path = entry[0].replace("\\", "/")
+        if path in unlisted and not _LIBRARY_FILE.match(path):
+            return False
+        return _file_name(path) not in unused
+
+    kept = [entry for entry in binaries if stays(entry)], [entry for entry in datas if stays(entry)]
+    print(f"unused Qt files dropped: {len(paths) - len(kept[0]) - len(kept[1])}")
+    return kept
+
+
 def _module_key(path: str) -> str:
     """``a/b/c`` for ``a/b/c.py``, ``a/b/c.abi3.so`` or ``a/b/c.pyd``."""
     head, _, base = path.rpartition("/")
@@ -637,9 +770,8 @@ def _qt_sections(dists: Sequence[str]) -> list[str]:
         ),
         (
             "This app uses them under the GNU Lesser General Public License, version 3\n"
-            "(LGPL-3.0). Qt offers some of its modules under the GNU General Public License,\n"
-            "version 3, and not under the LGPL; https://doc.qt.io/qt-6/licensing.html lists\n"
-            "them, and any of those in this file is here under the GPL-3.0. Both texts follow."
+            "(LGPL-3.0), which adds to the GNU General Public License, version 3. Both texts\n"
+            "follow."
         ),
         (
             f"Source of Qt for Python {version}: "
