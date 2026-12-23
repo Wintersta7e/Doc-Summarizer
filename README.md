@@ -61,18 +61,23 @@ has more parts to summarize, so it takes longer.
 | | Minimum | Recommended |
 |---|---------|-------------|
 | OS | Windows 10 · Linux | Latest |
-| RAM | 8 GB | 16 GB+ |
+| RAM | 8 GB (may be slow) | 16 GB+ |
 | Storage | 4 GB free | 8 GB free |
-| CPU | 4 cores | 8+ performance cores |
+| CPU | 4 cores, x86-64 with SSE4.2 (AVX2 for a source install) | 8+ performance cores |
 | Python (from source) | 3.11 | 3.12 |
 
-No graphics card is needed. If the computer has one that works with Vulkan, the app can run the
-model on it, which is faster. This is how it decides:
+16 GB recommended; 8 GB may be slow. The portable executables run on any x86-64 CPU with SSE4.2;
+a CPU without AVX2 runs a slower compatibility mode.
+
+No graphics card is needed. If a Windows computer has one that works with Vulkan, the app can run
+the model on it, which is faster. GPU acceleration tested on NVIDIA; other Vulkan GPUs expected to
+work; CPU fallback is automatic. The Linux executable has no GPU path and runs on the processor
+only. This is how the app decides:
 
 ```mermaid
 flowchart TD
     start(["App starts"]) --> gpu{"Graphics card<br/>usable through Vulkan?"}
-    gpu -- yes --> vk["Load the Vulkan library"]
+    gpu -- "yes (Windows only)" --> vk["Load the Vulkan library"]
     gpu -- no --> avx{"Processor<br/>supports AVX2?"}
     avx -- yes --> cpu["Load the AVX2 library"]
     avx -- no --> sse["Load the SSE4.2 library"]
@@ -84,8 +89,9 @@ flowchart TD
     sse --> proc
 ```
 
-If loading on the graphics card fails, the app falls back to the processor. The Config screen
-shows which one is in use and why.
+If loading on the graphics card fails, the app falls back to the processor. The first start on a
+graphics card takes about 20 seconds longer, once per version of the app. The Config screen shows
+which one is in use and why.
 
 ## Get started
 
@@ -95,7 +101,11 @@ You do not need Python for this.
 
 1. Open [Releases](https://github.com/Wintersta7e/Doc-Summarizer/releases/latest).
 2. Download `DocSummarizer-vX.Y.Z-windows-x64.exe` (Windows) or `DocSummarizer-vX.Y.Z-linux-x64` (Linux).
-3. Run it. On first launch, download the recommended model (one-time; its size is shown first), use a `.gguf` file you already have, or choose Not now and explore first.
+3. Run it. On first launch, download the recommended model (about 2.5 GB, one-time), use a `.gguf` file you already have, or choose Not now and explore first.
+
+On Linux, make the file executable first: `chmod +x DocSummarizer-vX.Y.Z-linux-x64`. The executables
+are not signed, so Windows may warn before the first start. Where Smart App Control is on, it refuses
+to start them.
 
 ### Verify a download
 
@@ -179,8 +189,9 @@ Settings are saved in the app-data `config/` folder and kept between runs.
 - **CPU threads**: by default, the processor's performance cores (at least four, or all of them on
   a smaller processor). A change applies to the next summary without reloading the model. More
   threads than that can make it slower.
-- **Graphics card**: *Automatic* uses a supported graphics card when the model fits and the
-  processor otherwise. *Off* always uses the processor.
+- **Graphics card**: *Automatic* uses a supported graphics card when the model fits, runs
+  part of it on the card when only a part fits, and uses the processor otherwise. *Off* always uses
+  the processor.
 - **Appearance**: System, Light or Dark.
 - **Summary language**: *Auto* (the default) writes the summary in the document's language. Pick a
   language to always use that one. On the command line, `-l/--language` overrides the setting for
@@ -191,7 +202,7 @@ every answer for leaked reasoning. Model files you add yourself are not tested b
 
 Models are stored in the models folder. By default that is `models/` under the platform app-data
 directory (`%LOCALAPPDATA%\DocSummarizer\` on Windows, `~/.local/share/DocSummarizer/` on Linux),
-and Settings can point it at another folder. Logs stay under the app-data directory. They record
+and the Config screen can point it at another folder. Logs stay under the app-data directory. They record
 startup, timings and errors, and never contain document text.
 
 ## Building from source
@@ -209,9 +220,9 @@ pyinstaller --noconfirm DocSummarizer.spec     # → dist/DocSummarizer[.exe]
 These are the same steps the release build runs. `--legacy` compiles the SSE4.2 library from
 llama.cpp's source, so it needs a C/C++ compiler.
 
-The result is one file. It contains the QML screens, the fonts, the three llama.cpp libraries
-(Vulkan, AVX2 and SSE4.2, picked at start as shown [above](#system-requirements)) and a generated
-`THIRD_PARTY_NOTICES.txt`.
+The result is one file. It contains the QML screens, the fonts, the llama.cpp libraries (on Windows
+three: Vulkan, AVX2 and SSE4.2; on Linux two: AVX2 and SSE4.2), one of which is picked at start as
+shown [above](#system-requirements), and a generated `THIRD_PARTY_NOTICES.txt`.
 
 ## Privacy
 

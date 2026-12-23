@@ -9,9 +9,17 @@ damaged or substituted one.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from docsummarizer.hardware import KIND_DISCRETE, GpuDevice, HardwareReport, recommend_tier
-from docsummarizer.model_manager import CATALOG, DEFAULT_MODEL_ID
+from docsummarizer.model_manager import CATALOG, DEFAULT_MODEL, DEFAULT_MODEL_ID
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from docsummarizer.model_manager import ModelConfig
 
 _LOG = logging.getLogger(__name__)
 
@@ -137,3 +145,64 @@ def test_recommend_tier_on_catalog() -> None:
     card_gib = 8.0 if graphics is None else graphics.min_vram_gb or 0.0
     with_card = pick(_machine(16 * _GIB, gpus=(_card(card_gib),), lib_set="vulkan"))
     assert with_card == ((DEFAULT_MODEL_ID if graphics is None else graphics.id), False)
+
+
+_README = Path(__file__).resolve().parents[1] / "README.md"
+_LIGHT_RAM_GB = 7.0  # the class of an 8 GB machine
+_RAM_SENTENCE = "16 GB recommended; 8 GB may be slow"
+
+
+def _ram_problems(section: str, catalog: Sequence[ModelConfig]) -> list[str]:
+    """What README's System Requirements say about memory that ``catalog`` does not back."""
+    rows = [line for line in section.splitlines() if line.startswith("| RAM |")]
+    _LOG.info("RAM rows: %s", rows)
+    if len(rows) != 1:
+        return [f"{len(rows)} RAM rows"]
+    minimum = rows[0].split("|")[2].strip()
+    light = [
+        entry.name
+        for entry in catalog
+        if not entry.retired and entry.min_ram_gb == _LIGHT_RAM_GB and entry.min_vram_gb is None
+    ]
+    if light:
+        problems = [f"{name} is not named" for name in light if name not in section]
+        return problems if minimum.startswith("8 GB") else [*problems, f"minimum is {minimum}"]
+    problems = [] if _RAM_SENTENCE in " ".join(section.split()) else [f"no {_RAM_SENTENCE!r}"]
+    return [*problems, "minimum is a bare 8 GB"] if minimum == "8 GB" else problems
+
+
+def test_readme_ram_matches_catalog() -> None:
+    """README asks for the memory the recommended models need.
+
+    Catches a README that promises 8 GB with no model for it, or that hides the
+    light model once the catalog has one.
+    """
+    text = _README.read_text(encoding="utf-8")
+    section = text.partition("\n## System Requirements\n")[2].partition("\n## ")[0]
+    assert section, "README has no System Requirements"
+    assert _ram_problems(section, CATALOG) == []
+
+
+def test_readme_ram_rule_rejects_old_row() -> None:
+    """The v2.0.1 row fails the rule with a light model in the catalog and without one."""
+    old = "| RAM | 8 GB | 16 GB+ |"
+    light = replace(DEFAULT_MODEL, name="Light", min_ram_gb=_LIGHT_RAM_GB)
+    assert _ram_problems(old, [DEFAULT_MODEL]) == [
+        f"no {_RAM_SENTENCE!r}",
+        "minimum is a bare 8 GB",
+    ]
+    assert _ram_problems(old, [DEFAULT_MODEL, light]) == ["Light is not named"]
+
+
+def test_docs_model_size_matches_catalog() -> None:
+    """README's first-launch step names the default model's download size.
+
+    Catches a size typed by hand: the line holds ``size_bytes`` in GB to one decimal.
+    """
+    lines = [
+        line for line in _README.read_text(encoding="utf-8").splitlines() if "one-time" in line
+    ]
+    size = f"{DEFAULT_MODEL.size_bytes / 10**9:.1f} GB"
+    _LOG.info("size: %s; lines: %s", size, lines)
+    assert len(lines) == 1
+    assert size in lines[0]

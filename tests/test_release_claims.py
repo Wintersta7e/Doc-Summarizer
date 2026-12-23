@@ -8,6 +8,7 @@ so re-wrapping a line cannot hide one.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import shutil
@@ -224,6 +225,69 @@ def test_readme_says_cli_comes_with_source_install() -> None:
     """
     readme = _read("README.md")
     assert _hits(readme, _CLI_VIA_SOURCE_CLAIMS) == list(_CLI_VIA_SOURCE_CLAIMS)
+
+
+U3_GPU_SENTENCE = (
+    "GPU acceleration tested on NVIDIA; other Vulkan GPUs expected to work; "
+    "CPU fallback is automatic"
+)
+SSE42_SENTENCE = (
+    "The portable executables run on any x86-64 CPU with SSE4.2; "
+    "a CPU without AVX2 runs a slower compatibility mode."
+)
+RETIRED_GPU_CLAIMS = ("CPU-only", "CUDA", "build-from-source option")
+LINUX_CPU_ONLY_CLAUSE = "The Linux executable has no GPU path and runs on the processor only."
+# The clause, the diagram's Vulkan branch, and the libraries in the built file.
+_LINUX_CPU_ONLY_CLAIMS = (LINUX_CPU_ONLY_CLAUSE, '"yes (Windows only)"', "on Linux two")
+
+
+def test_u3_gpu_sentence_verbatim() -> None:
+    """README says once, word for word, what GPU support was tested and which CPUs run the app.
+
+    Rewording either sentence, dropping it or saying it twice fails this test.
+    """
+    readme = _flat(_read("README.md"))
+    counts = {
+        sentence: readme.count(sentence) for sentence in (f"{U3_GPU_SENTENCE}.", SSE42_SENTENCE)
+    }
+    _LOG.info("%s", counts)
+    assert set(counts.values()) == {1}, counts
+
+
+def test_retired_cpu_only_and_cuda_claims_absent() -> None:
+    """README no longer says the executables are CPU-only or a GPU needs a source build.
+
+    Restoring any v2.0.1 line that says so fails this test.
+    """
+    hits = _hits(_read("README.md"), RETIRED_GPU_CLAIMS)
+    assert not hits, f"retired claims still in README: {hits}"
+
+
+def test_cpu_row_states_sse42_floor() -> None:
+    """The System Requirements CPU row names the executables' floor and the source install's.
+
+    Dropping SSE4.2 or AVX2 from its minimum cell fails this test, and so does
+    deleting the row.
+    """
+    rows = [line for line in _read("README.md").splitlines() if line.startswith("| CPU |")]
+    assert len(rows) == 1, f"expected one CPU row, found {rows}"
+    minimum = rows[0].split("|")[2].strip()
+    _LOG.info("CPU minimum: %s", minimum)
+    assert _hits(minimum, ("SSE4.2", "AVX2")) == ["SSE4.2", "AVX2"]
+
+
+def test_linux_clause_matches_manifest() -> None:
+    """README denies Linux a GPU path exactly while the Linux build ships no Vulkan library.
+
+    Flipping ``linux_vulkan`` in ``native-libs.json`` fails this test until README's
+    clause, its diagram and its list of bundled libraries follow.
+    """
+    manifest = cast("dict[str, object]", json.loads(_read("native-libs.json")))
+    ships_vulkan = manifest["linux_vulkan"]
+    assert isinstance(ships_vulkan, bool)
+    hits = _hits(_read("README.md"), _LINUX_CPU_ONLY_CLAIMS)
+    _LOG.info("linux_vulkan=%s claims: %s", ships_vulkan, hits)
+    assert hits == ([] if ships_vulkan else list(_LINUX_CPU_ONLY_CLAIMS))
 
 
 _CI_PIN = re.compile(r'^name = "([^"]+)"\nversion = "([^"]+)"$', re.MULTILINE)
