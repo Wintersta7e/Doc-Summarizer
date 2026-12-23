@@ -2893,6 +2893,78 @@ def test_the_extract_keeps_the_blanks_within_a_line(
     assert heights == pytest.approx([heights[0]] * len(lines), abs=0.1)
 
 
+@pytest.mark.parametrize(
+    ("line", "query", "marked"),
+    [
+        ("Mill by mill, a MILL", "mill", ["Mill", "mill", "MILL"]),
+        # Lower-cased, each of the two capitals is one letter longer.
+        ("İİ mill", "mill", ["mill"]),
+        ("a.b (c) <i> acb", "a.b (c) <I>", ["a.b (c) &lt;i&gt;"]),
+        ("back\\slash [1]", "\\", ["\\"]),
+        ("The river", "mill", []),
+    ],
+)
+def test_a_search_marks_the_letters_it_found(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+    line: str,
+    query: str,
+    marked: list[str],
+) -> None:
+    """In any case, as typed and not as a pattern, and as many as the field counts.
+
+    Mutation caught: a place found in a lower-cased copy, which is not the place in the line.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "extract")
+    hold_document(bridge, "mill.txt", line)
+    (field,) = [i for i in _items(window) if i.inherits("QQuickTextInput") and i.isVisible()]
+    assert field.setProperty("text", query)
+    _ = window.grabWindow()
+    texts = _shown_texts(window.contentItem())
+    (drawn,) = [text for text in texts if "pre-wrap" in text]
+    counted = {0: "NO MATCH", 1: "1 MATCH"}.get(len(marked), f"{len(marked)} MATCHES")
+    _LOG.info("%r in %r: %s", query, line, drawn)
+    assert re.findall(r"color:rgba[^>]*'>(.*?)</span>", drawn) == marked
+    assert counted in texts
+
+
+def test_the_extract_of_nothing_says_so_and_copies_nothing(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], tmp_path: Path
+) -> None:
+    """With no document, and after a file that gave no text; with one, Copy All copies it.
+
+    Mutation caught: the name of a file with no text over an empty line 001; a
+    button that says it copied while the clipboard keeps what was there.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "extract")
+    blank = tmp_path / "blank.txt"
+    _ = blank.write_text(" \n", encoding="utf-8")
+    told: list[str] = []
+    _ = bridge.toast.connect(told.append)
+    clipboard = QGuiApplication.clipboard()
+    clipboard.setText("before")
+    copy_all = _button(window.contentItem(), "Copy All")
+
+    def look() -> tuple[bool, bool, str]:
+        _ = window.grabWindow()
+        texts = _shown_texts(window.contentItem())
+        QTest.mouseClick(
+            window, Qt.MouseButton.LeftButton, pos=_placed(copy_all).center().toPoint()
+        )
+        return "No document loaded" in texts, "001" in texts, clipboard.text()
+
+    seen = [look()]
+    bridge.loadDocument(str(blank))
+    wait_until(lambda: _property(bridge, "docState") == "failed", "read")
+    seen.append(look())
+    assert told == []
+    hold_document(bridge, "mill.txt", "The mill closed.")
+    seen.append(look())
+    assert seen == [(True, False, "before")] * 2 + [(False, True, "The mill closed.")]
+    assert told == ["Extracted text copied"]
+
+
 @pytest.mark.parametrize(("width", "height"), _WINDOW_SIZES)
 @pytest.mark.parametrize("screen", ["summary", "extract"])
 def test_a_long_file_name_pushes_nothing_out(

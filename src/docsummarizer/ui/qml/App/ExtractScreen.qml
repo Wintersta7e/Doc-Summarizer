@@ -15,8 +15,9 @@ Item {
     property string query: ""
     property int activeMatch: 0
 
+    // None while there is no text, also not the empty one a split would make of it.
     function lines() {
-        return screen.bridge.extractedText.split(/\r?\n/);
+        return screen.bridge.hasDoc ? screen.bridge.extractedText.split(/\r?\n/) : [];
     }
     // How much text the document gave, and its encoding where one was detected.
     function statsLine() {
@@ -38,13 +39,13 @@ Item {
     property var matchLines: []
     property int matchCount: 0
     function recomputeMatches() {
-        var q = screen.query.toLowerCase();
         var ml = [];
         var total = 0;
-        if (q !== "") {
+        if (screen.query !== "") {
             const ls = screen.lines();
+            const matches = screen.matcher();
             for (let i = 0; i < ls.length; i++) {
-                const c = ls[i].toLowerCase().split(q).length - 1;
+                const c = (ls[i].split(matches).length - 1) / 2;
                 if (c > 0) {
                     ml.push(i);
                     total += c;
@@ -69,23 +70,16 @@ Item {
     function cssRgba(c, a) {
         return "rgba(" + Math.round(c.r * 255) + "," + Math.round(c.g * 255) + "," + Math.round(c.b * 255) + "," + a + ")";
     }
+    // Splits a line so that each second piece is a match, in the line's own letters:
+    // a lower-cased copy can be longer than the line ("İ").
+    function matcher() {
+        return new RegExp("(" + screen.query.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&") + ")", "i");
+    }
     function highlight(line) {
-        var q = screen.query;
-        if (q === "")
+        if (screen.query === "")
             return escapeHtml(line);
-        var lc = line.toLowerCase();
-        var ql = q.toLowerCase();
-        var out = "";
-        var i = 0;
-        var idx;
-        var style = "background-color:" + cssRgba(Theme.accent, 0.10) + ";color:" + cssRgba(Theme.accent2, 1.0);
-        while ((idx = lc.indexOf(ql, i)) >= 0) {
-            out += escapeHtml(line.substring(i, idx));
-            out += "<span style='" + style + "'>" + escapeHtml(line.substring(idx, idx + q.length)) + "</span>";
-            i = idx + q.length;
-        }
-        out += escapeHtml(line.substring(i));
-        return out;
+        const style = "background-color:" + cssRgba(Theme.accent, 0.10) + ";color:" + cssRgba(Theme.accent2, 1.0);
+        return line.split(screen.matcher()).map((piece, n) => n % 2 === 0 ? escapeHtml(piece) : "<span style='" + style + "'>" + escapeHtml(piece) + "</span>").join("");
     }
     function stepMatch() {
         if (screen.matchLines.length === 0)
@@ -117,7 +111,8 @@ Item {
                     Accessible.name: text
                     Layout.fillWidth: true
                     elide: Text.ElideMiddle
-                    text: screen.bridge.currentFileName !== "" ? screen.bridge.currentFileName : "No document loaded"
+                    // A file that gave no text has a name too, but nothing of it is here.
+                    text: screen.bridge.hasDoc ? screen.bridge.currentFileName : "No document loaded"
                     textFormat: Text.PlainText
                     color: Theme.ink
                     font.family: Theme.serif
@@ -125,6 +120,8 @@ Item {
                     font.weight: Font.DemiBold
                 }
                 Text {
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
                     text: screen.statsLine()
                     color: Theme.faint
                     font.family: Theme.mono
@@ -152,7 +149,13 @@ Item {
                     }
                     TextInput {
                         id: searchInput
+                        Accessible.role: Accessible.EditableText
+                        Accessible.name: "Search the text"
+                        activeFocusOnTab: true
+                        // As high as its frame, so a click anywhere in it lands here.
                         Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        verticalAlignment: TextInput.AlignVCenter
                         color: Theme.ink
                         font.family: Theme.body
                         font.pixelSize: 12
@@ -168,6 +171,8 @@ Item {
                         }
                     }
                     Text {
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
                         visible: screen.query !== ""
                         text: screen.matchCount === 0 ? "NO MATCH" : screen.matchCount + (screen.matchCount === 1 ? " MATCH" : " MATCHES")
                         color: screen.matchCount === 0 ? Theme.dim : Theme.accent
@@ -176,14 +181,19 @@ Item {
                         font.letterSpacing: 0.5
                     }
                 }
+                FocusRing {
+                    visible: searchInput.activeFocus
+                }
             }
             ConsoleButton {
                 text: "▸"
+                Accessible.name: "Next match"
                 enabled: screen.matchCount > 0
                 onClicked: screen.stepMatch()
             }
             ConsoleButton {
                 text: "Copy All"
+                enabled: screen.bridge.hasDoc
                 onClicked: {
                     copyHelper.text = screen.bridge.extractedText;
                     copyHelper.selectAll();
@@ -217,6 +227,10 @@ Item {
                     id: line
                     required property var modelData
                     required property int index
+                    // The line as it is, without the marks of a search; a blank one says nothing.
+                    Accessible.role: Accessible.ListItem
+                    Accessible.name: line.modelData
+                    Accessible.ignored: line.modelData.trim() === ""
                     // The bar is drawn over the list, so a line ends before it.
                     width: feed.width - feedBar.width - 4
                     height: Math.ceil(Math.max(rowMetrics.height, words.implicitHeight))

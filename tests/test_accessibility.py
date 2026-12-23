@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 import shiboken6
-from PySide6.QtCore import SIGNAL, QEvent, QEventLoop, QObject, QPointF, Qt, QTimer
+from PySide6.QtCore import SIGNAL, QEvent, QEventLoop, QObject, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QAccessible, QColor, QGuiApplication, QKeyEvent
 from PySide6.QtQml import QJSValue, QQmlEngine, QQmlExpression
 from PySide6.QtQuick import QQuickWindow
@@ -74,7 +74,14 @@ _MAX_SETTLE_SPINS = 500
 # A Tab walk longer than this has left the screen's focus cycle.
 _MAX_TABS = 200
 _CONTROL_CLASSES = frozenset(
-    {"QQuickAbstractButton", "QQuickTextField", "QQuickComboBox", "QQuickSlider", "QQuickSpinBox"}
+    {
+        "QQuickAbstractButton",
+        # A bare edit field; Qt Quick's TextField is one too.
+        "QQuickTextInput",
+        "QQuickComboBox",
+        "QQuickSlider",
+        "QQuickSpinBox",
+    }
 )
 _CLICKED = SIGNAL("clicked(QQuickMouseEvent*)")
 # WCAG 2.x AA: normal text, and the parts of a control (1.4.3 and 1.4.11).
@@ -334,7 +341,9 @@ def focus_indicator(view: QQuickWindow, control: QQuickItem) -> int:
     before = view.grabWindow()
     control.forceActiveFocus(Qt.FocusReason.TabFocusReason)
     after = view.grabWindow()
-    bounds = control.mapRectToScene(control.boundingRect()).toAlignedRect()
+    # An edit field's bounding rectangle is its text's, so ask for the item's size.
+    frame = QRectF(0, 0, control.width(), control.height())
+    bounds = control.mapRectToScene(frame).toAlignedRect()
     margin = _FOCUS_MARGIN
     area = bounds.adjusted(-margin, -margin, margin, margin).intersected(before.rect())
     return sum(
@@ -714,6 +723,42 @@ def test_a_screen_reader_gets_what_the_summary_screen_waits_for(qapp: QGuiApplic
 
     assert "Extracting text from notes.txt…" in reading
     assert any(name.startswith("Waiting for the batch") for name in waiting)
+
+
+def test_a_screen_reader_gets_the_extracted_lines(qapp: QGuiApplication) -> None:
+    """The lines in sight, as they are, and the last ones once the list is at its end.
+
+    Mutation caught: a line with no role; its name taken from the marked-up text.
+    """
+    lines = ["The <b>mill</b> & the river", "", *(f"Line {n}." for n in range(3, 3001))]
+    with _main_window(qapp, model=True) as window:
+        bridge = cast("object", window.property("bridge"))
+        assert isinstance(bridge, ConsoleBridge)
+        assert window.setProperty("activeScreen", "extract")
+        hold_document(bridge, "mill.txt", "\n".join(lines))
+        _ = window.grabWindow()
+        (feed,) = [item for item in _all_items(window) if item.objectName() == "extractList"]
+
+        def told() -> list[tuple[str, QAccessible.Role]]:
+            accessible = QAccessible.queryAccessibleInterface(feed)
+            entries = [accessible.child(index) for index in range(accessible.childCount())]
+            named = [(entry.text(QAccessible.Text.Name), entry.role()) for entry in entries]
+            return [(name, role) for name, role in named if role == QAccessible.Role.ListItem]
+
+        feed.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+        top = told()
+        press(window, Qt.Key.Key_End)
+        _ = window.grabWindow()
+        end = told()
+
+    _LOG.info("%s lines told at the top, %s at the end", len(top), len(end))
+    names = [name for name, _ in top]
+    assert lines[0] in names
+    assert "Line 3." in names
+    assert "" not in names
+    assert lines[-1] in [name for name, _ in end]
+    # Only what the list has made: the whole text is never held twice.
+    assert max(len(top), len(end)) < 300
 
 
 def test_a_screen_reader_gets_the_top_bar_in_full(qapp: QGuiApplication) -> None:
