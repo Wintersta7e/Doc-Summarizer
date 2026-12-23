@@ -291,12 +291,12 @@ def test_acquired_model_is_named_before_its_load_starts(models_root: ModelsRoot)
     told = _told(bridge)
     source = models_root.path.parent / "download.gguf"
     _ = seed_models(models_root, verified=[entry])[entry.id].rename(source)
-    bridge._set_busy(busy=True)
+    bridge._claim_slot("summary")
 
     bridge.importModelFile(str(source))
 
     assert told == [(entry.name, 0)]
-    bridge._set_busy(busy=False)
+    bridge._release_slot()
     assert told[1:] == [(entry.name, 4096)]
 
 
@@ -649,13 +649,13 @@ def test_refresh_names_the_waiting_model(models_root: ModelsRoot) -> None:
     models_root.use_catalog(first, second)
     _ = seed_models(models_root, verified=[first, second])
     bridge = make_bridge(FakeFactory())
-    bridge._set_busy(busy=True)
+    bridge._claim_slot("summary")
     bridge.request_load(bridge._models.rows[1], "switch")
 
     bridge.refreshModels()
 
     assert _column(bridge, "active") == {first.id: False, second.id: True}
-    bridge._set_busy(busy=False)
+    bridge._release_slot()
 
 
 @pytest.mark.usefixtures("qapp")
@@ -894,7 +894,7 @@ def test_select_model_switch_and_rollback(
     factory = GatedFactory()
     factory.failing[_B] = MemoryError("no room")
     bridge = make_bridge(factory, synchronous=synchronous)
-    wait_until(lambda: bridge.property("modelReady") is True, "loaded")
+    wait_until(lambda: _state(bridge)[1] == "ready", "loaded")
     _settle(bridge)
     posts, saved = post_spy(bridge, monkeypatch), settings_path().read_bytes()
 

@@ -77,7 +77,7 @@ def _open(bridge: ConsoleBridge, tmp_path: Path) -> None:
     doc = tmp_path / "d.txt"
     _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
     bridge.loadDocument(str(doc))
-    _settle(bridge)
+    _idle(bridge)  # its first summary included
 
 
 def _summary_events(bridge: ConsoleBridge, package: FakeLlamaPackage) -> list[tuple[object, ...]]:

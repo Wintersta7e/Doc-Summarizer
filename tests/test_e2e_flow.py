@@ -225,7 +225,7 @@ def app(
     assert isinstance(window, QQuickWindow)
     _wait_for(
         bridge.loadComplete,
-        lambda: bridge.property("modelReady") is True,
+        lambda: cast("object", bridge.property("modelState")) == "ready",
         bridge.checkModel,
         bridge,
         timeout_ms=LOAD_WAIT_MS,
@@ -243,7 +243,7 @@ def _bridge_state(bridge: ConsoleBridge) -> dict[str, object]:
     """
     pool = QThreadPool.globalInstance()
     state: dict[str, object] = {
-        name: bridge.property(name) for name in ("busy", "hasDoc", "modelReady", "summaryState")
+        name: bridge.property(name) for name in ("busy", "hasDoc", "modelState", "summaryState")
     }
     state["poolActive"] = pool.activeThreadCount()
     state["poolMax"] = pool.maxThreadCount()
@@ -366,11 +366,11 @@ def _save(app: _App, target: Path) -> None:
 
 
 def _open(app: _App, source: Path) -> None:
-    """Open ``source`` through the open dialog and wait for its text."""
+    """Open ``source`` through the open dialog and wait for its text and its first summary."""
     bridge = app.bridge
     _wait_for(
-        bridge.docChanged,
-        lambda: bridge.property("hasDoc") is True and bridge.property("busy") is False,
+        bridge.busyChanged,
+        lambda: bridge.property("summaryState") == "done" and bridge.property("busy") is False,
         functools.partial(_pick, app, "Select File", "openDialog", source),
         bridge,
     )

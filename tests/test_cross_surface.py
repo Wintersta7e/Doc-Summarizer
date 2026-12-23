@@ -221,7 +221,6 @@ def _comparable(result: StructuredSummary | None) -> StructuredSummary | None:
 def _save(bridge: ConsoleBridge, doc: Path, summary_type: str, *targets: Path) -> None:
     bridge.setSummaryType(summary_type)
     bridge.loadDocument(str(doc))
-    bridge.summarize()
     for target in targets:
         bridge.saveSummary(target.as_uri())
 

@@ -175,7 +175,19 @@ LoadErrorKind = Literal["load-failed", "out-of-memory", "refused"]
 LoadError = tuple[LoadErrorKind, str]
 ModelState = Literal["missing", "downloading", "loading", "preparing", "ready", "failed"]
 DocState = Literal["none", "extracting", "ready", "failed"]
-SummaryState = Literal["idle", "running", "stopping", "done", "stopped", "failed"]
+SummaryState = Literal["idle", "queued", "running", "stopping", "done", "stopped", "failed"]
+SlotHolder = Literal["summary", "batch", "load", "file"]
+
+# A summary was asked for and has not ended yet.
+_ASKED_STATES: frozenset[SummaryState] = frozenset({"queued", "running", "stopping"})
+# What a waiting summary waits for while no model is ready.
+_QUEUED_FOR_MODEL: dict[ModelState, str] = {
+    "missing": "model-missing",
+    "downloading": "model-downloading",
+    "loading": "model-loading",
+    "preparing": "model-loading",
+    "failed": "model-failed",
+}
 
 # Download states that decide the model state ahead of a load error...
 _ACTIVE_DOWNLOAD_STATES: dict[DownloadState, ModelState] = {
@@ -877,9 +889,16 @@ class ConsoleBridge(QObject):
     # Goes up with every load and unload: a result that started under another
     # number is about a document that is gone.
     _doc_token: int = 0
+    # ``queued`` is itself the claim: one summary waits at most, and any other
+    # state ends the wait.
     _summary_state: SummaryState = "idle"
     # The summary request holding the slot, until its worker returns.
     _request: _SummaryRequest | None = None
+    # Who may use the model or its file now. One at a time: a second one would
+    # close the model under a running call.
+    _slot_holder: SlotHolder | None = None
+    # ``_pump`` is handing out the slot; a nested call leaves it to that one.
+    _pumping: bool = False
     # The problem on show, and the notices waiting behind it, the oldest first.
     _issue: _Issue | None = None
     _pending_issues: tuple[_Issue, ...] = ()
@@ -921,7 +940,6 @@ class ConsoleBridge(QObject):
         # Resuming the GPU took effect on disk; this process needs a restart to use it.
         self._restart_needed: bool = False
 
-        self._busy: bool = False
         # What the headers say about the document; empty until it is read.
         self._doc_stats: dict[str, object] = {}
         self._summary_type: str = SUMMARY_TYPE_DETAILED
@@ -969,10 +987,11 @@ class ConsoleBridge(QObject):
         self._pending: _LoadRequest | None = None
         self._queued: list[Callable[[], None]] = []
         self._quitting: bool = False
-        # canSummarize depends on model-ready as well as the document, but a
-        # Qt Property has a single NOTIFY; re-fire docChanged on model changes so
-        # the Summarize/Save buttons re-evaluate when the model finishes loading.
-        _ = self.modelReadyChanged.connect(self.docChanged)
+        # canSummarize and queuedReason hang on the model, the document and the
+        # summary as well as the slot, but a Qt Property has a single NOTIFY.
+        for changed in (self.modelReadyChanged, self.docChanged, self.summaryChanged):
+            _ = changed.connect(self.busyChanged)
+        _ = self.modelReadyChanged.connect(self._pump)
 
     # -- threading seam ----------------------------------------------------- #
     def _run(
@@ -1042,7 +1061,7 @@ class ConsoleBridge(QObject):
     def _fail_holder(self, op: str, error_class: str, message: str) -> None:
         """End ``op``, which holds the slot, on an error it did not foresee."""
         self._report_error(op, error_class, message)
-        self._set_busy(busy=False)
+        self._release_slot()
 
     # -- issues -------------------------------------------------------------- #
     def _get_issue(self) -> dict[str, object]:
@@ -1135,14 +1154,9 @@ class ConsoleBridge(QObject):
 
     # -- read-state properties --------------------------------------------- #
     def _get_busy(self) -> bool:
-        return self._busy
+        return self._slot_holder is not None
 
     busy: Property = Property(bool, _get_busy, notify=busyChanged)
-
-    def _get_model_ready(self) -> bool:
-        return self._get_summarizer() is not None
-
-    modelReady: Property = Property(bool, _get_model_ready, notify=modelReadyChanged)
 
     def _get_model_name(self) -> str:
         return "" if self._active is None else self._active.name
@@ -1364,9 +1378,15 @@ class ConsoleBridge(QObject):
     supportedExtensions: Property = Property(list, _get_supported_extensions, constant=True)
 
     def _get_can_summarize(self) -> bool:
-        return self._get_model_ready() and self._doc_state == "ready"
+        return (
+            self._doc_state == "ready"
+            and self._get_model_state() == "ready"
+            and self._slot_holder is None
+            and self._summary_state not in _ASKED_STATES
+        )
 
-    canSummarize: Property = Property(bool, _get_can_summarize, notify=docChanged)
+    # Whether a summary asked for now would start at once.
+    canSummarize: Property = Property(bool, _get_can_summarize, notify=busyChanged)
 
     def _get_current_file(self) -> str:
         return self._current_file
@@ -1391,8 +1411,18 @@ class ConsoleBridge(QObject):
     def _get_summary_state(self) -> str:
         return self._summary_state
 
-    # idle · running · stopping · done · stopped · failed
+    # idle · queued · running · stopping · done · stopped · failed
     summaryState: Property = Property(str, _get_summary_state, notify=summaryChanged)
+
+    def _get_queued_reason(self) -> str:
+        if self._summary_state != "queued":
+            return ""
+        waiting = "batch-running" if self._slot_holder == "batch" else "finishing"
+        return _QUEUED_FOR_MODEL.get(self._get_model_state(), waiting)
+
+    # What a queued summary waits for: a ``model-…`` reason, ``batch-running``, or
+    # ``finishing`` for anything else holding the slot; empty when none is queued.
+    queuedReason: Property = Property(str, _get_queued_reason, notify=busyChanged)
 
     def _get_summary(self) -> dict[str, object]:
         shown = self._shown()
@@ -1409,7 +1439,7 @@ class ConsoleBridge(QObject):
     # same way (``current``); empty when there is none.
     summary: Property = Property(dict, _get_summary, notify=summaryChanged)
 
-    def _get_model_state(self) -> str:
+    def _get_model_state(self) -> ModelState:
         return model_state(
             loaded=self._get_summarizer() is not None,
             load_phase=self.load_phase,
@@ -1477,14 +1507,62 @@ class ConsoleBridge(QObject):
 
     batchRows: Property = Property(list, _get_batch_rows, notify=batchRowsChanged)
 
-    # -- internal state setters (emit on change) --------------------------- #
-    def _set_busy(self, *, busy: bool) -> None:
-        if self._busy != busy:
-            self._busy = busy
-            self.busyChanged.emit()
-        if not busy:
-            self._drain()  # the slot is free: run what waited for it
+    # -- the inference slot -------------------------------------------------- #
+    def _claim_slot(self, holder: SlotHolder) -> None:
+        """Take the slot, which is free, for ``holder``; it frees it when its work ends."""
+        self._slot_holder = holder
+        self.busyChanged.emit()
 
+    def _release_slot(self) -> None:
+        """The holder's work ended: free the slot and hand it to what waits."""
+        self._slot_holder = None
+        self.busyChanged.emit()
+        self._pump()
+
+    # A slot, because a signal connects to it: a plain method would give each bridge
+    # a metaobject of its own, which dies with it and crashes whoever still reads it.
+    @Slot()
+    def _pump(self) -> None:
+        """Hand the free slot out until someone holds it or nothing waits that may run.
+
+        Whatever is granted can end at once, or find nothing to do and never
+        take the slot, so one grant is not enough. Nothing is granted while the
+        app quits.
+        """
+        if self._pumping:
+            return
+        self._pumping = True
+        try:
+            while self._slot_holder is None and not self._quitting:
+                grant = self._next_grant()
+                if grant is None:
+                    return
+                grant()
+        finally:
+            self._pumping = False
+
+    def _next_grant(self) -> Callable[[], None] | None:
+        """What gets the free slot next, taken out of the line; ``None`` when nothing may run.
+
+        Releases, file operations and a batch's continuation go in the order
+        they came: each was asked for with the model in place, so a load that
+        waits goes after them, never before. The summary goes last, on the model
+        that load brings, and only it needs one that is ready.
+        """
+        if self._queued:
+            return self._queued.pop(0)
+        if self._pending is not None:
+            return self._start_load_job
+        summarizer = self._get_summarizer()
+        if (
+            summarizer is not None
+            and self._summary_state == "queued"
+            and self._get_model_state() == "ready"
+        ):
+            return functools.partial(self._start_summary, summarizer)
+        return None
+
+    # -- internal state setters (emit on change) --------------------------- #
     def _set_summary_state(self, state: SummaryState) -> None:
         self._summary_state = state
         self.summaryChanged.emit()
@@ -2039,10 +2117,10 @@ class ConsoleBridge(QObject):
         stop = trigger in _STOPPING_TRIGGERS or (waiting is not None and waiting.stop)
         self._pending = _LoadRequest(target, trigger, on_loaded, on_failed, stop=stop)
         self._publish_models()  # its row offers no Select from here on
-        if not self._busy:
-            self._drain()
+        if self._slot_holder is None:
+            self._pump()
         elif stop:
-            self.cancelSummarize()
+            self._stop_running()
 
     def _current_request(self) -> _LoadRequest | None:
         """The load that is waiting, else the one building, else the one loaded."""
@@ -2082,19 +2160,19 @@ class ConsoleBridge(QObject):
             return False
         unload = self._is_loaded(path)
         if unload:
-            self.cancelSummarize()
+            self._stop_running()
 
         def finished(result: _T) -> None:
-            self._set_busy(busy=False)
+            self._release_slot()
             if on_done is not None:
                 on_done(result)
 
         def run() -> None:
             if should_run is not None and not should_run():
                 return
+            self._claim_slot("file")
             if unload:
                 self._unload()
-            self._set_busy(busy=True)
             what = "Model file operation"
             self._run(what, op, finished, on_failed=functools.partial(self._fail_holder, what))
 
@@ -2122,16 +2200,9 @@ class ConsoleBridge(QObject):
         )
 
     def _enqueue(self, action: Callable[[], None]) -> None:
+        """Run ``action`` once the slot is free, after what was queued before it."""
         self._queued.append(action)
-        if not self._busy:
-            self._drain()
-
-    def _drain(self) -> None:
-        """With the slot free: queued releases and file ops in arrival order, then the load."""
-        while self._queued and not self._busy:
-            self._queued.pop(0)()
-        if self._pending is not None and not self._busy:
-            self._start_load_job()
+        self._pump()
 
     def _unload(self) -> None:
         self._loaded = None
@@ -2164,7 +2235,7 @@ class ConsoleBridge(QObject):
             self._publish_models()  # the model given up for it is not waiting any more
             self._queue_resume(loaded=True)  # a batch waiting for this reload goes on
             return
-        self._set_busy(busy=True)
+        self._claim_slot("load")
         self._inflight = _LoadJob(request, key)
         self._gate_failure = None  # this load's gate hashes again
         self._set_load_phase("building")
@@ -2286,7 +2357,7 @@ class ConsoleBridge(QObject):
             if loaded is not None:
                 loaded.summarizer.close()
             self._set_load_phase("idle")
-            self._set_busy(busy=False)
+            self._release_slot()
             return
         request = job.request
         if loaded is not None:
@@ -2309,7 +2380,7 @@ class ConsoleBridge(QObject):
         if request.trigger in _REPORTED_TRIGGERS:
             self.loadComplete.emit(error is None, "" if error is None else error[1])
         self._queue_resume(loaded=error is None)
-        self._set_busy(busy=False)
+        self._release_slot()
 
     def _report_load_failure(self, request: _LoadRequest, error: LoadError) -> None:
         """Log a failed load and tell the caller who asked for it."""
@@ -2975,6 +3046,7 @@ class ConsoleBridge(QObject):
         self._doc_stats = stats
         self._issue_event("extracted")
         self._set_doc_state("ready")
+        self.summarize()  # every document gets one summary unasked
 
     def _on_extract_crashed(self, token: int, error_class: str, message: str) -> None:
         """Fail the document on an error reading it did not foresee."""
@@ -2986,9 +3058,9 @@ class ConsoleBridge(QObject):
     @Slot(str)
     def setSummaryType(self, summary_type: str) -> None:
         """Switch the summary type and re-summarize a loaded document."""
-        # Ignore type changes mid-generation: summarize() would no-op on the busy
-        # guard, leaving the label and the shown summary out of sync.
-        if self._busy:
+        # Ignore type changes mid-generation: summarize() asks for nothing while a
+        # summary runs, leaving the label and the shown summary out of sync.
+        if self._slot_holder is not None:
             return
         if summary_type in SUMMARY_TYPES and summary_type != self._summary_type:
             self._summary_type = summary_type
@@ -2999,13 +3071,20 @@ class ConsoleBridge(QObject):
 
     @Slot()
     def summarize(self) -> None:
-        """Summarize the document on show with the current settings.
+        """Ask for a summary of the document on show.
 
-        Nothing happens while no model is loaded or something holds the slot.
+        It starts now, or by itself once a model is ready and the slot is free.
+        Nothing happens while one already waits or runs.
         """
-        summarizer = self._get_summarizer()
-        if summarizer is None or self._doc_state != "ready" or self._busy:
+        if self._doc_state != "ready" or self._summary_state in _ASKED_STATES:
             return
+        self._summary_state = "queued"
+        self._pump()
+        if self._get_summary_state() == "queued":  # told only when it has to wait
+            self.summaryChanged.emit()
+
+    def _start_summary(self, summarizer: SummaryEngine) -> None:
+        """Run the summary that waited, with the type, language and model of this moment."""
         text = self._extracted_text
         language = self._settings.output_language
         request = _SummaryRequest(self._doc_token, self._summary_type, language, self._active_key())
@@ -3028,7 +3107,7 @@ class ConsoleBridge(QObject):
                 return _GpuFatal(type(exc).__name__)
 
         self._request = request
-        self._set_busy(busy=True)
+        self._claim_slot("summary")
         self._set_summary_state("running")
         self._run(
             "summary",
@@ -3078,11 +3157,21 @@ class ConsoleBridge(QObject):
     def _end_request(self) -> None:
         """The summary's worker returned: free the slot, last, for what waits to take it."""
         self._request = None
-        self._set_busy(busy=False)
+        self._release_slot()
 
     @Slot()
     def cancelSummarize(self) -> None:
-        """Stop the running summary: its call aborts and no other of its calls starts."""
+        """The user's Stop: the summary that waits is dropped, or the running one ends."""
+        if self._summary_state == "queued":
+            self._set_summary_state("stopped")
+        else:
+            self._stop_running()
+
+    def _stop_running(self) -> None:
+        """Stop the running summary: its call aborts and no other of its calls starts.
+
+        One that waits is left alone; it runs on the model that comes next.
+        """
         request = self._request
         if request is None or request.cancel.is_set():
             return
@@ -3170,7 +3259,7 @@ class ConsoleBridge(QObject):
         if self._get_model_state() in _SAVE_ONLY_STATES:
             return
         self.request_load(None, "graphics")
-        self._set_pending_switch(pending=self._busy and self._pending is not None)
+        self._set_pending_switch(pending=self._get_busy() and self._pending is not None)
 
     @Slot(str)
     def setModelsDir(self, url: str) -> None:
@@ -3215,7 +3304,7 @@ class ConsoleBridge(QObject):
             return
         resolution = resolve_active_model(self._settings.active_model, self._models.rows)
         if not isinstance(resolution, Resolved):
-            self.cancelSummarize()
+            self._stop_running()
             self._enqueue(functools.partial(self._leave_model, self._models_dir(), listing))
             return
         record, loaded = resolution.record, self._loaded
@@ -3225,7 +3314,7 @@ class ConsoleBridge(QObject):
             self._loaded = replace(loaded, request=replace(loaded.request, record=record))
             # Loads nothing, unless the graphics changed and the change dropped that reload.
             self.request_load(record, "graphics")
-            self._set_pending_switch(pending=self._busy and self._pending is not None)
+            self._set_pending_switch(pending=self._get_busy() and self._pending is not None)
         else:
             self.request_load(record, "switch")
         self._publish_active()
@@ -3299,7 +3388,7 @@ class ConsoleBridge(QObject):
         many-step summary runs, else ``""``.
         """
         summarizer = self._get_summarizer()
-        if summarizer is None or self._busy:
+        if summarizer is None or self._slot_holder is not None:
             return
         folder = Path(_url_to_path(folder_path))
         out = Path(_url_to_path(out_dir))
@@ -3324,7 +3413,7 @@ class ConsoleBridge(QObject):
         run = _BatchRun(planned, out, summary_type, self._settings.output_language)
         self._batch_rows = _batch_rows(planned)
         self.batchRowsChanged.emit()
-        self._set_busy(busy=True)
+        self._claim_slot("batch")
         self._start_batch_leg(run, 0, summarizer)
 
     def _start_batch_leg(self, run: _BatchRun, start: int, summarizer: SummaryEngine) -> None:
@@ -3344,9 +3433,9 @@ class ConsoleBridge(QObject):
             self._on_gpu_fatal(
                 "batch", fatal, lambda loaded: self._resume_batch(run, index, loaded=loaded)
             )
-            self._set_busy(busy=False)  # the waiting reload takes the slot
+            self._release_slot()  # the waiting reload takes it
             return
-        self._set_busy(busy=False)
+        self._release_slot()
         self.batchComplete.emit(run.done_count, len(run.planned), run.failures, str(run.out))
 
     def _resume_batch(self, run: _BatchRun, start: int, *, loaded: bool) -> None:
@@ -3358,7 +3447,7 @@ class ConsoleBridge(QObject):
         if summarizer is None:
             self.batchComplete.emit(run.done_count, len(run.planned), run.failures, str(run.out))
             return
-        self._set_busy(busy=True)
+        self._claim_slot("batch")
         self._start_batch_leg(run, start, summarizer)
 
     def _set_batch_row(self, index: int, status: str, tokens: int = 0, reason: str = "") -> None:
@@ -3434,6 +3523,8 @@ class ConsoleBridge(QObject):
         self._pending = None
         self._resume_after_reload = None
         self._queued.clear()
+        if self._summary_state == "queued":
+            self._set_summary_state("idle")
         self._unload()
 
 

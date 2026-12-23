@@ -1125,7 +1125,7 @@ def test_file_op_refused_for_pending_target(
     # Step 3: the part verified while a summary held the slot and the file was asked for.
     def fetched(_on_progress: Callable[[TransferProgress], None]) -> Path:
         part = models_root.write_partial(entry, entry.size_bytes)
-        bridge._set_busy(busy=True)
+        bridge._claim_slot("summary")
         bridge.request_load(target, "switch")
         return part
 
@@ -1134,7 +1134,7 @@ def test_file_op_refused_for_pending_target(
     click()
     status_after = file_status(models_root.path, entry, dest)
     second_moves = _moves(ops)
-    bridge._set_busy(busy=False)  # the slot frees; the waiting load is refused by the gate
+    bridge._release_slot()  # the slot frees; the waiting load is refused by the gate
 
     # The next click swaps the complete part in: no request, then the load.
     monkeypatch.setattr(bridge_mod, "download", acquisition.download)
@@ -1339,14 +1339,14 @@ def test_cancel_drops_a_repair_waiting_for_the_slot(
     bridge = make_bridge(_Factory())
     ops = _spy_file_ops(monkeypatch, bridge)
     fetched = _stub_download(monkeypatch, lambda _p: models_root.write_partial(entry, 1))
-    bridge._set_busy(busy=True)  # another model's summary holds the slot
+    bridge._claim_slot("summary")  # another model's summary holds the slot
     before = _info(bridge)
 
     bridge.beginDownload(entry.id)
     waiting = (_info(bridge)["state"], bridge._acq is not None)
     bridge.cancelDownload()
     dropped = (_info(bridge), bridge._acq)
-    bridge._set_busy(busy=False)  # the slot frees: the dropped move must not run
+    bridge._release_slot()  # the slot frees: the dropped move must not run
 
     _LOG.info("waiting %s, file ops %s, fetched %s", waiting, ops.log, fetched)
     assert before["state"] == "damaged"
@@ -1414,13 +1414,13 @@ def test_repair_keeps_old_file_while_loaded(
     old = _corrupt(path)
     bridge.verifyModel()
     stops: list[str] = []
-    real_cancel = bridge.cancelSummarize
+    real_stop = bridge._stop_running
 
-    def cancel() -> None:
+    def stop() -> None:
         stops.append(cast("str", _info(bridge)["state"]))
-        real_cancel()
+        real_stop()
 
-    monkeypatch.setattr(bridge, "cancelSummarize", cancel)
+    monkeypatch.setattr(bridge, "_stop_running", stop)
     doc = tmp_path / "d.txt"
     _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
     bridge.loadDocument(str(doc))

@@ -25,8 +25,15 @@ _ROOT = Path(__file__).resolve().parents[1]
 _QML_DIR = _ROOT / "src" / "docsummarizer" / "ui" / "qml"
 _APP_DIR = _QML_DIR / "App"
 # Bridge members that were deleted, never to be redefined: the screens read
-# the download map and the model state instead.
-_REMOVED_BRIDGE_MEMBERS = ("modelDownloaded", "downloadPercent")
+# the download map, the model state, the summary and the issue instead.
+_REMOVED_BRIDGE_MEMBERS = (
+    "modelDownloaded",
+    "downloadPercent",
+    "modelReady",
+    "statusText",
+    "statusColor",
+)
+_REMOVED_BRIDGE_SIGNALS = ("summaryReady(QVariant)", "summaryError(QString)", "statusChanged()")
 
 # Every QML file in the App module.
 _COMPONENTS = [
@@ -131,10 +138,13 @@ def test_removed_bridge_members_absent() -> None:
     meta = ConsoleBridge().metaObject()
     files = sorted([*_APP_DIR.glob("*.qml"), *(_ROOT / "scripts").rglob("*.qml")])
     _LOG.info("properties scanned: %d, QML files scanned: %d", meta.propertyCount(), len(files))
+    _LOG.info("names checked: %s", (*_REMOVED_BRIDGE_MEMBERS, *_REMOVED_BRIDGE_SIGNALS))
     assert meta.propertyCount() > 0
     assert files
     assert [name for name in _REMOVED_BRIDGE_MEMBERS if meta.indexOfProperty(name) != -1] == []
     assert meta.indexOfSignal("progress(double,QString)") == -1
+    assert [name for name in _REMOVED_BRIDGE_SIGNALS if meta.indexOfSignal(name) != -1] == []
+    assert meta.indexOfSignal("modelReadyChanged()") != -1  # the model state's NOTIFY stays
     uses = [
         f"{path.name}:{number}"
         for path in files

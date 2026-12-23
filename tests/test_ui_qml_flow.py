@@ -46,13 +46,25 @@ from docsummarizer.model_manager import (
 from docsummarizer.ui.app import LocalOnlyNetworkAccessManagerFactory, create_engine
 from docsummarizer.ui.bridge import ConsoleBridge
 from docsummarizer.ui.issues import ISSUE_ACTION_LABELS
-from tests.models_support import hold_document, show_summary, wait_until
+from tests.acquisition_support import make_bridge
+from tests.models_support import (
+    WAIT_S,
+    GatedFactory,
+    GatedModel,
+    hold_document,
+    show_summary,
+    wait_until,
+)
 from tests.test_e2e_flow import _WRITERS
+from tests.test_ui_bridge import _FakeSummarizer
+from tests.test_ui_startup import _REPORT as _GPU_MACHINE
 
 _LOG = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+
+    from tests.acquisition_support import ModelsRoot
 
 _APP_QML = Path(__file__).resolve().parents[1] / "src" / "docsummarizer" / "ui" / "qml" / "App"
 
@@ -782,4 +794,141 @@ def test_headers_are_blank_without_a_document(
         _ = qInstallMessageHandler(previous)
     assert texts
     assert [text for text in texts if "WORDS" in text] == []
+    assert warnings == []
+
+
+def _button(root: QQuickItem, *labels: str) -> QQuickItem:
+    """The one button under ``root`` with one of ``labels``."""
+    (button,) = [
+        item
+        for item in _items_under(root)
+        if item.metaObject().className().startswith("ConsoleButton")
+        and _property(item, "text") in labels
+    ]
+    return button
+
+
+@pytest.mark.usefixtures("roomy_pool")
+def test_preparing_offers_no_stop(
+    qapp: QGuiApplication,
+    models_root: ModelsRoot,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """While the graphics card warms up a new document waits, and no Stop pretends to end that.
+
+    The summary starts in the turn that makes the model ready. Mutation caught:
+    Stop shown for every waiting summary.
+    """
+    gate, warming = threading.Event(), threading.Event()
+
+    def warm_up(_model: GatedModel) -> None:
+        warming.set()
+        assert gate.wait(WAIT_S)
+
+    monkeypatch.setattr(GatedModel, "warm_up", warm_up)
+    _ = models_root.install_verified()
+    document = tmp_path / "doc.txt"
+    _ = document.write_text("A river mill.", encoding="utf-8")
+    factory = GatedFactory()
+    bridge = make_bridge(factory, synchronous=False, report=_GPU_MACHINE)
+    engine, _ = create_engine(qapp, bridge=bridge)
+    window = engine.rootObjects()[0]
+    assert isinstance(window, QQuickWindow)
+    _ = window.setProperty("activeScreen", "summary")
+    try:
+        wait_until(lambda: _property(bridge, "modelState") == "preparing", "preparing")
+        assert warming.wait(WAIT_S)
+        bridge.loadDocument(str(document))
+        wait_until(lambda: _property(bridge, "docState") == "ready", "read")
+        stop = _button(_summary_screen(window), "Stop", "Stopping…")
+        waiting = (
+            _property(bridge, "modelState"),
+            _property(bridge, "summaryState"),
+            _property(bridge, "queuedReason"),
+        )
+        shown = stop.isVisible()
+        factory.models[0].let_go.clear()
+        gate.set()
+        wait_until(lambda: _property(bridge, "modelState") == "ready", "ready")
+        started = (_property(bridge, "summaryState"), stop.isVisible())
+        factory.models[0].let_go.set()
+        wait_until(lambda: _property(bridge, "summaryState") == "done", "summarized")
+    finally:
+        gate.set()
+        shiboken6.delete(engine)
+    _LOG.info("stop visible=%s, waiting=%s, at ready=%s", shown, waiting, started)
+    assert waiting == ("preparing", "queued", "model-loading")
+    assert (shown, started) == (False, ("running", True))
+
+
+def test_copy_and_save_disabled_without_summary(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow],
+) -> None:
+    """Whether a summary can start is told on every change of what it hangs on.
+
+    Regenerate follows it on screen, and Copy and Save stay off with nothing to
+    copy or save. Mutation caught: ``canSummarize`` that one of its inputs moves
+    without a word.
+    """
+    _, bridge, window = console
+    _ = window.setProperty("activeScreen", "summary")
+    screen = _summary_screen(window)
+    hold_document(bridge)
+    told: list[bool] = []
+    _ = bridge.busyChanged.connect(
+        lambda: told.append(cast("bool", bridge.property("canSummarize")))
+    )
+    changes: list[tuple[str, Callable[[], None], bool]] = [
+        ("model", lambda: bridge._set_summarizer(_FakeSummarizer()), True),
+        ("slot", lambda: bridge._claim_slot("batch"), False),
+        ("slot freed", bridge._release_slot, True),
+        ("summary state", lambda: bridge._set_summary_state("stopping"), False),
+        ("summary state back", lambda: bridge._set_summary_state("stopped"), True),
+        ("document", lambda: bridge._set_doc_state("extracting"), False),
+    ]
+    seen: dict[str, tuple[list[bool], bool]] = {}
+    for name, change, _ in changes:
+        told.clear()
+        change()
+        seen[name] = (told[-1:], _button(screen, "Regenerate").isEnabled())
+        assert not _button(screen, "Copy").isEnabled(), name
+        assert not _button(screen, "Save Summary").isEnabled(), name
+    _LOG.info("told and shown: %s", seen)
+    assert seen == {name: ([expected], expected) for name, _, expected in changes}
+
+
+def test_process_all_reads_model_state(
+    console: tuple[QQmlApplicationEngine, ConsoleBridge, QQuickWindow], tmp_path: Path
+) -> None:
+    """Process All is on exactly while a model is ready, and no binding reads a missing name.
+
+    Mutation caught: the button left on the property that went away.
+    """
+    _, bridge, window = console
+    warnings: list[str] = []
+
+    def handler(_mode: QtMsgType, _context: QMessageLogContext, message: str) -> None:
+        warnings.append(message)
+
+    previous = qInstallMessageHandler(handler)
+    try:
+        _ = window.setProperty("activeScreen", "batch")
+        (batch,) = [
+            item
+            for item in _items(window)
+            if item.metaObject().className().startswith("BatchScreen")
+        ]
+        for name in ("folder", "outDir"):
+            assert batch.setProperty(name, str(tmp_path))
+        button = _button(batch, "Process All")
+        shown = {_property(bridge, "modelState"): button.isEnabled()}
+        bridge._set_summarizer(_FakeSummarizer())
+        shown[_property(bridge, "modelState")] = button.isEnabled()
+        bridge._set_summarizer(None)
+        back = button.isEnabled()
+    finally:
+        _ = qInstallMessageHandler(previous)
+    _LOG.info("enabled by model state: %s, warnings: %s", shown, warnings)
+    assert (shown.pop("ready"), list(shown.values()), back) == (True, [False], False)
     assert warnings == []

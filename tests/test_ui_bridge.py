@@ -198,7 +198,7 @@ def test_check_model_loads_when_present(models_root: ModelsRoot) -> None:
     _ = models_root.install_verified()
     bridge = _bridge()
     bridge.checkModel()
-    assert _qt(bridge, "modelReady") is True
+    assert _qt(bridge, "modelState") == "ready"
 
 
 class _CountingFake(_FakeSummarizer):
@@ -252,7 +252,6 @@ def test_save_summary_writes_displayed_summary_without_rerunning(
 ) -> None:
     fake = _CountingFake()
     bridge, _ = _loaded_bridge(tmp_path, models_root, fake=fake)
-    bridge.summarize()
     assert fake.calls == 1
     out = tmp_path / "out.txt"
     bridge.saveSummary(out.as_uri())
@@ -261,32 +260,16 @@ def test_save_summary_writes_displayed_summary_without_rerunning(
 
 
 @pytest.mark.usefixtures("qapp")
-def test_save_summary_without_a_summary_is_a_noop_with_toast(
-    tmp_path: Path, models_root: ModelsRoot
-) -> None:
-    bridge, _ = _loaded_bridge(tmp_path, models_root)
+def test_save_summary_without_a_summary_is_a_noop_with_toast(tmp_path: Path) -> None:
+    bridge = _bridge()  # no model, so the document has no summary yet
+    doc = tmp_path / "d.txt"
+    _ = doc.write_text("Hello world. More text follows here.", encoding="utf-8")
+    bridge.loadDocument(str(doc))
     spy = QSignalSpy(bridge.toast)
     out = tmp_path / "out.txt"
     bridge.saveSummary(out.as_uri())
     assert not out.exists()
     assert spy.count() == 1
-
-
-@pytest.mark.usefixtures("qapp")
-def test_can_summarize_notifies_when_model_becomes_ready(
-    tmp_path: Path, models_root: ModelsRoot
-) -> None:
-    _ = models_root.install_verified()
-    fake = _FakeSummarizer()
-    bridge = ConsoleBridge(summarizer_factory=lambda _record, _plan, _n_ctx: fake, synchronous=True)
-    doc = tmp_path / "d.txt"
-    _ = doc.write_text("Hello world.", encoding="utf-8")
-    bridge.loadDocument(str(doc))
-    assert _qt(bridge, "canSummarize") is False
-    spy = QSignalSpy(bridge.docChanged)  # canSummarize's NOTIFY
-    bridge.checkModel()
-    assert _qt(bridge, "canSummarize") is True
-    assert spy.count() >= 1
 
 
 @pytest.mark.usefixtures("qapp")

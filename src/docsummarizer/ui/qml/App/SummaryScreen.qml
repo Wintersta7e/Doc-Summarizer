@@ -18,7 +18,9 @@ Item {
     readonly property var summary: screen.bridge.summary
     readonly property bool hasSummary: screen.summary.text !== undefined
     readonly property string shownType: screen.summary.summaryType ?? screen.bridge.summaryType
-    readonly property bool generating: ["running", "stopping"].includes(screen.bridge.summaryState)
+    // A summary is on its way: it waits for its turn, or it runs.
+    readonly property bool queued: screen.bridge.summaryState === "queued"
+    readonly property bool generating: screen.queued || ["running", "stopping"].includes(screen.bridge.summaryState)
     property int activePoint: -1
     property string activeSection: ""
     property int hlStart: -1
@@ -103,6 +105,27 @@ Item {
             return "warn";
         default:
             return "ok";
+        }
+    }
+
+    // What a waiting summary waits for. A model that did not load is not on its
+    // way, so that text promises no start.
+    function queuedText(): string {
+        switch (screen.bridge.queuedReason) {
+        case "model-missing":
+            return "Waiting for a model. The summary starts by itself once one is ready.";
+        case "model-downloading":
+            return "Waiting for the model to download. The summary starts by itself after that.";
+        case "model-loading":
+            return "Waiting for the model to load. The summary starts by itself after that.";
+        case "model-failed":
+            return "The model could not be loaded.";
+        case "batch-running":
+            return "Waiting for the batch to finish. The summary starts by itself after that.";
+        case "finishing":
+            return "Waiting for the current step to finish. The summary starts by itself after that.";
+        default:
+            return "";
         }
     }
 
@@ -606,7 +629,25 @@ Item {
                     anchors.leftMargin: 16
                     anchors.rightMargin: 16
                     anchors.topMargin: 52
-                    visible: screen.generating
+                    visible: screen.generating && !screen.queued
+                }
+
+                // Why the summary has not started yet.
+                Text {
+                    objectName: "queuedText"
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 16
+                    anchors.topMargin: 52
+                    visible: screen.queued
+                    text: screen.queuedText()
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WordWrap
+                    color: Theme.label
+                    font.family: Theme.body
+                    font.pixelSize: 15
                 }
             }
         }
@@ -624,7 +665,7 @@ Item {
                     color: Theme.statusColorFor(screen.statusKey())
                 }
                 Text {
-                    text: screen.generating ? "GENERATING…" : "GENERATED LOCALLY"
+                    text: screen.queued ? "QUEUED" : screen.generating ? "GENERATING…" : "GENERATED LOCALLY"
                     color: Theme.faint
                     font.family: Theme.mono
                     font.pixelSize: 9
@@ -636,8 +677,9 @@ Item {
             }
             ConsoleButton {
                 text: screen.bridge.summaryState === "stopping" ? "Stopping…" : "Stop"
-                visible: screen.generating
-                enabled: screen.bridge.summaryState === "running"
+                // A load, a warm-up or a download is not this button's to end.
+                visible: screen.generating && !["loading", "preparing", "downloading"].includes(screen.bridge.modelState)
+                enabled: screen.queued || screen.bridge.summaryState === "running"
                 onClicked: screen.bridge.cancelSummarize()
             }
             ConsoleButton {
@@ -652,7 +694,7 @@ Item {
             }
             ConsoleButton {
                 text: "Regenerate"
-                enabled: screen.bridge.canSummarize && !screen.bridge.busy
+                enabled: screen.bridge.canSummarize
                 onClicked: screen.bridge.regenerate()
             }
             ConsoleButton {

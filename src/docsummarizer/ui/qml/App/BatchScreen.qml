@@ -94,7 +94,7 @@ Item {
             ConsoleButton {
                 text: screen.bridge.busy ? "Processing…" : "Process All"
                 primary: true
-                enabled: screen.folder !== "" && screen.outDir !== "" && screen.bridge.modelReady && !screen.bridge.busy
+                enabled: screen.folder !== "" && screen.outDir !== "" && screen.bridge.modelState === "ready" && !screen.bridge.busy
                 onClicked: screen.bridge.batchProcess(screen.folder, screen.outDir)
             }
         }

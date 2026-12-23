@@ -112,7 +112,7 @@ def test_set_models_dir_without_the_model(
     new = _other(models_root, tmp_path, [entries[_B]])
     factory = GatedFactory()
     bridge = make_bridge(factory, synchronous=synchronous)
-    wait_until(lambda: bridge.property("modelReady") is True, "loaded")
+    wait_until(lambda: _state(bridge)[1] == "ready", "loaded")
     _settle(bridge)
     posts, before = post_spy(bridge, monkeypatch), snapshot(models_root.path)
     flashes = QSignalSpy(bridge.savedFlash)

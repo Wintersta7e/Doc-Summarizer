@@ -7,6 +7,7 @@ back from the ``issue`` property the banner shows.
 
 from __future__ import annotations
 
+import functools
 import logging
 import sys
 import threading
@@ -40,6 +41,7 @@ from tests.models_support import (
     WAIT_S,
     FakeFactory,
     GatedFactory,
+    GatedModel,
     hold_document,
     stop_asked,
     wait_until,
@@ -57,6 +59,7 @@ from tests.test_models_bridge import (
 )
 from tests.test_ui_bridge import _FakeSummarizer
 from tests.test_ui_qml_flow import _evaluate, _items_under, _shown_texts, _summary_screen
+from tests.test_ui_startup import _REPORT as _GPU_MACHINE
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -64,7 +67,9 @@ if TYPE_CHECKING:
 
     from PySide6.QtCore import QUrl
 
+    from docsummarizer.acquisition import DownloadState
     from docsummarizer.model_manager import SummaryProgress
+    from docsummarizer.ui.bridge import SlotHolder
     from tests.acquisition_support import ModelsRoot
 
 _LOG = logging.getLogger(__name__)
@@ -365,8 +370,6 @@ def _summary_ready(bridge: ConsoleBridge, tmp_path: Path) -> Path:
     document = tmp_path / "doc.txt"
     _ = document.write_text("A river mill.", encoding="utf-8")
     bridge.loadDocument(str(document))
-    _settle(bridge)
-    bridge.summarize()
     _settle(bridge)
     assert _read(bridge, "summary") != {}
     return document
@@ -804,33 +807,32 @@ def test_document_switch_discards_stale_summary(
     """
     bridge, model, item = screen
     first, second = _documents(tmp_path)
-    started, let_go = threading.Event(), threading.Event()
+    started = threading.Event()
+    let_go, second_let_go = threading.Event(), threading.Event()
 
     def held() -> None:
         started.set()
-        assert let_go.wait(WAIT_S)
+        assert (let_go if model.calls == 1 else second_let_go).wait(WAIT_S)
 
     model.during, model.stops = held, False
     caplog.set_level(logging.INFO)
     bridge.loadDocument(str(first))
-    wait_until(lambda: _read(bridge, "docState") == "ready", "the first read")
-    bridge.summarize()
-    assert started.wait(WAIT_S)
+    wait_until(started.is_set, "the first one's summary started")
 
     bridge.loadDocument(str(second))
     replaced = (_summary(bridge), _read(bridge, "summaryState"), _read(bridge, "busy"))
     wait_until(lambda: _read(bridge, "docState") == "ready", "the second read")
     let_go.set()
-    _settle(bridge)
+    wait_until(lambda: model.calls > 1, "the second one's summary started")
     discarded = caplog.messages.count("summary: stale result discarded (token 1, current 2)")
     after = (_summary(bridge), _read(bridge, "summaryState"))
     texts, buttons = _shown_texts(item), _buttons(item)
-    bridge.summarize()
+    second_let_go.set()
     _settle(bridge)
 
     _LOG.info("discarded=%d", discarded)
     assert replaced == ({}, "idle", True)
-    assert (discarded, after) == (1, ({}, "idle"))
+    assert (discarded, after) == (1, ({}, "running"))
     assert "BRAVO" in " ".join(texts)
     assert not any("ALPHA" in text for text in texts)
     assert (buttons["Copy"], buttons["Save Summary"]) == ((True, False), (True, False))
@@ -883,9 +885,8 @@ def test_implicit_stops(trigger: str, tmp_path: Path, *, stops: bool) -> None:
     Mutation caught: a document change that leaves the call running to its end;
     a call that finished in spite of the Stop shown as if none was asked for.
     """
-    first, second = _documents(tmp_path)
+    first, _ = _documents(tmp_path)
     bridge, model = _scripted()
-    bridge.loadDocument(str(first))
     asked: list[bool] = []
 
     def act() -> None:
@@ -894,12 +895,12 @@ def test_implicit_stops(trigger: str, tmp_path: Path, *, stops: bool) -> None:
                 bridge.cancelSummarize()
             case "unload":
                 bridge.unloadDocument()
-            case _:
-                bridge.loadDocument(str(second))
+            case _:  # one that cannot be read, so it has no summary of its own
+                bridge.loadDocument(str(tmp_path / "gone.txt"))
         asked.append(stop_asked(bridge))
 
     model.during, model.stops = act, stops
-    bridge.summarize()
+    bridge.loadDocument(str(first))
 
     outcome = _read(bridge, "summaryState")
     _LOG.info("%s -> %s", trigger, outcome)
@@ -913,9 +914,8 @@ def test_a_summary_finished_after_an_unload_cannot_be_saved(tmp_path: Path) -> N
     """Mutation caught: Save reading a result that belongs to no document."""
     first, _ = _documents(tmp_path)
     bridge, model = _scripted()
-    bridge.loadDocument(str(first))
     model.during, model.stops = bridge.unloadDocument, False
-    bridge.summarize()
+    bridge.loadDocument(str(first))
     toasts: list[str] = []
     _ = bridge.toast.connect(toasts.append)
 
@@ -929,15 +929,14 @@ def test_a_summary_finished_after_an_unload_cannot_be_saved(tmp_path: Path) -> N
 @pytest.mark.parametrize("unloads", [True, False])
 def test_a_document_takes_its_finished_summary_with_it(tmp_path: Path, *, unloads: bool) -> None:
     """Mutation caught: a document change that keeps the results of the one before it."""
-    first, second = _documents(tmp_path)
+    first, _ = _documents(tmp_path)
     bridge, _ = _scripted()
     bridge.loadDocument(str(first))
-    bridge.summarize()
     seen = [_summary(bridge).get("lead"), _read(bridge, "summaryState")]
     if unloads:
         bridge.unloadDocument()
-    else:
-        bridge.loadDocument(str(second))
+    else:  # one that cannot be read, so it has no summary of its own
+        bridge.loadDocument(str(tmp_path / "gone.txt"))
     seen += [_summary(bridge).get("lead"), _read(bridge, "summaryState")]
     assert seen == ["LEAD of ALPHA", "done", None, "idle"]
 
@@ -986,9 +985,10 @@ def test_a_summary_failure_lasts_until_the_next_result(
     if ends == "summary":
         bridge.summarize()
     else:
+        bridge._summarizer = None  # so that no summary ends the notice instead
         bridge.loadDocument(str(first))
     kinds += [_kind(bridge), bridge.property("summaryState")]
-    after = "done" if ends == "summary" else "idle"
+    after = "done" if ends == "summary" else "queued"
     assert kinds == ["summary-failed", "failed", None, after]
 
 
@@ -996,15 +996,15 @@ def test_a_summary_failure_lasts_until_the_next_result(
 def test_a_failure_of_a_replaced_document_is_not_told(tmp_path: Path) -> None:
     first, second = _documents(tmp_path)
     bridge, model = _scripted()
-    bridge.loadDocument(str(first))
 
     def replace_and_break() -> None:
+        bridge._summarizer = None  # so that no summary of the second ends the notice
         bridge.loadDocument(str(second))
         _broken()
 
     model.during = replace_and_break
-    bridge.summarize()
-    assert (_issue(bridge), bridge.property("summaryState")) == ({}, "idle")
+    bridge.loadDocument(str(first))
+    assert (_issue(bridge), bridge.property("summaryState")) == ({}, "queued")
     assert bridge.property("busy") is False
 
 
@@ -1069,9 +1069,9 @@ def test_the_footer_follows_the_summary_request(
     hold_document(bridge)
     bridge.summarize()
     _settle(bridge)
-    bridge._set_busy(busy=True)  # something else holds the slot
+    bridge._claim_slot("batch")  # something else holds the slot
     seen: dict[str, tuple[object, ...]] = {}
-    for state in ("idle", "running", "stopping", "done", "stopped", "failed"):
+    for state in ("idle", "queued", "running", "stopping", "done", "stopped", "failed"):
         bridge._set_summary_state(state)
         buttons = _buttons(item)
         stop = {name: buttons[name] for name in ("Stop", "Stopping…") if name in buttons}
@@ -1079,14 +1079,476 @@ def test_the_footer_follows_the_summary_request(
         key = _evaluate(item.childItems()[0], "screen.statusKey()")
         seen[state] = (stop, buttons["Copy"][1], buttons["Save Summary"][1], key)
         assert ("GENERATING…" in texts) is (state in {"running", "stopping"})
-    bridge._set_busy(busy=False)
+    bridge._release_slot()
 
     hidden = {"Stop": (False, False)}
     assert seen == {
         "idle": (hidden, True, True, "ok"),
+        "queued": ({"Stop": (True, True)}, False, False, "ok"),
         "running": ({"Stop": (True, True)}, False, False, "ok"),
         "stopping": ({"Stopping…": (True, False)}, False, False, "warn"),
         "done": (hidden, True, True, "ok"),
         "stopped": (hidden, True, True, "warn"),
         "failed": (hidden, True, True, "error"),
     }
+
+
+# What keeps a document's summary waiting: the model state and the reason shown then.
+_WAITS = {
+    "loading": ("loading", "model-loading"),
+    "preparing": ("preparing", "model-loading"),
+    "missing": ("missing", "model-missing"),
+    "failed": ("failed", "model-failed"),
+    "batch": ("ready", "batch-running"),
+    "summary": ("ready", "finishing"),
+    "file": ("ready", "finishing"),
+}
+
+
+def _keep_model(
+    case: str, root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, factory: GatedFactory
+) -> Callable[[ConsoleBridge], None]:
+    """Keep the saved model from being ready, as ``case`` says; the result lets it be."""
+    path = root.path / f"{_A}-Q4_K_M.gguf"
+    away = root.path.parent / "elsewhere.gguf"
+    gate = threading.Event()
+
+    def warm_up(_model: GatedModel) -> None:
+        assert gate.wait(WAIT_S)
+
+    def let_be(bridge: ConsoleBridge) -> None:
+        gate.set()
+        factory.failing.clear()
+        if case == "missing":
+            _ = away.rename(path)
+            bridge.checkModel()
+        elif case == "failed":
+            bridge.request_load(bridge._models.rows[0], "acquired")
+
+    match case:
+        case "loading":
+            factory.gates[_A] = gate
+        case "preparing":
+            monkeypatch.setattr(GatedModel, "warm_up", warm_up)
+        case "missing":
+            _ = path.rename(away)
+        case _:
+            factory.failing[_A] = RuntimeError("no")
+    return let_be
+
+
+def _hold_slot(
+    case: str, bridge: ConsoleBridge, factory: GatedFactory, tmp_path: Path
+) -> Callable[[], None]:
+    """Give the slot to a summary, a batch or a file operation; the result ends that."""
+    if case == "summary":
+        return _hold_summary(bridge, factory).set
+    if case == "file":
+        gate = threading.Event()
+        path = bridge._models.rows[2].path
+        assert bridge.run_model_file_op(path, lambda: gate.wait(WAIT_S))
+        return gate.set
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    _ = (folder / "item.txt").write_text("ITEM", encoding="utf-8")
+    model = factory.models[0]
+    model.let_go.clear()
+    bridge.batchProcess(str(folder), str(tmp_path / "out"))
+    assert model.started.wait(WAIT_S)
+    return model.let_go.set
+
+
+def _blocked(
+    case: str, root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[ConsoleBridge, GatedFactory, Callable[[], None]]:
+    """A bridge where ``case`` keeps every summary waiting, its models, and what ends that."""
+    _ = _three(root)
+    factory = GatedFactory()
+    if case in {"summary", "batch", "file"}:
+        bridge = _started(factory)
+        return bridge, factory, _hold_slot(case, bridge, factory, tmp_path)
+    let_be = _keep_model(case, root, monkeypatch, factory)
+    report = _GPU_MACHINE if case == "preparing" else None
+    bridge = make_bridge(factory, synchronous=False, report=report)
+    held = case in {"loading", "preparing"}  # the state reads so before the load starts, too
+    wait_until(
+        lambda: _state(bridge)[1] == _WAITS[case][0] and (bool(factory.builds) or not held), case
+    )
+    return bridge, factory, functools.partial(let_be, bridge)
+
+
+def _open(bridge: ConsoleBridge, document: Path) -> None:
+    """Load ``document`` and wait until it is read, whatever else runs."""
+    bridge.loadDocument(str(document))
+    wait_until(
+        lambda: (
+            _read(bridge, "docState") == "ready"
+            and _read(bridge, "currentFileName") == document.name
+        ),
+        "read",
+    )
+
+
+def _calls(factory: GatedFactory) -> list[tuple[str, str]]:
+    """Every summary call: its model and its text."""
+    return [(model.key, text) for model in factory.models for text in model.texts]
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("case", ["ready", *_WAITS])
+def test_auto_run_starts_one_summary_per_document(
+    case: str, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A document is summarized once, by itself, as soon as a model and the slot are free.
+
+    Mutation caught: no request made when the text was read; one started on a
+    model that is not there yet.
+    """
+    first, _ = _documents(tmp_path)
+    if case == "ready":
+        factory = GatedFactory()
+        _ = _three(models_root)
+        bridge = _started(factory)
+        blocked: object = None
+        _open(bridge, first)
+    else:
+        bridge, factory, unblock = _blocked(case, models_root, monkeypatch, tmp_path)
+        _open(bridge, first)
+        blocked = (
+            _calls(factory).count((_A, "ALPHA")),
+            _read(bridge, "summaryState"),
+            _state(bridge)[1],
+            _read(bridge, "queuedReason"),
+        )
+        unblock()
+    _settle(bridge)
+    wait_until(lambda: not bridge._active_workers, "settled")
+    _settle(bridge)
+
+    calls = _calls(factory).count((_A, "ALPHA"))
+    _LOG.info("calls per case: %s blocked=%s after=%d", case, blocked, calls)
+    assert calls == 1
+    assert (_read(bridge, "summaryState"), _summary(bridge)["current"]) == ("done", True)
+    if case != "ready":
+        assert blocked == (0, "queued", *_WAITS[case])
+    assert _read(bridge, "queuedReason") == ""
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("case", ["loading", "summary", "preparing", "batch"])
+def test_load_document_never_refused_while_busy(
+    case: str, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Whatever holds the slot, a document opens, and the holder keeps the slot.
+
+    Mutation caught: ``loadDocument`` returning while ``busy``.
+    """
+    first, _ = _documents(tmp_path)
+    bridge, _, unblock = _blocked(case, models_root, monkeypatch, tmp_path)
+    _open(bridge, first)
+    during = tuple(_read(bridge, name) for name in ("docState", "extractedText", "busy"))
+    unblock()
+    _settle(bridge)
+    _LOG.info("%s: %s", case, during)
+    assert during == ("ready", "ALPHA", True)
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_document_read_during_a_summary_leaves_the_waiting_load_waiting(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The model stays until the running call returns; the load then goes before the summary.
+
+    Mutation caught: an extraction that frees the slot it never took; the
+    waiting summary served first, on the model about to go.
+    """
+    first, _ = _documents(tmp_path)
+    bridge, factory, unblock = _blocked("summary", models_root, monkeypatch, tmp_path)
+    bridge.request_load(bridge._models.rows[1], "graphics")
+    _open(bridge, first)
+    during = list(factory.log)
+    unblock()
+    _settle(bridge)
+
+    assert during == [f"build {_A}"]
+    assert factory.log == [
+        *during,
+        f"stopped {_A}",
+        f"close {_A}",
+        f"build {_B}",
+        f"done {_B}",
+    ]
+    assert not factory.models[0].closed_in_call
+
+
+def _watch(monkeypatch: pytest.MonkeyPatch, bridge: ConsoleBridge) -> list[str]:
+    """Log each unload, whether the slot was held then, and each load that starts."""
+    log: list[str] = []
+    unload, load = bridge._unload, bridge._start_load_job
+
+    def watched_unload() -> None:
+        log.append(f"unload busy={_read(bridge, 'busy')}")
+        unload()
+        log.append("unloaded")
+
+    def watched_load() -> None:
+        log.append(f"load busy={_read(bridge, 'busy')}")
+        load()
+
+    monkeypatch.setattr(bridge, "_unload", watched_unload)
+    monkeypatch.setattr(bridge, "_start_load_job", watched_load)
+    return log
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("asked", ["file operation", "release"])
+def test_what_waited_for_the_old_model_runs_before_the_new_one_loads(
+    asked: str, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An operation on the loaded model's file, or its release, never unloads the next model.
+
+    Mutation caught: the waiting load granted first, so the older request frees
+    the model just built; the slot granted again inside the unload.
+    """
+    bridge, factory, unblock = _blocked("summary", models_root, monkeypatch, tmp_path)
+    log = _watch(monkeypatch, bridge)
+    if asked == "release":
+        bridge.release_model()
+    else:
+        path = bridge._models.rows[0].path
+        assert bridge.run_model_file_op(path, lambda: log.append("file"))
+    bridge.selectModel(_B)
+    unblock()
+    _settle(bridge)
+
+    held = asked == "file operation"
+    assert log == [
+        f"unload busy={held}",
+        "unloaded",
+        *(["file"] if held else []),
+        "load busy=False",
+        "unload busy=True",
+        "unloaded",
+    ]
+    assert factory.log == [f"build {_A}", f"stopped {_A}", f"close {_A}", f"build {_B}"]
+    assert _state(bridge)[1] == "ready"
+    assert bridge._loaded is not None
+    assert bridge._loaded.request.record.key == _B
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_reload_called_off_lets_the_waiting_summary_run(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Off then Auto during a summary reloads nothing, and the next document still gets its turn.
+
+    Mutation caught: one grant per free slot, spent on the load that found
+    nothing to do.
+    """
+    first, _ = _documents(tmp_path)
+    bridge, factory, unblock = _blocked("summary", models_root, monkeypatch, tmp_path)
+    _open(bridge, first)
+    for mode in ("off", "auto"):
+        bridge.setGpuMode(mode)
+    waiting = bridge._pending is not None
+    unblock()
+    _settle(bridge)
+
+    assert waiting
+    assert (factory.builds, _calls(factory)) == ([_A], [(_A, "text"), (_A, "ALPHA")])
+    assert _read(bridge, "summaryState") == "done"
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_asking_again_while_waiting_adds_no_summary(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Mutation caught: each request kept beside the one that waits, so all of them run."""
+    first, _ = _documents(tmp_path)
+    bridge, factory, unblock = _blocked("loading", models_root, monkeypatch, tmp_path)
+    _open(bridge, first)
+    for _ in range(2):
+        bridge.summarize()
+    state = _read(bridge, "summaryState")
+    unblock()
+    _settle(bridge)
+    assert (state, _calls(factory)) == ("queued", [(_A, "ALPHA")])
+
+
+@pytest.mark.usefixtures("qapp")
+def test_a_summary_waits_while_its_model_is_not_ready() -> None:
+    """A model in place that is still warming up gets no call, even with the slot free.
+
+    Mutation caught: a grant that asks only whether a model is there; the model
+    turning ready without the slot being handed out again.
+    """
+    bridge, model = _scripted()
+    hold_document(bridge)
+    bridge._set_load_phase("warming")
+    bridge.summarize()
+    waiting = (_read(bridge, "summaryState"), model.calls)
+    bridge._set_load_phase("idle")
+    assert waiting == ("queued", 0)
+    assert (_read(bridge, "summaryState"), model.calls) == ("done", 1)
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize(
+    "ending",
+    [
+        ("stop", "stopped", []),
+        ("unload", "idle", []),
+        ("replace", "queued", [(_A, "BRAVO")]),
+        ("quit", "idle", []),
+    ],
+)
+def test_a_waiting_summary_that_was_ended_never_runs(
+    ending: tuple[str, str, list[tuple[str, str]]],
+    models_root: ModelsRoot,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Stop, unload, another document and quitting each drop it; the model's arrival starts none.
+
+    Mutation caught: a claim that outlives its request; the slot granted while
+    the app quits.
+    """
+    ends, state, calls = ending
+    first, second = _documents(tmp_path)
+    bridge, factory, unblock = _blocked("loading", models_root, monkeypatch, tmp_path)
+    _open(bridge, first)
+    waited = _read(bridge, "summaryState")
+    match ends:
+        case "stop":
+            bridge.cancelSummarize()
+        case "unload":
+            bridge.unloadDocument()
+        case "replace":
+            _open(bridge, second)
+        case _:
+            bridge.shutdown()
+    ended = _read(bridge, "summaryState")
+    unblock()
+    _settle(bridge)
+    _LOG.info("%s -> %s calls=%s", ends, ended, _calls(factory))
+    assert (waited, ended, _calls(factory)) == ("queued", state, calls)
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_nothing_is_granted_while_quitting(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A file operation, a load or a document that comes after the quit waits for good."""
+    first, _ = _documents(tmp_path)
+    bridge, factory, unblock = _blocked("summary", models_root, monkeypatch, tmp_path)
+    ran: list[str] = []
+    monkeypatch.setattr(bridge, "_unload", lambda: ran.append("unload"))
+    bridge.shutdown()
+    assert bridge.run_model_file_op(tmp_path / "other.gguf", lambda: ran.append("file"))
+    _open(bridge, first)
+    unblock()
+    _settle(bridge)
+    assert ran == ["unload"]
+    assert (factory.builds, _calls(factory)) == ([_A], [(_A, "text")])
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+@pytest.mark.parametrize("change", ["switch", "file operation"])
+def test_a_waiting_summary_outlives_a_model_change(
+    change: str, models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only the user's Stop ends it: it runs on the model that comes, and is that model's.
+
+    Mutation caught: the Stop a switch or a swap gives the running call reaching
+    the summary that waits; the model's id taken when the summary was asked for.
+    """
+    first, _ = _documents(tmp_path)
+    bridge, factory, unblock = _blocked("summary", models_root, monkeypatch, tmp_path)
+    _open(bridge, first)
+    if change == "file operation":
+        assert bridge.run_model_file_op(bridge._models.rows[0].path, lambda: None)
+    waited = _read(bridge, "summaryState")
+    bridge.selectModel(_B)
+    unblock()
+    _settle(bridge)
+    assert waited == "queued"
+    assert _calls(factory) == [(_A, "text"), (_B, "ALPHA")]
+    assert (_read(bridge, "summaryState"), _summary(bridge)["current"]) == ("done", True)
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_waiting_summary_reads_its_type_and_language_when_it_starts(
+    models_root: ModelsRoot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Mutation caught: the settings of the moment the document was read."""
+    first, _ = _documents(tmp_path)
+    bridge, factory, unblock = _blocked("missing", models_root, monkeypatch, tmp_path)
+    _open(bridge, first)
+    bridge.setSummaryType("brief")
+    bridge.setOutputLanguage("French")
+    unblock()
+    _settle(bridge)
+    wait_until(lambda: not bridge._active_workers, "settled")
+    _settle(bridge)
+    assert _calls(factory) == [(_A, "ALPHA")]
+    assert (factory.models[0].language, _summary(bridge)["summaryType"]) == ("French", "brief")
+    assert _summary(bridge)["current"] is True
+
+
+def test_the_pane_says_what_a_waiting_summary_waits_for(
+    screen: tuple[ConsoleBridge, _Scripted, QQuickItem],
+) -> None:
+    """Each reason has its own words, and Stop shows unless the model is on its way.
+
+    A model that failed to load promises no start. Mutation caught: a reason
+    without words; the shimmer of a running summary shown for a waiting one.
+    """
+    bridge, model, item = screen
+    seen: dict[str, tuple[str, bool]] = {}
+    hold_document(bridge)
+    # The download state while no model is there, then who holds the slot of one that is.
+    waits: list[tuple[DownloadState | None, SlotHolder | None]] = [
+        ("missing", None),
+        ("downloading", None),
+        ("verifying", None),
+        ("damaged", None),
+        (None, "batch"),
+        (None, "file"),
+    ]
+    for state, holder in waits:
+        bridge._summarizer = None if holder is None else model
+        bridge._slot_holder = holder
+        if state is not None:
+            bridge._download_info["state"] = state
+        bridge._set_summary_state("queued")
+        bridge.modelReadyChanged.emit()
+        texts = _shown_texts(item)
+        assert "QUEUED" in texts
+        assert "GENERATING…" not in texts
+        (words,) = [
+            str(cast("object", child.property("text")))
+            for child in _items_under(item)
+            if child.objectName() == "queuedText" and child.isVisible()
+        ]
+        shimmers = [
+            child
+            for child in _items_under(item)
+            if child.metaObject().className().startswith("Skeleton") and child.isVisible()
+        ]
+        assert shimmers == []
+        seen[str(_read(bridge, "queuedReason"))] = (words, _buttons(item)["Stop"][0])
+    bridge._slot_holder = None
+    bridge._set_summary_state("idle")
+
+    _LOG.info("%s", seen)
+    assert {reason: stop for reason, (_, stop) in seen.items()} == {
+        "model-missing": True,
+        "model-downloading": False,
+        "model-loading": False,
+        "model-failed": True,
+        "batch-running": True,
+        "finishing": True,
+    }
+    assert len({words for words, _ in seen.values()}) == len(seen)
+    promised = {reason for reason, (words, _) in seen.items() if "starts by itself" in words}
+    assert promised == set(seen) - {"model-failed"}

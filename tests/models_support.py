@@ -124,6 +124,8 @@ class GatedModel(_FakeSummarizer):
         self.let_go: threading.Event = threading.Event()
         self.let_go.set()
         self.closed_in_call: bool = False
+        # The text of every call, in order.
+        self.texts: list[str] = []
         self._in_call: bool = False
 
     @override
@@ -139,6 +141,7 @@ class GatedModel(_FakeSummarizer):
         on_progress: Callable[[SummaryProgress], None] | None = None,
     ) -> StructuredSummary:
         self._in_call = True
+        self.texts.append(text)
         self.started.set()
         assert self.let_go.wait(WAIT_S)
         self._in_call = False

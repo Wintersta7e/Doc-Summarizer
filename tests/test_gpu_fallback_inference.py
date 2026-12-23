@@ -147,6 +147,7 @@ def _loaded(
 
 
 def _open(bridge: ConsoleBridge, tmp_path: Path) -> None:
+    """Load a document; its first summary runs by itself, to its end."""
     doc = tmp_path / "doc.txt"
     _ = doc.write_text("Alpha is a document about a river mill.", encoding="utf-8")
     bridge.loadDocument(str(doc))
@@ -171,11 +172,9 @@ def test_gpu_fatal_decode_reloads_on_cpu(
     factory = _Factory()
     factory.gpu_raises["Alpha"] = RuntimeError(_FATAL)
     bridge, issues = _loaded(monkeypatch, factory)
-    _open(bridge, tmp_path)
     caplog.set_level(logging.INFO)
 
-    bridge.summarize()
-    _idle(bridge)
+    _open(bridge, tmp_path)
 
     cpu = factory.plans[1:]
     assert [(plan.device, plan.reason) for plan in cpu] == [(None, "fallback_inference")]
@@ -202,12 +201,10 @@ def test_single_document_gpu_fatal_fails_once_then_reloads(
     factory = _Factory()
     factory.gpu_raises["Alpha"] = RuntimeError(_FATAL)
     bridge, _ = _loaded(monkeypatch, factory)
-    _open(bridge, tmp_path)
     resumes: list[object] = []
     factory.on_build = lambda: resumes.append(bridge._resume_after_reload)
 
-    bridge.summarize()
-    _idle(bridge)
+    _open(bridge, tmp_path)
 
     events = factory.events[1:]
     _LOG.info("events after the failure: %s", events)
@@ -238,10 +235,8 @@ def test_benign_decode_codes_do_not_reload(
     factory = _Factory()
     factory.gpu_raises["Alpha"] = RuntimeError(f"llama_decode returned {code}")
     bridge, issues = _loaded(monkeypatch, factory)
-    _open(bridge, tmp_path)
 
-    bridge.summarize()
-    _idle(bridge)
+    _open(bridge, tmp_path)
 
     assert len(factory.plans) == 1
     # The failure, no graphics notice.
@@ -259,10 +254,8 @@ def test_cpu_plan_decode_error_does_not_reload(
     factory = _Factory()
     factory.cpu_raises["Alpha"] = RuntimeError(_FATAL)
     bridge, issues = _loaded(monkeypatch, factory, gpu=False)
-    _open(bridge, tmp_path)
 
-    bridge.summarize()
-    _idle(bridge)
+    _open(bridge, tmp_path)
 
     assert len(factory.plans) == 1
     assert issues == [_failed(message=_FATAL)]  # the failure, no graphics notice
@@ -418,3 +411,46 @@ def test_batch_goes_on_when_its_reload_is_called_off(
     assert completions == [(3, 3)]
     assert engine.calls == ["Alpha", "Bravo", "Bravo", "Charlie"]
     assert (len(factory.gpu), factory.cpu) == (1, [])
+
+
+@pytest.mark.usefixtures("qapp", "roomy_pool")
+def test_a_failed_reload_ends_the_batch_and_keeps_the_waiting_summary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With no model left the batch still ends, once; the document read meanwhile goes on waiting.
+
+    Mutation caught: the batch's continuation held back until a model is ready,
+    so it never ends; the summary started on no model.
+    """
+    factory = _Factory()
+    factory.gpu_raises["Bravo"] = RuntimeError(_FATAL)
+    factory.cpu_build_error = RuntimeError("the CPU build failed")
+    bridge, _ = _loaded(monkeypatch, factory)
+    engine = factory.gpu[0]
+    in_call, call_ends = threading.Event(), threading.Event()
+
+    def hold() -> bool:
+        in_call.set()
+        return call_ends.wait(WAIT_S)
+
+    engine.busy = hold
+    completions: list[tuple[int, int]] = []
+
+    def complete(done: int, total: int, _failures: list[object], _out: str) -> None:
+        completions.append((done, total))
+
+    _ = bridge.batchComplete.connect(complete)
+    document = tmp_path / "doc.txt"
+    _ = document.write_text("Delta is a document about a river mill.", encoding="utf-8")
+
+    bridge.batchProcess(str(_folder(tmp_path)), str(tmp_path / "out"))
+    assert in_call.wait(WAIT_S)
+    bridge.loadDocument(str(document))
+    wait_until(lambda: cast("object", bridge.property("docState")) == "ready", "read")
+    call_ends.set()
+    _idle(bridge)
+
+    assert completions == [(1, 3)]
+    assert engine.calls == ["Alpha", "Bravo"]
+    waiting = [bridge.property(name) for name in ("busy", "summaryState", "queuedReason")]
+    assert waiting == [False, "queued", "model-failed"]

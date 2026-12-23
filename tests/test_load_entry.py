@@ -191,7 +191,7 @@ def test_startup_same_target_twice_builds_once() -> None:
 
     assert factory.builds == 1
     assert phases == ["building", "idle"]
-    assert bridge.property("modelReady") is True
+    assert bridge.property("modelState") == "ready"
     assert bridge.load_error is None
 
 
@@ -205,7 +205,7 @@ def test_startup_without_file_builds_nothing() -> None:
     assert factory.builds == 0
     assert bridge.load_phase == "idle"
     assert bridge.load_error is None
-    assert bridge.property("modelReady") is False
+    assert bridge.property("modelState") != "ready"
 
 
 @pytest.mark.usefixtures("qapp")
@@ -250,7 +250,7 @@ def test_failed_build_sets_error_before_on_failed(
     assert seen == [("idle", expected, expected, True)]
     assert phases == ["building", "idle"]
     assert bridge.busy is False
-    assert bridge.property("modelReady") is False
+    assert bridge.property("modelState") != "ready"
 
 
 @pytest.mark.usefixtures("qapp")
@@ -297,7 +297,7 @@ def test_reload_frees_before_building() -> None:
     assert factory.builds == 2
     assert factory.live_at_build == [0, 0]
     assert factory.log == ["build", "close", "build"]
-    assert bridge.property("modelReady") is True
+    assert bridge.property("modelState") == "ready"
 
 
 @pytest.mark.usefixtures("qapp")
@@ -394,15 +394,15 @@ def test_pending_load_waits_for_the_slot() -> None:
     factory = _Factory()
     bridge = _bridge(factory)
     record = _record()
-    bridge._set_busy(busy=True)  # a running summary holds the slot
+    bridge._claim_slot("summary")  # a running summary holds the slot
 
     bridge.request_load(record, "graphics")
     assert factory.builds == 0
     assert not stop_asked(bridge)
 
-    bridge._set_busy(busy=False)
+    bridge._release_slot()
     assert factory.builds == 1
-    assert bridge.property("modelReady") is True
+    assert bridge.property("modelState") == "ready"
 
 
 @pytest.mark.usefixtures("qapp")
@@ -411,7 +411,7 @@ def test_switch_while_the_slot_is_held_stops_the_holder() -> None:
     bridge = _bridge(factory)
     record = _record()
     bridge._request = _SummaryRequest(0, "detailed", "auto", "")
-    bridge._set_busy(busy=True)
+    bridge._claim_slot("summary")
 
     bridge.request_load(record, "graphics")
     assert not stop_asked(bridge)
@@ -446,7 +446,7 @@ def test_release_never_frees_under_a_call(tmp_path: Path) -> None:
     assert closed_during_call == [False]
     assert model.closed is True
     assert model.closed_in_call is False
-    assert bridge.property("modelReady") is False
+    assert bridge.property("modelState") != "ready"
 
 
 @pytest.mark.usefixtures("qapp")
@@ -465,7 +465,7 @@ def test_file_op_refused_for_pending_target_and_unloads_loaded(tmp_path: Path) -
     ]
 
     # Pending target: the slot is held, so the request waits.
-    bridge._set_busy(busy=True)
+    bridge._claim_slot("summary")
     bridge.request_load(record, "graphics")
     workers = len(bridge._active_workers)
     before = [spy.count() for spy in spies]
@@ -479,7 +479,7 @@ def test_file_op_refused_for_pending_target_and_unloads_loaded(tmp_path: Path) -
     factory.during_build = lambda: in_flight.append(
         bridge.run_model_file_op(record.path, lambda: ran.append("op"))
     )
-    bridge._set_busy(busy=False)
+    bridge._release_slot()
     assert in_flight == [False]
     assert ran == []
     factory.during_build = lambda: None
@@ -492,7 +492,7 @@ def test_file_op_refused_for_pending_target_and_unloads_loaded(tmp_path: Path) -
     assert bridge.run_model_file_op(record.path, op) is True
     assert factory.log[-2:] == ["close", "op"]
     assert ran == ["busy=True"]
-    assert bridge.property("modelReady") is False
+    assert bridge.property("modelState") != "ready"
     assert bridge.busy is False
 
     # Neither: the op runs, nothing is closed.
@@ -546,7 +546,7 @@ def test_repair_journey_builds_once(monkeypatch: pytest.MonkeyPatch) -> None:
     _LOG.info("builds %d, connections %s, state %s", factory.builds, connections, info["state"])
     assert (factory.builds, connections) == (1, [])
     assert info["state"] == "verified"
-    assert bridge.property("modelReady") is True
+    assert bridge.property("modelState") == "ready"
 
 
 @pytest.mark.usefixtures("qapp")
@@ -572,7 +572,7 @@ def test_a_build_finishing_after_quit_is_closed() -> None:
 
     assert factory.builds == 1
     assert factory.models[0].closed is True
-    assert bridge.property("modelReady") is False
+    assert bridge.property("modelState") != "ready"
     assert bridge.load_phase == "idle"
 
 
@@ -730,7 +730,7 @@ def test_ram_warning_never_refuses(
     assert (min(need, available) > 2**31) is large
     assert factory.builds == 1
     assert bridge.load_error is None
-    assert bridge.property("modelReady") is True
+    assert bridge.property("modelState") == "ready"
 
 
 @pytest.mark.usefixtures("qapp", "fake_llama")
@@ -843,7 +843,7 @@ def test_load_fallback_through_bridge(monkeypatch: pytest.MonkeyPatch, stage: st
     half_built = [] if stage == "build" else ["close"]
     assert factory.log == ["build", *half_built, "build", "close", "build"]
     assert bridge.load_error is None
-    assert bridge.property("modelReady") is True
+    assert bridge.property("modelState") == "ready"
     assert bridge._session_fallback == "fallback_load"
     loaded_plan = bridge._loaded_plan
     assert loaded_plan is not None
