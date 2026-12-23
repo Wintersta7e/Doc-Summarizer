@@ -366,6 +366,11 @@ def read_sidecar(path: Path) -> Sidecar | None:
     """
     if path in _session_records:
         return _session_records[path]
+    return _stored_sidecar(path)
+
+
+def _stored_sidecar(path: Path) -> Sidecar | None:
+    """Return the record on disk for ``path``, or ``None`` when it does not count."""
     try:
         data = cast("object", json.loads(sidecar_path(path).read_bytes()))
         if isinstance(data, dict):
@@ -405,6 +410,7 @@ def _write_sidecar(
     and the next one finds the file unchecked. The older record a refused write
     could not replace is deleted, or it would speak for bytes it never saw; one
     that cannot be deleted either still counts for a file of its size and time.
+    One with the same hash, size and time says nothing wrong, and stays.
     """
     if st is None:
         st = path.stat()
@@ -425,14 +431,21 @@ def _write_sidecar(
     try:
         _replace_text(sidecar_path(path), text)
     except OSError as exc:
+        older = _stored_sidecar(path)
+        measured = (sha256, st.st_size, st.st_mtime_ns)
+        same = older is not None and (older.sha256, older.size_bytes, older.mtime_ns) == measured
         logger = get_logger()
         logger.warning(
-            "%s was not written (errno %s): the check is remembered for this session only",
+            "%s was not written (errno %s): %s",
             sidecar_path(path).name,
             exc.errno,
+            "the older one says the same and stays"
+            if same
+            else "the check is remembered for this session only",
         )
         _session_records[path] = sidecar
-        _discard(sidecar_path(path))
+        if not same:
+            _discard(sidecar_path(path))
     else:
         _ = _session_records.pop(path, None)
     return sidecar

@@ -341,6 +341,31 @@ def test_a_refused_record_leaves_no_temp_file(
     assert not list(models.glob(".sidecar-*"))
 
 
+def test_a_refused_record_spares_an_older_one_that_says_the_same(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a good model hashed again at every start until the disk has room."""
+    path = _write(tmp_path)
+    assert verify(_ENTRY, path, tmp_path) == "verified"
+    first = path.stat()
+
+    def full(*_args: object) -> NoReturn:
+        raise OSError(errno.ENOSPC, "no space left")
+
+    def after_a_restart() -> str:
+        monkeypatch.setattr(acquisition, "_session_records", {})
+        return file_status(tmp_path, _ENTRY, path)
+
+    monkeypatch.setattr(acquisition, "_replace_text", full)
+    assert verify(_ENTRY, path, tmp_path) == "verified"
+    assert after_a_restart() == "verified"
+
+    os.utime(path, ns=(first.st_atime_ns, first.st_mtime_ns + 2_000_000_000))
+    assert verify(_ENTRY, path, tmp_path) == "verified"
+    assert not sidecar_path(path).exists()  # it spoke for another time
+    assert after_a_restart() == "unchecked"
+
+
 def _spy_hashes(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     """Record every full hash; the real one still runs."""
     hashed: list[Path] = []
