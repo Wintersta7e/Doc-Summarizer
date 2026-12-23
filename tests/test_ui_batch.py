@@ -24,7 +24,7 @@ from typing_extensions import override
 
 from docsummarizer import io_helpers
 from docsummarizer.document_parser import find_documents
-from docsummarizer.io_helpers import EXPORT_FORMATS, plan_folder_run
+from docsummarizer.io_helpers import EXPORT_FORMATS, plan_folder_run, publish_planned
 from docsummarizer.model_manager import SummarizationCancelledError, SummaryProgress
 from docsummarizer.ui import bridge as bridge_mod
 from docsummarizer.ui.app import create_engine
@@ -617,18 +617,18 @@ def test_a_lost_output_folder_ends_the_batch(
     ends because of a single file.
     """
     src, out = _make(tmp_path / "in", *(f"{n}.txt" for n in range(4))), tmp_path / "out"
-    real, broken = io_helpers._write_and_publish, True
+    real, broken = publish_planned, True
 
-    def write(target: Path, render: Callable[[Path], None], *, replace: bool) -> bool:
-        if broken and target.name.startswith("1"):
+    def write(item: PlannedOutput, summary: StructuredSummary, *, fmt: str, replace: bool) -> bool:
+        if broken and item.name == "1.txt":
             if trouble == "gone":
                 shutil.rmtree(out)
             if trouble == "locked":
                 monkeypatch.setattr(tempfile, "mkstemp", _no_link)
             raise OSError(errno.ENOSPC if trouble == "full" else errno.EIO, "a write failed")
-        return real(target, render, replace=replace)
+        return real(item, summary, fmt=fmt, replace=replace)
 
-    monkeypatch.setattr(io_helpers, "_write_and_publish", write)
+    monkeypatch.setattr(bridge_mod, "publish_planned", write)
     bridge, model = _ready()
     toasts = QSignalSpy(bridge.toast)
     bridge.batchProcess(str(src), str(out), {})

@@ -10,7 +10,14 @@ from typing import TYPE_CHECKING
 import pytest
 
 from docsummarizer import io_helpers
-from docsummarizer.io_helpers import FolderRunRefusedError, PlannedOutput, plan_folder_run
+from docsummarizer.io_helpers import (
+    EXPORT_FORMATS,
+    FolderRunRefusedError,
+    PlannedOutput,
+    plan_folder_run,
+    publish_planned,
+)
+from docsummarizer.model_manager import StructuredSummary
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -138,6 +145,34 @@ def test_a_link_out_of_the_output_folder_is_refused(tmp_path: Path) -> None:
     refusals = [p.refusal for p in _plan(src, out, recursive=True)]
 
     assert refusals == ["", "a link in the output folder leads outside it"]
+
+
+@pytest.mark.parametrize("fmt", EXPORT_FORMATS)
+def test_summaries_of_an_earlier_run_are_no_inputs(tmp_path: Path, fmt: str) -> None:
+    """Catches summaries of summaries once the output folder is another one.
+
+    A document that has only a summary's name, or only its start, stays one.
+    """
+    odd = "a & b_[1].txt"  # escaped in Markdown and in Word's XML
+    mine = f"notes.txt.brief.{fmt}"
+    src = _make(tmp_path / "in", odd, "sub/c.md", mine)
+    summary = StructuredSummary(
+        "detailed", "Lead.", [], None, "Lead.", 1, 0, cut_short=False, degraded_reason=None
+    )
+    earlier = src / "summaries"
+    earlier.mkdir()
+    plan = plan_folder_run(src, earlier, summary_type="detailed", fmt=fmt, recursive=True)
+    for planned in plan:
+        assert publish_planned(planned, summary, fmt=fmt, replace=False)
+    renamed = src / f"my own.{fmt}"
+    _ = (earlier / f"{mine}.detailed.{fmt}").rename(renamed)
+
+    names = [p.name for p in _plan(src, tmp_path / "out", recursive=True)]
+
+    _LOG.info("%s: %s", fmt, names)
+    assert names == [odd, renamed.name, mine, "sub/c.md"]
+    with pytest.raises(FolderRunRefusedError, match="is a summary this app wrote"):
+        _ = _plan(earlier, tmp_path / "out", recursive=True)
 
 
 def test_exists_reports_an_existing_target(tmp_path: Path) -> None:

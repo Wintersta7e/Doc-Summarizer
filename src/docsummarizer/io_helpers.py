@@ -11,6 +11,7 @@ replaced unless the caller asked for that.
 import contextlib
 import errno
 import functools
+import html
 import io
 import os
 import re
@@ -18,6 +19,8 @@ import secrets
 import string
 import sys
 import tempfile
+import zipfile
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -33,6 +36,7 @@ from docsummarizer.document_parser import (
 )
 from docsummarizer.logger import get_logger
 from docsummarizer.model_manager import (
+    SUMMARY_TYPES,
     StructuredSummary,
     SummarizationCancelledError,
     SummaryPoint,
@@ -146,6 +150,45 @@ def _within(path: Path, folder: Path) -> bool:
     return resolved == container or container in resolved.parents
 
 
+# Enough of a Word file's XML for its namespaces and a summary's title and type.
+_WORD_HEADER_BYTES = 16 * 1024
+
+
+def _has_word_header(path: Path, source_name: str, summary_type: str) -> bool:
+    """Whether a Word file starts as a summary does; no more of its text is unpacked."""
+    try:
+        with zipfile.ZipFile(path) as archive, archive.open("word/document.xml") as body:
+            start = body.read(_WORD_HEADER_BYTES).decode("utf-8", "ignore")
+    except (OSError, KeyError, RuntimeError, zipfile.BadZipFile, zlib.error):
+        return False  # damaged, locked with a password, or no Word file at all
+    said = html.unescape("".join(re.findall(r"<w:t(?: [^>]*)?>([^<]*)</w:t>", start)))
+    return said.startswith(_xml_safe(f"Summary: {source_name}Type: {summary_type}"))
+
+
+def _is_summary(path: Path) -> bool:
+    """Whether this app wrote `path`: it has a summary's name, and starts as that summary does."""
+    source_name, _, summary_type = path.stem.rpartition(".")
+    fmt = path.suffix.removeprefix(".")
+    if (
+        summary_type not in SUMMARY_TYPES
+        or fmt not in EXPORT_FORMATS
+        or Path(source_name).suffix.lower() not in SUPPORTED_EXTENSION_SET
+    ):
+        return False
+    if fmt == "docx":
+        return _has_word_header(path, source_name, summary_type)
+    if fmt == "md":
+        header = _md_header(source_name, summary_type)
+    else:
+        header = summary_txt(source_name, "", summary_type)
+    start = header.encode("utf-8", errors="replace")
+    try:
+        with path.open("rb") as file:
+            return file.read(len(start)) == start
+    except OSError:
+        return False  # the run says what is wrong with it
+
+
 def _place_refusal(place: Path, folder: Path) -> str:
     """Why no summary can go into `place`, in the output folder `folder` as it is, or `""`."""
     if not _within(place, folder):
@@ -156,6 +199,28 @@ def _place_refusal(place: Path, folder: Path) -> str:
         if os.path.lexists(part):
             return f"{part.name} in the output folder is not a folder; rename or move it"
     return ""
+
+
+def _folder_inputs(
+    input_dir: Path,
+    exclude: Path | None,
+    *,
+    recursive: bool,
+    should_cancel: Callable[[], bool] | None,
+) -> list[Path]:
+    """The documents a folder run takes; `FolderRunRefusedError` when there is none."""
+    found = find_documents(
+        input_dir, recursive=recursive, exclude=exclude, should_cancel=should_cancel
+    )
+    sources = [path for path in found if not _is_summary(path)]
+    if sources:
+        return sources
+    if found:
+        reason = f"Every document in {input_dir} is a summary this app wrote; choose another folder"
+    else:
+        supported = ", ".join(sorted(SUPPORTED_EXTENSION_SET))
+        reason = f"No supported documents found in: {input_dir} ({supported})"
+    raise FolderRunRefusedError(reason, kind="no_documents")
 
 
 def plan_folder_run(
@@ -173,7 +238,8 @@ def plan_folder_run(
     itself, when the folder holds no supported document, or when an output
     would land among the inputs and be read by the next run (reachable only
     with `recursive` and `output_dir` an ancestor of `input_dir`). An output
-    folder inside the input folder is left out of the scan.
+    folder inside the input folder is left out of the scan, and so is each
+    summary that an earlier run wrote elsewhere among the inputs.
 
     An input whose own output cannot be written is planned with a `refusal`. So
     is one whose name differs from an earlier one's only in capital letters:
@@ -190,13 +256,7 @@ def plan_folder_run(
         reason = f"Choose a different output folder (default: {input_dir.resolve() / 'summaries'})"
         raise FolderRunRefusedError(reason, kind="same_folder")
     exclude = output_dir if _within(output_dir, input_dir) else None
-    sources = find_documents(
-        input_dir, recursive=recursive, exclude=exclude, should_cancel=should_cancel
-    )
-    if not sources:
-        supported = ", ".join(sorted(SUPPORTED_EXTENSION_SET))
-        reason = f"No supported documents found in: {input_dir} ({supported})"
-        raise FolderRunRefusedError(reason, kind="no_documents")
+    sources = _folder_inputs(input_dir, exclude, recursive=recursive, should_cancel=should_cancel)
     planned: list[PlannedOutput] = []
     names: dict[str, str] = {}
     # Looked at once each: a resolved path is slow to come by, and files are many.
@@ -427,6 +487,11 @@ def _md_block(kind: _BlockKind, text: str) -> str:
     return _md_model(text)
 
 
+def _md_header(source_name: str, summary_type: str) -> str:
+    """What a Markdown summary starts with."""
+    return f"# {_md_literal(source_name)}\n\nType: {summary_type}\n"
+
+
 def render_summary(summary: StructuredSummary, *, source_name: str, fmt: str) -> str:
     """Render `summary` as `txt` or `md` text: one `str`, LF line ends.
 
@@ -442,8 +507,8 @@ def render_summary(summary: StructuredSummary, *, source_name: str, fmt: str) ->
         body = "\n".join(_lines(blocks, _txt_block))
         return summary_txt(source_name, body + "\n", summary.summary_type)
     if fmt == "md":
-        header = [f"# {_md_literal(source_name)}", "", f"Type: {summary.summary_type}", ""]
-        return "\n".join([*header, *_lines(blocks, _md_block)]) + "\n"
+        header = _md_header(source_name, summary.summary_type)
+        return "\n".join([header, *_lines(blocks, _md_block)]) + "\n"
     msg = f"render_summary renders txt or md, not {fmt!r}"
     raise ValueError(msg)
 

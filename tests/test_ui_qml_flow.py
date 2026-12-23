@@ -246,12 +246,15 @@ def _render_everything(
     for name, tag in (("name", "ROWMARK"), ("reason", "WHYMARK"), ("detail", "MESSAGEMARK")):
         row[name] = _payload(port, tag)
     bridge._batch_rows = [row]
-    bridge._batch_refusal = _payload(port, "REFUSALMARK")
     bridge.batchRowsChanged.emit()
     batch = _batch_screen(window)
     _ = batch.setProperty("folder", _payload(port, "INPUTMARK"))
     _ = batch.setProperty("outDir", _payload(port, "OUTDIRMARK"))
+    # Batch reads the folder as it opens; what is shown from here on stays.
     _ = window.setProperty("activeScreen", "batch")
+    wait_until(lambda: not bridge._active_workers, "read")
+    bridge._batch_refusal = _payload(port, "REFUSALMARK")
+    bridge.batchRowsChanged.emit()
     _ = window.grabWindow()
     (shown,) = [item for item in _items_under(batch) if item.objectName() == "batchRow"]
     hover = shown.findChild(QObject, "batchRowDetail")
