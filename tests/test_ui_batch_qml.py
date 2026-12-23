@@ -463,6 +463,55 @@ def test_a_batch_is_stopped_by_one_click_and_goes_on(tmp_path: Path) -> None:
     assert bridge.stops == ["batch"]
 
 
+@pytest.mark.usefixtures("roomy_pool")
+@pytest.mark.parametrize("stop", ["click", "key"])
+def test_a_double_click_starts_a_batch_and_does_not_stop_it(tmp_path: Path, stop: str) -> None:
+    """A click on Stop after it, or Space, stops at once all the same.
+
+    Mutation caught: a double click whose second half stops what its first half
+    started; a Stop that is ignored because the last click was a start.
+    """
+    entered, let_go = threading.Event(), threading.Event()
+
+    def hold(_text: str) -> None:
+        entered.set()
+        assert let_go.wait(WAIT_S)
+
+    bridge = _Recording(synchronous=False)
+    bridge._set_summarizer(_Stoppable(hold))
+    try:
+        with batch_window(bridge) as (window, screen):
+            _choose(screen, "chooseFolder", _make(tmp_path / "in", "a.txt", "b.txt"))
+            wait_until(lambda: _process(screen)[1], "the folder read")
+            button = _part(screen, "batchProcessButton")
+            middle = button.mapToScene(button.boundingRect().center()).toPoint()
+            left, plain = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+            QTest.mouseDClick(window, left, plain, middle)
+            assert (len(bridge.asked), bridge.stops) == (1, [])
+            assert (_process(screen), _state(bridge)) == (("Stop", True), "running")
+            wait_until(entered.is_set, "in the call")  # a Stop before it ends the run at once
+            if stop == "click":
+                _click(window, button)
+            else:
+                button.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+                QTest.keyClick(window, Qt.Key.Key_Space)
+            assert (_process(screen), bridge.stops) == (("Stopping…", False), ["batch"])
+            let_go.set()
+            wait_until(lambda: _state(bridge) == "idle" and not bridge._active_workers, "ended")
+    finally:
+        let_go.set()
+
+
+def test_a_double_click_that_began_on_a_button_still_off_starts_the_batch(tmp_path: Path) -> None:
+    """Its first half did nothing, so its second half is the only click there was."""
+    bridge = _Recording()
+    bridge._set_summarizer(_CountingSummarizer())
+    with batch_window(bridge) as (_window, screen):
+        _choose(screen, "chooseFolder", _make(tmp_path / "in", "a.txt"))
+        _ = _evaluate(_part(screen, "batchProcessButton"), "doubleClicked()")
+    assert _column(bridge, "status") == ["DONE"]
+
+
 class _Desktop(QObject):
     """Takes the folders the app opens, so that none opens on this machine."""
 

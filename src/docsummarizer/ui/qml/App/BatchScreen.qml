@@ -31,6 +31,8 @@ Item {
     property var lastResult: ({})
     // The folder is being read; the rows on show are from before.
     property bool scanning: false
+    // The last press of the button for both started a run, not a Stop.
+    property bool startedByClick: false
 
     readonly property bool idle: screen.bridge.batchState === "idle"
     // A single document's summary has the model, or waits for it.
@@ -108,6 +110,15 @@ Item {
         screen.resetCounts();
         screen.lastResult = {};
         screen.bridge.batchProcess(screen.folder, screen.outDir, screen.batchOptions());
+    }
+
+    // What a press of the one button for both does.
+    function startOrStop(): void {
+        screen.startedByClick = screen.idle;
+        if (screen.idle)
+            screen.start();
+        else
+            screen.bridge.cancelBatch();
     }
 
     // The first thing that keeps Process All from running, in words.
@@ -287,11 +298,12 @@ Item {
                 primary: screen.idle
                 enabled: screen.idle ? screen.reason === "" : screen.bridge.batchState === "running"
                 Accessible.description: screen.statusText()
-                onClicked: {
-                    if (screen.idle)
-                        screen.start();
-                    else
-                        screen.bridge.cancelBatch();
+                onClicked: screen.startOrStop()
+                // Sent in place of a double click's second click, which means no
+                // Stop when the first one has started the run.
+                onDoubleClicked: {
+                    if (screen.idle || !screen.startedByClick)
+                        screen.startOrStop();
                 }
             }
         }
