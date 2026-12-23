@@ -26,15 +26,6 @@ import chardet
 from docsummarizer.logger import get_logger
 
 
-class DocumentInfo(TypedDict):
-    """Basic metadata about a document file."""
-
-    name: str
-    extension: str
-    size_bytes: int
-    size_mb: float
-
-
 class ExtractFailure(StrEnum):
     """Why a document gave no text; each value is its member's name."""
 
@@ -204,25 +195,6 @@ def extract_text(file_path: str) -> tuple[str, str | None]:
     """
     result = extract(file_path)
     return result.text, result.message
-
-
-def get_document_info(file_path: str) -> DocumentInfo:
-    """Get basic information about a document."""
-    path = Path(file_path)
-
-    # Single stat() call; the previous code stat()'d twice and could race
-    # on network filesystems (FileNotFoundError on the second call).
-    try:
-        size_bytes = path.stat().st_size
-    except FileNotFoundError:
-        size_bytes = 0
-
-    return {
-        "name": path.name,
-        "extension": path.suffix.lower(),
-        "size_bytes": size_bytes,
-        "size_mb": round(size_bytes / (1024 * 1024), 2),
-    }
 
 
 def _is_reparse_point(entry: os.DirEntry[str]) -> bool:

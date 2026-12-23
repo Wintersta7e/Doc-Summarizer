@@ -21,7 +21,6 @@ from docsummarizer.document_parser import (
     extract,
     extract_text,
     find_documents,
-    get_document_info,
 )
 
 if TYPE_CHECKING:
@@ -150,23 +149,6 @@ def test_supported_extension_set_canonical() -> None:
     assert ".doc" not in SUPPORTED_EXTENSION_SET
     assert ".docx" in SUPPORTED_EXTENSION_SET
     assert {".pdf", ".docx", ".rtf", ".txt", ".md", ".text"} == SUPPORTED_EXTENSION_SET
-
-
-def test_get_document_info_existing(tmp_path: Path) -> None:
-    target = tmp_path / "f.txt"
-    _ = target.write_bytes(b"x" * 2048)
-
-    info = get_document_info(str(target))
-    assert info["name"] == "f.txt"
-    assert info["extension"] == ".txt"
-    assert info["size_bytes"] == 2048
-    assert info["size_mb"] == round(2048 / (1024 * 1024), 2)
-
-
-def test_get_document_info_missing(tmp_path: Path) -> None:
-    info = get_document_info(str(tmp_path / "missing.txt"))
-    assert info["size_bytes"] == 0
-    assert info["size_mb"] == 0
 
 
 def test_find_documents_on_single_supported_file(tmp_path: Path) -> None:
